@@ -2,7 +2,7 @@
 """LookupModule: lookup, prefetch polling, and session lifecycle."""
 
 # Standard
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 import threading
 import time
@@ -14,6 +14,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     ObjectKey,
     PrefetchHandle,
     PrefetchTaskSpec,
@@ -273,6 +274,9 @@ class _PrefetchJob:
     # The lookup key, for the unfull-chunk stage that runs once the hit is
     # known; None on early exits, which never probe an unfull chunk.
     unfull_chunk_lookup_key: IPCCacheServerKey | None = None
+    # Set once the prefetch result can be queried. ``wait_prefetch_status``
+    # waits on it.
+    finished: threading.Event = field(default_factory=threading.Event)
 
     @property
     def chunk_size(self) -> int:
@@ -572,6 +576,9 @@ class LookupModule(DiscoverableModule, EngineModule):
                 )
             )
 
+        # Only sets an event: the callback runs on the prefetch controller's
+        # thread, or on this one when the request is served from L1 alone.
+        finished = threading.Event()
         spec = PrefetchTaskSpec(
             key_groups=ipc_key_to_grouped_object_keys(
                 key,
@@ -581,6 +588,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 attn_desc,
                 shard_replication_desc,
             ),
+            on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,
@@ -606,6 +614,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 model_name=model_name,
                 cache_salt=key.cache_salt,
                 unfull_chunk_lookup_key=key,
+                finished=finished,
             )
         )
 
@@ -662,7 +671,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
             return 0
 
-        if not self._ctx.storage_manager.wait_prefetch_status(job.handle, timeout):
+        if not job.finished.wait(timeout):
             return None
         return self.query_prefetch_status(request_id).restorable_hit_tokens
 
@@ -869,7 +878,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
-        #  and will be deleted after finish_read_prefetched, when we touch all keys,
+        #  and will be deleted after finish_read, when we touch all keys,
         #  these keys has been deleted and will not be touched.
         self._ctx.storage_manager.touch_cached_keys(obj_keys)
 
@@ -946,6 +955,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 set when every full chunk is engine-covered or the prompt has
                 no full chunk.
         """
+        finished = threading.Event()
+        finished.set()
         self._register_prefetch_job(
             _PrefetchJob(
                 handle=PrefetchHandle(
@@ -972,6 +983,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 cache_salt=key.cache_salt,
                 early_exit_reason=early_exit_reason,
                 unfull_chunk_lookup_key=key if probe_unfull_chunk else None,
+                finished=finished,
             )
         )
 
@@ -1108,7 +1120,7 @@ class LookupModule(DiscoverableModule, EngineModule):
         key: IPCCacheServerKey,
         hit_chunks: int,
         registration: LayoutDescEntry,
-    ) -> tuple[int, int, dict[ObjectKey, int]]:
+    ) -> tuple[int, int, dict[ObjectKey, L1ManagerId]]:
         """Read-lock the longest unfull chunk L1 holds after the hit prefix.
 
         This is the lookup's second stage: it runs once the full-chunk hit is
@@ -1202,33 +1214,17 @@ class LookupModule(DiscoverableModule, EngineModule):
         return 0, len(candidate_boundaries), {}
 
     def _release_unconsumed_lookup(self, session: Session) -> None:
-        """Drop the destroyed session's lookup job if its result was never
-        queried, and release the read locks it retained.
+        """Abandon the destroyed session's lookup job if its result was never
+        queried, which releases every lock the lookup holds.
 
         A queried lookup has no job left: the retrieve or FREE_LOOKUP_LOCKS
-        releases it, and releasing here too could strip another reader's lock.
-
-        Raises:
-            ValueError: If locks are handed back but the session has no
-                lookup key to release them with.
+        releases its locks.
         """
         with self._prefetch_job_lock:
             job = self._prefetch_jobs.pop(session.request_id, None)
         if job is None:
             return
-        l1_owners = self._ctx.storage_manager.abandon_prefetch_task(job.handle)
-        if not l1_owners:
-            return
-        if session.lookup_ipc_key is None:
-            raise ValueError(f"Session {session.request_id} has no lookup key")
-        layout = session.lookup_layout
-        finish_lookup_read(
-            self._ctx,
-            session.lookup_ipc_key,
-            list(l1_owners),
-            l1_owners,
-            layout.shard_replication_desc if layout else None,
-        )
+        self._ctx.storage_manager.abandon_prefetch_task(job.handle)
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""

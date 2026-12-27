@@ -102,7 +102,7 @@ class _PresenceStorage:
             l2_hit_cells=[Bitmap(len(row)) for row in rows],
         )
 
-    def finish_read_prefetched(
+    def finish_read(
         self,
         keys: list[ObjectKey],
         read_locks: int,

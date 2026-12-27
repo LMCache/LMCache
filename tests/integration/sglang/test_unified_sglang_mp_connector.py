@@ -45,6 +45,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.futures import MessagingFuture
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -208,6 +209,20 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 assert engine_id == f"sglang-{connector.instance_id}"
                 assert heartbeat.register_recover_callback.call_args.args[0]()
                 assert transfer.register.call_args.kwargs["engine_id"] == engine_id
+            reduces_per_sync = 2 if parallel_axis == "tp_pp" else 1
+
+            def store_syncs(req_id: str, start: int) -> int:
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as red:
+                    op = connector.submit_store(
+                        req_id,
+                        list(range(start + 8)),
+                        [torch.arange(4, 12)] * 2,
+                        device_indices_start=start,
+                        cache_salt="",
+                    )
+                assert op is not None
+                return red.call_count
+
             for request_id, local_hit_tokens in (
                 ("covered", 16),
                 ("mixed", 16 - 4 * rank),
@@ -228,9 +243,14 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
                 else:
                     client.lookup.assert_not_called()
                 # Submission only shares the leader's status once per axis.
-                assert reduce.call_count == (2 if parallel_axis == "tp_pp" else 1)
+                assert reduce.call_count == reduces_per_sync
+                assert store_syncs(request_id, 16) == reduces_per_sync
                 connector.finish_request(request_id)
                 client.lookup.reset_mock()
+
+            assert store_syncs("store-only", 0) == 2 * reduces_per_sync
+            assert store_syncs("store-only", 8) == reduces_per_sync
+            connector.finish_request("store-only")
     finally:
         dist.destroy_process_group()
 
@@ -662,7 +682,9 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._model_revision = None
     connector._kv_groups = ()
     connector._active_sessions = set()
+    connector._pending_end_sessions = set()
     connector._control_futures = []
+    connector._unlock_futures = {}
     connector.tp_size = 1
     connector.pp_size = 1
     connector.kv_world_size = 1
@@ -1150,6 +1172,33 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         )
 
         self.assertIn("lookup-request", self.connector._active_sessions)
+        self.connector._req_client.end_session.side_effect = [
+            RuntimeError("rpc failed"),
+            RuntimeError("batch failed"),
+            _Future(True),
+            _Future(True),
+            _Future(True),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "rpc failed"):
+            self.connector.end_session("lookup-request")
+        self.assertNotIn("lookup-request", self.connector._active_sessions)
+        self.connector._active_sessions.update({"second-request", "third-request"})
+        with self.assertRaisesRegex(RuntimeError, "batch failed"):
+            self.connector.end_all_sessions()
+        self.assertEqual(self.connector._active_sessions, set())
+        self.assertEqual(self.connector._req_client.end_session.call_count, 2)
+        self.connector.end_all_sessions()
+        self.assertEqual(self.connector._req_client.end_session.call_count, 5)
+        self.assertEqual(
+            {
+                c.args[0]
+                for c in self.connector._req_client.end_session.call_args_list[-3:]
+            },
+            {"lookup-request", "second-request", "third-request"},
+        )
+        self.connector.end_session("lookup-request")
+        self.connector.end_all_sessions()
+        self.assertEqual(self.connector._req_client.end_session.call_count, 5)
 
     def test_lookup_carries_sglang_prefix_hit_hint(self):
         self.connector.chunk_size = 4
@@ -1866,6 +1915,59 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         future.result.assert_called_once_with(timeout=10)
         self.assertFalse(lookup.locks_held)
         self.assertFalse(operation.result)
+
+    def test_end_session_defers_close_until_all_unlocks_complete(self):
+        connector = _new_connector()
+        connector._lookup_leader = True
+        connector.kv_world_size = 1
+        connector.chunk_size = 4
+        connector._mq_timeout = 0.01
+        connector._req_client = Mock()
+        connector._create_key = Mock()
+        connector._active_sessions.update({"request", "other"})
+        connector._lookups = {
+            "request": LMCacheLookupOperation(
+                request_id="request",
+                token_ids=list(range(8)),
+                local_hit_tokens=8,
+                cache_salt="",
+                total_hit_tokens=8,
+                locks_held=True,
+            )
+        }
+        first, second = MessagingFuture[None](), MessagingFuture[None]()
+        client = connector._req_client
+        client.free_lookup_locks.side_effect = [first, second]
+        client.end_session.side_effect = lambda _: MessagingFuture[None]()
+        connector.free_lookup_locks("request", 0, 4)
+        connector.free_lookup_locks("request", 4, 8)
+        connector.end_session("request")
+        client.end_session.assert_not_called()
+
+        connector.end_session("other")
+        second.set_result(None)
+        client.end_session.assert_called_once_with("other")
+        first.set_result(None)
+        self.assertEqual(client.end_session.call_count, 2)
+        client.end_session.assert_called_with("request")
+
+    def test_failed_unlock_does_not_discard_the_session(self):
+        for already_done in (True, False):
+            with self.subTest(already_done=already_done):
+                connector = _new_connector()
+                connector._lookup_leader = True
+                connector._req_client = Mock()
+                connector._active_sessions.add("request")
+                connector._lookups = {}
+                unlock = MessagingFuture[None]()
+                connector._unlock_futures["request"] = [unlock]
+                if already_done:
+                    unlock.set_exception(RuntimeError("unlock failed"))
+                connector.end_session("request")
+                if not already_done:
+                    unlock.set_exception(RuntimeError("unlock failed"))
+                connector.end_all_sessions()
+                connector._req_client.end_session.assert_not_called()
 
     def test_free_lookup_locks_sends_one_leader_prefix_range(self):
         connector = _new_connector()

@@ -98,6 +98,12 @@
 /docker/Dockerfile.rocm-lightweight          @andyluo7
 /docs/design/v1/platform/base/event_ipc_abstraction.md  @maobaolong @hlin99 @andyluo7
 
+# Frozen interfaces
+/lmcache/v1/common/frozen_interface.py           @ApostaC
+/tools/check_frozen_interfaces.py                @ApostaC
+/tools/frozen_interfaces.lock                    @ApostaC
+/.github/workflows/frozen_interface_guard.yml    @ApostaC
+
 # Packaging
 pyproject.toml                         @sammshen @ApostaC @deng451e @hickeyma
 setup.py                               @sammshen @ApostaC @deng451e @hickeyma

@@ -853,13 +853,13 @@ def test_load_deadline_expired_yields_failure():
     with _adapter(load_timeout_s=0.01) as (adapter, _mq, _tc_ctx, tc_client, _notifier):
         adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
         tc_client.submit_read.return_value = 1
-        task_id = adapter.submit_load_task(
-            keys, [MagicMock(shm_offset=0, shm_byte_length=10)]
-        )
+        destination = MagicMock(shm_offset=0, shm_byte_length=10)
+        task_id = adapter.submit_load_task(keys, [destination])
         time.sleep(0.02)
         bitmap = adapter.query_load_result(task_id)
         assert bitmap is not None
         assert bitmap.popcount() == 0
+        destination.pin.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1260,7 +1260,7 @@ def test_replies_from_another_thread_resolve_each_lookup_once():
 
 
 # ---------------------------------------------------------------------------
-# Regression: Mooncake -2 undrained DMA buffer quarantine
+# A failed load pins nothing: L1 frees the destination buffers on discard
 # ---------------------------------------------------------------------------
 
 
@@ -1332,8 +1332,8 @@ def _make_cpu_l1_manager(total_bytes: int = 1024, align_bytes: int = 256):
     return _CpuL1Manager(l1_cfg, _CpuPoolMemoryManager())
 
 
-def test_load_undrained_minus_two_keeps_buffers_out_of_allocator() -> None:
-    """Mooncake status -2 (1 failed + 1 in flight) must quarantine L1 buffers."""
+def test_load_failed_with_mooncake_minus_two_pins_nothing() -> None:
+    """Mooncake status -2 is a plain failed load: nothing is pinned or retained."""
     # First Party
     from lmcache.v1.distributed.error import L1Error
     from lmcache.v1.distributed.transfer_channel.impl.mooncake_te_impl import (
@@ -1367,7 +1367,6 @@ def test_load_undrained_minus_two_keeps_buffers_out_of_allocator() -> None:
     reserved_objs = [res[k][1] for k in keys]
     assert all(obj is not None for obj in reserved_objs)
     non_null_objs = [obj for obj in reserved_objs if obj is not None]
-    quarantined_offsets = {obj.shm_offset for obj in non_null_objs}
 
     engine = _FakeMooncakeOneFailedOneInFlight()
     tc_ctx_for_client = MagicMock()
@@ -1395,27 +1394,12 @@ def test_load_undrained_minus_two_keeps_buffers_out_of_allocator() -> None:
             assert bitmap is not None
             assert bitmap.popcount() == 0
             assert engine.check_calls == [701]
-            assert all(obj.is_pinned for obj in non_null_objs)
+            assert not any(obj.is_pinned for obj in non_null_objs)
 
             del_res = l1_mgr.finish_write_and_delete(keys, tag="prefetch-1")
             assert del_res == {keys[0]: L1Error.SUCCESS, keys[1]: L1Error.SUCCESS}
             assert l1_mgr.get_staging_memory_usage() == 0
-            assert l1_mgr.memcheck() is True
-
-            # Quarantine: destination slots must stay out of the allocator.
-            used_bytes, total_bytes = l1_mgr.get_memory_usage()
-            assert used_bytes == 512
-            assert total_bytes == 1024
-
-            next_keys = [_key(2), _key(3)]
-            next_res = l1_mgr.reserve_write(
-                next_keys, [False, False], layout, tag="prefetch-2"
-            )
-            next_offsets = {next_res[k][1].shm_offset for k in next_keys}  # type: ignore[union-attr]
-            assert next_offsets.isdisjoint(quarantined_offsets)
-            # Subsequent clean drained allocation can still be freed normally.
-            l1_mgr.finish_write_and_delete(next_keys, tag="prefetch-2")
-            assert l1_mgr.get_memory_usage() == (512, 1024)
+            assert l1_mgr.get_memory_usage() == (0, 1024)
             assert l1_mgr.memcheck() is True
     finally:
         l1_mgr.close()
@@ -1437,7 +1421,6 @@ def test_load_drained_minus_one_returns_buffers_to_allocator() -> None:
             tc_client.query_status.return_value = TransferChannelTransferResult(
                 finished=True,
                 succeeded_mask=[False, False],
-                undrained_mask=[False, False],
             )
             adapter._remote_addresses[keys[0]] = TransferChannelAddress(
                 offset=100, size=256
@@ -1457,220 +1440,6 @@ def test_load_drained_minus_one_returns_buffers_to_allocator() -> None:
             assert l1_mgr.memcheck() is True
     finally:
         l1_mgr.close()
-
-
-def test_load_result_tolerates_mock_without_undrained_mask() -> None:
-    """Mocks returning MagicMock without undrained_mask must not break loads."""
-    l1_mgr = _make_cpu_l1_manager(1024, 256)
-    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
-    keys = [_key(0), _key(1)]
-    res = l1_mgr.reserve_write(keys, [False, False], layout, tag="prefetch-mock")
-    reserved_objs = [res[k][1] for k in keys]
-    assert all(obj is not None for obj in reserved_objs)
-    non_null_objs = [obj for obj in reserved_objs if obj is not None]
-
-    try:
-        with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
-            tc_client.submit_read.return_value = 10
-            tc_client.query_status.return_value = MagicMock(
-                is_finished=MagicMock(return_value=True),
-                succeeded_mask=[True, True],
-            )
-            adapter._remote_addresses[keys[0]] = TransferChannelAddress(
-                offset=100, size=256
-            )
-            adapter._remote_addresses[keys[1]] = TransferChannelAddress(
-                offset=400, size=256
-            )
-
-            task_id = adapter.submit_load_task(keys, non_null_objs)
-            bitmap = adapter.query_load_result(task_id)
-            assert bitmap is not None
-            assert bitmap.popcount() == 2
-            assert adapter._quarantined_objects == []
-            assert not any(obj.is_pinned for obj in non_null_objs)
-
-            l1_mgr.finish_write_and_delete(keys, tag="prefetch-mock")
-            assert l1_mgr.get_memory_usage() == (0, 1024)
-            assert l1_mgr.memcheck() is True
-    finally:
-        l1_mgr.close()
-
-
-def test_discard_or_quarantine_staging_tolerates_not_implemented_is_pinned() -> None:
-    """Objects whose is_pinned raises NotImplementedError (e.g. GDS) are discarded."""
-    l1_mgr = _make_cpu_l1_manager(1024, 256)
-
-    class _NoIsPinnedObj:
-        @property
-        def is_pinned(self) -> bool:
-            raise NotImplementedError("not supported")
-
-    fake_obj = _NoIsPinnedObj()
-    discarded: list = []
-    try:
-        l1_mgr._discard_or_quarantine_staging(_key(0), "tag", fake_obj, discarded)  # type: ignore[arg-type]
-        assert discarded == [fake_obj]
-        assert l1_mgr._quarantined_objects == []
-    finally:
-        l1_mgr.close()
-
-
-def test_quarantined_bytes_logging_status_and_gauge() -> None:
-    """Quarantined bytes are logged, reported in status, and exposed via OTel gauge."""
-    # Standard
-    import logging
-
-    # First Party
-    from lmcache.v1.distributed.l1_manager import base as l1_base
-
-    class _CaptureHandler(logging.Handler):
-        def __init__(self) -> None:
-            super().__init__()
-            self.records: list[logging.LogRecord] = []
-
-        def emit(self, record: logging.LogRecord) -> None:
-            self.records.append(record)
-
-    registered_gauges: dict[str, object] = {}
-
-    def _fake_register_gauge(_meter, name, _desc, func) -> None:
-        registered_gauges[name] = func
-
-    p2p_handler = _CaptureHandler()
-    l1_handler = _CaptureHandler()
-    p2p_logger = logging.getLogger(p2p_mod.__name__)
-    l1_logger = logging.getLogger(l1_base.__name__)
-    p2p_logger.addHandler(p2p_handler)
-    l1_logger.addHandler(l1_handler)
-
-    prev_registered = l1_base.BaseL1Manager._gauge_registered
-    l1_base.BaseL1Manager._gauge_registered = False
-    try:
-        with patch.object(l1_base, "register_gauge", side_effect=_fake_register_gauge):
-            l1_mgr = _make_cpu_l1_manager(1024, 256)
-    finally:
-        l1_base.BaseL1Manager._gauge_registered = prev_registered
-
-    assert "lmcache_mp.l1_quarantined_bytes" in registered_gauges
-    gauge_cb = registered_gauges["lmcache_mp.l1_quarantined_bytes"]
-    assert callable(gauge_cb)
-
-    def _quarantined_gauge_value() -> int | None:
-        for val, attrs in gauge_cb():
-            if attrs == {
-                "l1_tag": l1_mgr.config.tag,
-                "backend": l1_mgr.backend_type.value,
-            }:
-                return val
-        return None
-
-    layout = MemoryLayoutDesc(shapes=[torch.Size([256])], dtypes=[torch.uint8])
-    try:
-        assert l1_mgr.get_quarantined_memory_usage() == 0
-        assert l1_mgr.report_status()["quarantined_object_count"] == 0
-        assert l1_mgr.report_status()["quarantined_bytes"] == 0
-        assert _quarantined_gauge_value() == 0
-
-        keys_undrained = [_key(0), _key(1)]
-        res1 = l1_mgr.reserve_write(
-            keys_undrained, [False, False], layout, tag="prefetch-undrained"
-        )
-        objs1 = [res1[k][1] for k in keys_undrained]
-        assert all(obj is not None for obj in objs1)
-        non_null_1 = [obj for obj in objs1 if obj is not None]
-
-        key_timeout = [_key(2)]
-        res2 = l1_mgr.reserve_write(
-            key_timeout, [False], layout, tag="prefetch-timeout"
-        )
-        obj2 = res2[key_timeout[0]][1]
-        assert obj2 is not None
-
-        with _adapter(load_timeout_s=0.01) as (adapter, _mq, _tc_ctx, tc_mock, _notif):
-            assert adapter.report_status()["quarantined_object_count"] == 0
-            assert adapter.report_status()["quarantined_bytes"] == 0
-
-            # 1) Undrained -2 path quarantines 2 * 256 = 512 bytes.
-            tc_mock.submit_read.return_value = 11
-            tc_mock.query_status.return_value = TransferChannelTransferResult(
-                finished=True,
-                succeeded_mask=[False, False],
-                undrained_mask=[True, True],
-            )
-            adapter._remote_addresses[keys_undrained[0]] = TransferChannelAddress(
-                offset=100, size=256
-            )
-            adapter._remote_addresses[keys_undrained[1]] = TransferChannelAddress(
-                offset=400, size=256
-            )
-            task1 = adapter.submit_load_task(keys_undrained, non_null_1)
-            bitmap1 = adapter.query_load_result(task1)
-            assert bitmap1 is not None and bitmap1.popcount() == 0
-            assert adapter.report_status()["quarantined_object_count"] == 2
-            assert adapter.report_status()["quarantined_bytes"] == 512
-
-            l1_mgr.finish_write_and_delete(keys_undrained, tag="prefetch-undrained")
-            assert l1_mgr.get_quarantined_memory_usage() == 512
-            assert l1_mgr.report_status()["quarantined_object_count"] == 2
-            assert l1_mgr.report_status()["quarantined_bytes"] == 512
-            assert _quarantined_gauge_value() == 512
-
-            # 2) Timeout path quarantines an additional 256 bytes (768 cumulative).
-            tc_mock.submit_read.return_value = 12
-            adapter._remote_addresses[key_timeout[0]] = TransferChannelAddress(
-                offset=700, size=256
-            )
-            task2 = adapter.submit_load_task(key_timeout, [obj2])
-            time.sleep(0.02)
-            bitmap2 = adapter.query_load_result(task2)
-            assert bitmap2 is not None and bitmap2.popcount() == 0
-            assert adapter.report_status()["quarantined_object_count"] == 3
-            assert adapter.report_status()["quarantined_bytes"] == 768
-
-            l1_mgr.finish_write_and_delete(key_timeout, tag="prefetch-timeout")
-            assert l1_mgr.get_quarantined_memory_usage() == 768
-            assert l1_mgr.report_status()["quarantined_object_count"] == 3
-            assert l1_mgr.report_status()["quarantined_bytes"] == 768
-            assert _quarantined_gauge_value() == 768
-
-        p2p_error_msgs = [
-            r.getMessage() for r in p2p_handler.records if r.levelno == logging.ERROR
-        ]
-        assert any(
-            "left DMA undrained" in m
-            and "512 bytes" in m
-            and "total quarantined: 2 buffer(s), 512 bytes" in m
-            for m in p2p_error_msgs
-        ), p2p_error_msgs
-        assert any(
-            "timed out" in m
-            and "256 bytes" in m
-            and "total quarantined: 3 buffer(s), 768 bytes" in m
-            for m in p2p_error_msgs
-        ), p2p_error_msgs
-
-        l1_error_msgs = [
-            r.getMessage() for r in l1_handler.records if r.levelno == logging.ERROR
-        ]
-        assert any(
-            "256 bytes" in m and "total quarantined: 3 object(s), 768 bytes" in m
-            for m in l1_error_msgs
-        ), l1_error_msgs
-    finally:
-        l1_mgr.close()
-        p2p_logger.removeHandler(p2p_handler)
-        l1_logger.removeHandler(l1_handler)
-
-    assert l1_mgr.get_quarantined_memory_usage() == 0
-    assert _quarantined_gauge_value() is None
-    l1_info_msgs = [
-        r.getMessage() for r in l1_handler.records if r.levelno == logging.INFO
-    ]
-    assert any(
-        "releasing 3 quarantined object(s) (768 bytes) on close" in m
-        for m in l1_info_msgs
-    ), l1_info_msgs
 
 
 def test_unlock_keeps_the_address_another_lookup_of_the_key_loads_from():

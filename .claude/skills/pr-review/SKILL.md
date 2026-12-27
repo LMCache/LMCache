@@ -70,6 +70,29 @@ Review the diff against these standards (from `docs/coding_standards.md`):
 - Class interfaces are minimal (no unnecessary public methods).
 - No cross-class private member access.
 
+**Stable Interfaces and General Workflows (Section 4.7)** -- answer each question
+from the diff, and report every "yes" as an issue:
+- Does the diff add a public function to a public class, add a public class, or
+  change the arguments of an existing public function (add, remove, rename,
+  retype, change a default)? If yes, the PR description must link an issue or
+  design doc in which a CODEOWNER of that path approved the interface. Check the
+  link and the approver against `.github/CODEOWNERS`. No such link: error.
+- Does a new or changed parameter, flag, field, or return value exist only for
+  one caller's special case, or to work around a bug in another module? Can the
+  docstring be understood without naming another module? If not: error.
+- Does the diff add a branch on the concrete type of an input in a general
+  workflow (storage manager, store / prefetch / eviction controller, server
+  request path)? Look for `isinstance` against a concrete L1 manager, L2
+  adapter, module, or config subclass, type-name comparisons, and `getattr`
+  probing. Error; the fix is a policy class behind the general contract.
+  Selecting an implementation at the registration or config-parsing boundary
+  and dispatching over the workflow's own command types are not violations.
+- Does the diff add or widen a data class that carries fields for several
+  unrelated modules, or add a field that a single consumer needs to a shared
+  data class? Warning.
+- Existing violations in unchanged code are not a precedent and are not a
+  finding; a diff that copies one is.
+
 **New Functionality (Section 5)**:
 - Design doc present for non-trivial features.
 - Tests cover new features (error-severity if missing).
@@ -182,14 +205,16 @@ Group issues by severity, following the calibration from `docs/coding_standards.
 **error** (must fix before merge):
 - Missing SPDX header, missing type hints, missing docstrings on public functions,
   new feature with zero tests, bug fix with no regression test, cross-class private
-  member access, poor architectural decision, ambiguous return values, `assert` for
+  member access, public interface added or its arguments changed without a linked
+  CODEOWNER-approved issue or design doc, new branch on a concrete input type in
+  a general workflow, poor architectural decision, ambiguous return values, `assert` for
   runtime validation, docstring that misrepresents behavior, broad `except` that
   swallows errors on a data path, defensive branch that masks real failures.
 
 **warning** (should fix):
 - Docstring could be more detailed, tests that test implementation details,
   user-facing feature with no end-to-end test, naming could be clearer, code
-  could be more modular, missing `strict=True` on `zip` of parallel lists, log level too high for operational messages, boilerplate
+  could be more modular, catch-all data class carrying fields for unrelated modules, missing `strict=True` on `zip` of parallel lists, log level too high for operational messages, boilerplate
   docstrings, redundant guards, comments narrating the change, style inconsistent
   with the surrounding module.
 

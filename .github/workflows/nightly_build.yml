@@ -298,17 +298,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           XPU_VERSION: ${{ needs.nightly-xpu-wheel.outputs.xpu_version }}
           XPU_IMAGE: ${{ needs.resolve-xpu-nightly.outputs.image }}
+          TORCH_VERSION: ${{ needs.nightly-xpu-wheel.outputs.torch_version }}
         run: |
           set -Eeuo pipefail
           gh release delete nightly-xpu --yes --cleanup-tag --repo ${{ github.repository }} 2>/dev/null || true
           gh release create nightly-xpu \
             --repo ${{ github.repository }} \
             --title "Nightly $(date +'%Y-%m-%d') · Intel XPU" \
-            --notes "Nightly Intel XPU wheel built from \`dev\` on $(date +'%Y-%m-%d').
+            --notes "Nightly Intel XPU wheels built from \`dev\` on $(date +'%Y-%m-%d'): one per CPython ABI, x86_64, manylinux_2_28.
 
-          Runtime image: \`${XPU_IMAGE}\`.
+          Runtime image: \`${XPU_IMAGE}\`, torch \`${TORCH_VERSION}\`.
 
-          Install inside that vLLM XPU runtime image:
+          Install inside that vLLM XPU runtime image; pip picks the wheel for its Python:
           \`\`\`
           pip install lmcache==${XPU_VERSION} --no-deps \\
             --find-links https://github.com/${{ github.repository }}/releases/expanded_assets/nightly-xpu

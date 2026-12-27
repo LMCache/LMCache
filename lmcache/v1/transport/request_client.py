@@ -91,6 +91,7 @@ class RequestClient(Protocol):
         layout_hints: LayoutHints,
         engine_group_infos: list[EngineGroupInfo],
         chunk_size: int | None = None,
+        engine_id: str | None = None,
     ) -> MessagingFuture[None]: ...
 
     @rpc_method
@@ -116,7 +117,10 @@ class RequestClient(Protocol):
 
     @rpc_method
     def get_q_ring(
-        self, model_name: str, world_size: int
+        self,
+        model_name: str,
+        world_size: int,
+        engine_id: str | None = None,
     ) -> MessagingFuture[list[QRingInfo]]: ...
 
     @rpc_method

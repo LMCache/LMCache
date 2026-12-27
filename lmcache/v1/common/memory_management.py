@@ -4,7 +4,7 @@
 # Standard
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, List, NewType, Optional, Tuple, Union
 import abc
 
 # Third Party
@@ -12,6 +12,20 @@ import torch
 
 # First Party
 from lmcache.v1.common.utils import get_size_bytes
+
+L1ManagerId = NewType("L1ManagerId", int)
+"""Opaque, process-local identity of one L1 manager.
+
+An L1 manager creates its id when it is constructed. Callers get ids from
+the storage layer (the owner of a memory object, ``l1_owners`` mappings) and
+may compare them, use them as dict keys and pass them back. Callers never
+build an id themselves or do arithmetic on one. An id is meaningful only in
+the process that created it: it is never persisted and never sent to another
+process.
+
+It is defined here because ``MemoryObj`` carries it as its owner stamp; import
+it from ``lmcache.v1.distributed.api`` with the other storage types.
+"""
 
 
 class MemoryFormat(Enum):
@@ -158,13 +172,13 @@ class MemoryObj(metaclass=abc.ABCMeta):
 
     def __init__(self, metadata: MemoryObjMetadata):
         self.meta = metadata
-        self._l1_manager_id: int | None = None
+        self._l1_manager_id: L1ManagerId | None = None
 
-    def set_l1_manager(self, owner_tag: int) -> None:
+    def set_l1_manager(self, owner_tag: L1ManagerId) -> None:
         """Assign the process-local L1 owner, not the writer's reservation tag.
 
         Args:
-            owner_tag: Stable integer identity of the responsible L1 manager.
+            owner_tag: Identity of the responsible L1 manager.
 
         Raises:
             ValueError: If this allocation already belongs to another manager.
@@ -173,7 +187,7 @@ class MemoryObj(metaclass=abc.ABCMeta):
             raise ValueError("Memory object already belongs to another L1 manager")
         self._l1_manager_id = owner_tag
 
-    def get_l1_manager(self) -> int | None:
+    def get_l1_manager(self) -> L1ManagerId | None:
         """Return the process-local L1 owner, or ``None`` outside the L1 path."""
         return self._l1_manager_id
 
