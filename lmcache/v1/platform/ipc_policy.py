@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Current process-global IPC policy for platform backends."""
+"""IPC policies for platform backends."""
 
 # Future
 from __future__ import annotations
 
 # Standard
+from contextvars import ContextVar
 from dataclasses import dataclass
+
+# Registration belongs to the process that performs DMA. Scope the opt-out
+# to pool construction so other servers and later allocations keep pinning.
+host_only_shm: ContextVar[bool] = ContextVar("host_only_shm", default=False)
 
 
 @dataclass
