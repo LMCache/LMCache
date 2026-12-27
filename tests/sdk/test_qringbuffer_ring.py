@@ -389,3 +389,47 @@ def test_batched_submit_qstore_requests_event_none_frees_ring_blocks() -> None:
     assert capture.q_step_state is None
     assert capture.q_step_disabled is False
     assert ring.num_free_blocks() == 4
+
+
+def test_batched_submit_qstore_requests_event_none_multi_store_reuse() -> None:
+    """Multiple completed stores must return only their own blocks on event=None,
+    leaving unrelated live allocations intact, allowing reuse, and avoiding
+    double-free on a subsequent call with no step state."""
+    adapter, _ = _reporting_adapter()
+    ring = adapter.q_ring
+    assert ring is not None
+
+    capture = QRingBufferCapture(adapter._adapter, adapter)
+    store1_blocks = ring.allocate(1)
+    live_blocks = ring.allocate(1)
+    store2_blocks = ring.allocate(2)
+    assert store1_blocks is not None
+    assert live_blocks is not None
+    assert store2_blocks is not None
+    assert ring.num_free_blocks() == 0
+
+    capture.q_step_state = SimpleNamespace(
+        stores=[
+            SimpleNamespace(ring_block_ids=store1_blocks),
+            SimpleNamespace(ring_block_ids=store2_blocks),
+        ]
+    )  # type: ignore[assignment]
+    capture.q_step_disabled = True
+
+    capture.batched_submit_qstore_requests(event=None)
+
+    assert capture.q_step_state is None
+    assert capture.q_step_disabled is False
+    # Only the 3 completed store blocks are returned; live_blocks stays allocated.
+    assert ring.num_free_blocks() == 3
+
+    # Returned blocks can be reallocated without touching live_blocks.
+    reused = ring.allocate(3)
+    assert reused is not None
+    assert set(reused) == set(store1_blocks) | set(store2_blocks)
+    assert set(reused).isdisjoint(set(live_blocks))
+    assert ring.num_free_blocks() == 0
+
+    # A follow-up submission with no step state is a no-op (no double-free).
+    capture.batched_submit_qstore_requests(event=None)
+    assert ring.num_free_blocks() == 0
