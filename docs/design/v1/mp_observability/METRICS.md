@@ -131,11 +131,11 @@ require a cross-cutting API change out of scope for this PR.
 | OTel metric name | Prometheus name | Type | Source event | Calculation | Tags |
 |---|---|---|---|---|---|
 | `lmcache_mp.l1_allocation_failure` | `lmcache_mp_l1_allocation_failure_chunks_total` | Counter | `L1_ALLOCATION_FAILED` | `+count` per `(during, model_name)` bucket | `during` ∈ {`l1_store`, `l2_prefetch`}, `model_name` |
-| `lmcache_mp.l1_read_failure` | `lmcache_mp_l1_read_failure_chunks_total` | Counter | `L1_READ_FAILED` | `+count` per `(during, reason, model_name)` bucket | `during` ∈ {`l2_store`, `l1_retrieve`}, `reason` ∈ {`not_found`, `write_locked`}, `model_name` |
+| `lmcache_mp.l1_read_failure` | `lmcache_mp_l1_read_failure_chunks_total` | Counter | `L1_READ_FAILED` (`during=l2_store`), `SM_READ_FAILED` (`during=l1_retrieve`) | `+count` per `(during, reason, model_name)` bucket | `during` ∈ {`l2_store`, `l1_retrieve`}, `reason` ∈ {`not_found`, `write_locked`}, `model_name` |
 
 **What it answers:**
 - `l1_allocation_failure` — how often is L1 rejecting writes for lack of memory, split by whether the pressure is user stores or L2 prefetch?
-- `l1_read_failure` — a **post-lookup anomaly counter**, not a cache-miss counter. Should stay near zero in healthy operation; any non-zero value indicates a lookup/reserve race or unexpected eviction in MP mode.
+- `l1_read_failure` — a **post-lookup anomaly counter**, not a cache-miss counter. Should stay near zero in healthy operation; any non-zero value indicates a lookup/reserve race or unexpected eviction in MP mode. `during=l1_retrieve` counts every `StorageManager.unsafe_read` caller: the engine-driven inline and SHM retrieves, the LMCache-driven retrieve, the CacheBlend retrieve, the qstore plugin and the P2P controller's owner-side address build (which tolerates the failure, but it is the same race).
 
 ---
 
@@ -183,8 +183,23 @@ contribute to histograms; counters above always count all events.
 | `lmcache_mp.l2_store_submitted_objects` | `lmcache_mp_l2_store_submitted_objects_chunks_total` | Counter (attr: `cache_salt`) | `L2_STORE_SUBMITTED` | `+count` per `cache_salt` via `key_count_per_salt` |
 | `lmcache_mp.l2_store_completed` | `lmcache_mp_l2_store_completed_requests_total` | Counter (attr: `l2_name`) | `L2_STORE_COMPLETED` | +1 per event |
 | `lmcache_mp.l2_store_completed_objects` | `lmcache_mp_l2_store_completed_objects_chunks_total` | Counter (attr: `cache_salt`) | `L2_STORE_COMPLETED` | `+count` per `cache_salt` via `key_count_per_salt` |
+| `lmcache_mp.l2_store_bytes` | `lmcache_mp_l2_store_bytes_total` | Counter (attr: `l2_name`) | `L2_STORE_COMPLETED` | `+bytes_transferred` per event |
 
 **What it answers:** How many chunks are being pushed to L2? What fraction fail?
+How many bytes does each backend actually write?
+
+**Write volume and endurance.**  `l2_store_bytes` counts the bytes the adapter
+reports in `L2StoreResult.bytes_transferred`, so keys the adapter skips because
+they are already stored add nothing, and a failed task adds only the bytes the
+adapter reports writing before it failed.  This is the number that wears flash, unlike `total_bytes` on `L2_STORE_SUBMITTED`, which
+is what was offered.  Drive writes per day for a backend that owns a device of
+`C` bytes:
+
+```promql
+increase(lmcache_mp_l2_store_bytes_total{l2_name="fs"}[1d]) / C
+```
+
+Adapters that do not report `bytes_transferred` (it stays `0`) are undercounted.
 
 ---
 

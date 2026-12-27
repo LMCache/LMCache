@@ -38,7 +38,7 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.serde import SerdeConfig
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.platform import current_device_spec
 
 # Test helpers
@@ -155,7 +155,7 @@ def write_and_wait_for_l2(
     """
     stored_before = get_l2_stored_object_count(sm)
 
-    ret = sm.reserve_write(keys, layout)
+    ret, owners = sm.reserve_write(keys, layout)
     assert len(ret) == len(keys), f"reserve_write: {len(ret)}/{len(keys)} succeeded"
 
     # Fill with deterministic data per key
@@ -165,7 +165,7 @@ def write_and_wait_for_l2(
         if tensor is not None:
             tensor.fill_(float(i + 1))
 
-    sm.finish_write(list(ret), l1_owners_of(ret))
+    sm.finish_write(list(ret), owners)
 
     # Wait for StoreController to flush to L2. Polling the controller's queue
     # counters alone is racy: the background loop pops the pending keys
@@ -253,9 +253,8 @@ class TestSerdeRoundTrip:
         assert hits == 5, f"Expected 5 L2 hits, got {hits}"
 
         # Read the data back
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == 5
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == 5
 
         sm.finish_read(keys)
         sm.close()
@@ -314,9 +313,8 @@ class TestSerdeDisabled:
         hits = wait_for_prefetch_status(sm, handle)
         assert hits == 5
 
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == 5
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == 5
 
         sm.finish_read(keys)
         sm.close()
@@ -489,9 +487,8 @@ class TestSerdeBufferBounds:
         hits = wait_for_prefetch_status(sm, handle)
         assert hits == num_keys, f"Expected {num_keys} hits, got {hits}"
 
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == num_keys
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == num_keys
 
         sm.finish_read(keys)
 

@@ -109,7 +109,9 @@ def _group_metadata(chunk_tokens: int = 8) -> EngineDrivenContextMetadata:
 
 
 @pytest.mark.cuda
-def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
+def test_shm_strategy_multigroup_store_and_retrieve_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Per-group reserve on store; retrieve misses until every group commits."""
     # Marked cuda so suites that deselect with -m "not cuda" (the XPU unit
     # lane) never collect this at all. The runtime check below still covers
@@ -129,7 +131,9 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         InlineTransferStrategy,
         ShmTransferStrategy,
     )
+    from tests.v1.distributed.utils import l1_managers_of, record_l1_managers
 
+    record_l1_managers(monkeypatch)
     config = StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
@@ -195,7 +199,7 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         # production the connector's lookup reserve-reads the matching keys
         # first. Simulate that prefetch per group before retrieving.
         for g_keys in group_keys:
-            sm.l1_managers()[0].reserve_read(g_keys)
+            l1_managers_of(sm)[0].reserve_read(g_keys)
 
         ret = strategy.prepare_retrieve(
             key=key,
@@ -504,12 +508,8 @@ def test_submit_retrieve_multigroup_inline_group_count_mismatch(
 
 
 class _FakeMemoryObj:
-    def __init__(self, shape, l1_manager_id: int = 0):
+    def __init__(self, shape):
         self.tensor = torch.zeros(shape)
-        self._l1_manager_id = l1_manager_id
-
-    def get_l1_manager(self) -> int:
-        return self._l1_manager_id
 
 
 class _FakeStorageManager:
@@ -530,13 +530,14 @@ class _FakeStorageManager:
         self.aborted_owners: set[int] = set()
 
     def reserve_write(self, obj_keys, _layout):
+        """Reserve each key in the L1 numbered by its object group."""
         reserved = {}
         for obj_key in obj_keys:
             gid = obj_key.object_group_id
-            obj = _FakeMemoryObj(self._shapes[gid], l1_manager_id=gid)
+            obj = _FakeMemoryObj(self._shapes[gid])
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
-        return reserved
+        return reserved, {k: k.object_group_id for k in reserved}
 
     def finish_write(self, keys, l1_owners):
         self.finished_owners.update(l1_owners[k] for k in keys)
@@ -548,11 +549,10 @@ class _FakeStorageManager:
         for key in keys:
             self.objs.pop(key, None)
 
-    @contextmanager
-    def read_prefetched_results(self, obj_keys, l1_owners=None):
+    def unsafe_read(self, obj_keys, l1_owners=None):
         self.read_owners.append(l1_owners)
-        objs = [self.objs[k] for k in obj_keys if k in self.objs]
-        yield objs if len(objs) == len(obj_keys) else []
+        found = [k for k in obj_keys if k in self.objs]
+        return found, [self.objs[k] for k in found]
 
     def finish_read(self, keys, l1_owners=None):
         self.finished_reads.extend(keys)
@@ -633,8 +633,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
 
 
 def test_inline_strategy_group_miss_releases_later_groups() -> None:
-    """A group that misses ends the retrieve without leaving the groups after
-    it read-locked."""
+    """A group that misses ends the retrieve without leaving its read keys or
+    the groups after it read-locked."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
     strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
@@ -666,7 +666,7 @@ def test_inline_strategy_group_miss_releases_later_groups() -> None:
         group_keys=missing_first,
     )
     assert ret.success is False
-    assert sm.finished_reads == group_keys[1]
+    assert sm.finished_reads == [_obj_key(1, 0), *group_keys[1]]
 
 
 def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
@@ -1380,7 +1380,7 @@ class _FakeShmStorageManager(_FakeStorageManager):
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
         self.reserved.extend(obj_keys)
-        return reserved
+        return reserved, dict.fromkeys(reserved, 0)
 
     def finish_write(self, keys, l1_owners):
         self.finished_writes.extend(keys)

@@ -6,6 +6,7 @@ wave slotting, and the fallback gates (non-lazy objects, compressed groups).
 Moved from test_blend_load_store_opts.py in the blend package split."""
 
 # Standard
+from collections import Counter
 from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
@@ -22,11 +23,11 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.distributed import config as cfg
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
-from lmcache.v1.distributed.storage_manager import l1_owners_of
 from lmcache.v1.multiprocess import engine_context
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.blend import retrieve as retrieve_mod
@@ -601,13 +602,23 @@ def _release_match(i: int):
     )
 
 
+def _single_l1_module() -> MagicMock:
+    """A bare mock ``self`` whose storage manager has one L1, so a release
+    without prefetch owners goes to it."""
+    module = MagicMock()
+    module._ctx.storage_manager.describe_l1_memory.return_value = {
+        L1ManagerId(0): MagicMock()
+    }
+    return module
+
+
 def _release_applied(matches, applied, n_read, stream):
     """Call the helper unbound on a bare mock ``self``; return (n, keys, cb)."""
 
     keys = [f"k{i}g{g}" for i in range(len(matches)) for g in range(n_read)]
     with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
         n = BlendModule._release_applied_read_locks(
-            MagicMock(), matches, applied, keys, n_read, stream
+            _single_l1_module(), matches, applied, keys, n_read, stream
         )
     return n, keys, cb
 
@@ -624,7 +635,7 @@ def test_release_applied_read_locks_all_keys_on_retrieve_stream():
     got_stream, kind, payload = cb.call_args.args
     assert got_stream is stream
     assert kind == "finish_read"
-    assert payload == keys
+    assert list(payload) == keys
 
 
 def test_release_applied_read_locks_keeps_dropped_matches_locked():
@@ -634,7 +645,7 @@ def test_release_applied_read_locks_keeps_dropped_matches_locked():
     n, keys, cb = _release_applied(matches, applied, 1, MagicMock())
 
     assert n == 2
-    assert cb.call_args.args[2] == [keys[0], keys[2]]
+    assert list(cb.call_args.args[2]) == [keys[0], keys[2]]
 
 
 def test_release_applied_read_locks_nothing_applied():
@@ -651,7 +662,7 @@ def test_release_applied_read_locks_selects_by_identity():
     n, keys, cb = _release_applied([a, b], [b], 1, MagicMock())
 
     assert n == 1
-    assert cb.call_args.args[2] == [keys[1]]
+    assert list(cb.call_args.args[2]) == [keys[1]]
 
 
 def test_release_applied_read_locks_releases_a_shared_key_once():
@@ -661,10 +672,23 @@ def test_release_applied_read_locks_releases_a_shared_key_once():
     keys = ["k0", "k1", "k0"]
     release = BlendModule._release_applied_read_locks
     with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
-        assert release(MagicMock(), [a, b, c], [a, b, c], keys, 1, None) == 2
-        assert cb.call_args.args[2] == ["k0", "k1"]
-        assert release(MagicMock(), [a, b, c], [a, b], keys, 1, None) == 1
-        assert cb.call_args.args[2] == ["k1"]
+        assert release(_single_l1_module(), [a, b, c], [a, b, c], keys, 1, None) == 2
+        assert list(cb.call_args.args[2]) == ["k0", "k1"]
+        assert release(_single_l1_module(), [a, b, c], [a, b], keys, 1, None) == 1
+        assert list(cb.call_args.args[2]) == ["k1"]
+
+
+def test_release_applied_read_locks_passes_the_prefetch_owners():
+    """With prefetch owners, the release names them so each key is released in
+    the L1 that holds its read lock."""
+    a, b = _release_match(0), _release_match(1)
+    owners = {"k0": 1, "k1": 2}
+    with patch.object(retrieve_mod, "submit_callback_to_stream") as cb:
+        released = BlendModule._release_applied_read_locks(
+            MagicMock(), [a, b], [a], ["k0", "k1"], 1, None, owners
+        )
+    assert released == 1
+    assert cb.call_args.args[2] == {"k0": 1}
 
 
 @pytest.mark.parametrize("unregister", [False, True])
@@ -686,9 +710,9 @@ def test_prefix_lookup_keeps_selected_engine(unregister: bool) -> None:
         key = IPCCacheServerKey.from_token_ids("m", 1, None, range(8), 0, 8, "req")
         hashes = ctx.default_token_hasher.compute_packed_chunk_hashes(key.token_bytes)
         keys = ipc_key_to_object_keys(key, hashes, [0], ShardReplicationDesc())[0]
-        reserved = ctx.storage_manager.reserve_write(keys, layout)
+        reserved, owners = ctx.storage_manager.reserve_write(keys, layout)
         assert len(reserved) == 2
-        ctx.storage_manager.finish_write(keys, l1_owners_of(reserved))
+        ctx.storage_manager.finish_write(keys, owners)
 
         resolve = registry.get_registration
 
@@ -819,6 +843,16 @@ def _run_unretrieved_lookup(
     finds them all shifted (prefix coverage 0), i.e. the sparse leg locks
     every chunk once per rank sharing it (``tp_replicas``). Returns the
     lookup key."""
+    key, _ = _run_unretrieved_lookup_with_result(
+        blend, request_id, tp_replicas, engine_id
+    )
+    return key
+
+
+def _run_unretrieved_lookup_with_result(
+    blend, request_id: str, tp_replicas: int = 1, engine_id: str | None = None
+):
+    """``_run_unretrieved_lookup`` that also returns the lookup result."""
     # First Party
     from lmcache.v1.common.custom_types import IPCCacheServerKey
 
@@ -856,7 +890,7 @@ def _run_unretrieved_lookup(
     assert result is not None
     assert result.prefix_coverage_tokens == 0
     assert len(result.non_prefix_segments) == _UNRETRIEVED_N_CHUNKS
-    return key
+    return key, result
 
 
 def test_session_end_releases_unretrieved_sparse_locks():
@@ -1165,3 +1199,126 @@ def test_sparse_classify_repeated_missing_chunk_takes_one_strike():
     )
 
     assert eng._stale_strike == {b"gone": 1}
+
+
+# ---------------------------------------------------------------------------
+# Retrieve: read-lock release when the scatter does not complete
+# ---------------------------------------------------------------------------
+
+
+class _ReadingStorageManager(_LockCountingStorageManager):
+    """Lock counter that also serves reads. A key in ``lost`` has lost its
+    read lock (an eviction race), so ``unsafe_read`` leaves it out.
+    Records every released key."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lost: set = set()
+        self.released: list = []
+
+    def query_prefetch_status(self, handle):
+        # Every found key lives in the first L1, as a real prefetch reports.
+        return replace(
+            super().query_prefetch_status(handle),
+            l1_owners={
+                key: L1ManagerId(0) for row in handle.key_groups for key in row.keys
+            },
+        )
+
+    def unsafe_read(self, keys, l1_owners=None):
+        found = [k for k in keys if k not in self.lost and k in self.locks]
+        return found, [MagicMock() for _ in found]
+
+    def finish_read(self, keys, read_locks: int = 1, l1_owners=None) -> None:
+        self.released.extend(keys)
+        super().finish_read(keys, read_locks, l1_owners)
+
+
+_REAL_PLAN = object()
+
+
+def _retrieve_after_lookup(
+    storage: _ReadingStorageManager, request_id: str, plan_flat=_REAL_PLAN
+):
+    """Run a sparse lookup, then a CB retrieve of every match it found.
+    ``plan_flat``, when given, replaces the native plan builder's result.
+
+    Returns ``(retrieve result, keys the lookup locked)``.
+    """
+    ctx = _unretrieved_ctx(storage)
+    blend = _unretrieved_blend(ctx)
+    key, lookup = _run_unretrieved_lookup_with_result(blend, request_id)
+    locked = list(storage.locks)
+    matches = lookup.non_prefix_segments
+
+    _, gpu_context, rope, _ = _build_plan_engine_and_context(num_groups=1)
+    entry = blend._transfer_module.get_and_touch_context_entry.return_value
+    entry.cache_context, entry.engine_id = gpu_context, None
+    blend._cb_rope_state[1] = rope
+    n_blocks = max(m.cur_ed for m in matches) // 4 + 1
+    if plan_flat is not _REAL_PLAN:
+        blend._build_cb_retrieve_plan_flat = MagicMock(return_value=plan_flat)
+    # The fake context is on the CPU, which a GPU build's device and stream
+    # guards reject: stub them so the test runs on any host.
+    with patch.object(retrieve_mod, "torch_dev", MagicMock()):
+        result = blend.cb_retrieve_pre_computed(
+            replace(key, worker_id=0), matches, [list(range(n_blocks))], 1, b""
+        )
+    return result, locked
+
+
+def test_cb_retrieve_partial_read_releases_exactly_the_read_keys():
+    """A prefetched key that is no longer readable fails the retrieve: the
+    keys that were read are released once, the unreadable one is not."""
+    storage = _ReadingStorageManager()
+    original_read = storage.unsafe_read
+
+    def read_with_one_lost(keys, l1_owners=None):
+        storage.lost = {keys[1]}
+        del storage.locks[keys[1]]
+        return original_read(keys, l1_owners)
+
+    storage.unsafe_read = read_with_one_lost
+    (_, scatter_ran), locked = _retrieve_after_lookup(storage, "req-partial")
+
+    assert scatter_ran is False
+    assert Counter(storage.released) == Counter(k for k in locked if k != locked[1])
+    assert storage.outstanding() == 0
+
+
+def test_cb_retrieve_failure_after_read_releases_each_read_key_once():
+    """A failure after the read (here: no native plan) releases every key
+    the retrieve read, exactly once."""
+    storage = _ReadingStorageManager()
+    (_, scatter_ran), locked = _retrieve_after_lookup(
+        storage, "req-no-plan", plan_flat=None
+    )
+
+    assert scatter_ran is False
+    assert Counter(storage.released) == Counter(locked)
+    assert storage.outstanding() == 0
+
+
+def test_cb_retrieve_failed_release_enqueue_still_releases_the_read_keys():
+    """If queuing the stream-ordered release fails, the retrieve releases
+    the keys it read instead of leaving them locked."""
+    storage = _ReadingStorageManager()
+    with (
+        patch.object(
+            retrieve_mod.device_ops,
+            "execute_cb_retrieve_plan_flat",
+            create=True,
+        ),
+        patch.object(
+            retrieve_mod,
+            "submit_callback_to_stream",
+            side_effect=RuntimeError("enqueue failed"),
+        ),
+    ):
+        (_, scatter_ran), locked = _retrieve_after_lookup(
+            storage, "req-enqueue", plan_flat=([], [], None)
+        )
+
+    assert scatter_ran is False
+    assert Counter(storage.released) == Counter(locked)
+    assert storage.outstanding() == 0

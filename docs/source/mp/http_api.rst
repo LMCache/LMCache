@@ -184,6 +184,15 @@ server.
      - Path
      - Purpose
    * - GET
+     - ``/worker-sets``
+     - List registered sets, e.g. ``{"worker_set_ids":["p1","p2"]}``.
+   * - DELETE
+     - ``/worker-sets/{worker_set_id}``
+     - Unregister a set across enabled transfer modes **only after all
+       its workers have stopped** (see :doc:`request_transport`). URL-encode
+       the ID. Returns ``204`` even if the set is already absent. Retry if a
+       pending registration makes the set reappear.
+   * - GET
      - ``/cache/objects``
      - Paginate objects resident in a tier/adapter (query: ``tier``,
        ``adapter``, ``model_name``, ``page_size``, ``page_token``).
@@ -999,6 +1008,11 @@ configured L2 adapters, so there is no ``?adapter=`` selector.
    * - Field
      - Type
      - Description
+   * - ``engine_id``
+     - string
+     - Optional for both forms. Selects a layout matching the model and world
+       size. Without an ID, the server prefers the legacy registration, then
+       a single match or equivalent layouts.
    * - ``keys``
      - list[object]
      - Keys form. Each ``{"chunk_hash_hex", "model_name", "kv_rank",
@@ -1048,9 +1062,10 @@ no ``request_id`` to poll:
 - ``422``: request body fails field-level validation, supplies both or
   neither of ``keys`` / ``token_ids``, omits ``model_name`` or
   ``world_size`` in the tokens form, or carries more than 10,000 keys.
-- ``503``: engine not initialized, or no layout registered for
-  ``(model_name, world_size)`` — the model has not allocated KV cache on this
-  node yet (start vLLM first).
+- ``503``: engine not initialized, no usable layout, or an unknown or
+  mismatched ``engine_id``. If registrations conflict and there is no legacy
+  entry, pass ``engine_id`` to select one. An explicit ID never falls back
+  to a legacy registration.
 
 .. note::
 
