@@ -539,6 +539,7 @@ class KVEventRecord:
 class KVEventBatch:
     """One ordered batch. Incarnation changes or lost=True require withdrawal
     of earlier announcements; enabled=False ends the stream. Resume at next_cursor.
+    instance_id names the server; it is empty on a server that does not send it.
     """
 
     enabled: bool
@@ -546,6 +547,7 @@ class KVEventBatch:
     next_cursor: int
     lost: bool
     events: list[KVEventRecord]
+    instance_id: str = ""
 
 
 class EngineType(Enum):

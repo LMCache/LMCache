@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 import enum
@@ -60,6 +60,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.common.utils import (
     CacheEvent,
+    CacheEventOrigin,
     CacheRemoveEvent,
     CacheStoreEvent,
     LayoutHints,
@@ -753,6 +754,8 @@ class LMCacheMPSchedulerAdapter:
         self._kv_event_lock = threading.RLock()
         self._kv_event_subscriptions: dict[str, MPKVEventSubscriber] = {}
         self._kv_event_incarnations: dict[str, int | None] = {}
+        # Origin of the last batch per server; None if the server has no ID.
+        self._kv_event_origins: dict[str, CacheEventOrigin | None] = {}
         # Each server invalidates only the CPU hashes it announced.
         self._announced_kv_hashes: dict[str, set[bytes]] = {}
         if enable_kv_events:
@@ -769,6 +772,7 @@ class LMCacheMPSchedulerAdapter:
             assert self.instance_id is not None
             for url, client in self.req_clients.items():
                 self._kv_event_incarnations[url] = None
+                self._kv_event_origins[url] = None
                 self._announced_kv_hashes[url] = set()
                 self._kv_event_subscriptions[url] = MPKVEventSubscriber(
                     client,
@@ -1238,6 +1242,12 @@ class LMCacheMPSchedulerAdapter:
             self._resync_kv_events(server_url, "server_restart")
         elif result.lost:
             self._resync_kv_events(server_url, "events_lost")
+        # Set after a resync: a withdrawal carries the incarnation it announced.
+        self._kv_event_origins[server_url] = (
+            CacheEventOrigin(result.instance_id, result.incarnation)
+            if result.instance_id
+            else None
+        )
         for record in result.events:
             self._apply_kv_event_record(server_url, record)
 
@@ -1246,13 +1256,20 @@ class LMCacheMPSchedulerAdapter:
         if record.medium != "CPU":
             return
         announced = self._announced_kv_hashes[server_url]
+        origin = self._kv_event_origins[server_url]
+        if origin is not None:
+            origin = replace(origin, seq=record.seq)
         if record.kind == KV_EVENT_KIND_REMOVED:
             hashes = [h for h in record.block_hashes if h in announced]
             if not hashes:
                 return
             announced.difference_update(hashes)
             self._buffer_kv_events(
-                [CacheRemoveEvent(block_hashes=list(hashes), medium=record.medium)]
+                [
+                    CacheRemoveEvent(
+                        block_hashes=list(hashes), medium=record.medium, origin=origin
+                    )
+                ]
             )
         elif record.kind == KV_EVENT_KIND_STORED:
             hashes = [h for h in record.block_hashes if h not in announced]
@@ -1269,6 +1286,7 @@ class LMCacheMPSchedulerAdapter:
                         lora_id=None,
                         medium=record.medium,
                         lora_name=None,
+                        origin=origin,
                     )
                 ]
             )
@@ -1280,11 +1298,15 @@ class LMCacheMPSchedulerAdapter:
         self._kv_event_resyncs[reason].inc()
         logger.warning("Resynchronizing CPU KV events after %s", reason)
         if self._announced_kv_hashes[server_url]:
+            origin = self._kv_event_origins[server_url]
+            if origin is not None:
+                origin = replace(origin, withdrawn=True)
             self._buffer_kv_events(
                 [
                     CacheRemoveEvent(
                         block_hashes=sorted(self._announced_kv_hashes[server_url]),
                         medium="CPU",
+                        origin=origin,
                     )
                 ]
             )

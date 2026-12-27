@@ -905,6 +905,26 @@ def get_size_bytes(shapes: list[torch.Size], kv_dtypes: list[torch.dtype]):
     )
 
 
+@dataclass(frozen=True)
+class CacheEventOrigin:
+    """The server log position behind an event, for consumers of several engines.
+
+    Every engine attached to a server relays the same records. With the origin a
+    consumer can count a chunk once, ignore a store older than the last removal
+    and drop what a restarted server held.
+    """
+
+    location: str
+    """The server's instance ID."""
+    incarnation: int
+    """Differs after every server restart."""
+    seq: int | None = None
+    """The record's sequence number in the server's log."""
+    withdrawn: bool = False
+    """Removals only: not an eviction, the engine takes back what it announced
+    because it lost track of the server."""
+
+
 @dataclass
 class CacheStoreEvent:
     block_hashes: list[int | bytes]
@@ -919,6 +939,7 @@ class CacheStoreEvent:
 
     medium: str | None
     lora_name: str | None
+    origin: CacheEventOrigin | None = None
 
 
 @dataclass
@@ -927,6 +948,7 @@ class CacheRemoveEvent:
 
     block_hashes: list[int | bytes]
     medium: str | None
+    origin: CacheEventOrigin | None = None
 
 
 CacheEvent = CacheStoreEvent | CacheRemoveEvent

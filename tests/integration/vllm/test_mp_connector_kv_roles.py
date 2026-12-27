@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Iterator
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock
@@ -54,7 +55,11 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
 from lmcache.integration.vllm.utils import mm_hash_to_token_values  # noqa: E402
 from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
 from lmcache.v1.common.token_codec import pack_token_ids
-from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
+from lmcache.v1.common.utils import (  # noqa: E402
+    CacheEventOrigin,
+    CacheRemoveEvent,
+    CacheStoreEvent,
+)
 from lmcache.v1.multiprocess.custom_types import RequestSnapshotEntry
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend  # noqa: E402
 
@@ -1206,6 +1211,45 @@ def test_scheduler_kv_events_preserve_store_remove_store(
             BlockStored,
         ]
         assert [event.block_hashes for event in events] == [[11], [11], [11]]
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("vllm_has_origin", [True, False])
+def test_scheduler_kv_events_name_the_server(
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    vllm_has_origin: bool,
+) -> None:
+    """The origin reaches vLLM's events, and older versions publish without it."""
+    if not vllm_has_origin:
+        monkeypatch.setattr(connector_mod, "KVEventOrigin", None)
+    elif connector_mod.KVEventOrigin is None:
+        pytest.skip("this vLLM has no KVEventOrigin")
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    cast(Any, config).kv_events_config = SimpleNamespace(enable_kv_cache_events=True)
+    scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    origins = [
+        CacheEventOrigin("node-a", 7, seq=4),
+        None,
+        CacheEventOrigin("node-a", 7, withdrawn=True),
+    ]
+    mock_io.scheduler.get_kv_events.return_value = [
+        replace(_kv_event(11), origin=origins[0]),
+        _kv_event(12),
+        CacheRemoveEvent(block_hashes=[11], medium="CPU", origin=origins[2]),
+    ]
+    try:
+        published = [getattr(e, "origin", None) for e in scheduler.take_events()]
+        if vllm_has_origin:
+            assert published == [
+                origin and connector_mod.KVEventOrigin(**asdict(origin))
+                for origin in origins
+            ]
+        else:
+            assert published == [None, None, None]
     finally:
         scheduler.shutdown()
 
