@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Callable, Mapping
 import asyncio
+import threading
 import time
 
 # Third Party
@@ -38,6 +39,9 @@ import lmcache.v1.mp_coordinator.ingest.kafka_event_source as kafka_event_source
 from .fake_kafka import (
     FakeKafkaBroker,
     FakeKafkaConsumer,
+    FakeKafkaException,
+    FakeKafkaMessage,
+    FakeTopicPartition,
     install_fake_confluent_kafka,
     uninstall_confluent_kafka,
 )
@@ -431,8 +435,8 @@ def test_kafka_source_status_reports_the_next_offset_to_read(
 def test_ingest_never_depends_on_the_watermark_lookup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The lag metric reads watermarks only when stats() is asked for, so a
-    consumer that cannot report them still has every record ingested."""
+    """A consumer that cannot report watermarks still has every record
+    ingested: the failing metric lookup cannot stall the poll loop."""
     broker = FakeKafkaBroker()
     for seq in (1, 2, 3):
         _record(broker, _batch(seq))
@@ -444,6 +448,135 @@ def test_ingest_never_depends_on_the_watermark_lookup(
     monkeypatch.setattr(kafka_consumer, "get_watermark_offsets", _no_watermarks)
 
     assert asyncio.run(_run_until(source, lambda: len(recording.batches) == 3))
+
+
+def test_kafka_source_reads_watermarks_only_on_the_poll_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The consumer has a single owning thread: a caller reading stats or
+    status never touches it, so the watermark lookup runs on the same
+    thread as poll()."""
+    broker = FakeKafkaBroker()
+    for seq in (1, 2, 3):
+        _record(broker, _batch(seq))
+    source, kafka_consumer, recording = _source(monkeypatch, broker)
+    poll_threads: set[int] = set()
+    watermark_threads: set[int] = set()
+    real_poll = kafka_consumer.poll
+    real_watermarks = kafka_consumer.get_watermark_offsets
+
+    def _recording_poll(timeout: float | None = None) -> FakeKafkaMessage | None:
+        poll_threads.add(threading.get_ident())
+        return real_poll(timeout)
+
+    def _recording_watermarks(
+        partition: FakeTopicPartition,
+        timeout: float | None = None,
+        cached: bool = False,
+    ) -> tuple[int, int]:
+        watermark_threads.add(threading.get_ident())
+        return real_watermarks(partition, timeout, cached)
+
+    monkeypatch.setattr(kafka_consumer, "poll", _recording_poll)
+    monkeypatch.setattr(kafka_consumer, "get_watermark_offsets", _recording_watermarks)
+
+    async def _exercise() -> None:
+        await source.start()
+        try:
+            assert await asyncio.to_thread(
+                _wait_until, lambda: len(recording.batches) == 3
+            )
+            # Ask for stats from the test thread while the poll thread runs.
+            source.stats()
+            source.status()
+        finally:
+            await source.stop()
+
+    asyncio.run(_exercise())
+
+    assert poll_threads, "poll() was never called"
+    assert watermark_threads, "get_watermark_offsets() was never called"
+    assert watermark_threads <= poll_threads, (
+        f"watermarks read on threads {watermark_threads}, "
+        f"but poll() ran on {poll_threads}"
+    )
+
+
+def test_kafka_source_picks_up_a_grown_high_watermark_on_a_later_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The unread count follows the high watermark sampled by a later
+    poll, not one frozen at assignment, and still measures it against
+    the next offset to read."""
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1))
+    source, kafka_consumer, recording = _source(monkeypatch, broker)
+    high_watermark = [1]
+
+    def _watermarks(*args: object, **kwargs: object) -> tuple[int, int]:
+        return 0, high_watermark[0]
+
+    monkeypatch.setattr(kafka_consumer, "get_watermark_offsets", _watermarks)
+
+    async def _exercise() -> None:
+        await source.start()
+        try:
+            assert await asyncio.to_thread(
+                _wait_until,
+                lambda: len(recording.batches) == 1
+                and source.stats().unread_records == {0: 0},
+            )
+
+            high_watermark[0] = 5
+
+            assert await asyncio.to_thread(
+                _wait_until,
+                lambda: source.stats().unread_records == {0: 4},
+            )
+            stats = source.stats()
+            assert stats.unread_records == {0: 4}
+            assert stats.next_offsets == {0: 1}
+        finally:
+            await source.stop()
+
+    asyncio.run(_exercise())
+
+
+def test_kafka_source_keeps_ingesting_when_the_watermark_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing watermark lookup must not reach the poll thread's loop:
+    the records already on the topic still ingest, and records that
+    arrive afterwards are read too."""
+    broker = FakeKafkaBroker()
+    _record(broker, _batch(1))
+    source, kafka_consumer, recording = _source(monkeypatch, broker)
+
+    def _failing_watermarks(*args: object, **kwargs: object) -> tuple[int, int]:
+        raise FakeKafkaException("no cached watermark for this partition")
+
+    monkeypatch.setattr(kafka_consumer, "get_watermark_offsets", _failing_watermarks)
+    monkeypatch.setattr(kafka_event_source.logger, "debug", lambda *args: None)
+
+    async def _exercise() -> None:
+        await source.start()
+        try:
+            assert await asyncio.to_thread(
+                _wait_until, lambda: len(recording.batches) == 1
+            )
+            # Read metrics while the poll thread is live; the lookup fails.
+            assert source.stats().records_applied == 1
+            assert source.status().reads.records_applied == 1
+
+            # The poll thread must still be alive and reading.
+            _record(broker, _batch(2))
+            assert await asyncio.to_thread(
+                _wait_until, lambda: len(recording.batches) == 2
+            )
+        finally:
+            await source.stop()
+
+    asyncio.run(_exercise())
 
 
 def test_kafka_source_reports_seekable_status(monkeypatch: pytest.MonkeyPatch) -> None:
