@@ -170,8 +170,8 @@ def gen_bench_dataset(
         flush=True,
     )
 
-    # Cache: chunk_hash -> token_id list (memoized across requests)
-    hash_cache: dict[str, list[int]] = {}
+    # The same hash can appear at different chunk sizes across log files.
+    hash_cache: dict[tuple[str, int], list[int]] = {}
     n_written = 0
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -184,9 +184,10 @@ def gen_bench_dataset(
             # --- Full-chunk tokens ----------------------------------------
             all_token_ids: list[int] = []
             for h in chunk_hashes:
-                if h not in hash_cache:
-                    hash_cache[h] = hash_to_tokens(h, chunk_size, vocab_ids)
-                all_token_ids.extend(hash_cache[h])
+                key = (h, chunk_size)
+                if key not in hash_cache:
+                    hash_cache[key] = hash_to_tokens(h, chunk_size, vocab_ids)
+                all_token_ids.extend(hash_cache[key])
 
             # --- Tail tokens ----------------------------------------------
             # seq_len mod chunk_size tail tokens; always a miss in LMCache.
