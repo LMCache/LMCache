@@ -121,10 +121,16 @@ class MockNativeConnector:
       - close()
     """
 
-    def __init__(self, store: dict[str, bytes] | None = None):
+    def __init__(
+        self,
+        store: dict[str, bytes] | None = None,
+        set_results: list[bool] | None = None,
+    ):
         # Pass a shared ``store`` to simulate storage outliving the process.
+        # ``set_results`` is the per-key result of every SET.
         self._efd = create_event_notifier()
         self._store: dict[str, bytes] = {} if store is None else store
+        self._set_results = set_results
         self._next_id = 1
         self._completions: list[tuple[int, bool, str, list[bool] | None]] = []
         self._lock = threading.Lock()
@@ -141,7 +147,7 @@ class MockNativeConnector:
         try:
             for key, mv in zip(keys, memoryviews, strict=False):
                 self._store[key] = bytes(mv)
-            self._push_completion(fid, True, "", None)
+            self._push_completion(fid, True, "", self._set_results)
         except Exception as e:
             self._push_completion(fid, False, str(e), None)
 
@@ -561,6 +567,38 @@ class TestStoreInterface:
 
         completed = adapter.pop_completed_store_tasks()
         assert completed[task_id].is_successful()
+
+    @pytest.mark.parametrize(
+        ("set_results", "transferred"),
+        [
+            # Not reported: only the first store of a key counts.
+            (None, [1200, 0]),
+            ([], [1200, 0]),
+            # Reported: only the keys the connector wrote count.
+            ([False, True], [800, 800]),
+        ],
+    )
+    def test_bytes_transferred_follows_reported_set_results(
+        self, set_results, transferred
+    ):
+        """A store counts the keys the connector says it wrote, and usage still
+        covers every stored key."""
+        adp = NativeConnectorL2Adapter(
+            MockNativeConnector(set_results=set_results), _MEMORY_TAGS
+        )
+        keys = [create_object_key(1), create_object_key(2)]
+        objs = [create_memory_obj(size=100), create_memory_obj(size=200)]
+        try:
+            reported = []
+            for _ in range(2):
+                task_id = adp.submit_store_task(keys, objs)
+                assert wait_for_event_fd(adp.get_store_event_fd())
+                result = adp.pop_completed_store_tasks()[task_id]
+                reported.append(result.bytes_transferred())
+            assert reported == transferred
+            assert adp.get_usage().total_bytes_used == 1200
+        finally:
+            adp.close()
 
 
 # =============================================================================

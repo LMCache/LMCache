@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "connector.h"
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -196,6 +197,7 @@ void FSConnector::do_single_set(WorkerFSConn& conn, const std::string& key,
 
   // Skip if already stored on disk
   if (std::filesystem::exists(file_path)) {
+    conn.set_results.push_back(0);
     return;
   }
 
@@ -239,6 +241,22 @@ void FSConnector::do_single_set(WorkerFSConn& conn, const std::string& key,
     throw std::runtime_error("rename failed: " + tmp_path.string() + " -> " +
                              file_path.string() + ": " + ec.message());
   }
+  conn.set_results.push_back(1);
+}
+
+void FSConnector::do_batch_set(WorkerFSConn& conn, const Request& req) {
+  conn.set_results.clear();
+  ConnectorBase::do_batch_set(conn, req);
+
+  // Report which keys were written, so that skipped bytes are not counted.
+  std::lock_guard<std::mutex> lk(req.batch->err_mu);
+  auto& results = req.batch->per_key_results;
+  const size_t end = req.start_idx + conn.set_results.size();
+  if (results.size() < end) {
+    results.resize(end);
+  }
+  std::copy(conn.set_results.begin(), conn.set_results.end(),
+            results.begin() + req.start_idx);
 }
 
 bool FSConnector::do_single_exists(WorkerFSConn& conn, const std::string& key) {
