@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <exception>
 #include <stdexcept>
 #include <string_view>
 
@@ -263,7 +264,7 @@ WorkerConn RedisConnector::create_connection() {
   // Throwing here would exit the worker without completing queued batches.
   try {
     ensure_connected(conn);
-  } catch (const std::runtime_error& e) {
+  } catch (const std::exception& e) {
     if (!is_stopping()) {
       std::fprintf(stderr, "[LMCache Redis] initial connection failed: %s\n",
                    e.what());
@@ -415,7 +416,7 @@ void RedisConnector::pipeline_exists(WorkerConn& conn, const std::string* keys,
         results[parsed++] = reply == WorkerConn::exists_one;
       }
     }
-  } catch (const std::runtime_error&) {
+  } catch (const std::exception&) {
     // Unread replies belong to this failed batch. Never replay it or let a
     // subsequent operation consume those replies.
     disconnect(conn);
