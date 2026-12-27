@@ -170,11 +170,16 @@ def load_lookup_events(
                             continue
                         if "timestamp" in event:
                             timestamp = event["timestamp"]
-                            if (
-                                isinstance(timestamp, bool)
-                                or not isinstance(timestamp, (int, float))
-                                or not math.isfinite(timestamp)
-                            ):
+                            valid = not isinstance(timestamp, bool) and isinstance(
+                                timestamp, (int, float)
+                            )
+                            if valid:
+                                try:
+                                    valid = math.isfinite(timestamp)
+                                except OverflowError:
+                                    # JSON ints beyond the float range.
+                                    valid = False
+                            if not valid:
                                 raise ValueError(
                                     f"{f}:{lineno}: invalid timestamp "
                                     f"{timestamp!r}: expected a finite number"

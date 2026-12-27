@@ -387,6 +387,23 @@ class TestLoadLookupEvents:
         finally:
             path.unlink()
 
+    def test_huge_integer_timestamp_raises_value_error(self):
+        path = self._write_jsonl(
+            [
+                {
+                    "timestamp": 10**400,
+                    "chunk_hashes": [],
+                    "seq_len": 0,
+                    "chunk_size": 256,
+                }
+            ]
+        )
+        try:
+            with pytest.raises(ValueError, match="invalid timestamp"):
+                load_lookup_events([path])
+        finally:
+            path.unlink()
+
     def test_nan_timestamp_rejected_without_sample_limit(self):
         path = self._write_jsonl(
             [
