@@ -3,8 +3,10 @@
 
 # Standard
 from collections import deque
-from collections.abc import Callable
-from typing import Any, cast
+from collections.abc import Callable, Iterator
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import MagicMock
 import random
 import threading
 import time
@@ -17,6 +19,16 @@ from lmcache.integration.vllm.mp_lookup_state import LookupState
 from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
+
+# Test helpers
+from tests.v1.mp_scheduler_adapter_test_utils import (
+    make_request_client,
+    make_scheduler_adapter,
+)
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.integration.vllm.lmcache_mp_connector import LMCacheMPConnector
 
 TOKENS_PER_CHUNK = 64
 
@@ -498,3 +510,121 @@ def test_full_hit_is_the_chunks_every_server_holds() -> None:
 
     assert state.get_result() == 0
     assert state.get_full_hit_tokens() == 3 * TOKENS_PER_CHUNK
+
+
+@pytest.fixture(params=[False, True], ids=["lazy", "eager"])
+def lookup_scheduler(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple["LMCacheMPConnector", MagicMock, bool]]:
+    """Run the connector and adapter against one server with controllable RPCs."""
+    eager = request.param
+    # Keep the standalone LookupState tests runnable without vLLM.
+    config = pytest.importorskip("vllm.config")
+    mp = pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
+    client = make_request_client(TOKENS_PER_CHUNK)
+    adapter = make_scheduler_adapter(monkeypatch, {"grpc://test": client}, 16)
+    monkeypatch.setattr(mp, "LMCacheMPSchedulerAdapter", lambda **kw: adapter)
+    engine = SimpleNamespace(
+        model_config=SimpleNamespace(model="model", use_mla=False),
+        parallel_config=SimpleNamespace(
+            world_size=1, rank=0, tensor_parallel_size=1, pipeline_parallel_size=1
+        ),
+        cache_config=SimpleNamespace(block_size=16, enable_prefix_caching=True),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=True),
+        kv_transfer_config=config.KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.eager_prefetch": eager},
+        ),
+    )
+    connector = mp.LMCacheMPConnector(engine, mp.KVConnectorRole.SCHEDULER)
+    try:
+        yield connector, client, eager
+    finally:
+        connector.shutdown()
+
+
+def _lookup_request(**flags: bool) -> SimpleNamespace:
+    """Return a one-chunk request using the supplied vLLM read flags."""
+    return SimpleNamespace(
+        request_id="r",
+        status=None,
+        cache_salt="",
+        lora_request=None,
+        resumable=False,
+        all_token_ids=list(range(TOKENS_PER_CHUNK)),
+        num_prompt_tokens=TOKENS_PER_CHUNK,
+        num_computed_tokens=0,
+        sampling_params=SimpleNamespace(max_tokens=1, logprobs=1, prompt_logprobs=None),
+        **flags,
+    )
+
+
+@pytest.mark.parametrize(
+    "flags, prompt_logprobs, local_hit",
+    [
+        pytest.param({"skip_reading_external_kv": True}, None, 16, id="external"),
+        pytest.param({"skip_reading_prefix_cache": True}, None, 0, id="prefix"),
+        pytest.param({}, 1, 0, id="prompt"),
+        pytest.param({}, 0, 0, id="prompt-zero"),
+    ],
+)
+def test_skip_lookup_preserves_store(
+    lookup_scheduler: tuple["LMCacheMPConnector", MagicMock, bool],
+    flags: dict[str, bool],
+    prompt_logprobs: int | None,
+    local_hit: int,
+) -> None:
+    """No lookup may lock chunks, even before the first scheduler poll."""
+    connector, client, _ = lookup_scheduler
+    request = _lookup_request(**flags)
+    request.sampling_params.prompt_logprobs = prompt_logprobs
+    request.kv_transfer_params = {"cached_token_stats": True}
+
+    connector.on_new_request(request)
+    client.lookup.assert_not_called()
+    for _ in range(2):
+        assert connector.get_num_new_matched_tokens(request, local_hit) == (0, False)
+    assert connector.get_kv_connector_stats() is None
+
+    blocks = [1, 2, 3, 4]
+    connector.update_state_after_alloc(
+        request, SimpleNamespace(get_block_ids=lambda: (blocks,)), 0
+    )
+    scheduled = TOKENS_PER_CHUNK - local_hit
+    output = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="r", num_computed_tokens=local_hit)],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[]),
+        num_scheduled_tokens={"r": scheduled},
+        total_num_scheduled_tokens=scheduled,
+    )
+    (store,) = connector.build_connector_meta(output).requests
+    assert store.direction == "STORE"
+    assert (store.op.start, store.op.end) == (0, TOKENS_PER_CHUNK)
+    delay_free, params = connector.request_finished(request, blocks)
+    assert delay_free and params is not None
+    assert params["cached_token_stats"]["num_vllm_cached_tokens"] == local_hit
+    assert params["cached_token_stats"]["num_lmcache_cached_tokens"] == 0
+    assert "r" not in connector.request_trackers
+    client.lookup.assert_not_called()
+    client.query_prefetch_status.assert_not_called()
+    client.free_lookup_locks.assert_not_called()
+    client.end_session.assert_called_once_with("r")
+
+
+def test_decode_logprobs_still_prefetch(
+    lookup_scheduler: tuple["LMCacheMPConnector", MagicMock, bool],
+) -> None:
+    """Decode-only logprobs retain one lookup and its asynchronous hit."""
+    connector, client, eager = lookup_scheduler
+    request = _lookup_request(skip_reading_prefix_cache=False)
+    connector.on_new_request(request)
+    assert client.lookup.called == eager
+    assert connector.get_num_new_matched_tokens(request, 0) == (None, True)
+    client.lookup.return_value.set_result(None)
+    client.query_prefetch_status.return_value.set_result(
+        PrefetchStatus(TOKENS_PER_CHUNK)
+    )
+    assert connector.get_num_new_matched_tokens(request, 0) == (TOKENS_PER_CHUNK, True)
+    client.lookup.assert_called_once()
+    client.query_prefetch_status.assert_called_once_with("r")

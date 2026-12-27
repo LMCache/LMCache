@@ -1,6 +1,12 @@
 # MP-mode lookup state
 
-`LMCacheMPSchedulerAdapter` turns each vLLM request's lookup into one
+`LMCacheMPConnector` checks whether vLLM will read external KV before either
+eager submission in `on_new_request` or a scheduler-time lookup in
+`get_num_new_matched_tokens`. A request that skips reads still participates
+in snapshots, allocation and stores. The scheduler gets `(0, False)` and the
+request tracker records any local prefix hit, but no `LookupState` is created.
+
+`LMCacheMPSchedulerAdapter` turns each eligible request's lookup into one
 `LookupState` (`lmcache/integration/vllm/mp_lookup_state.py`). The object owns
 the whole exchange with every LMCache server: LOOKUP, QUERY_PREFETCH_STATUS
 until the prefetch finishes, aggregation of the per-server hits, and release of
