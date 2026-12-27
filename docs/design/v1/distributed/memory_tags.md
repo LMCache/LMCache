@@ -47,20 +47,57 @@ class MemorySegment(str, enum.Enum):
     CXL = "cxl"          # Device-DAX
     GDS = "gds"
     STORAGE = "storage"  # any other medium
+    ANY = "any"          # every segment, in MemoryTags.matches
 
 class MemoryResidency(str, enum.Enum):
     LOCAL = "local"      # bytes reside on this host
     REMOTE = "remote"    # bytes reside elsewhere, or in a domain shared with other hosts
     SHADOW = "shadow"    # bytes reside elsewhere (a remote host, a local file), leased by this host
+    ANY = "any"          # every residency, in MemoryTags.matches
 
 @dataclass(frozen=True)
 class MemoryTags:
+    ANY_ID: ClassVar[str] = "any"
+
     segment: MemorySegment
     residency: MemoryResidency
+    id: str = ANY_ID     # names one location
+
+    def matches(self, other: MemoryTags) -> bool: ...
 ```
 
-Tags are compared by exact equality. `MemoryTags` is frozen, so it is hashable
-and can be put in sets.
+`id` names the one location the tags belong to, so that a cache policy action
+can say which L1 manager or L2 adapter it means (see
+[cache_policy/interface.md](cache_policy/interface.md)).
+
+There are two ways to compare tags:
+
+- `==` and hashing are exact over `segment`, `residency` and `id`.
+  `MemoryTags` is frozen, so it is hashable and can be put in sets.
+- `a.matches(b)` is for selecting by part of the tags. A field matches when
+  both sides hold the same value or either side holds `ANY`
+  (`MemorySegment.ANY`, `MemoryResidency.ANY`, `MemoryTags.ANY_ID`). The
+  wildcard is not inside `==` because `==` could then not be transitive, and
+  set and dict lookups would miss or merge tags.
+
+```python
+default_l1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_default")
+unfull_l1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_unfull_chunks")
+local_dram = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)      # id is ANY_ID
+anything_local = MemoryTags(MemorySegment.ANY, MemoryResidency.LOCAL)
+
+default_l1 == local_dram              # False
+local_dram.matches(default_l1)        # True
+local_dram.matches(unfull_l1)         # True
+default_l1.matches(unfull_l1)         # False
+anything_local.matches(default_l1)    # True
+```
+
+`ANY` is for the tags a caller selects with. The tags an L1 manager or an L2
+adapter reports never hold `ANY` in `segment` or `residency`. None of them
+reports an `id` yet, so their tags still equal the tags of their kind and the
+uses below compare with `==` and set membership. A use that selects by kind
+has to change to `matches` when ids are reported.
 
 `LOCAL` and `REMOTE` objects carry an accessible tensor; a `(DRAM, SHADOW)`
 object does not. Its bytes stay with the owner, and a reader reads them with

@@ -248,8 +248,11 @@ decision: under `prefix` the fold, under `full` every locked cell, under
 **Errors.** Any exception while advancing a request aborts it
 (`_abort_request`): the three maps are walked to return L2 locks, delete
 staging buffers and release L1 read locks, an all-zero result is published,
-and the request is retired. `stop()` does the same for every in-flight
-request. Outstanding adapter tasks are left to complete on their own.
+and the request is retired. An adapter may write a load's staging buffers
+until it reports the load or fails the query, so while other loads of the
+request are in flight all of this waits, and their results are discarded as
+they arrive. `stop()` releases every in-flight request without waiting.
+Outstanding lookup tasks are left to complete on their own.
 
 ## Policy
 
@@ -336,6 +339,9 @@ drives the public interface with a real `DramL1Manager` and `MockL2Adapter`:
   cells, `"whole_chunk"` keeps only the columns every row reserved); a key
   another writer admits after the lock pass is still served under both
   `"prefix"` and `"full"`; an L1 hit survives a racing evictor.
+- `TestAbortDuringLoads` — an error on one adapter's load keeps every buffer
+  reserved until the other adapters' loads end, and never waits for a load
+  that already ended.
 - `TestAbandonPrefetchRequest` — abandoning a finished request hands its
   read locks to the caller and drops its result; abandoning one still loading
   hands over nothing, and the request releases its locks and publishes no

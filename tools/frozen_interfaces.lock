@@ -4,6 +4,8 @@
 # See docs/design/FROZEN_INTERFACES.md.
 
 module lmcache/v1/distributed/api.py
+  non-frozen class CacheEvent
+  non-frozen class CacheEventType
   non-frozen class CapacitySnapshot
   non-frozen class EncodedObjectKey
   frozen class GroupedObjectKeys doc=9adad0ef9602
@@ -19,10 +21,13 @@ module lmcache/v1/distributed/api.py
   non-frozen class L1BackendType
   non-frozen class MemoryResidency
   non-frozen class MemorySegment
-  frozen class MemoryTags doc=50426bab09b6
+  frozen class MemoryTags doc=967e8a6ca3b8
     decorators: @dataclass(frozen=True)
+    ANY_ID: ClassVar[str] = 'any'
     segment: MemorySegment
     residency: MemoryResidency
+    id: str = ANY_ID
+    def matches(self, other: 'MemoryTags') -> bool doc=fd616de05fb8
   non-frozen class ModuleMemoryCapacity
   frozen class ObjectKey doc=3e334ed672a7
     decorators: @dataclass(frozen=True, init=False)
