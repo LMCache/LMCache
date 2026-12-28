@@ -79,6 +79,7 @@ class StatsCollector:
         self._lock = threading.Lock()
         self._results: list[RequestResult] = []
         self._start_time: float = time.monotonic()
+        self._end_time: float | None = None
 
         # Running accumulators (updated under lock)
         self._successful: int = 0
@@ -108,6 +109,12 @@ class StatsCollector:
             result.successful,
         )
 
+    def stop(self) -> None:
+        """Freeze the benchmark elapsed timer at the current monotonic time."""
+        with self._lock:
+            if self._end_time is None:
+                self._end_time = time.monotonic()
+
     def reset(self) -> None:
         """Clear all accumulated results and restart the timer.
 
@@ -117,6 +124,7 @@ class StatsCollector:
         with self._lock:
             self._results.clear()
             self._start_time = time.monotonic()
+            self._end_time = None
             self._successful = 0
             self._failed = 0
             self._sum_ttft = 0.0
@@ -126,17 +134,17 @@ class StatsCollector:
             self._total_output_tokens = 0
         logger.debug("Stats collector reset")
 
-    def get_current_stats(self) -> AggregatedStats:
-        """Return current aggregated stats snapshot. Thread-safe."""
-        with self._lock:
-            successful = self._successful
-            failed = self._failed
-            elapsed = time.monotonic() - self._start_time
-            sum_ttft = self._sum_ttft
-            sum_decode = self._sum_decode_speed
-            sum_latency = self._sum_request_latency
-            total_in = self._total_input_tokens
-            total_out = self._total_output_tokens
+    def _snapshot_locked(self) -> AggregatedStats:
+        """Build an AggregatedStats snapshot; caller must hold ``self._lock``."""
+        successful = self._successful
+        failed = self._failed
+        end_time = self._end_time if self._end_time is not None else time.monotonic()
+        elapsed = end_time - self._start_time
+        sum_ttft = self._sum_ttft
+        sum_decode = self._sum_decode_speed
+        sum_latency = self._sum_request_latency
+        total_in = self._total_input_tokens
+        total_out = self._total_output_tokens
 
         safe_successful = max(successful, 1)
 
@@ -154,16 +162,24 @@ class StatsCollector:
             total_output_tokens=total_out,
         )
 
+    def get_current_stats(self) -> AggregatedStats:
+        """Return current aggregated stats snapshot. Thread-safe."""
+        with self._lock:
+            return self._snapshot_locked()
+
     def get_final_stats(self) -> FinalStats:
         """Compute and return final stats with percentiles.
 
-        Should be called once after the benchmark completes.
+        Freezes the elapsed timer on the first call so terminal summary
+        and subsequent exports use the exact same measurement window.
         """
         with self._lock:
+            if self._end_time is None:
+                self._end_time = time.monotonic()
             results = list(self._results)
+            current = self._snapshot_locked()
 
         successful_results = [r for r in results if r.successful]
-        current = self.get_current_stats()
 
         if not successful_results:
             return FinalStats(
