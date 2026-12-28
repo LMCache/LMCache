@@ -3,7 +3,7 @@
 
 # Standard
 from _thread import LockType
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 import abc
@@ -37,7 +37,17 @@ if TYPE_CHECKING:
 
 TransferKey = tuple[int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
 
+_PIN_PREFILL_WRITES_CONFIG_KEY = "lmcache.pin_prefill_writes"
+
 logger = init_logger(__name__)
+
+
+def _pin_prefill_writes_requested(key: IPCCacheServerKey) -> bool:
+    """Return whether this store request asks the server to pin its keys."""
+    request_configs = getattr(key, "request_configs", None)
+    if not isinstance(request_configs, Mapping):
+        return False
+    return bool(request_configs.get(_PIN_PREFILL_WRITES_CONFIG_KEY, False))
 
 
 def _dtype_to_name(dtype: torch.dtype) -> str:
@@ -223,6 +233,7 @@ class InlineTransferStrategy(TransferStrategy):
 
         Args:
             storage_manager: Storage manager used for reserve/read/finish calls.
+            read_owner_resolver: Resolves the read owners of a request id.
         """
         self._storage_manager = storage_manager
         self._read_owner_resolver = read_owner_resolver
@@ -252,6 +263,9 @@ class InlineTransferStrategy(TransferStrategy):
         obj_keys: list[ObjectKey],
         chunks: list[torch.Tensor],
         layout_desc: Any,
+        *,
+        request_id: str | None = None,
+        pin_prefill_writes: bool = False,
     ) -> bool:
         """Reserve ``obj_keys``, copy the matching validated ``chunks`` in.
 
@@ -303,10 +317,17 @@ class InlineTransferStrategy(TransferStrategy):
             # Complete by owner: with several L1 managers the reservations can
             # live in different ones.
             if written_keys:
-                self._storage_manager.finish_write(
-                    written_keys,
-                    l1_owners={k: owners[k] for k in written_keys},
-                )
+                written_owners = {k: owners[k] for k in written_keys}
+                if pin_prefill_writes and len(written_keys) == len(reserved_dict):
+                    self._storage_manager.finish_write_and_reserve_read(
+                        written_keys,
+                        l1_owners=written_owners,
+                        request_id=request_id,
+                    )
+                else:
+                    self._storage_manager.finish_write(
+                        written_keys, l1_owners=written_owners
+                    )
             # Abort reservations that were never written so their write
             # locks don't wedge later operations on the same keys and the
             # unwritten objects can never surface as cache hits.
@@ -385,13 +406,19 @@ class InlineTransferStrategy(TransferStrategy):
                         )
             # Each group carries only the chunks the worker stores; all-null
             # chunks are absent and their keys are never reserved.
+            pin_prefill_writes = _pin_prefill_writes_requested(key)
             ok = True
             for g_keys, (g_indices, g_chunks), g_layout in zip(
                 group_keys, decoded, group_layouts, strict=True
             ):
                 ok = (
                     self._write_chunks(
-                        instance_id, [g_keys[i] for i in g_indices], g_chunks, g_layout
+                        instance_id,
+                        [g_keys[i] for i in g_indices],
+                        g_chunks,
+                        g_layout,
+                        request_id=key.request_id,
+                        pin_prefill_writes=pin_prefill_writes,
                     )
                     and ok
                 )
@@ -406,7 +433,14 @@ class InlineTransferStrategy(TransferStrategy):
             expected_dtype=context.layout_desc.dtypes[0],
             expected_count=len(obj_keys),
         )
-        return self._write_chunks(instance_id, obj_keys, chunks, context.layout_desc)
+        return self._write_chunks(
+            instance_id,
+            obj_keys,
+            chunks,
+            context.layout_desc,
+            request_id=key.request_id,
+            pin_prefill_writes=_pin_prefill_writes_requested(key),
+        )
 
     def prepare_retrieve(
         self,
@@ -650,7 +684,16 @@ class ShmTransferStrategy(TransferStrategy):
         if pending is None:
             return False
         if pending:
-            self._storage_manager.finish_write(list(pending.keys()), l1_owners=pending)
+            if _pin_prefill_writes_requested(key):
+                self._storage_manager.finish_write_and_reserve_read(
+                    list(pending.keys()),
+                    l1_owners=pending,
+                    request_id=key.request_id,
+                )
+            else:
+                self._storage_manager.finish_write(
+                    list(pending.keys()), l1_owners=pending
+                )
         return True
 
     def prepare_retrieve(

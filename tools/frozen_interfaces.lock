@@ -346,6 +346,7 @@ module lmcache/v1/distributed/storage_manager.py
     def describe_l1_memory(self) -> dict[L1ManagerId, L1MemoryInfo] doc=da50bd688095
     @enable_tracing(redact=('l1_owners',)) def finish_read(self, keys: list[ObjectKey], read_locks: int=1, l1_owners: dict[ObjectKey, L1ManagerId] | None=None) -> None doc=03b35689e25b
     @enable_tracing(redact=('l1_owners',)) def finish_write(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId], *, writer_tag: str=_DEFAULT_WRITER_TAG) -> None doc=4ffd5b1b41a9
+    @enable_tracing(redact=('l1_owners',)) def finish_write_and_reserve_read(self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, L1ManagerId], *, writer_tag: str=_DEFAULT_WRITER_TAG, read_locks: int=1, request_id: Optional[str]=None) -> None doc=60754c04a70d
     @deprecated_interface() def get_l1_devdax_arena_statuses(self) -> list[DevDaxArenaStatus] doc=4befd5b53023
     def get_l1_usage(self) -> tuple[int, int] doc=25c1e7d189ca
     @deprecated_interface() def get_l2_adapter_reconfigure_status(self) -> dict doc=7888a008c36e

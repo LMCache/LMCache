@@ -44,7 +44,11 @@ from lmcache.v1.distributed.internal_api import (
     L1MemoryInfo,
     L1OperationResult,
 )
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
+from lmcache.v1.distributed.l1_manager import (
+    DevDaxL1Manager,
+    ShadowL1Manager,
+    create_l1_managers,
+)
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
@@ -227,6 +231,16 @@ class StorageManager:
             self._l2_eviction_controller.start()
             cleanup.callback(self._l2_eviction_controller.stop)
 
+            # Prefill write pins: (owner, key) -> one entry per read lock the
+            # STORE reserved on admission, each ``(monotonic_created, locks,
+            # request_id)``. A LOOKUP that takes its own read lock on the key
+            # hands one entry over; expired entries are dropped without
+            # touching L1. Guarded by ``_prefill_pins_lock``.
+            self._prefill_pins_lock = threading.Lock()
+            self._prefill_pins: dict[
+                tuple[L1ManagerId, ObjectKey], list[tuple[float, int, Optional[str]]]
+            ] = {}
+
             # Storage controllers:
             # Controllers receive the initial set as ordered lists; they key
             # their own copies by ``descriptor.index`` (== adapter_id) and learn
@@ -260,6 +274,9 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
+            )
+            self._prefetch_controller._set_on_l1_keys_read_locked(
+                self._handover_prefill_pins
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
@@ -419,6 +436,85 @@ class StorageManager:
         )
 
         # TODO: global key states update
+
+    @enable_tracing(redact=("l1_owners",))
+    def finish_write_and_reserve_read(
+        self,
+        keys: list[ObjectKey],
+        l1_owners: dict[ObjectKey, L1ManagerId],
+        *,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
+        read_locks: int = 1,
+        request_id: Optional[str] = None,
+    ) -> None:
+        """Admit written objects and hold read locks on every admitted key.
+
+        Same admission contract as :meth:`finish_write`, except each key that
+        L1 admits is atomically made resident and read-locked, then recorded
+        as a pending pin for this server. The pin keeps the key from being
+        evicted until a LOOKUP on this server takes its own read lock: the
+        prefetch handover then drops one pending pin and releases one read
+        lock (see :meth:`_handover_prefill_pins`). A pin whose read TTL lapses
+        is dropped without releasing any L1 lock.
+
+        Shadow L1 owners fall back to :meth:`finish_write` and are never
+        pinned: their borrowed views are owned by the peer. Pins are not
+        reported as prefetch-locked bytes.
+
+        Args:
+            keys: Keys written since :meth:`reserve_write`.
+            l1_owners: The L1 manager each key was reserved in.
+            writer_tag: The tag the keys were reserved with.
+            read_locks: Read locks to reserve per admitted key.
+            request_id: Request that produced the write, for diagnostics.
+
+        Raises:
+            ValueError: ``l1_owners`` omits a key or names an unregistered L1
+                manager.
+        """
+        finish_result: dict[ObjectKey, L1Error] = {}
+        pins_by_owner: dict[L1ManagerId, list[ObjectKey]] = defaultdict(list)
+        for owner, group in self._group_by_owner(keys, l1_owners).items():
+            manager = self._l1_managers_by_id[owner]
+            if isinstance(manager, ShadowL1Manager):
+                finish_result.update(manager.finish_write(group, tag=writer_tag))
+                continue
+            owner_result = manager.finish_write_and_reserve_read(
+                group, read_locks=read_locks, tag=writer_tag
+            )
+            for key, (err, _obj) in owner_result.items():
+                finish_result[key] = err
+                if err == L1Error.SUCCESS:
+                    pins_by_owner[owner].append(key)
+
+        # Register before publishing the event so a reader reacting to the
+        # event already finds the pins and can hand them over.
+        if pins_by_owner:
+            now = time.monotonic()
+            with self._prefill_pins_lock:
+                for owner, pinned_keys in pins_by_owner.items():
+                    ttl = self._l1_managers_by_id[owner].config.read_ttl_seconds
+                    for key in pinned_keys:
+                        pin_key = (owner, key)
+                        pins = [
+                            pin
+                            for pin in self._prefill_pins.get(pin_key, ())
+                            if now - pin[0] < ttl
+                        ]
+                        pins.append((now, read_locks, request_id))
+                        self._prefill_pins[pin_key] = pins
+
+        successful_keys = [k for k, e in finish_result.items() if e == L1Error.SUCCESS]
+        failed_keys = [k for k, e in finish_result.items() if e != L1Error.SUCCESS]
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.SM_WRITE_FINISHED,
+                metadata={
+                    "succeeded_keys": successful_keys,
+                    "failed_keys": failed_keys,
+                },
+            )
+        )
 
     def abort_write(
         self,
@@ -1396,6 +1492,54 @@ class StorageManager:
         """
         checks = [m.memcheck() for m in self._l1_managers]
         return all(checks)
+
+    def _handover_prefill_pins(self, owner: L1ManagerId, keys: list[ObjectKey]) -> None:
+        """Release one pending prefill pin per key now that a reader holds it.
+
+        Called by the prefetch controller after ``reserve_read`` succeeded on
+        these keys in ``owner``, so the reader's own read lock already prevents
+        an eviction gap. Each key hands over at most one live pin; the pin's
+        read locks are released through :meth:`finish_read`. Pins older than
+        the owner's read TTL are discarded without calling L1 (their lock has
+        already lapsed, so decrementing could release another reader's lock).
+        Releasing when no live pin is registered is a no-op.
+        """
+        manager = self._l1_managers_by_id.get(owner)
+        if manager is None or not keys:
+            return
+        now = time.monotonic()
+        ttl = manager.config.read_ttl_seconds
+        handovers: list[tuple[ObjectKey, int, Optional[str]]] = []
+        with self._prefill_pins_lock:
+            for key in keys:
+                pin_key = (owner, key)
+                pins = self._prefill_pins.get(pin_key)
+                if not pins:
+                    continue
+                live = [pin for pin in pins if now - pin[0] < ttl]
+                if live:
+                    _, read_locks, request_id = live.pop(0)
+                    handovers.append((key, read_locks, request_id))
+                else:
+                    live = []
+                if live:
+                    self._prefill_pins[pin_key] = live
+                else:
+                    self._prefill_pins.pop(pin_key, None)
+
+        for key, read_locks, request_id in handovers:
+            result = manager.finish_read([key], read_locks=read_locks)
+            err = result.get(key)
+            if err != L1Error.SUCCESS:
+                logger.warning(
+                    "Prefill pin handover failed to release %d read lock(s) on "
+                    "key %s (owner=%s, request_id=%s): %s",
+                    read_locks,
+                    key,
+                    owner,
+                    request_id,
+                    err,
+                )
 
     def _group_by_owner(
         self, keys: list[ObjectKey], owners: Mapping[ObjectKey, L1ManagerId]

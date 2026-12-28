@@ -2,7 +2,7 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -11,6 +11,7 @@ import threading
 import time
 
 # Third Party
+import msgspec
 import torch
 
 # First Party
@@ -81,6 +82,17 @@ from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
+
+_PIN_PREFILL_WRITES_CONFIG_KEY = "lmcache.pin_prefill_writes"
+
+
+def _pin_prefill_writes_requested(key: IPCCacheServerKey) -> bool:
+    """Return whether this store key asks the server to pin its admitted keys."""
+    request_configs = getattr(key, "request_configs", None)
+    if not isinstance(request_configs, Mapping):
+        return False
+    return bool(request_configs.get(_PIN_PREFILL_WRITES_CONFIG_KEY, False))
+
 
 # How often closing a cache context logs while retrieve handlers still run.
 _CLOSE_WAIT_LOG_S = 30.0
@@ -198,6 +210,23 @@ def _fold_shard_replication_desc(
             for g, r in zip(object_groups, replicas, strict=True)
         ),
     )
+
+
+class _FinishWriteAndReserveReadPayload(msgspec.Struct):
+    """Stream callback payload that admits a store and pins its keys.
+
+    Attributes:
+        l1_owners: The L1 manager that reserved each stored key.
+        request_id: Request that produced the store, for diagnostics.
+        writer_tag: Writer tag the keys were reserved with, or None for the
+            storage manager default.
+        read_locks: Read locks to reserve per admitted key.
+    """
+
+    l1_owners: dict[ObjectKey, L1ManagerId]
+    request_id: str | None = None
+    writer_tag: str | None = None
+    read_locks: int = 1
 
 
 @dataclass(eq=False)
@@ -474,6 +503,11 @@ class LMCacheDrivenTransferModule(
             payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
+            "finish_write_and_reserve_read",
+            self._finish_write_and_reserve_read,
+            payload_type=_FinishWriteAndReserveReadPayload,
+        )
+        self._device_host_func_dispatcher.register(
             "abort_write",
             self._abort_write,
             payload_type=dict[ObjectKey, L1ManagerId],
@@ -531,6 +565,32 @@ class LMCacheDrivenTransferModule(
         self._ctx.storage_manager.finish_write(
             list(l1_owners.keys()), l1_owners=l1_owners
         )
+
+    def _finish_write_and_reserve_read(
+        self, payload: _FinishWriteAndReserveReadPayload
+    ) -> None:
+        """Admit a store's reserved objects and pin each admitted key.
+
+        Args:
+            payload: Owners, request id, writer tag and read lock count of the
+                admitted store.
+        """
+        keys = list(payload.l1_owners.keys())
+        if payload.writer_tag is None:
+            self._ctx.storage_manager.finish_write_and_reserve_read(
+                keys,
+                l1_owners=payload.l1_owners,
+                read_locks=payload.read_locks,
+                request_id=payload.request_id,
+            )
+        else:
+            self._ctx.storage_manager.finish_write_and_reserve_read(
+                keys,
+                l1_owners=payload.l1_owners,
+                writer_tag=payload.writer_tag,
+                read_locks=payload.read_locks,
+                request_id=payload.request_id,
+            )
 
     def _finish_read(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Release a retrieve's read locks once its device copies landed.
@@ -1296,11 +1356,21 @@ class LMCacheDrivenTransferModule(
                 # copied successfully; otherwise the whole store is skipped.
                 stored_count = len(all_dict) if store_succeeded else 0
                 if stored_count:
-                    submit_callback_to_stream(
-                        cache_context.cupy_stream,
-                        "finish_write",
-                        l1_owners,
-                    )
+                    if _pin_prefill_writes_requested(key):
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream,
+                            "finish_write_and_reserve_read",
+                            _FinishWriteAndReserveReadPayload(
+                                l1_owners=l1_owners,
+                                request_id=key.request_id,
+                            ),
+                        )
+                    else:
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream,
+                            "finish_write",
+                            l1_owners,
+                        )
                 else:
                     total_bytes = 0
                     if l1_owners:

@@ -709,6 +709,11 @@ class PrefetchController(StorageControllerInterface):
             self._load_efd_to_adapter[adapter.get_load_event_fd()] = adapter_id
 
         self._event_bus = get_event_bus()
+        # Installed by StorageManager to hand prefill write pins over to the
+        # reader once its own L1 read lock is held.
+        self._on_l1_keys_read_locked: (
+            Callable[[L1ManagerId, list[ObjectKey]], None] | None
+        ) = None
 
         PrefetchController._gauge_target = self
         if not PrefetchController._gauges_registered:
@@ -753,6 +758,16 @@ class PrefetchController(StorageControllerInterface):
             target=self._prefetch_loop,
             daemon=True,
         )
+
+    def _set_on_l1_keys_read_locked(
+        self, callback: Callable[[L1ManagerId, list[ObjectKey]], None] | None
+    ) -> None:
+        """Install the callback run after L1 keys are read-locked for a request.
+
+        Private so the frozen controller constructor stays unchanged;
+        StorageManager installs its prefill-pin handover here.
+        """
+        self._on_l1_keys_read_locked = callback
 
     # =========================================================================
     # External API (thread-safe)
@@ -1409,6 +1424,13 @@ class PrefetchController(StorageControllerInterface):
                 # loads from L2, so they count against the watermark too.
                 if locked_keys:
                     l1_manager.track_prefetch_locked(locked_keys)
+                    # The reader now holds its own read lock on every key in
+                    # this L1, so a prefill write pin on any of them can hand
+                    # over without leaving an eviction window.
+                    if self._on_l1_keys_read_locked is not None:
+                        self._on_l1_keys_read_locked(
+                            l1_manager.l1_manager_id, locked_keys
+                        )
                 l1_found_bitmap = _scatter_bitmaps_full_global(
                     res_bitmap, num_rows, num_cols
                 )
