@@ -194,11 +194,18 @@ class InteractiveState:
     def from_cli_args(cls, args: argparse.Namespace) -> "InteractiveState":
         """Build state from parsed CLI arguments.
 
-        Only sets values that the user explicitly provided (i.e., not the
-        argparse default).  This lets us distinguish "user set
-        ``--kv-cache-volume 100``" from "user didn't touch it".
+        An explicitly supplied value overrides the saved configuration even
+        when it equals the parser default. Omitted flags leave it unchanged.
+
+        Args:
+            args: Parsed bench engine arguments. Namespaces without option
+                tracking retain the value-based default check.
+
+        Returns:
+            The supplied settings for guided setup or config replay.
         """
         state = cls()
+        overrides = vars(args).get("_bench_overrides", ())
         for item in ALL_ITEMS:
             if item.key in _INTERACTIVE_ONLY_KEYS:
                 continue
@@ -211,13 +218,11 @@ class InteractiveState:
             if attr in _ARGPARSE_NONE_MEANS_UNSET:
                 state._values[item.key] = value
                 continue
-            # For keys with real argparse defaults, we can't easily tell
-            # if the user typed --kv-cache-volume 100 vs it being the
-            # default.  We mark it as "set" only if it differs from the
-            # schema default.  This is imperfect but good enough — the
-            # worst case is we re-prompt for a value the user explicitly
-            # set to the default.
-            if item.default is not None and value == item.default:
+            if (
+                item.default is not None
+                and value == item.default
+                and attr not in overrides
+            ):
                 continue
             state._values[item.key] = value
 

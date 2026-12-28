@@ -15,6 +15,12 @@ TUI**. `--config FILE` loads a previously-exported config and skips the TUI;
 `--no-interactive` errors instead of prompting; `--export-config FILE` writes
 the resolved config and exits.
 
+On replay, an explicit option wins even when its value equals the CLI default.
+For example, passing `--ldqa-max-output-length 128` overrides a saved limit of
+16. Omitting the option keeps 16. Scalar options with a non-null default use
+`_StoreOverride` to record which names argparse saw on this invocation.
+Only configuration values are saved to JSON.
+
 ```bash
 # Long-document Q&A (semaphore-controlled concurrency)
 lmcache bench engine --engine-url http://localhost:8000 \

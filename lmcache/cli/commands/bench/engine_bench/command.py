@@ -71,8 +71,26 @@ _REQUIRED_WORKLOAD_ARGS: dict[str, tuple[tuple[str, str], ...]] = {
 # ---------------------------------------------------------------------------
 
 
+class _StoreOverride(argparse.Action):
+    """Record a supplied option even when its value equals the parser default."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        """Store the parsed value and track its presence for this invocation."""
+        setattr(namespace, self.dest, values)
+        vars(namespace).setdefault("_bench_overrides", set()).add(self.dest)
+
+
 def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     """Add ``lmcache bench engine`` arguments to *parser*.
+
+    Use ``_StoreOverride`` for saved scalar settings with non-None defaults
+    so replay can distinguish explicit values from omitted options.
 
     Args:
         parser: The ``ArgumentParser`` for the engine bench subcommand.
@@ -123,6 +141,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--kv-cache-volume",
+        action=_StoreOverride,
         type=float,
         default=100.0,
         help="Target active KV cache in GB (default: 100).",
@@ -198,12 +217,14 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     ldp_group = parser.add_argument_group("long-doc-permutator workload options")
     ldp_group.add_argument(
         "--ldp-num-contexts",
+        action=_StoreOverride,
         type=int,
         default=5,
         help="Number of unique context documents (default: 5).",
     )
     ldp_group.add_argument(
         "--ldp-context-length",
+        action=_StoreOverride,
         type=int,
         default=5000,
         help="Exact token length of each context (default: 5000). Requires a "
@@ -212,6 +233,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ldp_group.add_argument(
         "--ldp-system-prompt-length",
+        action=_StoreOverride,
         type=int,
         default=1000,
         help="Exact token length of the shared system prompt (default: 1000). "
@@ -219,6 +241,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ldp_group.add_argument(
         "--ldp-num-permutations",
+        action=_StoreOverride,
         type=int,
         default=10,
         help="Number of distinct permutations to send (default: 10). "
@@ -226,12 +249,14 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ldp_group.add_argument(
         "--ldp-num-inflight-requests",
+        action=_StoreOverride,
         type=int,
         default=1,
         help="Max concurrent in-flight requests (default: 1).",
     )
     ldp_group.add_argument(
         "--ldp-max-output-length",
+        action=_StoreOverride,
         type=int,
         default=128,
         help="Max tokens to generate per permutation request (default: 128). "
@@ -243,6 +268,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     ktp_group = parser.add_argument_group("kv-tier-pressure workload options")
     ktp_group.add_argument(
         "--ktp-overflow-factor",
+        action=_StoreOverride,
         type=float,
         default=2.0,
         help="Working set as a multiple of the LMCache server's L1 capacity "
@@ -265,6 +291,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ktp_group.add_argument(
         "--ktp-docs-per-request",
+        action=_StoreOverride,
         type=int,
         default=16,
         help="Documents sampled into each request (default: 16). Bounded by "
@@ -272,6 +299,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ktp_group.add_argument(
         "--ktp-context-length",
+        action=_StoreOverride,
         type=int,
         default=2560,
         help="Exact token length of each document (default: 2560, which is "
@@ -281,6 +309,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ktp_group.add_argument(
         "--ktp-system-prompt-length",
+        action=_StoreOverride,
         type=int,
         default=256,
         help="Exact token length of the shared system prompt (default: 256). "
@@ -288,6 +317,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ktp_group.add_argument(
         "--ktp-num-requests",
+        action=_StoreOverride,
         type=int,
         default=200,
         help="Number of measured requests (default: 200). The warm-up sweep "
@@ -295,6 +325,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ktp_group.add_argument(
         "--ktp-access-skew",
+        action=_StoreOverride,
         type=float,
         default=0.0,
         help="Zipf exponent for document popularity (default: 0.0 = uniform). "
@@ -303,12 +334,14 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     ktp_group.add_argument(
         "--ktp-num-inflight-requests",
+        action=_StoreOverride,
         type=int,
         default=8,
         help="Max concurrent in-flight requests (default: 8).",
     )
     ktp_group.add_argument(
         "--ktp-max-output-length",
+        action=_StoreOverride,
         type=int,
         default=1,
         help="Max tokens to generate per request (default: 1). The default "
@@ -320,30 +353,35 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group("long-doc-qa workload options")
     group.add_argument(
         "--ldqa-document-length",
+        action=_StoreOverride,
         type=int,
         default=10000,
         help="Token length per document (default: 10000).",
     )
     group.add_argument(
         "--ldqa-query-per-document",
+        action=_StoreOverride,
         type=int,
         default=2,
         help="Questions per document (default: 2).",
     )
     group.add_argument(
         "--ldqa-shuffle-policy",
+        action=_StoreOverride,
         default="random",
         choices=["random", "tile"],
         help="Request ordering (default: random).",
     )
     group.add_argument(
         "--ldqa-num-inflight-requests",
+        action=_StoreOverride,
         type=int,
         default=3,
         help="Max concurrent in-flight requests (default: 3).",
     )
     group.add_argument(
         "--ldqa-max-output-length",
+        action=_StoreOverride,
         type=int,
         default=_LDQA_MAX_OUTPUT_LENGTH_DEFAULT,
         help=(
@@ -359,36 +397,42 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     mrc_group.add_argument(
         "--mrc-shared-prompt-length",
+        action=_StoreOverride,
         type=int,
         default=2000,
         help="System prompt token length (default: 2000).",
     )
     mrc_group.add_argument(
         "--mrc-chat-history-length",
+        action=_StoreOverride,
         type=int,
         default=10000,
         help="Pre-filled chat history token length (default: 10000).",
     )
     mrc_group.add_argument(
         "--mrc-user-input-length",
+        action=_StoreOverride,
         type=int,
         default=50,
         help="Tokens per user query (default: 50).",
     )
     mrc_group.add_argument(
         "--mrc-output-length",
+        action=_StoreOverride,
         type=int,
         default=200,
         help="Max tokens to generate per response (default: 200).",
     )
     mrc_group.add_argument(
         "--mrc-qps",
+        action=_StoreOverride,
         type=float,
         default=1.0,
         help="Queries per second (default: 1.0).",
     )
     mrc_group.add_argument(
         "--mrc-duration",
+        action=_StoreOverride,
         type=float,
         default=60.0,
         help="Benchmark duration in seconds (default: 60).",
@@ -400,12 +444,14 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     psf_group.add_argument(
         "--psf-context-length",
+        action=_StoreOverride,
         type=int,
         default=8000,
         help="Total tokens per request (prefix + breaker + suffix) (default: 8000).",
     )
     psf_group.add_argument(
         "--psf-prefix-ratio",
+        action=_StoreOverride,
         type=float,
         default=0.8,
         help="Fraction of context-length used by the prefix (default: 0.8). "
@@ -414,6 +460,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     psf_group.add_argument(
         "--psf-thrash",
+        action=_StoreOverride,
         type=float,
         default=20.0,
         help="Size in GB of the KV-cache tier to overflow (default: 20.0). "
@@ -436,12 +483,14 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     rag_group.add_argument(
         "--rag-num-samples",
+        action=_StoreOverride,
         type=int,
         default=50,
         help="Questions to measure, taken in dataset order (default: 50).",
     )
     rag_group.add_argument(
         "--rag-max-output-length",
+        action=_StoreOverride,
         type=int,
         default=1024,
         help=(
@@ -452,6 +501,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     rag_group.add_argument(
         "--rag-doc-align-tokens",
+        action=_StoreOverride,
         type=int,
         default=DEFAULT_DOC_ALIGN_TOKENS,
         help=(
@@ -491,12 +541,14 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     )
     rp_group.add_argument(
         "--rp-request-length",
+        action=_StoreOverride,
         type=int,
         default=10000,
         help="Token length per request (default: 10000).",
     )
     rp_group.add_argument(
         "--rp-num-requests",
+        action=_StoreOverride,
         type=int,
         default=50,
         help="Number of requests to send (default: 50).",
