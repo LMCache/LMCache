@@ -214,6 +214,57 @@ def test_benchmark_excludes_warmup_from_reported_metrics(
     adapter.close.assert_called_once_with()
 
 
+def test_unexpected_lookup_hits_after_warmup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Report measured hits even when the target is zero."""
+    adapter = Mock()
+    adapter.submit_lookup_and_lock_task.side_effect = [0, 1]
+    adapter.query_lookup_and_lock_result.side_effect = [
+        Mock(popcount=Mock(return_value=0)),  # Warmup
+        Mock(popcount=Mock(return_value=1)),
+    ]
+    monkeypatch.setattr(
+        "lmcache.v1.distributed.l2_adapters.create_l2_adapter",
+        Mock(return_value=adapter),
+    )
+    monkeypatch.setattr(
+        "lmcache.cli.commands.bench.l2_adapter_bench.runner.wait_eventfd",
+        Mock(return_value=True),
+    )
+
+    command = L2AdapterBenchCommand()
+    parser = argparse.ArgumentParser()
+    command.register(parser.add_subparsers())
+    output = tmp_path / "result.json"
+    args = parser.parse_args(
+        [
+            "l2",
+            "--l2-adapter",
+            '{"type":"mock","max_size_gb":0.01,"mock_bandwidth_gb":1}',
+            "--only",
+            "lookup",
+            "--lookup-max-hit-rate",
+            "0",
+            "--num-keys",
+            "2",
+            "--warmup-rounds",
+            "1",
+            "--quiet",
+            "--format",
+            "json",
+            "--output",
+            str(output),
+        ]
+    )
+    command.execute(args)
+
+    metrics = json.loads(output.read_text())["metrics"]["op_0"]
+    assert metrics["expected_max_hit_rate"] == 0
+    assert metrics["expected_hit_count"] == 0
+    assert metrics["actual_hit_rate"] == 0.5
+
+
 @pytest.mark.parametrize(
     ("option", "value"),
     [
