@@ -15,6 +15,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
 from unittest.mock import MagicMock, patch
+import asyncio
 import os
 import select
 import threading
@@ -91,6 +92,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
 )
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
+    MemoryObj,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
@@ -1449,24 +1451,47 @@ class TestL2LockRelease:
 # =============================================================================
 
 
+class GatedLoadAdapter(MockL2Adapter):
+    """MockL2Adapter that holds load completion until ``release`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
+        self.release = Event()
+
+    async def _execute_load_in_loop(
+        self,
+        keys: list[ObjectKey],
+        objects: list[MemoryObj],
+        task_id: L2TaskId,
+    ) -> None:
+        while not self.release.is_set():
+            await asyncio.sleep(0.005)
+        await super()._execute_load_in_loop(keys, objects, task_id)
+
+
 class TestAdmission:
     def test_admits_more_than_eight_below_watermark(self, l1_manager):
         """Requests whose loads stay far below the watermark are all in
         flight at once, past the old fixed limit of eight."""
-        adapter = make_adapter(bandwidth_gb=0.001)
+        adapter = GatedLoadAdapter()
         layout = make_layout()
         all_keys = [make_object_key(i) for i in range(12)]
         store_keys_in_l2(adapter, all_keys, layout)
         ctrl = make_controller(l1_manager, [adapter])
         ctrl.start()
-
-        req_ids = [ctrl.submit_prefetch_request(single_row_spec([k])) for k in all_keys]
-        all_in_flight = wait_for_condition(
-            lambda: ctrl.report_status()["in_flight_request_count"] == len(all_keys)
-        )
-        results = [wait_for_result(ctrl, r, timeout=15.0) for r in req_ids]
-        ctrl.stop()
-        adapter.close()
+        try:
+            req_ids = [
+                ctrl.submit_prefetch_request(single_row_spec([k])) for k in all_keys
+            ]
+            all_in_flight = wait_for_condition(
+                lambda: ctrl.report_status()["in_flight_request_count"] == len(all_keys)
+            )
+            adapter.release.set()
+            results = [wait_for_result(ctrl, r, timeout=15.0) for r in req_ids]
+        finally:
+            adapter.release.set()
+            ctrl.stop()
+            adapter.close()
 
         assert all_in_flight
         assert [row_bits(r) for r in results] == [[0]] * len(all_keys)
