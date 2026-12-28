@@ -14,6 +14,7 @@ sharing cache across nodes.
    mooncake_store
    resp
    valkey
+   dragonfly
    aerospike
    hf3fs
    wqs

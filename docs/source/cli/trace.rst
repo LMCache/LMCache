@@ -196,6 +196,10 @@ Options
      - One or more ``events``-level ``.lct`` files (positional, required).
    * - ``--coordinator-url URL``
      - The coordinator to deliver the stream to (required).
+   * - ``--api-key-file PATH``
+     - API key for a coordinator that requires one. Defaults to
+       ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
+       :ref:`cli-authentication`.
    * - ``--speed N``
      - Pacing relative to the recording; ``1`` is the recorded rate, ``0``
        (default) as fast as the coordinator takes it.
@@ -206,7 +210,8 @@ Options
      - Suppress the terminal summary.
 
 ``replay-events`` exits with status ``2`` if a file is not an ``events``
-trace this build can replay, and with status ``1`` if the coordinator
+trace this build can replay or the API key cannot be read, and with status
+``1`` if the coordinator
 cannot be reached or refuses a call; the replay stops there rather than
 skip records, since a partly delivered stream would leave views that look
 complete and are not. The per-record log says how far it got.

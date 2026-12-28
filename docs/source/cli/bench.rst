@@ -169,6 +169,12 @@ General Options
      - No
      - LMCache HTTP server URL. When provided, ``--tokens-per-gb-kvcache``
        is auto-detected from the server.
+   * - ``--api-key-file PATH``
+     - No
+     - API key for an LMCache server that requires one, sent to
+       ``--lmcache-url`` only, never to the engine. Defaults to
+       ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
+       :ref:`cli-authentication`.
    * - ``--model NAME``
      - No
      - Model name. Auto-detected from the engine if omitted.
@@ -1121,6 +1127,12 @@ Options
      - HTTP endpoint for checksum verification in ``lmcache_driven`` mode.
        Pass an empty string to disable HTTP checks; ``engine_driven`` mode
        skips them. Local round-trip verification still runs in both modes.
+   * - ``--api-key-file PATH``
+     - *(unset)*
+     - API key sent with the store/retrieve RPCs to ``--rpc-url`` and the
+       checksum queries to ``--url``. Defaults to
+       ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
+       :ref:`cli-authentication`.
    * - ``--mode {gpu,cpu}``
      - ``gpu``
      - Run mode. ``gpu`` allocates real CUDA tensors and uses CUDA IPC
@@ -2314,6 +2326,11 @@ same workload flags (``--model`` through ``--seed``).
        Prometheus ``/metrics`` URL, read during the candidate pass; needs
        ``--candidate-url``. Without it, blend engagement is not checked and
        cannot make the verdict ``INVALID``.
+   * - ``--api-key-file``
+     - *(unset)*
+     - API key sent to ``--capture-blend-metrics`` only, never to an arm.
+       Defaults to ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
+       :ref:`cli-authentication`.
    * - ``--reference-repeats``
      - 2
      - Reference passes; needs ``--reference-url``. Two or more report the

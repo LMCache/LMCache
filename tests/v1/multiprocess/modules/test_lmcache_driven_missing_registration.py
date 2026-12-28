@@ -37,7 +37,7 @@ def _cache_key(
 def test_missing_registration_returns_terminal_false(method_name: str) -> None:
     """An absent context returns an event-free response instead of raising.
 
-    The MQ blocking-handler exception path does not send an error response.
+    The blocking-handler exception path does not send an error response.
     Returning a normal response therefore ensures the caller's future reaches
     a terminal state during the restart-before-registration window. The empty
     handle indicates that the server submitted no device work.
@@ -57,5 +57,8 @@ def test_missing_registration_returns_terminal_false(method_name: str) -> None:
         producer_event,
     )
 
+    # RETRIEVE answers through a Deferred, completed here before it returns.
+    if method_name == "retrieve":
+        result = result.result()
     assert result == (b"", False)
     module.get_and_touch_context_entry.assert_called_once_with(42)

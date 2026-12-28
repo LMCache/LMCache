@@ -64,6 +64,7 @@ from lmcache.cli.commands.bench.quality_bench.core.runner import (
 )
 from lmcache.cli.commands.bench.quality_bench.core.task import check_task
 from lmcache.cli.commands.bench.quality_bench.core.verdict import run_problems
+from lmcache.cli.http import add_api_key_file_arg, lmcache_auth_headers
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
@@ -115,6 +116,8 @@ def add_run_arguments(parser: argparse.ArgumentParser) -> None:
         "--candidate-url). Without it, blend engagement is not checked and "
         "cannot make the verdict INVALID.",
     )
+    # Sent to --capture-blend-metrics only, never to an engine.
+    add_api_key_file_arg(parser)
     arms.add_argument(
         "--reference-repeats",
         type=int,
@@ -457,7 +460,7 @@ def run_quality_run(args: argparse.Namespace) -> None:
     print(f"results directory: {results_dir}")
 
     blend_counters: BlendCounterSource = (
-        PrometheusBlendCounters(config.blend_metrics_url)
+        PrometheusBlendCounters(config.blend_metrics_url, lmcache_auth_headers(args))
         if config.blend_metrics_url
         else UnmeasuredBlendCounters()
     )

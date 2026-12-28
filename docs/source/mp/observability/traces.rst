@@ -176,8 +176,12 @@ Trace Recording
 
 When ``--trace-level storage`` is set, LMCache records every call to
 ``StorageManager.{reserve_write, finish_write, submit_prefetch_task,
-read_prefetched_results, finish_read_prefetched}`` to a binary file
-for later replay.
+finish_read}`` to a binary file for later replay.
+Traces recorded by older builds name the last call
+``finish_read_prefetched`` and also record reads as
+``read_prefetched_results.__enter__`` / ``__exit__``;
+``lmcache trace replay`` still accepts them and replays those reads
+through ``StorageManager.unsafe_read``.
 
 Recording is **off by default** and adds near-zero overhead when off
 (a single boolean check per ``StorageManager`` call). When on,
@@ -254,7 +258,7 @@ What is captured (and what is not)
 
 - KV tensor bytes. Replay exercises bookkeeping and controller logic;
   payloads at replay time are zeros.
-- Calls inside the ``MPCacheServer``, the message queue, or any
+- Calls inside the ``MPCacheServer``, the request transport, or any
   GPU-copy code. These layers are **out of scope** for the storage
   trace level.
 

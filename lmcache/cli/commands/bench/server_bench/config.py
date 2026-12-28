@@ -5,13 +5,16 @@
 from __future__ import annotations
 
 # Standard
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Literal
 import argparse
 import math
 
 # First Party
 from lmcache.cli.commands.bench.server_bench.cases.base import BenchCase
+from lmcache.cli.http import lmcache_api_key
+from lmcache.v1.transport.auth import request_client_auth_headers
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,9 @@ class BenchConfig:
             is excluded from allocation, an id outside it (e.g. ``-1``)
             reserves nothing, mirroring the server.
         transfer_timeout_s: Positive, finite shared wait budget per transfer call.
+        api_key: Key sent to the server on request-transport RPCs and on
+            ``http_url`` requests, or ``None`` when none is configured. Left
+            out of ``repr`` so the key is never printed with the config.
     """
 
     rpc_url: str
@@ -57,6 +63,7 @@ class BenchConfig:
     block_allocation: Literal["sequential", "random"] = "sequential"
     transfer_timeout_s: float = 10.0
     null_block_id: int = 0
+    api_key: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.mode not in ("cpu", "gpu"):
@@ -78,6 +85,13 @@ class BenchConfig:
             raise ValueError(f"unsupported block allocation: {self.block_allocation}")
         if not math.isfinite(self.transfer_timeout_s) or self.transfer_timeout_s <= 0:
             raise ValueError("transfer_timeout_s must be finite and positive")
+
+    @property
+    def http_headers(self) -> Mapping[str, str]:
+        """Return the headers that authenticate requests to ``http_url``."""
+        if self.api_key is None:
+            return {}
+        return request_client_auth_headers(api_key=self.api_key)
 
     @property
     def is_gpu(self) -> bool:
@@ -163,4 +177,5 @@ def parse_args_to_config(args: argparse.Namespace) -> BenchConfig:
         block_allocation=getattr(args, "block_allocation", "sequential"),
         null_block_id=int(getattr(args, "null_block_id", 0)),
         transfer_timeout_s=float(getattr(args, "transfer_timeout", 10.0)),
+        api_key=lmcache_api_key(args),
     )

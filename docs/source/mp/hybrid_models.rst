@@ -41,6 +41,9 @@ Recipe pages for the validated hybrid-attention architectures:
    * - Qwen3.8-Flash-Next
      - GDN linear-attention + QSA sparse full (scratch ring)
      - :doc:`/recipes/qwen3_8_flash_next`
+   * - Qwen4-35B-A3B
+     - GDN linear-attention + QSA sparse full
+     - :doc:`/recipes/qwen4_35b_a3b`
    * - Kimi-Linear
      - KDA linear-attention + MLA full
      - :doc:`/recipes/kimi_linear`
@@ -62,9 +65,15 @@ Recipe pages for the validated hybrid-attention architectures:
    * - GLM-5.3-Flash
      - KDA linear-attention + NoPE sparse MLA (kpool-tail scratch group)
      - :doc:`/recipes/glm5_3_flash`
+   * - GLM-5.4
+     - Loop Transformer, DSA sparse MLA + sliding-window MLA
+     - :doc:`/recipes/glm5_4`
    * - MiniMax-M3
      - Sparse attention + lightning indexer (mixed KV formats in one group)
      - :doc:`/recipes/minimax_m3`
+   * - Inkling 2
+     - Short convolution + sliding-window + full (DSpark drafter layers)
+     - :doc:`/recipes/inkling2`
 
 .. toctree::
    :hidden:
@@ -75,6 +84,7 @@ Recipe pages for the validated hybrid-attention architectures:
    /recipes/gpt_oss
    /recipes/qwen3_5
    /recipes/qwen3_8_flash_next
+   /recipes/qwen4_35b_a3b
    /recipes/kimi_linear
    /recipes/kimi_k3
    /recipes/deepseek_v4_flash
@@ -82,7 +92,9 @@ Recipe pages for the validated hybrid-attention architectures:
    /recipes/glm5_2
    /recipes/glm5_3
    /recipes/glm5_3_flash
+   /recipes/glm5_4
    /recipes/minimax_m3
+   /recipes/inkling2
 
 What Works
 ----------
