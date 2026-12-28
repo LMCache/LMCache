@@ -1,18 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU-only tests for NPU native binding and stream-ordered recording."""
+"""CPU-only tests for NPU native binding, block-transfer dispatch, and ordering."""
 
 # Standard
 from collections.abc import Sequence
 from types import ModuleType
+from typing import cast
+from unittest.mock import MagicMock
 import importlib.abc
 import sys
 
 # Third Party
 import pytest
+import torch
 
 # First Party
+from lmcache.v1.common.kv_format.types import DiscoverableKVCache
+from lmcache.v1.common.utils import make_page_buffer_shape_desc
 from lmcache.v1.platform.devices.npu import device_ops as npu_device_ops_module
 from lmcache.v1.platform.devices.npu.device_ops import NpuDeviceOps
+import lmcache.lmcache_native as lmcache_native
 
 
 def _unexpected_block_kernel(*_args: object) -> None:
@@ -162,3 +168,182 @@ def test_ensure_native_raises_when_plugin_fails_to_import(
         ops.ensure_native()
     assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
     assert excinfo.value.__cause__.name == "dep"
+
+
+def _bound_ops(monkeypatch: pytest.MonkeyPatch, kernel: object) -> NpuDeviceOps:
+    _install_fake_npu_ops(monkeypatch, multi_layer_block_kv_transfer=kernel)
+    ops = NpuDeviceOps()
+    ops.ensure_native()
+    return ops
+
+
+def _pinned_chunk(address: int) -> torch.Tensor:
+    """Pinned host-chunk stand-in; real pinning needs an accelerator."""
+    chunk = MagicMock(spec=torch.Tensor)
+    chunk.is_pinned.return_value = True
+    chunk.data_ptr.return_value = address
+    return cast(torch.Tensor, chunk)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "layer_shape", "chunk_shape", "block_axis"),
+    [
+        (lmcache_native.EngineKVFormat.NL_X_NB_BS_HS, (4, 4, 16), (2, 8, 16), 0),
+        (
+            lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS,
+            (2, 4, 2, 4, 8),
+            (2, 2, 8, 16),
+            1,
+        ),
+    ],
+    ids=["mla", "hnd_two_major"],
+)
+def test_block_transfer_unsupported_format_tensor_mode_uses_torch_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    fmt: lmcache_native.EngineKVFormat,
+    layer_shape: tuple[int, ...],
+    chunk_shape: tuple[int, ...],
+    block_axis: int,
+) -> None:
+    """Formats outside the Ascend kernel copy through the torch baseline."""
+    ops = _bound_ops(monkeypatch, _unexpected_block_kernel)
+    numel = 1
+    for dim in layer_shape:
+        numel *= dim
+    source = [
+        torch.arange(numel, dtype=torch.float32).reshape(layer_shape) + i
+        for i in range(2)
+    ]
+    dest = [torch.zeros_like(layer) for layer in source]
+    desc = make_page_buffer_shape_desc(
+        cast("DiscoverableKVCache", source),
+        fmt,
+        layer_idx=0,
+        num_layers_in_group=2,
+        num_blocks=4,
+        block_size=4,
+    )
+    chunk = torch.empty(chunk_shape)
+
+    ops.multi_layer_block_kv_transfer(
+        source,
+        [chunk],
+        [0, 1],
+        "cpu",
+        lmcache_native.TransferDirection.D2H,
+        desc,
+        8,
+        fmt,
+        0,
+    )
+    ops.multi_layer_block_kv_transfer(
+        dest,
+        [chunk],
+        [0, 1],
+        "cpu",
+        lmcache_native.TransferDirection.H2D,
+        desc,
+        8,
+        fmt,
+        0,
+    )
+
+    for src, got in zip(source, dest, strict=True):
+        assert torch.equal(
+            src.narrow(block_axis, 0, 2),
+            got.narrow(block_axis, 0, 2),
+        )
+        assert torch.equal(
+            got.narrow(block_axis, 2, 2),
+            torch.zeros_like(got.narrow(block_axis, 2, 2)),
+        )
+
+
+@pytest.mark.parametrize(
+    ("fmt", "paged"),
+    [
+        (
+            lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS,
+            [torch.zeros(4, 2, 4, 2, 8)],
+        ),
+        (lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS, [torch.zeros(4, 4, 2, 8)]),
+        (
+            lmcache_native.EngineKVFormat.NL_X_TWO_X_NB_BS_NH_HS,
+            [(torch.zeros(4, 4, 2, 8), torch.zeros(4, 4, 2, 8))],
+        ),
+        (
+            lmcache_native.EngineKVFormat.NL_X_NP_X_NB_BS_ONE_HS,
+            [(torch.zeros(4, 4, 1, 16), torch.zeros(4, 4, 1, 8))],
+        ),
+    ],
+    ids=["nb_two", "fused_nhd", "kv_tuple", "mla_tuple"],
+)
+def test_block_transfer_supported_format_uses_native_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+    fmt: lmcache_native.EngineKVFormat,
+    paged: list[object],
+) -> None:
+    """Every native Ascend format stays on the compiled kernel in tensor mode."""
+    calls: list[tuple[object, ...]] = []
+
+    def spy(*args: object) -> None:
+        calls.append(args)
+
+    ops = _bound_ops(monkeypatch, spy)
+    desc = make_page_buffer_shape_desc(
+        cast("DiscoverableKVCache", paged),
+        fmt,
+        layer_idx=0,
+        num_layers_in_group=1,
+        num_blocks=4,
+        block_size=4,
+    )
+    ops.multi_layer_block_kv_transfer(
+        paged,
+        [_pinned_chunk(0x1000)],
+        [0, 1],
+        "cpu",
+        lmcache_native.TransferDirection.D2H,
+        desc,
+        8,
+        fmt,
+        0,
+    )
+    assert len(calls) == 1
+
+
+def test_block_transfer_pointer_mode_never_falls_back_on_unsupported_format(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pointer operands for an unsupported format still enter the native kernel."""
+    calls: list[tuple[object, ...]] = []
+
+    def spy(*args: object) -> None:
+        calls.append(args)
+        raise RuntimeError("native kernel")
+
+    ops = _bound_ops(monkeypatch, spy)
+    fmt = lmcache_native.EngineKVFormat.NL_X_NB_BS_HS
+    layer = torch.zeros(4, 4, 16)
+    desc = make_page_buffer_shape_desc(
+        [layer],
+        fmt,
+        layer_idx=0,
+        num_layers_in_group=1,
+        num_blocks=4,
+        block_size=4,
+    )
+    table = torch.tensor([layer.data_ptr()], dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="native kernel"):
+        ops.multi_layer_block_kv_transfer(
+            table,
+            [0x1000],
+            [0],
+            "cpu",
+            lmcache_native.TransferDirection.D2H,
+            desc,
+            4,
+            fmt,
+            0,
+        )
+    assert len(calls) == 1

@@ -11,11 +11,13 @@ The store policy makes two decisions after data is written to L1:
 from abc import ABC, abstractmethod
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
 
 
+@frozen_interface
 class StorePolicy(ABC):
     """
     Abstract interface for store decisions.

@@ -155,9 +155,10 @@ def seed_l1(manager: DramL1Manager, keys: list[ObjectKey]) -> None:
 def prefetch(controller: PrefetchController, spec: PrefetchTaskSpec) -> PrefetchResult:
     """Submit a public prefetch request and consume its completed result."""
     request_id = controller.submit_prefetch_request(spec)
-    assert controller.wait_prefetch_result(request_id, timeout=10)
-    result = controller.query_prefetch_result(request_id)
-    assert result is not None
+    deadline = monotonic() + 10
+    while (result := controller.query_prefetch_result(request_id)) is None:
+        assert monotonic() < deadline, "prefetch did not complete"
+        sleep(0.01)
     return result
 
 

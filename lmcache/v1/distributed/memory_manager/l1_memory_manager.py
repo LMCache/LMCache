@@ -10,6 +10,9 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.config import L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
+from lmcache.v1.distributed.memory_manager.l1_manager_protocol import (
+    L1MemoryManagerProtocol,
+)
 from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryObj,
@@ -99,7 +102,7 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
 
 
 # MAIN CLASS
-class L1MemoryManager:
+class L1MemoryManager(L1MemoryManagerProtocol):
     """
     L1MemoryManager manages the allocation and deallocation of L1 memory.
 
@@ -231,6 +234,8 @@ class L1MemoryManager:
             size=self._size_in_bytes,
             align_bytes=self._align_bytes,
             stable_registration_size=stable_registration_size,
+            use_hugepages=isinstance(self._allocator, MixedMemoryAllocator)
+            and self._allocator.use_hugepages,
         )
 
     def close(self) -> None:

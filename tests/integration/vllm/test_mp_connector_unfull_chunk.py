@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
     KVConnectorRole,
 )
 from vllm.v1 import kv_cache_interface  # noqa: E402
+from vllm.v1.core.sched.output import SchedulerOutput  # noqa: E402
 from vllm.v1.outputs import KVConnectorOutput  # noqa: E402
 from vllm.v1.request import RequestStatus  # noqa: E402
 from vllm.v1.utils import ConstantList  # noqa: E402
@@ -73,6 +74,12 @@ def _supports_all_mode_mamba() -> bool:
 
 
 _SUPPORTS_ALL_MODE_MAMBA = _supports_all_mode_mamba()
+
+# The connector rejects align-mode Mamba with save_unfull_chunk on a vLLM
+# that does not hand boundary states to connectors.
+_HAS_BOUNDARY_STATE_HANDOFF = (
+    "kv_connector_block_state" in SchedulerOutput.__dataclass_fields__
+)
 
 # First Party
 from lmcache.integration.vllm import lmcache_mp_connector as connector_mod  # noqa: E402
@@ -200,6 +207,10 @@ def test_unfull_chunk_accepts_all_mode_mamba_without_draft_tokens(
     _construct_scheduler(monkeypatch, num_speculative_tokens=0, mamba_cache_mode="all")
 
 
+@pytest.mark.skipif(
+    not _HAS_BOUNDARY_STATE_HANDOFF,
+    reason="installed vLLM does not hand boundary states to connectors",
+)
 def test_unfull_chunk_accepts_align_mode_mamba_with_draft_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -346,6 +357,24 @@ def test_unfull_hit_overlapping_a_vllm_hit_loads_the_rest_of_the_tail():
     tracker = connector.request_trackers["req-0"]
     assert tracker.num_lmcache_hit_tokens == TAIL_BOUNDARY
     assert tracker.unfull_chunk_boundaries == {TAIL_BOUNDARY}
+
+
+def test_free_before_a_tail_retrieve_stops_at_the_tails_chunk():
+    """vLLM holds 288 tokens, inside the tail's chunk [256, 336). The
+    retrieve loads the tail and releases its lock, so the free sent once vLLM
+    allocates ends at that chunk's start: the server releases an unfull chunk
+    at any unaligned end, and 288 is not the lookup's hit boundary."""
+    connector, scheduler_adapter = _connector(lookup_hit=TAIL_BOUNDARY)
+    request = _request()
+    need, _ = connector.get_num_new_matched_tokens(request, 288)
+    assert need == TAIL_BOUNDARY - 288
+
+    blocks = list(range(-(-TAIL_BOUNDARY // GRID)))
+    connector.update_state_after_alloc(
+        request, MagicMock(get_block_ids=lambda: (blocks,)), need
+    )
+    kwargs = scheduler_adapter.free_lookup_locks.call_args.kwargs
+    assert (kwargs["start"], kwargs["end"]) == (0, 2 * CHUNK)
 
 
 def test_retrieve_of_a_tail_vllm_partly_holds_skips_vllms_tokens():
@@ -761,6 +790,10 @@ def test_tail_pin_is_released_once_every_worker_stored_the_tail():
     pool.free_blocks.assert_called_once_with(["boundary-state-block"])
 
 
+@pytest.mark.skipif(
+    not _HAS_BOUNDARY_STATE_HANDOFF,
+    reason="installed vLLM does not hand boundary states to connectors",
+)
 def test_scheduler_pins_wait_for_every_vllm_worker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -951,6 +984,7 @@ def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     scheduler_adapter = MagicMock()
     scheduler_adapter.lmcache_tokens_per_chunk = CHUNK
     scheduler_adapter.check_lookup_result.return_value = lookup_hit
+    scheduler_adapter.get_full_hit_tokens.return_value = lookup_hit
     connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
     connector._request_snapshot_enabled = False
     connector.request_trackers = {}
@@ -960,6 +994,7 @@ def _connector(lookup_hit: int) -> tuple[LMCacheMPConnector, MagicMock]:
     connector._reserve_last_token_for_lookup = True
     connector._save_unfull_chunk = True
     connector._hit_alignment_tokens = 16
+    connector._boundary_state_groups = []
     connector._unfull_chunk_grid = GRID
     connector._connector_stats = MagicMock()
     connector.lazy_offload = False

@@ -45,6 +45,7 @@ def _payload(
     instance: int = 1,
     profile: KVEventProfile | None = PROFILE,
     chunk_size: int | None = None,
+    engine_id: str | None = None,
 ) -> tuple[Any, ...]:
     return (
         instance,
@@ -57,6 +58,7 @@ def _payload(
         profile,
         chunk_size,
         None,
+        engine_id,
     )
 
 
@@ -140,6 +142,25 @@ def test_unsupported_groups_fail_before_opening_device_context(
     with pytest.raises(ValueError, match="full-attention engine group"):
         module.register_kv_cache(*payload)
     assert created == [] and module.tracked_instance_count() == 0
+
+
+def test_worker_engine_layouts_and_legacy_registration(
+    registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+) -> None:
+    module, _ = registration
+    registry = module.context.layout_desc_registry
+    module.register_kv_cache(*_payload(1, None, 256, "a"))
+    assert registry.get_chunk_size("model", 2) == 256
+    module.register_kv_cache(*_payload(2, None, 512, "b"))
+    assert registry.find("model", 2) is None
+    module.register_kv_cache(*_payload(3, None, 128))
+    assert registry.get_chunk_size("model", 2, "a") == 256
+    assert registry.get_chunk_size("model", 2, "b") == 512
+    assert registry.get_chunk_size("model", 2) == 128
+    assert registry.find("model", 2, "unknown") is None
+    module.unregister_kv_cache(1)
+    assert registry.find("model", 2, "a") is None
+    assert registry.get_chunk_size("model", 2, "b") == 512
 
 
 def test_profile_lifetime_and_identical_reregistration(
@@ -308,6 +329,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
         None,
         None,
         None,
+        None,
     )
     request = codec.request_encoder(payload, {})
     assert request.SerializeToString() == old.SerializeToString()
@@ -321,7 +343,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     qstore = get_method_codec_registry().by_full_name[
         "lmcache.mp.QStoreService.RegisterQCache"
     ]
-    qstore_payload = (*payload[:7], None)
+    qstore_payload = (*payload[:7], None, None)
     assert (
         qstore.request_encoder(qstore_payload, {}).SerializeToString()
         == old.SerializeToString()

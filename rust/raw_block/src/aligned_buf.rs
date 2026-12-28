@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::*;
+use crate::error::DeviceError;
 
 /// Aligned buffer for O_DIRECT I/O.
 /// Allocated with posix_memalign so the pointer satisfies alignment requirements.
@@ -19,17 +18,17 @@ unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
     // Allocate an aligned buffer suitable for O_DIRECT.
-    pub(crate) fn new(len: usize, align: usize) -> Result<Self, PyErr> {
+    pub(crate) fn new(len: usize, align: usize) -> Result<Self, DeviceError> {
         let mut p: *mut libc::c_void = std::ptr::null_mut();
         // SAFETY: posix_memalign writes to p.
         let rc = unsafe { libc::posix_memalign(&mut p as *mut *mut libc::c_void, align, len) };
         if rc != 0 {
-            return Err(PyRuntimeError::new_err(format!(
+            return Err(DeviceError::runtime(format!(
                 "posix_memalign failed rc={rc}"
             )));
         }
         if p.is_null() {
-            return Err(PyRuntimeError::new_err("posix_memalign returned null"));
+            return Err(DeviceError::runtime("posix_memalign returned null"));
         }
         Ok(Self {
             ptr: p as *mut u8,

@@ -18,7 +18,7 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap, EngineKVFormat
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.kv_format.contiguity import (
     attempt_permute_to_contiguous_view,
@@ -51,6 +51,7 @@ class _PresenceStorage:
     def __init__(self, present: set[ObjectKey]) -> None:
         self.present = present
         self.locked: Counter[ObjectKey] = Counter()
+        self.found: dict[int, list[Bitmap]] = {}
         self.results: dict[int, list[Bitmap]] = {}
         self.requests: list[Any] = []
 
@@ -75,6 +76,7 @@ class _PresenceStorage:
             presence_rows,
             [row.sliding_window_size for row in rows],
         )
+        self.found[task_id] = presence_rows
         self.results[task_id] = retained_rows
         for row, retained in zip(rows, retained_rows, strict=True):
             for index in retained.get_indices_list():
@@ -95,11 +97,12 @@ class _PresenceStorage:
         rows = self.results[handle.prefetch_request_id]
         return PrefetchResult(
             hit_cells=rows,
+            found_cells=self.found[handle.prefetch_request_id],
             l1_hit_cells=[row.copy() for row in rows],
             l2_hit_cells=[Bitmap(len(row)) for row in rows],
         )
 
-    def finish_read_prefetched(
+    def finish_read(
         self,
         keys: list[ObjectKey],
         read_locks: int,
@@ -177,6 +180,7 @@ def _lookup(
     query_tokens: tuple[int, ...] = TOKENS,
     query_end: int | None = None,
     missing_page_chunk: int | None = None,
+    full_chunks: int | None = None,
 ) -> tuple[int, _PresenceStorage, LookupModule, IPCCacheServerKey]:
     manager = _groups()
     hasher = TokenHasher(CHUNK)
@@ -254,7 +258,10 @@ def _lookup(
     ctx.event_bus.has_subscribers.return_value = False
     module = LookupModule(cast(MPCacheServerContext, ctx))
     module.lookup(key, tp_size=world_size)
-    hit_tokens = module.query_prefetch_status(key.request_id)
+    status = module.query_prefetch_status(key.request_id)
+    if full_chunks is not None:
+        assert status.full_hit_tokens == full_chunks * CHUNK
+    hit_tokens = status.restorable_hit_tokens
     assert hit_tokens is not None and hit_tokens % CHUNK == 0
     return hit_tokens // CHUNK, storage, module, key
 
@@ -301,3 +308,62 @@ def test_leaving_last_prompt_token_uncached_uses_previous_checkpoint() -> None:
         [[2, 5]], query_tokens=TOKENS[: 5 * CHUNK - 1]
     )
     assert hit == 2
+
+
+@pytest.mark.parametrize(
+    ("endpoints", "missing_page", "joint_chunks", "full_chunks"),
+    [
+        ([[2, 5], [2]], None, 2, 8),
+        ([[]], None, 0, 8),
+        ([[2, 5]], 3, 2, 3),
+    ],
+)
+def test_full_hint_keeps_read_locks_at_joint_endpoint(
+    endpoints, missing_page, joint_chunks, full_chunks
+):
+    hit, storage, module, key = _lookup(
+        endpoints, missing_page_chunk=missing_page, full_chunks=full_chunks
+    )
+    assert hit == joint_chunks
+    full_locks = sum(
+        count for k, count in storage.locked.items() if k.object_group_id == 0
+    )
+    assert full_locks == len(endpoints) * joint_chunks
+    module.free_lookup_locks(key, tp_size=len(endpoints))
+    assert not +storage.locked
+
+
+@pytest.mark.parametrize(
+    "hit",
+    [
+        PrefetchStatus(),
+        PrefetchStatus(0),
+        PrefetchStatus(0, 128),
+        PrefetchStatus(32, 128),
+    ],
+)
+def test_prefetch_hit_grpc_preserves_pending_and_full_only_results(hit):
+    # First Party
+    from lmcache.v1.transport.grpc import proto_codec
+    from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+        lookup_service_pb2,
+    )
+
+    response = lookup_service_pb2.QueryPrefetchStatusResponse
+    encode = proto_codec.compile_response_encoder_for_type(response, PrefetchStatus)
+    decode = proto_codec.compile_response_decoder_for_type(response, PrefetchStatus)
+    assert decode(response.FromString(encode(hit).SerializeToString())) == hit
+
+    # The wait response has the same field layout as the old polling response.
+    legacy_response = lookup_service_pb2.WaitPrefetchStatusResponse
+    old_client_reply = legacy_response.FromString(encode(hit).SerializeToString())
+    assert old_client_reply.HasField("chunk_count") == (
+        hit.restorable_hit_tokens is not None
+    )
+    old_server_reply = legacy_response()
+    if hit.restorable_hit_tokens is not None:
+        assert old_client_reply.chunk_count == hit.restorable_hit_tokens
+        old_server_reply.chunk_count = hit.restorable_hit_tokens
+    assert decode(response.FromString(old_server_reply.SerializeToString())) == (
+        PrefetchStatus(hit.restorable_hit_tokens)
+    )

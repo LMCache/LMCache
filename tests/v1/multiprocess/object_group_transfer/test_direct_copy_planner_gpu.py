@@ -48,7 +48,9 @@ from lmcache.v1.platform.devices.cuda.cache_context import (  # noqa: E402
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (  # noqa: E402
     LazyMemoryAllocator,
 )
-from tests.v1.multiprocess.dma_test_utils import no_l1  # noqa: E402
+from tests.v1.multiprocess.dma_test_utils import (  # noqa: E402
+    ON_STREAM_L1_TAGS,
+)
 import lmcache.cuda_ops as cuda_ops  # noqa: E402
 import lmcache.lmcache_native as lmcache_native  # noqa: E402
 
@@ -137,7 +139,8 @@ def _make_context(name: str) -> tuple[GPUCacheContext, list[torch.Tensor]]:
         engine_type=EngineType.SGLANG if is_sglang else EngineType.VLLM,
     )
     assert ctx.get_engine_kv_format(0) == expected_fmt
-    build_dma_contexts(ctx, no_l1)
+    # The mixed-engine tests also give runs to NVMe DMA.
+    build_dma_contexts(ctx, ON_STREAM_L1_TAGS)
     return ctx, tensors
 
 
@@ -287,7 +290,7 @@ def test_multi_head_hnd_is_not_direct(allocator: LazyMemoryAllocator) -> None:
         lmcache_tokens_per_chunk=256,
         layout_hints={"kv_layout": "HND"},
     )
-    build_dma_contexts(ctx, no_l1)
+    build_dma_contexts(ctx, {})
     try:
         assert (
             ctx.get_engine_kv_format(0)

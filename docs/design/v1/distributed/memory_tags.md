@@ -1,23 +1,25 @@
 # Memory Tags for L1 Managers and L2 Adapters
 
 > **Scope — read before using these types.**
-> `MemorySegment`, `MemoryResidency` and `MemoryTags` exist for exactly four
+> `MemorySegment`, `MemoryResidency` and `MemoryTags` exist for exactly five
 > purposes:
 >
 > 1. **L1-L2 affinity**: choosing the L1 manager whose buffers an L2 adapter
 >    stores from and loads into.
 > 2. **Prefetch target filtering**: restricting a prefetch to part of L1/L2
 >    (e.g. P2P serving looks only at local DRAM L1 and local L2).
-> 3. **Addressing an L1**: `StorageManager.get_l1_manager_by_tags(tags)`
->    returns the one L1 manager with exactly those tags, so a component that
+> 3. **Addressing an L1**: `StorageManager.describe_l1_memory()` reports the
+>    tags, buffer and read TTL of every L1 by owner id, so a component that
 >    needs a particular L1 (the P2P controller registering the local DRAM
->    buffer with the transfer channel, the Device-DAX reconfigure routes)
->    asks for it by what it is, not by position.
+>    buffer with the transfer channel) finds it by what it is, not by
+>    position. The storage manager finds its Device-DAX L1 by tags too.
 > 4. **Transfer engine selection**: the LMCache-driven transfer picks the
 >    engine that moves an L1 object from the tags of the object's L1
 >    (`ENGINE_BY_MEMORY_TAGS` in
 >    `lmcache/v1/multiprocess/object_group_transfer/engines.py`), for example
 >    `(GDS, LOCAL)` is NVMe DMA and `(CXL, SHADOW)` is GPU DMA.
+> 5. **Delete targeting**: `StorageManager.delete_keys` deletes from the L1
+>    managers and L2 adapters whose tags the caller names.
 >
 > Do **not** use them for anything else, such as store routing, eviction,
 > quotas, metrics labels, capacity reporting, or feature gating, without first
@@ -45,20 +47,57 @@ class MemorySegment(str, enum.Enum):
     CXL = "cxl"          # Device-DAX
     GDS = "gds"
     STORAGE = "storage"  # any other medium
+    ANY = "any"          # every segment, in MemoryTags.matches
 
 class MemoryResidency(str, enum.Enum):
     LOCAL = "local"      # bytes reside on this host
     REMOTE = "remote"    # bytes reside elsewhere, or in a domain shared with other hosts
-    SHADOW = "shadow"    # bytes reside elsewhere, owned by a remote host and leased by the local host
+    SHADOW = "shadow"    # bytes reside elsewhere (a remote host, a local file), leased by this host
+    ANY = "any"          # every residency, in MemoryTags.matches
 
 @dataclass(frozen=True)
 class MemoryTags:
+    ANY_ID: ClassVar[str] = "any"
+
     segment: MemorySegment
     residency: MemoryResidency
+    id: str = ANY_ID     # names one location
+
+    def matches(self, other: MemoryTags) -> bool: ...
 ```
 
-Tags are compared by exact equality. `MemoryTags` is frozen, so it is hashable
-and can be put in sets.
+`id` names the one location the tags belong to, so that a cache policy action
+can say which L1 manager or L2 adapter it means (see
+[cache_policy/interface.md](cache_policy/interface.md)).
+
+There are two ways to compare tags:
+
+- `==` and hashing are exact over `segment`, `residency` and `id`.
+  `MemoryTags` is frozen, so it is hashable and can be put in sets.
+- `a.matches(b)` is for selecting by part of the tags. A field matches when
+  both sides hold the same value or either side holds `ANY`
+  (`MemorySegment.ANY`, `MemoryResidency.ANY`, `MemoryTags.ANY_ID`). The
+  wildcard is not inside `==` because `==` could then not be transitive, and
+  set and dict lookups would miss or merge tags.
+
+```python
+default_l1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_default")
+unfull_l1 = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL, id="_unfull_chunks")
+local_dram = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)      # id is ANY_ID
+anything_local = MemoryTags(MemorySegment.ANY, MemoryResidency.LOCAL)
+
+default_l1 == local_dram              # False
+local_dram.matches(default_l1)        # True
+local_dram.matches(unfull_l1)         # True
+default_l1.matches(unfull_l1)         # False
+anything_local.matches(default_l1)    # True
+```
+
+`ANY` is for the tags a caller selects with. The tags an L1 manager or an L2
+adapter reports never hold `ANY` in `segment` or `residency`. None of them
+reports an `id` yet, so their tags still equal the tags of their kind and the
+uses below compare with `==` and set membership. A use that selects by kind
+has to change to `matches` when ids are reported.
 
 `LOCAL` and `REMOTE` objects carry an accessible tensor; a `(DRAM, SHADOW)`
 object does not. Its bytes stay with the owner, and a reader reads them with
@@ -161,16 +200,28 @@ Consequences:
 - A borrowing adapter overrides `get_wanted_l1_memory_tags()` to its segment
   with `SHADOW` residency, for example `((DRAM, SHADOW),)`, and binds to the
   configured shadow L1 of that segment.
+- An adapter that can both copy and borrow, such as `fs_native`, keeps its
+  affinity for stores and also returns shadow tags from
+  `get_borrowed_l1_memory_tags()`. If such a shadow is configured, `LOCK`
+  prefetches load into it, and `NO_LOCK` ones, whose objects are for later, into
+  the affinity L1. See `PrefetchController._get_load_l1`.
 
 ## Addressing an L1
 
-`StorageManager.get_l1_manager_by_tags(tags)` returns the one manager in
-`l1_managers()` whose tags equal `tags` and raises `ValueError` when there
-is none or more than one. Two callers:
+`StorageManager.describe_l1_memory()` returns one `L1MemoryInfo`
+(`memory_tags`, `memory_desc`, `read_ttl_seconds`) per L1, keyed by the owner id that
+`reserve_write` and `PrefetchResult.l1_owners` report. Code outside
+`lmcache/v1/distributed/` addresses an L1 through it:
 
-- `p2p_controller.py` resolves `MemoryTags(DRAM, LOCAL)` at start and
-  registers that manager's `get_l1_memory_desc()` with the transfer channel
-  (a `ValueError` or a `None` descriptor fails startup).
+- `p2p_controller.py` looks for the one entry tagged `MemoryTags(DRAM, LOCAL)`
+  at start and registers its `memory_desc` with the transfer channel (zero
+  or several such entries, or a `None` descriptor, fail startup). It checks
+  the load timeout against that entry's `read_ttl_seconds` and passes the TTL
+  to each peer adapter. Its lookups, unlocks and write commits pass that
+  entry's id as the L1 owner of every key.
+
+Inside the package, the storage manager holds the managers:
+
 - The `/reconfigure/dax/l1/*` routes resolve `MemoryTags(CXL, LOCAL)`
   (`StorageManager._devdax_l1()`), narrow it to `DevDaxL1Manager`, and answer
   `409` when there is no Device-DAX L1 or more than one.
@@ -213,3 +264,29 @@ already holds in its DRAM L1, the L1 registered with the transfer channel, and
 never recurses into this node's L2 adapters (including its own P2P adapters). Serving peers from local L2 is a
 follow-up: it moves P2P lookups onto the asynchronous L2 path, which interacts
 with the requester-side lookup timeouts.
+
+## Delete targeting
+
+`StorageManager.delete_keys` takes one tag set per tier, for the same reason
+the prefetch filters are separate:
+
+```python
+sm.delete_keys(
+    keys,
+    l1_memory_tags=frozenset({MemoryTags(DRAM, LOCAL)}),  # delete from DRAM L1s
+    l2_memory_tags=None,                                  # leave L2 alone
+)
+```
+
+| Value | Meaning |
+|---|---|
+| `None` or empty `frozenset()` | no L1 manager / L2 adapter is selected |
+| non-empty set | every manager / adapter whose tags are in the set |
+
+Unlike the prefetch filters, `None` selects nothing here: a delete must name
+what it removes, and both arguments are required. Adapters with equal tags
+cannot be told apart, so a delete reaches all of them: on a node with S3 and
+Valkey, both `(STORAGE, REMOTE)`, a delete aimed at S3 also deletes from
+Valkey. This is intended for now. The tag system is planned to grow, for
+example with custom extra tags, so that a delete can select one adapter
+exactly.

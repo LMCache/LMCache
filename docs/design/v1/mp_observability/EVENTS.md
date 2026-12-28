@@ -27,7 +27,7 @@ reclaimed without becoming resident publishes **no** event (it is logged at
 debug level): `L1_KEYS_EVICTED` is reserved for admitted objects, which is
 what the coordinator cache-event reporter and the L1 byte metrics assume.
 
-`L1_EVICTION_LOOP_TICK` fires once per `L1EvictionController.eviction_loop`
+`L1_EVICTION_LOOP_TICK` fires once per `L1EvictionController._eviction_loop`
 iteration (default ~1Hz).  `triggered` is `True` when `usage >= watermark`
 and the policy ran this cycle, `False` otherwise.
 
@@ -37,7 +37,8 @@ and the policy ran this cycle, `False` otherwise.
 
 Published at the caller of the L1 API — **not** inside `BaseL1Manager` — so the
 caller context (`during`) can be attached without leaking caller identity
-into the manager. See LM-291 for the health-monitoring rationale.
+into the manager. These events feed the L1 health-monitoring counters in
+[METRICS.md](METRICS.md#l1-failure-metrics-health-monitoring).
 
 Producers split keys by `(during[, reason])` and publish one event per
 non-empty bucket; `keys` is the list of ObjectKeys that failed for that
@@ -47,7 +48,7 @@ counter increments.
 | EventType | Metadata keys | Types | Vocabulary |
 |---|---|---|---|
 | `L1_ALLOCATION_FAILED` | `during`, `keys` | `str`, `list[ObjectKey]` | `during` ∈ {`l1_store`, `l2_prefetch`} |
-| `L1_READ_FAILED` | `during`, `reason`, `keys` | `str`, `str`, `list[ObjectKey]` | `during` ∈ {`l2_store`, `l1_retrieve`}; `reason` ∈ {`not_found`, `write_locked`} |
+| `L1_READ_FAILED` | `during`, `reason`, `keys` | `str`, `str`, `list[ObjectKey]` | `during` ∈ {`l2_store`}; `reason` ∈ {`not_found`, `write_locked`} |
 
 `L1_READ_FAILED` is a **post-lookup anomaly** event, not a cache-miss
 event: in MP mode every `reserve_read` / `unsafe_read` that raises one of
@@ -57,7 +58,6 @@ counter should stay near zero in healthy operation.
 Producers:
 - `L1_ALLOCATION_FAILED(during=l1_store)` — `StorageManager.reserve_write`, on `L1Error.OUT_OF_MEMORY`.
 - `L1_ALLOCATION_FAILED(during=l2_prefetch)` — `PrefetchController._transition_to_load_phase`, on `L1Error.OUT_OF_MEMORY` from L1 reservation.
-- `L1_READ_FAILED(during=l1_retrieve)` — `StorageManager.read_prefetched_results` (`unsafe_read` failure). `not_found` = `KEY_NOT_EXIST`, `write_locked` = `KEY_NOT_READABLE` (read lock lost).
 - `L1_READ_FAILED(during=l2_store)` — `StoreController._process_new_keys` (`reserve_read` failure on keys that just finished L1 write). `not_found` = `KEY_NOT_EXIST`, `write_locked` = `KEY_NOT_READABLE`.
 
 ---
@@ -66,10 +66,27 @@ Producers:
 
 | EventType | Metadata keys | Types |
 |---|---|---|
-| `SM_READ_PREFETCHED_FINISHED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
+| `SM_READ_FINISHED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
+| `SM_READ_FAILED` | `reason`, `keys` | `str`, `list[ObjectKey]` |
 | `SM_WRITE_RESERVED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
 | `SM_WRITE_FINISHED` | `succeeded_keys`, `failed_keys` | `list[ObjectKey]`, `list[ObjectKey]` |
 | `SM_CAPACITY_CHANGED` | `snapshot` | `CapacitySnapshot` |
+
+`SM_READ_FAILED` is published by `StorageManager.unsafe_read`, the only
+way to read locked L1 data, once per non-empty `reason` bucket of the keys
+it could not return. `reason` is `not_found` (`KEY_NOT_EXIST`: the key is
+not in L1) or `write_locked` (`KEY_NOT_READABLE`: the key is in L1 but not
+read-locked, so the read lock was lost). Like `L1_READ_FAILED` it is a
+post-lookup anomaly, not a cache miss: the caller already holds read locks
+on every key it reads. It is a StorageManager event rather than an
+`L1_READ_FAILED(during=l1_retrieve)` because the storage manager, not its
+caller, routes the read to an L1. The L1 failure metrics count it as
+`during=l1_retrieve` and `SMLoggingSubscriber` logs it as a warning with
+its keys. Every `unsafe_read` caller produces it: the engine-driven
+inline and SHM retrieves, the LMCache-driven retrieve, the CacheBlend
+retrieve, the qstore plugin, and the P2P controller's owner-side address
+build. The P2P caller tolerates the failure (the peer skips that key), but
+it is the same lock or eviction race, so it is counted the same way.
 
 `SM_CAPACITY_CHANGED` carries a whole L1/L2 capacity snapshot, not a delta, and
 is emitted on registration and capacity-changing reconfiguration.
@@ -129,7 +146,8 @@ evicted. `key_count_per_salt` enables per-tenant eviction dashboards.
 
 ## L2 Failure Events
 
-Health-monitoring event for the L2 prefetch path. See LM-291.
+Health-monitoring event for the L2 prefetch path. It feeds the L2 failure
+counters in [METRICS.md](METRICS.md#l2-failure-metrics-health-monitoring).
 
 | EventType | Metadata keys | Types | Vocabulary |
 |---|---|---|---|

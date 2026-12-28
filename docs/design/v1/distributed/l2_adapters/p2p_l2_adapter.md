@@ -84,7 +84,11 @@ lookup-and-lock  → query (addresses)  → load (RDMA read)  → unlock
 3. **load** — for the found keys, translate the local destination objects'
    `(shm_offset, shm_byte_length)` into transfer-channel addresses, pair them
    with the stashed remote addresses, and issue `submit_read`. `query_load_result`
-   maps the read's `succeeded_mask` to a `Bitmap`.
+   maps the read's `succeeded_mask` to a `Bitmap`, and adds the successful
+   objects and their payload size (`shm_byte_length`) to the adapter's
+   `loaded_objects` and `loaded_bytes` in `report_status`. Only results it
+   reports as successful count: a load that times out, fails, or is never
+   polled adds nothing. The counters live as long as the adapter.
 4. **unlock** — `P2P_UNLOCK_OBJECTS([keys])` releases the peer's read locks and
    drops the stashed addresses. Fire-and-forget: the result future is not awaited.
    An address stays until every lookup that hit its key has been unlocked.
@@ -189,7 +193,7 @@ extension of this server's DRAM (for example a headless peer with no
 inference engine). It takes two RPCs around one RDMA write:
 
 ```
-requester (P2PL2Adapter)                      peer (P2PController + L1)
+requester (P2PL2Adapter)                      peer (P2PController + StorageManager)
   submit_store_task
     P2P_RESERVE_WRITE(keys, layout)  ───────►  reserve one buffer per key
                                      ◄───────  one address per key
@@ -199,6 +203,16 @@ requester (P2PL2Adapter)                      peer (P2PController + L1)
   pop_completed_store_tasks → result
 ```
 
+The peer's controller goes through its `StorageManager` like any other
+writer: `reserve_write(keys, layout, allowed_l1_memory_tags={local DRAM})` reserves in
+the local DRAM L1, the one registered with the transfer channel, and
+`finish_write` / `abort_write` commit or discard. All three calls pass the
+writer tag `"p2p"`, which keeps peer writes apart from the peer's own engine
+stores. A peer write and a local store of the same key each get a buffer, the
+first commit admits the key and the later one drops its copy. A commit that
+arrives after its reservation expired finds nothing under `"p2p"`, so it never
+admits or frees the buffer of a local store that reserved the key since.
+
 - `P2P_RESERVE_WRITE` returns exactly one address per key, in request order.
   A valid address is a buffer of the layout's size, invisible to readers
   until committed. An invalid address means nothing was reserved for that
@@ -206,10 +220,14 @@ requester (P2PL2Adapter)                      peer (P2PController + L1)
   another peer write of the key is in progress.
 - `P2P_FINISH_WRITE` takes the keys that got a valid address with one
   `succeeded` flag each. `True` commits the buffer, `False` discards it. It
-  returns one `committed` flag per key, in request order: `True` only when the
-  key was committed and is therefore resident on the peer, so always `False`
-  for a key passed with `False`, and `False` for a key whose reservation was
-  gone.
+  returns one `committed` flag per key, in request order, equal to the
+  `succeeded` flag: the storage manager's `finish_write` reports no per-key
+  result, so a key whose reservation was already gone (expired with the
+  peer's L1 write TTL, or force-deleted) is not detected and is still
+  reported `True`. While the requester's `store_timeout_s` stays below the
+  peer's L1 write TTL (server defaults: `--p2p-store-timeout` 30 s,
+  `--l1-write-ttl-seconds` 600 s), a reservation does not expire while its
+  store is in flight.
 
 **Nothing waits.** The store controller's loop is one thread shared by every
 L2 adapter, so a slow or dead peer must not stall stores to other tiers.
@@ -257,28 +275,32 @@ submits the transfer.
 These figures motivate the callback design; they predate the independent P2P
 gRPC control service and are not current gRPC performance evidence.
 
-**Success means every key of the task is resident on the peer.** A store
-policy may delete the local copies after a successful store, so a task where
-the peer reserved, received or committed only some keys is a failure
-(`L2StoreResult(False, 0)`), and the local copies stay. The peer still keeps
-the keys that were written and committed.
+**Success means every key of the task was written and committed on the
+peer.** A store policy may delete the local copies after a successful store,
+so a task where the peer reserved, received or committed only some keys is a
+failure (`L2StoreResult(False, 0)`), and the local copies stay. The peer still
+keeps the keys that were written and committed. The one gap is a reservation
+lost before the commit (last row below): the task succeeds although the key
+is not resident on the peer.
 
 | Failure | Requester | Peer |
 |---|---|---|
-| Peer L1 full | invalid addresses, task fails | nothing reserved; counted in `l1.allocation.failed` with `during="p2p_store"` |
+| Peer L1 full | invalid addresses, task fails | nothing reserved; counted in `l1.allocation.failed` with `during="l1_store"`, like any store into its L1 |
 | Key already resident or being written on the peer | invalid address, task fails | untouched |
 | Reserve request lost, rejected, or peer too old to know it | task fails on the request failure or at the deadline; buffers from an answer that arrives later are handed back at once | buffers it reserved without the requester ever hearing of it (for example a request delivered after the requester dropped the peer) expire by the L1 write TTL |
 | RDMA write fails for some keys | sends the mask, task fails | commits the written keys, frees the rest |
 | Transfer not finished at the deadline | tells the peer to discard, task fails | frees the buffers |
 | Requester dies mid-store | — | reservation expires by the L1 write TTL; eviction or the next writer of the key takes the buffer |
-| Reservation gone before the commit | `committed=False`, task fails | nothing admitted |
+| Reservation gone before the commit (write TTL shorter than the store, or a forced delete) | `committed=True`, task succeeds; a store policy may then drop the local copy, so the object is on neither node | nothing admitted |
 
 One deadline, `store_timeout_s`, covers the whole task from submit. It must
 stay below the peer's L1 write TTL (`--l1-write-ttl-seconds`, default 600 s),
 or the peer may hand a buffer to another writer while this one still writes.
+The `"p2p"` tag does not cover two requesters writing the same key: they share
+it, so a late commit of the first can admit the buffer the second still writes.
 
 The peer keeps no state for a write: reserve, commit and discard are single
-L1 calls under the writer tag `"p2p"`, and an unfinished reservation is
+`StorageManager` calls under the writer tag `"p2p"`, and an unfinished reservation is
 reclaimed by the L1 write TTL like any other abandoned write. A committed
 object is an ordinary L1 object on the peer, so the peer's own store
 controller offers it to the peer's L2 adapters.

@@ -2,29 +2,49 @@
 """Shared setup for tests that transfer through a mocked cache context."""
 
 # Standard
-from typing import Any, Callable
+from typing import Any, Mapping
 
 # First Party
-from lmcache.v1.distributed.api import MemoryTags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.object_group_transfer import build_dma_contexts
 
+# L1s whose engines stage on the stream; none of them registers staging.
+# The ids are ones no test object is owned by.
+ON_STREAM_L1_TAGS = {
+    L1ManagerId(-1): MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+    L1ManagerId(-2): MemoryTags(MemorySegment.GDS, MemoryResidency.LOCAL),
+}
 
-def no_l1(l1_manager_id: int) -> MemoryTags:
-    """A lookup for tests whose objects no L1 owns."""
-    raise LookupError(f"No L1 manager {l1_manager_id} in this test")
+
+def l1_memory_tags_of(
+    storage_manager: StorageManager,
+) -> dict[L1ManagerId, MemoryTags]:
+    """The tags of a storage manager's L1s by id, as registration passes them."""
+    return {
+        owner: info.memory_tags
+        for owner, info in storage_manager.describe_l1_memory().items()
+    }
 
 
 def attach_dma_contexts(
-    cache_context: Any, get_l1_memory_tags: Callable[[int], MemoryTags] = no_l1
+    cache_context: Any,
+    l1_memory_tags: Mapping[L1ManagerId, MemoryTags] = ON_STREAM_L1_TAGS,
 ) -> Any:
     """Give a mocked cache context its DMA contexts and return it.
 
     Args:
         cache_context: A mock or stub cache context.
-        get_l1_memory_tags: The storage manager's lookup; default: no L1.
+        l1_memory_tags: Tags of the server's L1s by id; default: on-stream
+            ones that own no object.
     """
     attached: dict[Any, Any] = {}
     cache_context.attach_dma_contexts = attached.update
     cache_context.dma_context = attached.__getitem__
-    build_dma_contexts(cache_context, get_l1_memory_tags)
+    build_dma_contexts(cache_context, l1_memory_tags)
     return cache_context

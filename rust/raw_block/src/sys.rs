@@ -109,7 +109,7 @@ pub(crate) const NVME_IOCTL_ID: libc::c_ulong = 0x4e40;
 pub(crate) const BLKGETSIZE64: libc::c_ulong = 0x8008_1272; // ioctl op to query block size
 
 // Fetch errno for the last libc call on this thread.
-fn errno() -> i32 {
+pub(crate) fn errno() -> i32 {
     // SAFETY: libc call.
     #[cfg(target_os = "linux")]
     unsafe {

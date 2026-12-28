@@ -2,8 +2,8 @@
 """
 Plot token cache hit rate vs cache capacity (GiB).
 
-Sweeps a logarithmically-spaced range of cache capacities, runs the simulator
-at each point, and produces a matplotlib figure showing how token hit rate
+Sweeps a logarithmically-spaced range of cache capacities, computes token hit
+rates, and produces a matplotlib figure showing how token hit rate
 scales with available memory.
 
 Usage::
@@ -26,7 +26,7 @@ import sys
 from lmcache.tools.cache_simulator.simulator import (
     compute_kv_bytes_per_chunk,
     load_lookup_events,
-    simulate,
+    simulate_capacity_sweep,
 )
 
 _GIB = 2**30
@@ -163,7 +163,6 @@ def run_sweep(args: argparse.Namespace) -> None:
     capacities_bytes = capacity_range_bytes(
         args.min_capacity_gib, args.max_capacity_gib, args.points
     )
-    hit_rates: list[float] = []
 
     scale_label = "linear" if args.linear else "log"
     print(
@@ -174,11 +173,9 @@ def run_sweep(args: argparse.Namespace) -> None:
     print(f"{'Capacity (GiB)':>18}  {'Hit rate':>10}")
     print("-" * 32)
 
-    for cap_bytes in capacities_bytes:
+    hit_rates = simulate_capacity_sweep(events, capacities_bytes, kv_bpc)
+    for cap_bytes, rate in zip(capacities_bytes, hit_rates, strict=True):
         cap_gib = cap_bytes / _GIB
-        res = simulate(events, cap_bytes, kv_bpc, fast=True)
-        rate = res["token_hit_rate"]
-        hit_rates.append(rate)
         print(f"{cap_gib:>18.3f}  {rate:>9.2%}")
 
     # ── Plot ────────────────────────────────────────────────────────────────

@@ -187,7 +187,7 @@ def test_server_store_and_retrieve_delegate_event_ordering(
             publish_on_stream=lambda stream, event: None,
             has_subscribers=lambda event_type: False,
         ),
-        resolve_obj_keys=lambda key, group_ids, token_hasher: [[]],
+        resolve_obj_keys=lambda key, group_ids, token_hasher, engine_id=None: [[]],
     )
     module = lmcache_driven_transfer.LMCacheDrivenTransferModule(
         cast(Any, server_context)

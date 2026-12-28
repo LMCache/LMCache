@@ -57,17 +57,13 @@ def _ctx() -> MagicMock:
     ctx = MagicMock()
     ctx.default_chunk_size = CHUNK_SIZE
     ctx.event_bus.has_subscribers.return_value = False
-    ctx.layout_desc_registry.find_attn_desc.return_value = AttnWindowDesc(
-        num_chunks_in_sw=[-1], world_size=1
-    )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        DEFAULT_SHARD_REPLICATION_DESC
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {0: MagicMock()}
+    registration = ctx.layout_desc_registry.get_registration.return_value
+    registration.attn_desc = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=1)
+    registration.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
+    registration.group_layout_descs = {0: MagicMock()}
     token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = CHUNK_HASHES
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
-    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
+    registration.token_hasher = token_hasher
     ctx.storage_manager.submit_prefetch_task.return_value = PrefetchHandle(
         prefetch_request_id=0,
         external_request_id="req-1",
@@ -112,7 +108,7 @@ def test_declined_lookup_reports_miss_without_prefetch() -> None:
     module.lookup(_key({"lmcache.hint.engine_computed_tokens": 300}), tp_size=1)
 
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert module.query_prefetch_status("req-1") == 0
+    assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
     metadata = _end_metadata(ctx)
     assert metadata["early_exit_reason"] == "load_policy_recompute"
     # Declined tokens still count as requested, so hit rate shows them unserved.
@@ -129,7 +125,7 @@ def test_declined_lookup_keeps_engine_covered_prefix_out_of_requested() -> None:
 
     module.lookup(_key(None, start_chunks=1), tp_size=1)
 
-    assert module.query_prefetch_status("req-1") == 0
+    assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
     metadata = _end_metadata(ctx)
     assert metadata["early_exit_reason"] == "load_policy_recompute"
     assert metadata["requested_tokens"] == (len(CHUNK_HASHES) - 1) * CHUNK_SIZE
@@ -150,7 +146,7 @@ def test_declined_lookup_reports_request_level_fields_from_hint() -> None:
         tp_size=1,
     )
 
-    assert module.query_prefetch_status("req-1") == 0
+    assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
     metadata = _end_metadata(ctx)
     assert metadata["prompt_tokens"] == len(CHUNK_HASHES) * CHUNK_SIZE
     assert metadata["engine_hit_tokens"] == engine_hit
