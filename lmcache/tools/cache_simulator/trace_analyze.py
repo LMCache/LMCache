@@ -237,10 +237,17 @@ def _lmcache_records(line: dict[str, Any]) -> Iterable[TraceRecord]:
 
 
 def _chat_text(request: dict[str, Any]) -> str:
-    """A chat request's text in prompt order: tools, then each message.
+    """Approximate prompt text for a Dynamo chat request.
 
     Chat templates render the tools ahead of the conversation. Each message
-    adds its role and its text (the ``text`` parts of a list content).
+    contributes its role, text and complete function calls in order. Omit
+    call IDs so a fresh ID alone does not break a shared prefix.
+
+    Args:
+        request: Chat request with messages and optional tool definitions.
+
+    Returns:
+        Newline-separated text for the four-byte token estimate.
     """
     parts: list[str] = []
     if request.get("tools"):
@@ -250,6 +257,13 @@ def _chat_text(request: dict[str, Any]) -> str:
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content)
         parts.append(f"{message['role']}\n{content or ''}")
+        for call in message.get("tool_calls") or []:
+            match call:
+                case {
+                    "type": "function",
+                    "function": {"name": str(name), "arguments": str(arguments)},
+                }:
+                    parts.append(f"{name}\n{arguments}")
     return "\n".join(parts)
 
 

@@ -2704,8 +2704,10 @@ exporter with no processing. Sample:
 
 Each record gives the request id (``rid``), the model, the arrival time
 (``timeUnixNano``) and the chat request (``payload.request``). The request is
-text, not token ids: its tools, then each message's role and text, are packed
-four UTF-8 bytes per integer, about one per token.
+replayed as text, packing four UTF-8 bytes per integer to estimate tokens.
+The estimate includes tool definitions followed by each message's role,
+text and function calls (name and arguments in call order). It omits call
+IDs and does not apply a model-specific chat template.
 
 
 What it does
