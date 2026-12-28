@@ -1228,20 +1228,20 @@ class P2PL2Adapter(PeerL2AdapterBase):
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
+        """Return a completed read on a late poll. Only unfinished reads time out."""
         task = self._load_tasks.get(task_id)
         if task is None:
             return None
         if task.failed:
             del self._load_tasks[task_id]
             return Bitmap(len(task.keys))
-        if time.monotonic() > task.deadline:
+        result = self._tc_client.query_status(task.read_task_id)
+        if not result.is_finished():
+            if time.monotonic() <= task.deadline:
+                return None
             del self._load_tasks[task_id]
             logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
-
-        result = self._tc_client.query_status(task.read_task_id)
-        if not result.is_finished():
-            return None
 
         bitmap = Bitmap(len(task.keys))
         loaded_bytes = 0
