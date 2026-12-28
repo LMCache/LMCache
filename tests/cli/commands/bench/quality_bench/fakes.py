@@ -58,14 +58,17 @@ class FakeSender:
     def __init__(self, respond: Responder, failing: frozenset[str] = frozenset()):
         self._respond = respond
         self._failing = failing
-        self._callbacks: list[Callable[[RequestResult, str], None]] = []
+        self._callbacks: list[tuple[Callable[[RequestResult, str], None], bool]] = []
         self.sent: list[tuple[str, list[dict[str, str]], int]] = []
         self.closed = False
 
     def add_on_finished_callback(
-        self, callback: Callable[[RequestResult, str], None]
+        self,
+        callback: Callable[[RequestResult, str], None],
+        *,
+        include_reasoning: bool = True,
     ) -> None:
-        self._callbacks.append(callback)
+        self._callbacks.append((callback, include_reasoning))
 
     async def send_request(
         self, request_id: str, messages: list[dict[str, str]], max_tokens: int = 128
@@ -74,7 +77,7 @@ class FakeSender:
         ok = request_id not in self._failing
         text = self._respond(request_id, messages) if ok else ""
         outcome = result(request_id, ok)
-        for callback in self._callbacks:
+        for callback, _include_reasoning in self._callbacks:
             callback(outcome, text)
         return outcome
 

@@ -128,6 +128,28 @@ class TestExtractContent:
         )
         assert _extract_content(chunk, completions_mode=False) == ""
 
+    @pytest.mark.parametrize(
+        "delta",
+        [
+            {"content": "", "reasoning_content": "<answer>Paris</answer>"},
+            {"content": None, "reasoning_content": "Format: <answer>..."},
+            {"content": "", "reasoning": "<answer>Paris</answer>"},
+            {"content": None, "reasoning": "Format: <answer>..."},
+        ],
+    )
+    def test_chat_ignores_separate_reasoning_fields(
+        self, delta: dict[str, str | None]
+    ) -> None:
+        """Assistant content extraction must exclude separate reasoning fields."""
+        chunk = ChatCompletionChunk(
+            id="c1",
+            choices=[Choice(delta=ChoiceDelta(**delta), index=0)],
+            created=0,
+            model="m",
+            object="chat.completion.chunk",
+        )
+        assert _extract_content(chunk, completions_mode=False) == ""
+
     def test_completions_text(self) -> None:
         chunk = _make_completions_chunk(text="world")
         assert _extract_content(chunk, completions_mode=True) == "world"
@@ -286,6 +308,178 @@ class TestRequestSenderSendRequest:
         assert result.ttft == 2.0
         assert result.num_output_tokens == 2
         callback.assert_called_once_with(result, "ThinkingAnswer")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reasoning_field", "thought", "reply", "finish_reason", "expected_full"),
+        [
+            (
+                "reasoning_content",
+                "<answer>Paris</answer>",
+                "Rome",
+                "stop",
+                "<answer>Paris</answer>Rome",
+            ),
+            (
+                "reasoning_content",
+                "Format: <answer>...",
+                "<answer>Paris</answer>",
+                "stop",
+                "Format: <answer>...<answer>Paris</answer>",
+            ),
+            (
+                "reasoning_content",
+                "<answer>Paris</answer>",
+                "",
+                "length",
+                "<answer>Paris</answer>",
+            ),
+            (
+                "reasoning",
+                "<answer>Paris</answer>",
+                "Rome",
+                "stop",
+                "<answer>Paris</answer>Rome",
+            ),
+        ],
+    )
+    @patch("lmcache.cli.commands.bench.engine_bench.request_sender.time.time")
+    @patch("lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI")
+    async def test_content_only_callback_excludes_reasoning_and_preserves_metrics(
+        self,
+        mock_openai_cls: MagicMock,
+        clock: MagicMock,
+        reasoning_field: str,
+        thought: str,
+        reply: str,
+        finish_reason: str,
+        expected_full: str,
+    ) -> None:
+        """Content-only callbacks omit reasoning while preserving metrics."""
+        chunks = [
+            ChatCompletionChunk(
+                id="c1",
+                choices=[
+                    Choice(
+                        delta=ChoiceDelta(content="", **{reasoning_field: thought}),
+                        index=0,
+                    )
+                ],
+                created=0,
+                model="m",
+                object="chat.completion.chunk",
+            ),
+            ChatCompletionChunk(
+                id="c1",
+                choices=[
+                    Choice(
+                        delta=ChoiceDelta(content=reply or None),
+                        finish_reason=finish_reason,
+                        index=0,
+                    )
+                ],
+                created=0,
+                model="m",
+                object="chat.completion.chunk",
+            ),
+            _make_chat_chunk(usage=_usage(prompt=10, completion=15)),
+        ]
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+        mock_client.chat.completions.create = AsyncMock(
+            return_value=_timed_stream(chunks, clock)
+        )
+        full_cb = MagicMock()
+        content_cb = MagicMock()
+        sender = RequestSender("http://localhost:8000", "m", on_finished=[full_cb])
+        sender.add_on_finished_callback(content_cb, include_reasoning=False)
+        clock.return_value = 10.0
+
+        result = await sender.send_request("r1", [{"role": "user", "content": "Hi"}])
+
+        assert result.successful is True
+        assert result.first_token_time == 11.0
+        assert result.ttft == 1.0
+        assert result.num_output_tokens == 15
+        full_cb.assert_called_once_with(result, expected_full)
+        content_cb.assert_called_once_with(result, reply)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reasoning_field", ["reasoning_content", "reasoning"])
+    @pytest.mark.parametrize(
+        ("preceding_thought", "expected_full", "expected_output_tokens"),
+        [
+            ("", "<answer>Paris</answer>", 1),
+            ("Think. ", "Think. <answer>Paris</answer>", 2),
+        ],
+    )
+    @patch("lmcache.cli.commands.bench.engine_bench.request_sender.time.time")
+    @patch("lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI")
+    async def test_mixed_delta_prefers_content_in_full_and_content_callbacks(
+        self,
+        mock_openai_cls: MagicMock,
+        clock: MagicMock,
+        reasoning_field: str,
+        preceding_thought: str,
+        expected_full: str,
+        expected_output_tokens: int,
+    ) -> None:
+        """A delta carrying both content and reasoning emits only content."""
+        chunks: list[ChatCompletionChunk] = []
+        if preceding_thought:
+            chunks.append(
+                ChatCompletionChunk(
+                    id="c1",
+                    choices=[
+                        Choice(
+                            delta=ChoiceDelta(
+                                content="",
+                                **{reasoning_field: preceding_thought},
+                            ),
+                            index=0,
+                        )
+                    ],
+                    created=0,
+                    model="m",
+                    object="chat.completion.chunk",
+                )
+            )
+        chunks.append(
+            ChatCompletionChunk(
+                id="c1",
+                choices=[
+                    Choice(
+                        delta=ChoiceDelta(
+                            content="<answer>Paris</answer>",
+                            **{reasoning_field: "R:"},
+                        ),
+                        index=0,
+                    )
+                ],
+                created=0,
+                model="m",
+                object="chat.completion.chunk",
+            )
+        )
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+        mock_client.chat.completions.create = AsyncMock(
+            return_value=_timed_stream(chunks, clock)
+        )
+        full_cb = MagicMock()
+        content_cb = MagicMock()
+        sender = RequestSender("http://localhost:8000", "m", on_finished=[full_cb])
+        sender.add_on_finished_callback(content_cb, include_reasoning=False)
+        clock.return_value = 10.0
+
+        result = await sender.send_request("r1", [{"role": "user", "content": "Hi"}])
+
+        assert result.successful is True
+        assert result.first_token_time == 11.0
+        assert result.ttft == 1.0
+        assert result.num_output_tokens == expected_output_tokens
+        full_cb.assert_called_once_with(result, expected_full)
+        content_cb.assert_called_once_with(result, "<answer>Paris</answer>")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

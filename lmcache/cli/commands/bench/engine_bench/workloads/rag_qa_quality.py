@@ -42,7 +42,10 @@ from lmcache.cli.commands.bench.engine_bench.quality.scoring import (
     extract_final_answer,
 )
 from lmcache.cli.commands.bench.engine_bench.request_sender import RequestSender
-from lmcache.cli.commands.bench.engine_bench.stats import StatsCollector
+from lmcache.cli.commands.bench.engine_bench.stats import (
+    RequestResult,
+    StatsCollector,
+)
 from lmcache.cli.commands.bench.engine_bench.tokenizers import try_load_tokenizer
 from lmcache.cli.commands.bench.engine_bench.workloads.base import (
     BaseWorkload,
@@ -212,6 +215,7 @@ class RagQaQualityWorkload(BaseWorkload):
         self._seed = seed
         self._aggregator = QualityAggregator()
         self._responses: dict[str, str] = {}
+        self._content_responses: dict[str, str] = {}
         self._index = 0
 
         self._tokenizer = try_load_tokenizer(model_name)
@@ -232,6 +236,9 @@ class RagQaQualityWorkload(BaseWorkload):
         self._system_block = self._build_system_block()
         self._document_blocks = self._build_document_blocks()
         self._corpus = self._build_corpus()
+        self._request_sender.add_on_finished_callback(
+            self._record_content, include_reasoning=False
+        )
 
     # ------------------------------------------------------------------
     # Prompt construction
@@ -367,6 +374,8 @@ class RagQaQualityWorkload(BaseWorkload):
         self._drain_finished_queue()
 
         response = self._responses.pop(request_id, "")
+        if request_id in self._content_responses:
+            response = self._content_responses.pop(request_id)
         answer = extract_final_answer(response)
         parsed = bool(answer) and result.successful
         self._aggregator.record(
@@ -456,6 +465,11 @@ class RagQaQualityWorkload(BaseWorkload):
             f.write("\n")
         logger.info("Wrote quality results to %s", self._config.output_path)
         print(f"Quality results written to {self._config.output_path}")
+
+    def _record_content(self, result: RequestResult, output: str) -> None:
+        """Hold a measured request's assistant content until its step scores it."""
+        if result.request_id.startswith(_MEASURED_REQUEST_PREFIX):
+            self._content_responses[result.request_id] = output
 
 
 __all__ = [

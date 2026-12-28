@@ -50,8 +50,8 @@ class ArmAnswer:
         request_id: The measured request's id (same on every arm).
         successful: Whether the request completed.
         response: The full response text, reasoning included.
-        answer: The extracted ``<answer>``. ``""`` when absent or cut
-            off.
+        answer: The extracted ``<answer>`` from assistant content (excluding
+            separate reasoning fields). ``""`` when absent or cut off.
         ttft: Time to first token in seconds. On failure: ``-1.0``.
         num_output_tokens: Tokens generated.
         counters: Blend-server counters accumulated while this question ran.
@@ -131,7 +131,11 @@ class ArmRunner:
         self._max_output_tokens = max_output_tokens
         self._counters = counter_source
         self._responses: dict[str, str] = {}
+        self._contents: dict[str, str] = {}
         self._sender.add_on_finished_callback(self._record_response)
+        self._sender.add_on_finished_callback(
+            self._record_content, include_reasoning=False
+        )
 
     async def run(
         self,
@@ -173,6 +177,7 @@ class ArmRunner:
             )
             # Store responses are never scored.
             self._responses.clear()
+            self._contents.clear()
 
         start = await self._settled_read_counters()
         before = start
@@ -211,12 +216,13 @@ class ArmRunner:
     ) -> ArmAnswer:
         """Build one question's outcome from its request result."""
         response = self._responses.pop(result.request_id, "")
+        content = self._contents.pop(result.request_id, "")
         return ArmAnswer(
             sample_id=sample_id,
             request_id=result.request_id,
             successful=result.successful,
             response=response,
-            answer=extract_final_answer(response) if result.successful else "",
+            answer=extract_final_answer(content) if result.successful else "",
             ttft=result.ttft,
             num_output_tokens=result.num_output_tokens,
             counters=counters,
@@ -233,5 +239,9 @@ class ArmRunner:
         return await self._read_counters()
 
     def _record_response(self, result: RequestResult, text: str) -> None:
-        """Hold a response's text until the step that sent it collects it."""
+        """Hold a response's full text until the step that sent it collects it."""
         self._responses[result.request_id] = text
+
+    def _record_content(self, result: RequestResult, text: str) -> None:
+        """Hold a response's assistant content until the step scores it."""
+        self._contents[result.request_id] = text
