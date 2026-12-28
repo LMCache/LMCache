@@ -67,12 +67,15 @@ def _prompt_for_item(item: ConfigItem, allow_back: bool) -> object:
     and the user asks to step back to the previous question.
     """
     if item.input_type == "text":
-        return prompt_text(
+        raw = prompt_text(
             item.display_name,
             item.description,
             default=item.default if item.default is not None else "",
             allow_back=allow_back,
         )
+        if raw == "" and item.default is None and not item.required:
+            return None
+        return raw
     if item.input_type == "int":
         return prompt_number(
             item.display_name,
@@ -104,6 +107,18 @@ def _prompt_for_item(item: ConfigItem, allow_back: bool) -> object:
             default=item.default if item.default is not None else "",
             allow_back=allow_back,
         )
+    if item.input_type == "list":
+        default_items = list(item.default) if item.default is not None else []
+        raw = prompt_text(
+            item.display_name,
+            item.description,
+            default=", ".join(str(x) for x in default_items),
+            allow_back=allow_back,
+        )
+        if raw is GO_BACK:
+            return GO_BACK
+        text = cast(str, raw)
+        return [part.strip() for part in text.split(",") if part.strip()]
     raise ValueError(f"Unknown input_type {item.input_type!r} for {item.key}")
 
 

@@ -2,17 +2,38 @@
 """Tests for InteractiveState."""
 
 # Standard
+from unittest import mock
 import argparse
+import io
 import json
+import pathlib
 
 # First Party
+from lmcache.cli.commands.bench import BenchCommand
+from lmcache.cli.commands.bench.engine_bench.command import (
+    add_engine_arguments,
+    run_engine_bench,
+)
+from lmcache.cli.commands.bench.engine_bench.interactive import run_interactive
 from lmcache.cli.commands.bench.engine_bench.interactive.state import (
     InteractiveState,
+)
+from lmcache.cli.commands.bench.engine_bench.workloads.rag_qa_quality import (
+    parse_template_kwargs,
 )
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _parse_engine_cli(argv: list[str]) -> argparse.Namespace:
+    """Parse ``lmcache bench engine`` CLI tokens using the real parser."""
+    parser = argparse.ArgumentParser()
+    add_engine_arguments(parser)
+    ns = parser.parse_args(argv)
+    ns.bench_target = "engine"
+    return ns
 
 
 def _make_full_state(**overrides: object) -> InteractiveState:
@@ -420,3 +441,249 @@ class TestKVTierPressureConfigRoundTrip:
         state.set("workload", "kv-tier-pressure")
         state.set("tokens_per_gb_kvcache", 6000)
         assert getattr(state.to_namespace(), "ktp_pool_size", "absent") is None
+
+
+class TestRagQaQualityConfigReplay:
+    """Regression tests for RAG template kwargs and output path on replay."""
+
+    def test_replay_restores_saved_template_kwargs(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        cfg_path = tmp_path / "rag.json"
+        state = InteractiveState()
+        state.set("workload", "rag-qa-quality")
+        state.set("tokens_per_gb_kvcache", 6000)
+        state.set("rag_dataset", "qa.json")
+        state.set(
+            "rag_template_kwargs",
+            ["enable_thinking=false", "reasoning_effort=high"],
+        )
+        state.save_json(str(cfg_path))
+
+        cli_args = _parse_engine_cli(
+            ["--engine-url", "http://localhost:8000", "--config", str(cfg_path)]
+        )
+        loaded = InteractiveState.load_json(str(cfg_path))
+        loaded.merge_cli_args(cli_args)
+        ns = loaded.to_namespace()
+
+        assert ns.rag_template_kwargs == [
+            "enable_thinking=false",
+            "reasoning_effort=high",
+        ]
+        assert ns.rag_output is None
+
+    def test_cli_overrides_replace_saved_template_kwargs_and_set_output(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        cfg_path = tmp_path / "rag.json"
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "workload": "rag-qa-quality",
+                    "tokens_per_gb_kvcache": 6000,
+                    "rag_dataset": "qa.json",
+                    "rag_template_kwargs": ["enable_thinking=false"],
+                }
+            )
+        )
+
+        cli_args = _parse_engine_cli(
+            [
+                "--engine-url",
+                "http://localhost:8000",
+                "--config",
+                str(cfg_path),
+                "--rag-template-kwargs",
+                "reasoning_effort=high",
+                "--rag-output",
+                "custom.json",
+            ]
+        )
+        loaded = InteractiveState.load_json(str(cfg_path))
+        loaded.merge_cli_args(cli_args)
+        ns = loaded.to_namespace()
+
+        assert ns.rag_template_kwargs == ["reasoning_effort=high"]
+        assert ns.rag_output == "custom.json"
+
+    def test_old_config_without_rag_fields_rebuilds_with_defaults(self) -> None:
+        old_data = {
+            "workload": "rag-qa-quality",
+            "tokens_per_gb_kvcache": 6000,
+            "rag_dataset": "qa.json",
+        }
+        ns1 = InteractiveState.from_json(old_data).to_namespace()
+        assert ns1.rag_template_kwargs == []
+        assert ns1.rag_output is None
+
+        # Mutating one rebuilt namespace must not leak into shared defaults.
+        ns1.rag_template_kwargs.append("mutated=true")
+        ns2 = InteractiveState.from_json(old_data).to_namespace()
+        assert ns2.rag_template_kwargs == []
+
+    def test_export_config_persists_template_kwargs_and_keeps_output_per_run(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        export_path = tmp_path / "exported_rag.json"
+        export_args = _parse_engine_cli(
+            [
+                "--engine-url",
+                "http://localhost:8000",
+                "--model",
+                "test-model",
+                "--workload",
+                "rag-qa-quality",
+                "--tokens-per-gb-kvcache",
+                "6000",
+                "--rag-dataset",
+                "qa.json",
+                "--rag-template-kwargs",
+                "enable_thinking=false",
+                "--rag-output",
+                "run1.json",
+                "--export-config",
+                str(export_path),
+            ]
+        )
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            run_engine_bench(BenchCommand(), export_args)
+
+        exported = json.loads(export_path.read_text())
+        assert exported["rag_template_kwargs"] == ["enable_thinking=false"]
+        assert exported["rag_dataset"] == "qa.json"
+        assert "rag_output" not in exported
+
+        # Replay without --rag-output falls back to None (factory default).
+        replay_default = _parse_engine_cli(
+            ["--engine-url", "http://localhost:8000", "--config", str(export_path)]
+        )
+        loaded_default = InteractiveState.load_json(str(export_path))
+        loaded_default.merge_cli_args(replay_default)
+        assert loaded_default.to_namespace().rag_output is None
+
+    def test_switching_from_long_doc_qa_config_to_rag_via_cli_merge(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        ldqa_path = tmp_path / "ldqa.json"
+        export_ldqa = _parse_engine_cli(
+            [
+                "--engine-url",
+                "http://localhost:8000",
+                "--model",
+                "test-model",
+                "--workload",
+                "long-doc-qa",
+                "--tokens-per-gb-kvcache",
+                "6000",
+                "--ldqa-max-output-length",
+                "256",
+                "--export-config",
+                str(ldqa_path),
+            ]
+        )
+        with mock.patch("sys.stdout", new=io.StringIO()):
+            run_engine_bench(BenchCommand(), export_ldqa)
+
+        replay_cli = _parse_engine_cli(
+            [
+                "--engine-url",
+                "http://localhost:8000",
+                "--config",
+                str(ldqa_path),
+                "--workload",
+                "rag-qa-quality",
+                "--rag-dataset",
+                "qa.json",
+                "--rag-template-kwargs",
+                "enable_thinking=false",
+                "--rag-output",
+                "custom.json",
+                "--no-csv",
+                "--quiet",
+            ]
+        )
+        fake_sender = mock.MagicMock()
+        fake_sender.close = mock.AsyncMock()
+        fake_workload = mock.MagicMock()
+        fake_workload.extra_metric_sections.return_value = []
+
+        with (
+            mock.patch("sys.stdout", new=io.StringIO()),
+            mock.patch(
+                "lmcache.cli.commands.bench.engine_bench.command.RequestSender",
+                return_value=fake_sender,
+            ) as mock_sender_cls,
+            mock.patch(
+                "lmcache.cli.commands.bench.engine_bench.workloads.RagQaQualityWorkload",
+                return_value=fake_workload,
+            ) as mock_rag_cls,
+        ):
+            run_engine_bench(BenchCommand(), replay_cli)
+
+        assert mock_sender_cls.call_args.kwargs["extra_body"] == {
+            "chat_template_kwargs": {"enable_thinking": False}
+        }
+        resolved_rag_cfg = mock_rag_cls.call_args.kwargs["config"]
+        assert resolved_rag_cfg.dataset == "qa.json"
+        assert resolved_rag_cfg.template_kwargs == {"enable_thinking": False}
+        assert resolved_rag_cfg.output_path == "custom.json"
+
+    def test_interactive_flow_handles_rag_list_and_output_prompts(self) -> None:
+        base_args = _parse_engine_cli(
+            [
+                "--engine-url",
+                "http://localhost:8000",
+                "--workload",
+                "rag-qa-quality",
+                "--tokens-per-gb-kvcache",
+                "6000",
+            ]
+        )
+        # Case 1: skip workload gate with defaults -> [] and None.
+        with (
+            mock.patch("sys.stdin.isatty", return_value=False),
+            mock.patch("sys.stdout", new=io.StringIO()),
+            mock.patch(
+                "builtins.input",
+                side_effect=[
+                    "qa.json",  # rag_dataset
+                    "",  # general gate -> use defaults
+                    "",  # workload gate -> use defaults
+                    "",  # action -> start
+                ],
+            ),
+        ):
+            ns_defaults = run_interactive(base_args)
+        assert ns_defaults.rag_template_kwargs == []
+        assert ns_defaults.rag_output is None
+
+        # Case 2: configure workload items interactively -> list[str], never str.
+        with (
+            mock.patch("sys.stdin.isatty", return_value=False),
+            mock.patch("sys.stdout", new=io.StringIO()),
+            mock.patch(
+                "builtins.input",
+                side_effect=[
+                    "qa.json",  # rag_dataset
+                    "",  # general gate -> use defaults
+                    "2",  # workload gate -> configure
+                    "",  # rag_num_samples -> default
+                    "",  # rag_max_output_length -> default
+                    "",  # rag_doc_align_tokens -> default
+                    "enable_thinking=false, reasoning_effort=high",
+                    "",  # rag_output -> empty means None
+                    "",  # action -> start
+                ],
+            ),
+        ):
+            ns_configured = run_interactive(base_args)
+        assert ns_configured.rag_template_kwargs == [
+            "enable_thinking=false",
+            "reasoning_effort=high",
+        ]
+        assert parse_template_kwargs(ns_configured.rag_template_kwargs) == {
+            "enable_thinking": False,
+            "reasoning_effort": "high",
+        }
+        assert ns_configured.rag_output is None
