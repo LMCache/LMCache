@@ -540,7 +540,7 @@ class L1ManagerConfig:
     """ Optional GDS L1 tier. When set, the GDS slab is the L1 medium
     (mutually exclusive with the pinned-DRAM tier in ``memory_config``). """
 
-    plugin_l1_config: "PluginL1Config | None" = None
+    plugin_l1_config: "PluginL1Config | None" = field(default=None, kw_only=True)
     """ Optional externally provided L1 tier. When set, the plugin's manager
     owns the L1 medium and the pinned-DRAM tier in ``memory_config`` only
     carries the shared sizing fields. """

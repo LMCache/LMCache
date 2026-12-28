@@ -13,6 +13,8 @@ import pytest
 # First Party
 from lmcache.v1.distributed.api import L1BackendType, MemorySegment
 from lmcache.v1.distributed.config import (
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
     PluginL1Config,
     PluginL1ManagerConfig,
     get_configured_capacity_bytes,
@@ -76,6 +78,15 @@ def test_plugin_json_is_parsed_without_importing_the_module() -> None:
 def test_invalid_plugin_json(spec: dict[str, object], error: str) -> None:
     with pytest.raises(ValueError, match=error):
         parse_args(_args([spec]))
+
+
+def test_plugin_field_keeps_the_positional_constructor_order() -> None:
+    """TTLs stay the third and fourth positional arguments."""
+    memory = L1MemoryManagerConfig(size_in_bytes=1 << 20, use_lazy=False)
+    config = L1ManagerConfig(memory, None, 60, 30)
+    assert config.write_ttl_seconds == 60
+    assert config.read_ttl_seconds == 30
+    assert config.plugin_l1_config is None
 
 
 def test_factory_builds_the_named_class() -> None:
