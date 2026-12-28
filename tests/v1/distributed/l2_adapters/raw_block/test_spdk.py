@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 import ctypes
 import importlib.util
+import logging
 
 # Third Party
 import pytest
@@ -27,6 +28,7 @@ from lmcache.v1.distributed.l2_adapters.raw_block.core import RawBlockCore
 from lmcache.v1.distributed.l2_adapters.raw_block.spdk_ffi import (
     IO_READ,
     IO_WRITE,
+    SpdkIoEngineFFI,
 )
 from lmcache.v1.distributed.l2_adapters.raw_block.spdk_io_engine import (
     _DEFAULT_SPDK_READ_BATCH_KEYS,
@@ -43,6 +45,7 @@ from tests.v1.distributed.l2_adapters.raw_block.test_utils import (
     make_raw_block_core_config,
     make_raw_block_file,
 )
+import lmcache.v1.distributed.l2_adapters.raw_block.spdk_ffi as spdk_ffi
 import lmcache.v1.distributed.l2_adapters.raw_block.spdk_io_engine as spdk_io_engine
 
 requires_rust_raw_block_io = pytest.mark.skipif(
@@ -811,3 +814,56 @@ class TestSpdkSubmitChunking:
         monkeypatch.setattr(
             spdk_io_engine, "_SPDK_IO_CONCURRENCY_FACTOR", _SPDK_IO_CONCURRENCY_FACTOR
         )
+
+
+class TestSpdkIoEngineFFIBatchSubmitLog:
+    """Tests for debug logging in :meth:`SpdkIoEngineFFI.batch_io_submit`."""
+
+    @pytest.mark.parametrize(
+        ("op", "op_name"),
+        [(IO_READ, "read"), (IO_WRITE, "write")],
+    )
+    def test_batch_io_submit_debug_log_formats_count_and_batch_id(self, op, op_name):
+        """Successful batched submit formats op, count, and batch_id without errors."""
+        ffi = SpdkIoEngineFFI.__new__(SpdkIoEngineFFI)
+        ffi._obj = None
+
+        def _fake_submit(
+            obj, offsets, total_lens, buf_ptrs, count, submit_op, batch_id_ref
+        ):
+            batch_id_ref._obj.value = 7
+            return 0
+
+        ffi._batch_io_submit = _fake_submit
+
+        messages: list[str] = []
+        errors: list[logging.LogRecord] = []
+
+        class _CaptureHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                messages.append(record.getMessage())
+
+            def handleError(self, record: logging.LogRecord) -> None:
+                errors.append(record)
+
+        handler = _CaptureHandler(level=logging.DEBUG)
+        prev_level = spdk_ffi.logger.level
+        spdk_ffi.logger.setLevel(logging.DEBUG)
+        spdk_ffi.logger.addHandler(handler)
+        try:
+            rc, batch_id = ffi.batch_io_submit(
+                offsets=[0, 4096],
+                total_lens=[4096, 4096],
+                buf_ptrs=[0x1000, 0x2000],
+                count=2,
+                op=op,
+            )
+        finally:
+            spdk_ffi.logger.removeHandler(handler)
+            spdk_ffi.logger.setLevel(prev_level)
+
+        assert (rc, batch_id) == (0, 7)
+        assert errors == []
+        assert messages == [
+            f"Submitted SPDK batched {op_name}: count=2, batch_id=7"
+        ]
