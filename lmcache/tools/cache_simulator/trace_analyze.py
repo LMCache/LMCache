@@ -351,7 +351,7 @@ def load_trace_records(
             collector pipeline that renamed the span can be told apart.
     """
     fmt = TRACE_FORMATS[trace_format]
-    records: list[TraceRecord] = []
+    first: dict[str, TraceRecord] = {}
     lines = 0
     span_names: Counter[str] = Counter()
     for path in paths:
@@ -363,10 +363,17 @@ def load_trace_records(
                 lines += 1
                 line = json.loads(raw)
                 span_names.update(s.get("name", "") for s in _iter_spans(line))
-                records.extend(
-                    r for r in fmt.read(line) if model is None or r.model == model
-                )
-    if not records:
+                for record in fmt.read(line):
+                    if model is not None and record.model != model:
+                        continue
+                    previous = first.get(record.request_id)
+                    if previous is not None:
+                        if previous.timestamp_ns <= record.timestamp_ns:
+                            continue
+                        # Reinsert so a tie follows the winning span's file order.
+                        del first[record.request_id]
+                    first[record.request_id] = record
+    if not first:
         files = ", ".join(str(p) for p in paths)
         held = f"{lines} line(s)"
         if span_names:
@@ -376,11 +383,7 @@ def load_trace_records(
             f"No {trace_format!r} trace records in {files}: read {held}. "
             f"Expected {fmt.expects}; see the trace-analyze docs."
         )
-    records.sort(key=lambda r: r.timestamp_ns)
-    first: dict[str, TraceRecord] = {}
-    for r in records:
-        first.setdefault(r.request_id, r)
-    return list(first.values())
+    return sorted(first.values(), key=lambda r: r.timestamp_ns)
 
 
 # ---------------------------------------------------------------------------

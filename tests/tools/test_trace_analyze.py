@@ -79,6 +79,33 @@ class TestLoadTraceRecords:
         (r1,) = [r for r in load_trace_records([FIXTURE]) if r.request_id == "sess-r1"]
         assert r1.timestamp_ns == 1_700_000_001_000_000_000
 
+    def test_out_of_order_retries_keep_winning_span_order(self, tmp_path: Path) -> None:
+        def span(session: str, ts: int, token: int) -> dict:
+            return {
+                "name": "mp.request.trace",
+                "startTimeUnixNano": str(ts),
+                "attributes": [
+                    {"key": "session_id", "value": {"stringValue": session}},
+                    {"key": "lmcache.model", "value": {"stringValue": "m"}},
+                    {
+                        "key": "lmcache.input_ids",
+                        "value": {"stringValue": f"[{token}]"},
+                    },
+                ],
+            }
+
+        paths = [tmp_path / "a.jsonl", tmp_path / "b.jsonl"]
+        for path, spans in zip(
+            paths,
+            ([span("a", 9, 1), span("b", 3, 2)], [span("a", 3, 3), span("a", 3, 4)]),
+            strict=True,
+        ):
+            path.write_text(
+                json.dumps({"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]})
+            )
+
+        assert load_trace_records(paths) == [_record(3, [2], "b"), _record(3, [3], "a")]
+
     def test_accepts_plain_int_encoding(self, tmp_path: Path) -> None:
         # Some exporters write int64 as JSON numbers rather than strings.
         span = {
