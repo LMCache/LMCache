@@ -66,6 +66,7 @@ class Client:
         self.replies: deque[MessagingFuture[Any]] = deque([self.status])
         self.lookups: list[Any] = []
         self.lookup_engine_id: str | None = None
+        self.lookup_return_status: bool = False
         self.queries: list[str] = []
         self.frees: list[Any] = []
         self.ends: list[str] = []
@@ -81,12 +82,17 @@ class Client:
         return ready([])
 
     def lookup(
-        self, key: Any, tp_size: int, engine_id: str | None = None
+        self,
+        key: Any,
+        tp_size: int,
+        engine_id: str | None = None,
+        return_status: bool = False,
     ) -> MessagingFuture[Any]:
         """Record submission and return its controllable acknowledgement."""
         assert key.world_size == 1 and tp_size == 1
         self.lookups.append(key)
         self.lookup_engine_id = engine_id
+        self.lookup_return_status = return_status
         return self.ack
 
     def query_prefetch_status(self, request_id: str) -> MessagingFuture[Any]:
@@ -583,3 +589,44 @@ def test_servers_hitting_different_unfull_chunks_keep_their_full_chunks(
         (128, 144),
         (128, 136),
     ]
+
+
+def test_inline_lookup_reply_resolves_adapter_without_status_query(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, clients = make_adapter(2)
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+    assert all(client.lookup_return_status for client in clients)
+    for client in clients:
+        client.ack.set_result(PrefetchStatus(2 * 64))
+    assert adapter.check_lookup_result("r") == 128
+    assert not any(client.queries for client in clients)
+
+
+def test_end_session_frees_discarded_inline_lookup_hit_before_ending_session(
+    make_adapter: AdapterFactory,
+) -> None:
+    adapter, (client,) = make_adapter()
+    frees_before_end: list[list[tuple[int, int]]] = []
+    orig_end_session = client.end_session
+
+    def record_end(request_id: str) -> MessagingFuture[Any]:
+        frees_before_end.append([(k.start, k.end) for k in client.frees])
+        return orig_end_session(request_id)
+
+    client.end_session = record_end  # type: ignore[method-assign]
+    adapter.maybe_submit_lookup_request("r", pack_token_ids(range(256)))
+
+    done = threading.Event()
+    thread = threading.Thread(target=lambda: (adapter.end_session("r"), done.set()))
+    thread.start()
+    try:
+        assert not done.wait(0.05)
+        client.ack.set_result(PrefetchStatus(2 * 64))
+        assert done.wait(1)
+    finally:
+        client.ack.set_result(PrefetchStatus(2 * 64))
+        thread.join(timeout=5)
+    assert not client.queries
+    assert frees_before_end == [[(0, 128)]]
+    assert client.ends == ["r"]

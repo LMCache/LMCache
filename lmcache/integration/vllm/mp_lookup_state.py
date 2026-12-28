@@ -18,8 +18,9 @@ from lmcache.v1.transport.request_client import RequestClient
 
 logger = init_logger(__name__)
 
+_LookupFuture = MessagingFuture[PrefetchStatus | None]
 _QueryPrefetchStatusFuture = MessagingFuture[PrefetchStatus]
-_RpcFuture = MessagingFuture[None] | _QueryPrefetchStatusFuture
+_RpcFuture = _LookupFuture | _QueryPrefetchStatusFuture
 
 
 class _Phase(enum.Enum):
@@ -53,6 +54,7 @@ class _Server:
     future: _RpcFuture | None = None
     """The RPC in flight, set only in LOOKUP_IN_FLIGHT and
     QUERY_PREFETCH_STATUS_IN_FLIGHT."""
+    lookup_future: _LookupFuture | None = None
 
     deadline: float = 0.0
     """``time.monotonic()`` deadline of the RPC in flight, counted from when it
@@ -67,6 +69,8 @@ class _Server:
 
     full_hit_tokens: int = 0
     """FULL coverage, at least the hit; set in RESOLVED."""
+    resolved_inline: bool = False
+    discarded_inline_freed: bool = False
 
 
 class LookupState:
@@ -86,7 +90,8 @@ class LookupState:
 
     Note:
         - A QUERY_PREFETCH_STATUS is sent to a server **only after** that
-          server's LOOKUP completed, and at most one is in flight per server.
+          server's LOOKUP completed without an inline hit count, and at most
+          one is in flight per server.
         - After a pending or failed reply, the query is re-sent from the reply
           callback only if a scheduler check ran since it was sent; otherwise
           the next check re-sends it. So each server gets **at most one** new
@@ -95,7 +100,8 @@ class LookupState:
           for a scheduler check to re-send a query never counts against the
           server.
         - Once the result is final (all servers resolved, a deadline passed,
-          or ``close``), no further RPC is sent.
+          or ``close``), no further RPC is sent, except ``FREE_LOOKUP_LOCKS``
+          to release any inline LOOKUP hit discarded by ``close`` or timeout.
         - RPC operations are thread-safe because they may happen in different
           threads.
     """
@@ -110,6 +116,7 @@ class LookupState:
         timeout: float,
         blocking_lookup: bool,
         engine_id: str | None = None,
+        return_status: bool = True,
     ) -> None:
         """
         Args:
@@ -121,6 +128,7 @@ class LookupState:
             blocking_lookup: Whether ``on_scheduler_check`` waits for the
                 QUERY_PREFETCH_STATUS replies in flight. LOOKUP replies are
                 never waited for.
+            return_status: Opt into inline LOOKUP status replies when ready.
         """
         self._key = key
         self._engine_id = engine_id
@@ -128,9 +136,11 @@ class LookupState:
         self._tokens_per_chunk = tokens_per_chunk
         self._timeout = timeout
         self._blocking_lookup = blocking_lookup
+        self._return_status = return_status
 
         # Progress of every server, keyed by URL.
         self._servers = {url: _Server(client) for url, client in clients.items()}
+        self._discarded_frees: list[tuple[str, MessagingFuture[None], float]] = []
 
         # Matched token count; None until final, then never changes.
         self._result: int | None = None
@@ -144,11 +154,14 @@ class LookupState:
     def submit(self) -> None:
         """Send LOOKUP to every server."""
         deadline = time.monotonic() + self._timeout
-        sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
+        sent_lookups: list[tuple[str, _LookupFuture]] = []
         with self._lock:
             for url, server in self._servers.items():
-                future = server.client.lookup(self._key, self._tp_size, self._engine_id)
+                future = server.client.lookup(
+                    self._key, self._tp_size, self._engine_id, self._return_status
+                )
                 server.future = future
+                server.lookup_future = future
                 server.deadline = deadline
                 sent_lookups.append((url, future))
 
@@ -160,6 +173,7 @@ class LookupState:
         with self._lock:
             if self._result is None:
                 self._result = 0
+                self._free_inline_resolved_on_abort_locked()
 
     def drain(self) -> str | None:
         """Close, then wait for the LOOKUP and QUERY_PREFETCH_STATUS RPCs
@@ -173,22 +187,41 @@ class LookupState:
         """
         self.close()
         with self._lock:
-            in_flight = [
-                (url, server.future, server.deadline)
-                for url, server in self._servers.items()
-                if server.future is not None
-            ]
+            in_flight: list[tuple[str, _Server, _RpcFuture, float]] = []
+            for url, server in self._servers.items():
+                if server.future is not None:
+                    in_flight.append((url, server, server.future, server.deadline))
+                elif (
+                    server.phase is _Phase.TIMED_OUT
+                    and server.lookup_future is not None
+                ):
+                    if server.lookup_future.query():
+                        self._free_discarded_lookup_future_locked(
+                            url, server, server.lookup_future
+                        )
+                    else:
+                        in_flight.append(
+                            (url, server, server.lookup_future, server.deadline)
+                        )
 
-        for url, future, deadline in in_flight:
+        for url, server, future, deadline in in_flight:
             if not future.wait(timeout=max(0.0, deadline - time.monotonic())):
+                return url
+            with self._lock:
+                self._free_discarded_lookup_future_locked(url, server, future)
+
+        with self._lock:
+            pending_frees = list(self._discarded_frees)
+        for url, free_future, free_deadline in pending_frees:
+            if not free_future.wait(timeout=max(0.0, free_deadline - time.monotonic())):
                 return url
         return None
 
-    def on_lookup_finished(self, url: str, future: MessagingFuture[None]) -> None:
-        """Handle a completed LOOKUP by querying that server's prefetch status.
+    def on_lookup_finished(self, url: str, future: _LookupFuture) -> None:
+        """Handle a completed LOOKUP, resolving inline or querying prefetch status.
 
-        A failed LOOKUP is logged and still followed by a QUERY_PREFETCH_STATUS.
-        Stale futures and calls after the result is final are ignored.
+        A pending (None) or failed LOOKUP is followed by a QUERY_PREFETCH_STATUS.
+        Late inline hits arriving after close or timeout have their locks freed.
 
         Args:
             url: The server the LOOKUP went to.
@@ -201,6 +234,7 @@ class LookupState:
                 or server.phase is not _Phase.LOOKUP_IN_FLIGHT
                 or server.future is not future
             ):
+                self._free_discarded_lookup_future_locked(url, server, future)
                 return
 
             sent_queries = self._handle_lookup_reply(url, server, future)
@@ -283,8 +317,9 @@ class LookupState:
             for url in expired_urls:
                 self._servers[url].phase = _Phase.TIMED_OUT
                 self._servers[url].future = None
-            if expired_urls:
+            if expired_urls and self._result is None:
                 self._result = 0
+                self._free_inline_resolved_on_abort_locked()
 
         self._add_query_prefetch_status_callbacks(sent_queries)
         return expired_urls
@@ -330,10 +365,25 @@ class LookupState:
                 )
         return sent_queries
 
+    def _resolve_server(
+        self, srv: _Server, reply: PrefetchStatus | None, *, inline: bool = False
+    ) -> bool:
+        """Resolve ``srv`` if ``reply`` has a hit count; caller holds lock."""
+        if reply is None or reply.restorable_hit_tokens is None:
+            return False
+        srv.phase = _Phase.RESOLVED
+        srv.future = None
+        srv.resolved_inline = inline
+        srv.hit_tokens = reply.restorable_hit_tokens
+        srv.full_hit_tokens = reply.full_hit_tokens or srv.hit_tokens
+        self._maybe_resolve_lookup_result()
+        return True
+
     def _handle_lookup_reply(
         self, url: str, server: _Server, future: _RpcFuture
     ) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
-        """Send QUERY_PREFETCH_STATUS after the LOOKUP; caller holds the lock."""
+        """Resolve from an inline LOOKUP status or send QUERY_PREFETCH_STATUS;
+        caller holds the lock."""
         if future.exception_ is not None:
             logger.warning(
                 "LOOKUP for request %s to %s failed: %s; querying its status anyway",
@@ -341,6 +391,10 @@ class LookupState:
                 url,
                 future.exception_,
             )
+        else:
+            reply = future.result(timeout=0)
+            if self._return_status and self._resolve_server(server, reply, inline=True):
+                return []
 
         return [self._send_query_prefetch_status(url, server)]
 
@@ -356,15 +410,8 @@ class LookupState:
                 url,
                 future.exception_,
             )
-        else:
-            reply = future.result(timeout=0)
-            if reply is not None and reply.restorable_hit_tokens is not None:
-                server.phase = _Phase.RESOLVED
-                server.future = None
-                server.hit_tokens = reply.restorable_hit_tokens
-                server.full_hit_tokens = reply.full_hit_tokens or server.hit_tokens
-                self._maybe_resolve_lookup_result()
-                return []
+        elif self._resolve_server(server, future.result(timeout=0)):
+            return []
 
         if server.scheduler_checked:
             return [self._send_query_prefetch_status(url, server)]
@@ -383,6 +430,48 @@ class LookupState:
         server.deadline = time.monotonic() + self._timeout
         server.scheduler_checked = False
         return url, future
+
+    def _free_discarded_inline_locked(
+        self, url: str, server: _Server, hit_tokens: int | None
+    ) -> None:
+        """Send ``free_lookup_locks`` for a discarded inline hit; caller holds lock."""
+        if hit_tokens is None or server.discarded_inline_freed:
+            return
+        server.discarded_inline_freed = True
+        end = min(hit_tokens, num_packed_tokens(self._key.token_bytes) or self._key.end)
+        if end > self._key.start:
+            free_key = replace(self._key, start=self._key.start, end=end)
+            self._discarded_frees.append(
+                (
+                    url,
+                    server.client.free_lookup_locks(free_key, self._tp_size),
+                    time.monotonic() + self._timeout,
+                )
+            )
+
+    def _free_discarded_lookup_future_locked(
+        self, url: str, server: _Server, future: _LookupFuture
+    ) -> None:
+        if (
+            not self._return_status
+            or self._result is None
+            or future is not server.lookup_future
+            or server.phase not in (_Phase.LOOKUP_IN_FLIGHT, _Phase.TIMED_OUT)
+            or not future.query()
+            or future.exception_ is not None
+        ):
+            return
+        reply = future.result(timeout=0)
+        self._free_discarded_inline_locked(
+            url, server, reply.restorable_hit_tokens if reply is not None else None
+        )
+
+    def _free_inline_resolved_on_abort_locked(self) -> None:
+        for url, s in self._servers.items():
+            if s.phase is _Phase.RESOLVED and s.resolved_inline:
+                self._free_discarded_inline_locked(url, s, s.hit_tokens)
+            elif s.lookup_future is not None:
+                self._free_discarded_lookup_future_locked(url, s, s.lookup_future)
 
     def _maybe_resolve_lookup_result(self) -> None:
         """Finalize the final hit tokens once all the servers have returned

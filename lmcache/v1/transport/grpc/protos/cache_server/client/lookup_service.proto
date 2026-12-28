@@ -12,9 +12,12 @@ message LookupRequest {
   IpcCacheServerKey key = 1;
   int64 tp_size = 2;
   optional string engine_id = 3;
+  bool return_status = 4;
 }
 
-message LookupResponse {}
+message LookupResponse {
+  optional QueryPrefetchStatusResponse status = 1;
+}
 
 message QueryPrefetchStatusRequest {
   string request_id = 1;
