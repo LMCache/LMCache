@@ -20,11 +20,10 @@ MODEL="${MODEL:-Qwen/Qwen3-14B}"
 LMCACHE_REQUEST_TRANSPORT="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 
 case "${LMCACHE_REQUEST_TRANSPORT}" in
-    zmq) LMCACHE_REQUEST_SCHEME="tcp" ;;
     grpc) LMCACHE_REQUEST_SCHEME="grpc" ;;
     *)
         echo "Unknown LMCACHE_REQUEST_TRANSPORT='${LMCACHE_REQUEST_TRANSPORT}'"
-        echo "Valid values: zmq, grpc"
+        echo "Valid values: grpc"
         exit 1
         ;;
 esac

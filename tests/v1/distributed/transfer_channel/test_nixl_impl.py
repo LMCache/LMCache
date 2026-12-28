@@ -109,6 +109,19 @@ def test_get_address_returns_matching_offsets_and_sizes(shared_contexts):
     assert (addrs[1].offset, addrs[1].size) == (1024, 256)
 
 
+def test_a_region_aligned_to_align_bytes_is_accepted_and_others_refused(
+    shared_contexts,
+):
+    """A borrower sizes its staging by align_bytes before registering it."""
+    ctx_a, _, _, _ = shared_contexts
+    assert ctx_a.align_bytes == _ALIGN
+    region = torch.empty(2 * _ALIGN, dtype=torch.uint8)
+    region_id = ctx_a.register_memory_region(region.data_ptr(), region.numel())
+    ctx_a.deregister_memory_region(region_id)
+    with pytest.raises(ValueError):
+        ctx_a.register_memory_region(region.data_ptr(), _ALIGN + 1)
+
+
 def test_get_address_out_of_region_raises_value_error(shared_contexts):
     ctx_a, _, _, _ = shared_contexts
     with pytest.raises(ValueError):
@@ -120,6 +133,26 @@ def test_get_address_out_of_region_raises_value_error(shared_contexts):
 # =========================================================
 # End-to-end read (submit_read / query_status)
 # =========================================================
+def test_cancel_stops_a_task_and_forgets_it(shared_contexts):
+    ctx_a, _, ctx_b, _ = shared_contexts
+    client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
+    task_id = client.submit_read(
+        ctx_a.get_transfer_channel_address([(0, 512)]),
+        ctx_b.get_transfer_channel_address([(0, 512)]),
+    )
+
+    # False while nixl cannot stop the transfer yet; True once it is released.
+    deadline = time.monotonic() + 5.0
+    while not client.cancel(task_id):
+        assert time.monotonic() < deadline, "transfer was never stopped"
+        time.sleep(0.001)
+
+    with pytest.raises(KeyError):
+        client.query_status(task_id)
+    with pytest.raises(KeyError):
+        client.cancel(task_id)
+
+
 def test_read_copies_remote_data_into_local_buffer(shared_contexts):
     ctx_a, buf_a, ctx_b, buf_b = shared_contexts
     client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)

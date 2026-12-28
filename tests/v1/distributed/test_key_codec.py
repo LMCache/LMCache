@@ -7,17 +7,37 @@ import pytest
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.key_codec import (
+    FS_NAME_MAX_BYTES,
     decode_fs_filename,
     decode_storage_key,
     encode_fs_filename,
     encode_storage_key,
     format_storage_key,
+    try_decode_fs_filename,
 )
 from lmcache.v1.distributed.l2_adapters.bigtable_key_encoder import BigtableL2KeyEncoder
 from lmcache.v1.distributed.l2_adapters.raw_block.key_codec import (
     decode_object_key,
     object_key_to_string,
 )
+
+
+def test_a_name_over_name_max_becomes_a_stable_digest() -> None:
+    """The shared codec owns the limit, so every caller gets a usable name."""
+    key = ObjectKey(
+        chunk_hash=bytes(range(32)),
+        model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+        kv_rank=1,
+        cache_salt="s" * 64,
+        tags={"kv_dtype": "f8pth", "revision": "abc123"},
+    )
+    name = encode_fs_filename(key)
+
+    assert len(name.encode()) <= FS_NAME_MAX_BYTES
+    assert name.startswith("l-") and name.endswith(".data")
+    assert len(name) == len("l-") + 64 + len(".data")
+    assert encode_fs_filename(key) == name
+    assert try_decode_fs_filename(name) is None
 
 
 @pytest.mark.parametrize("salt", ["", "tenant"])

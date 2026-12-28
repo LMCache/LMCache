@@ -38,6 +38,7 @@ Each server runs its own chain; no server waits for another's ack.
 When every server is RESOLVED the result is `min(hits) * tokens_per_chunk`.
 Each server that reported more than the minimum gets a `free_lookup_locks` for
 `[min, hits)`, because those chunks are locked but will never be retrieved.
+`get_full_hit_tokens()` is the minimum of the servers' attention coverage.
 
 The result is **final** once set, whether by resolution, a timeout or
 `close()`. A final state sends nothing more, and late replies are ignored.
@@ -90,8 +91,8 @@ reply handled during that wait re-sent. LOOKUP acks are never waited for.
 
 ## Threading
 
-Replies are handled on whichever thread completes the future: the shared ZMQ
-client loop, a gRPC callback thread, or inline when the future is already done.
+Replies are handled on whichever thread completes the future: a gRPC callback
+thread, or inline when the future is already done.
 The scheduler thread calls everything else.
 
 - One `threading.Lock` guards the state. Every send happens under it, and
@@ -112,6 +113,12 @@ The scheduler thread calls everything else.
 - `request_finished` calls `cleanup_lookup_result` before `end_session`, and
   cleanup forgets the state, so `end_session` has nothing to drain for an
   aborted mid-lookup request.
+  The server settles that lookup when the session is destroyed (END_SESSION
+  or session TTL): a lookup whose result was never queried is abandoned
+  (`StorageManager.abandon_prefetch_task`), which releases its read locks
+  unless they are older than the read-lock TTL. A lookup whose result was
+  queried is not covered: if the request is aborted before its retrieve or
+  FREE_LOOKUP_LOCKS, its locks still expire with the TTL.
 - A request id reused while the old state still has a QUERY_PREFETCH_STATUS
   in flight can let that query consume the new lookup's job. Connector paths
   reuse an id only after the old lookup resolved, so this does not occur

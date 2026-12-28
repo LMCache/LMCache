@@ -14,7 +14,7 @@ spec:
 
   # -- Server config --
   # server:
-  #   port: 5555                  # default, ZMQ server port [1024, 65535]
+  #   port: 5555                  # default, gRPC server port [1024, 65535]
   #   httpPort: 8080              # default, HTTP frontend port (health, admin)
   #   chunkSize: 256              # default, token chunk size
   #   maxWorkers: 1               # default, worker threads

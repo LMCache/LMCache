@@ -429,8 +429,7 @@ def test_flush_inflight_stores_waits_for_pending_gather(
 def test_commit_store_serialized_by_commit_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Concurrent commit_store calls must be serialized by _commit_lock to
-    protect ZMQ socket access."""
+    """Concurrent commit_store calls must be serialized by _commit_lock."""
     gather_gate = threading.Event()
     gather_gate.set()
     concurrent_commits = threading.Event()

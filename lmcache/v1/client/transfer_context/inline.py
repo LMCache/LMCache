@@ -22,8 +22,8 @@ from lmcache.v1.transport.tensor_wire import (
     encode_tensors,
 )
 
-# Tensor bytes per inline message. gRPC rejects messages over 2 GiB and ZMQ's
-# msgpack over 4 GiB; 64-256 MiB pages measured as fast as one message.
+# Tensor bytes per inline message. Keep pages well below transport message size
+# limits; 64-256 MiB pages measured as fast as one message.
 INLINE_PAGE_BYTES = 128 * 1024 * 1024
 
 

@@ -61,7 +61,7 @@ resolve_engine_workload() {
             ;;
     esac
     case "$request_transport" in
-        zmq | grpc) ;;
+        grpc) ;;
         *)
             echo "Unknown LMCACHE_REQUEST_TRANSPORT='$request_transport'" >&2
             return 2

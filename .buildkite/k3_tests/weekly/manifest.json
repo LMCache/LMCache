@@ -7,8 +7,7 @@
   },
   "suite_skip_annotations": [
     "path-filter-skip",
-    "skip expensive ci",
-    "mp-heavy-skip"
+    "skip expensive ci"
   ],
   "workload_skip_annotation_prefix": "weekly-skip-",
   "expected_unsupported": [
@@ -45,6 +44,7 @@
         " / lm_eval_preemption / ",
         "preemption_correctness / ",
         " / fault_tolerance / ",
+        " / multi_chunk_size / ",
         " / restart_recovery / ",
         " / cache_stats / ",
         " / p2p_write / ",

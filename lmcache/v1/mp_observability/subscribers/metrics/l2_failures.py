@@ -2,7 +2,7 @@
 
 """L2 failure metrics subscriber — OTel counters for L2 prefetch failures.
 
-This covers the health-monitoring surface for L2 prefetch (see LM-291):
+This covers the health-monitoring surface for L2 prefetch:
 
 - ``lmcache_mp.l2_prefetch_failure`` — count of keys that failed to load from
   L2 to L1. Tagged by ``reason``:

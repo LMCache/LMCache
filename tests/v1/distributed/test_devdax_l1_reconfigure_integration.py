@@ -40,12 +40,12 @@ from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.distributed.utils import get_dax_device_geometry
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
+from lmcache.v1.multiprocess.http_apis.reconfigure_api import router as l2_router
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxRemoveMode,
 )
-from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
-from lmcache.v1.multiprocess.http_apis.reconfigure_api import router as l2_router
 
 RUN_IT = os.environ.get("RUN_DEVDAX_L1_INTEGRATION") == "1"
 REAL_DEVICE_PATHS = [
@@ -56,13 +56,10 @@ REAL_DEVICE_PATHS = [
 USING_REAL_DEVICES = bool(REAL_DEVICE_PATHS)
 SLOT_BYTES = int(os.environ.get("LMCACHE_TEST_DEVDAX_L1_SLOT_BYTES", str(2 << 20)))
 
-pytestmark = [
-    pytest.mark.no_shared_allocator,
-    pytest.mark.skipif(
-        not RUN_IT,
-        reason="Device-DAX L1 integration test (set RUN_DEVDAX_L1_INTEGRATION=1)",
-    ),
-]
+pytestmark = pytest.mark.skipif(
+    not RUN_IT,
+    reason="Device-DAX L1 integration test (set RUN_DEVDAX_L1_INTEGRATION=1)",
+)
 
 
 class _DeviceProvider:

@@ -227,9 +227,7 @@ Configuration
    * - ``--disable-grpc-metrics``
      - off
      - Skip gRPC Python runtime metrics while keeping LMCache EventBus
-       metrics enabled. By default, the MP server enables these metrics only
-       for ``--transport grpc``, the default transport; ZMQ mode keeps the existing LMCache metrics
-       unchanged.
+       metrics enabled.
    * - ``--disable-logging``
      - off
      - Skip logging subscribers.

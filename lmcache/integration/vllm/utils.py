@@ -132,9 +132,14 @@ def extract_request_configs_from_sampling_params(
 ) -> dict[str, Any] | None:
     """Extract LMCache request configs from a vLLM sampling-params object.
 
-    Only ``lmcache.*`` entries from ``extra_args["kv_transfer_params"]`` are
-    forwarded. Other transfer params are transport-only metadata and must not
-    participate in LMCache key derivation.
+    Forward ``lmcache.*`` entries from ``extra_args["kv_transfer_params"]``,
+    excluding the connector-owned ``lmcache.hint.*`` namespace.
+
+    Args:
+        sampling_params: A vLLM sampling-params object.
+
+    Returns:
+        A new dict of request configs, or None if no entries qualify.
     """
     extra_args = getattr(sampling_params, "extra_args", None)
     if not isinstance(extra_args, Mapping):
@@ -146,7 +151,9 @@ def extract_request_configs_from_sampling_params(
     request_configs = {
         key: value
         for key, value in kv_transfer_params.items()
-        if isinstance(key, str) and key.startswith("lmcache.")
+        if isinstance(key, str)
+        and key.startswith("lmcache.")
+        and not key.startswith("lmcache.hint.")
     }
     return request_configs or None
 
@@ -311,6 +318,65 @@ def apply_mm_hashes_to_token_ids(
     return token_ids
 
 
+# Rows digested together; vLLM hashes prompt embeds per 16-token block too.
+_EMBEDS_GROUP_ROWS = 16
+
+
+def apply_prompt_embeds_to_token_ids(
+    token_ids: torch.Tensor,
+    prompt_embeds: torch.Tensor,
+    prompt_is_token_ids: list[bool] | None,
+) -> torch.Tensor:
+    """
+    Overwrite the positions of ``token_ids`` fed by ``prompt_embeds`` in-place
+    with values derived from the embeddings.
+
+    vLLM puts token ID 0 at every such position, so without this two prompts
+    with different embeddings would hash to the same chunks and share KV.
+    Rows are digested in groups of 16 positions, with the dtype, and each
+    digest is spread over its group with :func:`mm_hash_to_token_values`.
+    One changed row changes every substituted value in its group, and
+    prompts sharing an embeddings prefix keep the same values for the
+    groups they share. In mixed mode a group holding any embeddings
+    position is substituted whole, its real token IDs digested with the
+    rows, so a lone embedding still gets the full digest rather than one
+    31-bit value. Groups of real token IDs only are left alone.
+
+    Args:
+        token_ids: 1-D tensor of prompt token IDs to modify in-place, one per
+            row of ``prompt_embeds``.
+        prompt_embeds: The request's prompt embeddings,
+            ``[num_prompt_tokens, hidden_size]``.
+        prompt_is_token_ids: vLLM's mixed-mode mask, ``True`` where the
+            position holds a real token ID. ``None`` when every position
+            comes from ``prompt_embeds``.
+
+    Returns:
+        The same ``token_ids`` tensor, modified in-place.
+    """
+    rows = prompt_embeds.cpu().contiguous().view(torch.uint8).numpy()
+    dtype_tag = str(prompt_embeds.dtype).encode()
+    values = token_ids.tolist()
+    for start in range(0, len(rows), _EMBEDS_GROUP_ROWS):
+        end = min(start + _EMBEDS_GROUP_ROWS, len(rows))
+        is_token = (
+            [False] * (end - start)
+            if prompt_is_token_ids is None
+            else prompt_is_token_ids[start:end]
+        )
+        if all(is_token):
+            continue
+        digest = hashlib.sha256(dtype_tag + bytes(is_token))
+        for i in range(start, end):
+            if is_token[i - start]:
+                digest.update(values[i].to_bytes(8, byteorder="big"))
+            else:
+                digest.update(rows[i])
+        values[start:end] = mm_hash_to_token_values(digest.hexdigest(), end - start)
+    token_ids.copy_(torch.tensor(values, dtype=token_ids.dtype))
+    return token_ids
+
+
 def mla_enabled(model_config: "ModelConfig") -> bool:
     return (
         hasattr(model_config, "use_mla")
@@ -385,7 +451,7 @@ def calculate_draft_layers(vllm_config: "VllmConfig") -> int:
                 logger.info("EAGLE detected %d extra layer(s)", num_draft_layers)
             except Exception:
                 logger.info(
-                    "EAGLE detected, but failed to get the number of extra layers"
+                    "EAGLE detected, but failed to get the number of extra layers, "
                     "falling back to 1"
                 )
                 num_draft_layers = 1

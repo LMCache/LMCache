@@ -4,8 +4,8 @@
 #
 # Topology:
 #   coordinator           : http://127.0.0.1:12300
-#   lmcache A (GPU 0)      : zmq 6555, http 7555, p2p-advertise 127.0.0.1:8555
-#   lmcache B (GPU 1)      : zmq 6556, http 7556, p2p-advertise 127.0.0.1:8556
+#   lmcache A (GPU 0)      : grpc 6555, http 7555, p2p-advertise 127.0.0.1:8555
+#   lmcache B (GPU 1)      : grpc 6556, http 7556, p2p-advertise 127.0.0.1:8556
 #   vLLM A    (GPU 0)      : port 8000, connector -> lmcache A (mp.port 6555)
 #   vLLM B    (GPU 1)      : port 8001, connector -> lmcache B (mp.port 6556)
 #

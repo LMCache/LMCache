@@ -25,7 +25,7 @@ from pathlib import Path
 from fastapi import APIRouter
 
 # First Party
-from lmcache.v1.utils.router_discovery import discover_api_routers
+from lmcache.v1.server_common.router_discovery import discover_api_routers
 
 router = APIRouter()
 

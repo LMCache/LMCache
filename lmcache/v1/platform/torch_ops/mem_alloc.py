@@ -120,6 +120,19 @@ def free_pinned_ptr(ptr: int) -> None:
     _tensor_registry.pop(ptr, None)
 
 
+def pinned_registration_span(size: int) -> int:
+    """Non-CUDA equivalent of the native registration-span query.
+
+    Args:
+        size: Size in bytes of a pinned pool.
+
+    Returns:
+        ``size``: these pools are never registered in pieces, so a transfer
+        anywhere inside one is valid.
+    """
+    return size
+
+
 def batched_memcpy(src_ptrs: list[int], dst_ptrs: list[int], sizes: list[int]) -> None:
     """Non-CUDA equivalent of the native batched memcpy helper."""
 

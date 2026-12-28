@@ -128,18 +128,12 @@ LMCACHE_PORT="${LMCACHE_PORT}" LMCACHE_REQUEST_SCHEME="${LMCACHE_REQUEST_SCHEME}
 import os
 import sys
 
-import zmq
-
 from lmcache.integration.vllm.mp_server_launcher import is_mp_server_healthy
 
 server_url = f"{os.environ['LMCACHE_REQUEST_SCHEME']}://localhost:{os.environ['LMCACHE_PORT']}"
-context = zmq.Context()
-try:
-    if not is_mp_server_healthy(server_url, context, timeout=5.0):
-        print(f"FAIL: auto-started MP server is not healthy at {server_url}", file=sys.stderr)
-        sys.exit(1)
-finally:
-    context.term()
+if not is_mp_server_healthy(server_url, timeout=5.0):
+    print(f"FAIL: auto-started MP server is not healthy at {server_url}", file=sys.stderr)
+    sys.exit(1)
 print(f"MP server responded to PING at {server_url}")
 PY
 

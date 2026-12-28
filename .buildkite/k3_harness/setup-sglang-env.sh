@@ -9,6 +9,7 @@ trap 'echo "ERROR: setup-sglang-env.sh failed at line $LINENO (exit code $?)" >&
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${REPO_ROOT}/.buildkite/k3_tests/common_scripts/helpers.sh"
 check_gpu_health 80
+export_runtime_cuda_arch_list
 merge_pr_base_branch
 
 # The official SGLang nightly wheel is currently built for CPython 3.10,
@@ -62,6 +63,8 @@ uv pip install \
 export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE:-0.0.0+ci}"
 
 uv pip uninstall cupy-cuda12x 2>/dev/null || true
+. tools/ensure_rust.sh
+uv pip install -c requirements/build.txt setuptools-rust
 uv pip install -e . --no-build-isolation
 
 uv pip install -r requirements/proto.txt

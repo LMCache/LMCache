@@ -7,7 +7,7 @@ from fastapi import APIRouter, FastAPI
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.utils.router_discovery import discover_api_routers
+from lmcache.v1.server_common.router_discovery import discover_api_routers
 
 logger = init_logger(__name__)
 

@@ -16,6 +16,7 @@ echo "--- :package: Install LMCache"
     -r requirements/build.txt \
     -r requirements/common.txt \
     -r requirements/test.txt
+. tools/ensure_rust.sh
 # --no-deps keeps the image's torch-rbln / rebel-compiler pair untouched.
 BUILD_WITH_RBLN=1 \
 BUILD_MOONCAKE=0 \

@@ -9,7 +9,6 @@ import threading
 
 # Third Party
 import pytest
-import zmq
 
 # First Party
 from lmcache.v1.client.transport.factory import RequestClientFactory
@@ -136,9 +135,9 @@ def test_router_status_lists_affinity_methods() -> None:
     }
 
 
-@pytest.mark.parametrize("transport", ["zmq", "grpc"])
+@pytest.mark.parametrize("transport", ["grpc"])
 def test_affinity_call_holds_back_later_affinity_requests(
-    transport: Literal["zmq", "grpc"],
+    transport: Literal["grpc"],
 ) -> None:
     """The call runs on the client's affinity thread, can report progress
     before it returns, and holds back the client's later affinity requests."""
@@ -153,12 +152,9 @@ def test_affinity_call_holds_back_later_affinity_requests(
         grpc_server_workers=4,
     )
     server: Any = create_request_server([plugin, router], config)
-    if transport == "grpc":
-        url = f"grpc://127.0.0.1:{server.bound_port}"
-    else:
-        url = server.socket.getsockopt_string(zmq.LAST_ENDPOINT)
+    url = f"{transport}://127.0.0.1:{server.bound_port}"
     server.start()
-    client = RequestClientFactory.create(url, context=zmq.Context.instance())
+    client = RequestClientFactory.create(url)
     try:
         affinity_thread = client.noop().result(timeout=5)
         assert "affinity" in affinity_thread

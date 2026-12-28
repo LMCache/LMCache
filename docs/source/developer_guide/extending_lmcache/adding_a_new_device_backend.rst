@@ -513,6 +513,14 @@ checks — both must succeed, otherwise the factory raises
    :attr:`~lmcache.v1.platform.base.device_spec.DeviceSpec.ipc_wrapper_cls`.
    :func:`~lmcache.v1.platform.resolve_kv_wrapper_factory` reads that
    binding off the registered spec — no separate registry / auto-scan.
+   The wrapper names its MessagePack descriptor in ``wire_type``: a
+   ``msgspec.Struct`` subclass of
+   :class:`~lmcache.v1.platform.base.ipc_wire.IPCData` with a unique
+   ``tag``, defined in your device package. Only wire types of registered
+   wrappers decode on the receiving side. If the exporting process can
+   choose among several wrappers, also override
+   :attr:`~lmcache.v1.platform.base.device_spec.DeviceSpec.ipc_wrapper_types`
+   to list all of them.
 2. ``DeviceSpec.is_lmcache_driven_available()`` must return ``True``
    (the base-class default is ``False``; a device with the complete
    handle-transfer stack overrides it to ``True``).
@@ -552,6 +560,13 @@ If registration fails, the factory closes the context before propagating
 the error. Direct CUDA/MUSA context construction does not implicitly
 register with GDS; custom server factories using GDS must supply the adapter
 or invoke the registration hook before submitting transfers.
+
+The LMCache-driven transfer path also keeps one DMA context per transfer
+engine on the cache context; ``register_kv_cache`` builds them. A cache
+context's ``close`` must call ``self.close_dma_contexts()`` before it
+releases the KV mappings. Optionally override ``create_dma_stream(self)`` to
+return a new stream on the device; an engine that wants a stream of its own
+asks for one there, and without the override it gets the context's stream.
 
 Host-side pinning via ``pin_memory_backend`` is *optional* and only
 affects staging-buffer performance; it is not required to enable

@@ -219,7 +219,7 @@ var _ = Describe("vLLM + CacheBlendEngine integration smoke (GPU)", Ordered, fun
 
 // cbServerListeningLine matches the blend engine's "server is listening" INFO
 // line (server.py), proving the lmcache server bound its request socket.
-var cbServerListeningLine = regexp.MustCompile(`LMCache (?i:zmq|grpc) cache server is running`)
+var cbServerListeningLine = regexp.MustCompile(`LMCache (?i:grpc) cache server is running`)
 
 // cbRopeRegisteredLine matches the engine-side log emitted by
 // BlendModule.cb_register_rope on every CB_REGISTER_ROPE message

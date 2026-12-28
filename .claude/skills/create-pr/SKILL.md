@@ -75,11 +75,11 @@ Read and follow `../pre-pr-check/SKILL.md` with scope `branch`, and address
 or report its findings before continuing. A clean agent review does not replace the
 submitting human's own line-by-line review.
 
-### 5. Generate the reviewer explainer
+### 5. Decide whether the PR needs a reviewer explainer
 
-Read and follow `../create-pr-explainer/SKILL.md`, and use its validated
-artifact and publication details. Do not duplicate or weaken that skill's requirements
-in this workflow.
+Read and follow `../create-pr-explainer/SKILL.md` to assess the full PR diff.
+Use the validated artifact and publication details when generating a guide.
+When skipping, record the current head SHA and the reason in the PR description.
 
 ### 6. Draft the PR
 
@@ -106,7 +106,7 @@ is available. Map the following values to the selected tool's arguments:
 
 ### 8. Report
 
-Print the PR URL and the HTML explainer location so the user can review both.
+Print the PR URL and the explainer link if generated, or the reason it was skipped.
 
 ## Important Notes
 
@@ -118,5 +118,7 @@ Print the PR URL and the HTML explainer location so the user can review both.
   submitting human may do that after completing the PR template's self-review
   checklist.
 - On every later AI-assisted code update, convert the PR back to draft first,
-  then refresh the title, description, and HTML explainer for the new head.
-  Never treat an earlier human review as covering later AI-generated changes.
+  then refresh the title, description, and validation evidence for the new head.
+  Follow `../create-pr-explainer/SKILL.md` to record whether to refresh, keep,
+  or skip the explainer. Never treat an earlier human review as covering later
+  AI-generated changes.

@@ -12,10 +12,13 @@ from typing import Any, Sequence
 from lmcache import device_ops
 from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-from lmcache.v1.memory_management import GDSMemoryObject, MemoryObj
+from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.object_group_transfer.api import UnfullChunkBulkyTransfer
 from lmcache.v1.multiprocess.object_group_transfer.planning import resolve_chunk_range
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -79,12 +82,6 @@ def direct_transfer_supported(
         True when the direct copy path can serve these objects.
     """
     if not block_ids_host:
-        return False
-    if any(isinstance(mo, GDSMemoryObject) for mo in memory_objs):
-        logger.debug(
-            "Object group %d has GDS-backed objects; using the kernel path",
-            object_group_id,
-        )
         return False
 
     object_group = cache_context.kv_layer_groups_manager.object_groups[object_group_id]
@@ -262,3 +259,101 @@ def run_direct_transfer(
         group_specs,
         objects,
     )
+
+
+def run_unfull_chunk_direct_transfer(
+    cache_context: BaseCacheContext, transfer: UnfullChunkBulkyTransfer
+) -> int:
+    """Copy one unfull-chunk object through the copy engine, like a full chunk.
+
+    Direct-copy counterpart of the unfull chunk's staged path: every block
+    moves straight between the pinned host object and the paged KV buffers,
+    with no staging buffer and no block transfer kernel. Each kernel group's
+    window is one group entry at its region's offset, its leading skipped
+    blocks as ``skip_prefix_n_blocks``; a lead block is one more entry of one
+    block at the lead region's offset. Block ``i`` of a kernel group sits at
+    the same bytes of the object as on the staged path.
+
+    The caller must have checked :func:`batch_memcpy_available` and
+    :func:`direct_transfer_supported`.
+
+    Args:
+        cache_context: The GPU cache context containing the KV cache information.
+        transfer: The object and where its blocks sit in it.
+
+    Returns:
+        The bytes copied: the window blocks that are not skipped, plus the
+        lead blocks. Skipped blocks and an unused lead region are neither
+        read nor written.
+
+    Raises:
+        ValueError: If the object has not been allocated.
+    """
+    memory_obj = transfer.memory_obj
+    if memory_obj.raw_tensor is None:
+        raise ValueError(
+            "memory_obj.raw_tensor is None; ensure the MemoryObj has been allocated."
+        )
+    kv_groups_manager = cache_context.kv_layer_groups_manager
+    kernel_group_ids = kv_groups_manager.object_groups[
+        transfer.object_group_id
+    ].kernel_group_indices
+
+    group_specs: list[Any] = []
+    skip_per_spec: list[int] = []
+    copied_bytes = 0
+    for kernel_group_id, (offset, region_bytes) in zip(
+        kernel_group_ids, transfer.regular_regions, strict=True
+    ):
+        group_block_ids = transfer.block_ids_host[kernel_group_id]
+        lead = transfer.lead_blocks[kernel_group_id]
+        skip = transfer.skip_blocks[kernel_group_id]
+        window_block_ids = list(group_block_ids[lead:])
+        pointers = cache_context.get_kernel_group_kv_pointer_list(kernel_group_id)
+        shape_desc = cache_context.get_shape_desc(kernel_group_id)
+        engine_kv_format = cache_context.get_engine_kv_format(kernel_group_id)
+        group_specs.append(
+            device_ops.DirectCopyGroupSpec(
+                pointers,
+                shape_desc,
+                engine_kv_format,
+                cache_context.get_slots_per_chunk_in_sw(kernel_group_id),
+                offset,
+                window_block_ids,
+            )
+        )
+        skip_per_spec.append(skip)
+        copied_bytes += (
+            region_bytes // len(window_block_ids) * (len(window_block_ids) - skip)
+        )
+        if lead:
+            lead_offset, lead_bytes = transfer.lead_regions[kernel_group_id]
+            group_specs.append(
+                device_ops.DirectCopyGroupSpec(
+                    pointers,
+                    shape_desc,
+                    engine_kv_format,
+                    kv_groups_manager.kernel_groups[kernel_group_id].slots_per_block,
+                    lead_offset,
+                    list(group_block_ids[:lead]),
+                )
+            )
+            skip_per_spec.append(0)
+            copied_bytes += lead_bytes
+
+    device_ops.execute_direct_copy_transfer(
+        transfer.direction,
+        cache_context.device,
+        LazyMemoryAllocator.PIN_CHUNK_SIZE,
+        group_specs,
+        [
+            device_ops.DirectCopyObject(
+                memory_obj.data_ptr,
+                memory_obj.meta.address,
+                memory_obj.get_size(),
+                0,
+                skip_per_spec,
+            )
+        ],
+    )
+    return copied_bytes

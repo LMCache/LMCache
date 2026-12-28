@@ -120,7 +120,7 @@ server:
    kubectl apply -f examples/llm_d_integration/kubernetes/lmcache_engine.yaml
    kubectl -n llm-d rollout status ds/lmcache-engine
    kubectl -n llm-d logs ds/lmcache-engine | grep "cache server is running"
-   # LMCache zmq cache server is running on 0.0.0.0:5555
+   # LMCache grpc cache server is running on 0.0.0.0:5555
 
 Make sure that each server pod sees the GPUs of its node. The server opens the
 KV cache of vLLM through CUDA IPC. Thus it must see every GPU. It requests no

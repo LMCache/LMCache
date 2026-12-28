@@ -17,7 +17,10 @@ from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.controllers.eviction_controller import (
     FleetEvictionController,
 )
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
+)
 
 _GB = 1024**3
 _TOKENS = [1, 2, 3, 4, 5, 6, 7, 8]
@@ -52,8 +55,8 @@ def _controller(client: TestClient) -> FleetEvictionController:
 
 
 def _pinned_keys(client: TestClient):
-    keys, _ = resolve_object_keys(
-        client.app.state.ctx.token_hasher, "m", 1, _TOKENS, "alice"
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(client.app.state.ctx.token_hasher, _TOKENS), "m", 1, "alice"
     )
     return keys
 

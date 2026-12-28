@@ -9,8 +9,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 # First Party
+from lmcache.v1.common.json_utils import make_json_safe, safe_asdict
 from lmcache.v1.multiprocess.http_apis.dependencies import get_context
-from lmcache.v1.utils.json_utils import make_json_safe, safe_asdict
 
 router = APIRouter()
 

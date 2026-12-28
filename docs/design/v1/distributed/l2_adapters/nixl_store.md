@@ -151,7 +151,7 @@ and using deterministic file names derived from `ObjectKey`.
 
 | Aspect | Static | Dynamic |
 |---|---|---|
-| File lifecycle | All opened at init, closed at shutdown | Opened per store/load, closed after each transfer |
+| File lifecycle | All opened at init, closed and deleted at shutdown | Opened per store/load, closed after each transfer |
 | File naming | Random UUID (`obj_{i}_{uuid}.bin`) | Readable fields (`{model}_{rank}_{group}_{hash}[@{cache_salt}].bin`) |
 | Nixl registration | Single prepped dlist for all storage | Per-operation register → transfer → deregister |
 | Pool / page indices | `NixlObjPool` manages fixed slots | No pool; `NixlStoreObj.page_indices` unused (`[]`) |
@@ -200,7 +200,8 @@ Same `L2AdapterInterface` contract as the static adapter. Differences:
   `_total_bytes / _max_capacity_bytes` for the eviction controller.
 - **Close:** Stops the event loop first (waits for in-flight tasks);
   when `persist_enabled`, data files are kept on disk, otherwise all
-  data files are deleted.
+  indexed data files are deleted. Unless `shared` is set, it then
+  deletes leftover `*.tmp.*` files.
 - **Lookup:** A lookup miss always falls through to a synchronous
   secondary lookup on disk; see the Persist / Secondary Lookup section
   below.
@@ -267,7 +268,27 @@ In `close()`, after the event loop has stopped:
 
 - If `persist_enabled`, data files are left on disk untouched.
 - Otherwise, every file in `_memory_objects` is `os.unlink`'d to avoid
-  orphaned storage.
+  orphaned storage. `_memory_objects` includes keys that secondary
+  lookup found on disk, not only keys this adapter stored.
+- Unless `shared` is set, `cleanup()` then walks `file_path` and deletes
+  every `*.tmp.*` file. By this point the adapter's own temp files are
+  gone: a store renames its temp file on success and unlinks it on
+  failure or cancellation. Any temp file left belongs to another process,
+  either one that crashed mid-store or a live server mid-store.
+
+#### Shared directories
+
+With `shared: true` (several servers on one `file_path`), shutdown deletes
+no files:
+
+- `cleanup()` is skipped, because a temp file may be a live peer's
+  in-flight store. Deleting it makes the peer's `rename()` fail with
+  `ENOENT`, so the peer loses that store. The cost is that temp files
+  from crashed stores are not collected automatically.
+- `persist_enabled: false` is rejected at construction. Secondary lookup
+  indexes files that other servers wrote, and with deterministic file
+  names even a file this server wrote may be in use by a peer, so no
+  data file can safely be deleted at shutdown.
 
 No metadata JSON is written — the deterministic `ObjectKey → filename`
 mapping is sufficient to rediscover each file on restart.

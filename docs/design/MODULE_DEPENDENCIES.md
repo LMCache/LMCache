@@ -69,3 +69,19 @@ sides may import instead, usually common.
   `runpy`, `exec`, `sys.modules` and entry points are not checked.
 - Draft pull requests skip pre-commit, so the check runs once a PR is ready for
   review.
+
+## Migrating v1 helper imports
+
+Update imports in LMCache in-process, plugins, and other downstream consumers
+before upgrading to a build with this layout. The previous paths are removed.
+
+| Previous import | New import |
+| --- | --- |
+| `lmcache.v1.protocol` | `lmcache.v1.common.protocol` |
+| `lmcache.v1.rpc_utils` | `lmcache.v1.server_common.rpc_utils` |
+| `lmcache.v1.system_detection` | `lmcache.v1.common.system_detection` |
+| `lmcache.v1.utils.bloom_filter` | `lmcache.v1.common.bloom_filter` |
+| `lmcache.v1.utils.cache_utils` | `lmcache.v1.common.cache_utils` |
+| `lmcache.v1.utils.frozen_dict` | `lmcache.v1.common.frozen_dict` |
+| `lmcache.v1.utils.json_utils` | `lmcache.v1.common.json_utils` |
+| `lmcache.v1.utils.router_discovery` | `lmcache.v1.server_common.router_discovery` |

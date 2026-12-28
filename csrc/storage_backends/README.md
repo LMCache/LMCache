@@ -129,8 +129,11 @@ class MyConnector : public lmcache::connector::ConnectorBase<MyConn> {
 
   // Optional: delete a key (enables eviction support)
   bool do_single_delete(MyConn& conn, const std::string& key) override {
-    // send DELETE, return true if deleted, false if not found
+    // send DELETE, return true if deleted, false otherwise
   }
+  // If the backend can tell an absent key from a failed delete, override
+  // do_single_delete_result() instead and return DeleteResult::NOT_FOUND
+  // for an absent key, so eviction stops tracking it.
 
   // Optional: clean shutdown of connections
   void shutdown_connections() override { /* close sockets */ }
@@ -286,5 +289,5 @@ Python eventfd.
 - [ ] `setup.py` entry for the new `CppExtension`
 - [ ] Python client inheriting `ConnectorClientBase` (non-MP mode)
 - [ ] L2 adapter config class + factory registration (MP mode)
-- [ ] Unit tests (see `tests/v1/distributed/test_native_connector_l2_adapter.py`)
-- [ ] Optional: Aerospike integration (`RUN_AEROSPIKE_INTEGRATION=1`, see `tests/v1/distributed/test_aerospike_l2_integration.py`)
+- [ ] Unit tests (see `tests/v1/distributed/l2_adapters/native_connector/test_native_connector_l2_adapter.py`)
+- [ ] Optional: Aerospike integration (`RUN_AEROSPIKE_INTEGRATION=1`, see `tests/v1/distributed/l2_adapters/aerospike/test_aerospike_l2_integration.py`)

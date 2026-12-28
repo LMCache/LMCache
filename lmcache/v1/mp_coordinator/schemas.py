@@ -131,7 +131,8 @@ class RegisterRequest(BaseModel):
         http_port: Port of the mp server's HTTP server, which the coordinator
             calls to push work to this instance.
         metadata: Free-form registration hints.
-        chunk_size: Final chunk size, when negotiation has already completed.
+        chunk_size: Configured MP server chunk size. Optional for compatibility
+            with servers that predate coordinator chunk-size validation.
         p2p_advertised_url: URL the instance advertises for peer-to-peer
             transfers. Optional -- empty when the instance does not participate
             in P2P.
@@ -185,18 +186,6 @@ class HeartbeatResponse(BaseModel):
     """
 
     instance_id: str
-
-
-class ChunkSizeBindRequest(BaseModel):
-    """Final chunk size negotiated by an MP server fleet."""
-
-    chunk_size: int = Field(ge=1)
-
-
-class ChunkSizeBindResponse(BaseModel):
-    """Coordinator chunk size after a successful binding."""
-
-    chunk_size: int
 
 
 # -- Quota management --------------------------------------------------------
@@ -727,9 +716,11 @@ class PrefetchRequest(KeysOrTokensRequest):
 
     Attributes:
         instance_id: Identifier of the target MP server (must be registered).
+        engine_id: Optional layout registration to select on that server.
     """
 
     instance_id: str
+    engine_id: str | None = None
 
     @model_validator(mode="after")
     def _validate_one_setup(self) -> "PrefetchRequest":
@@ -839,11 +830,30 @@ class DeleteRequest(KeysOrTokensRequest):
             ``all`` (both). ``l1`` never touches L2 and vice versa.
         force: When True, delete even locked/pinned keys -- bypasses L1
             locks/pins on the node and the coordinator's L2 pin filter.
+        optional_tags: Override the configured optional tag names for the
+            token form. An empty list requests exact matching.
     """
 
     instance_id: str
     tier: Tier = Tier.ALL
     force: bool = False
+    optional_tags: list[Annotated[str, StringConstraints(min_length=1)]] = Field(
+        default_factory=list
+    )
+
+    @property
+    def optional_tags_override(self) -> list[str] | None:
+        """Return the supplied list, or None when the field was omitted."""
+        if "optional_tags" not in self.model_fields_set:
+            return None
+        return self.optional_tags
+
+    @model_validator(mode="after")
+    def _validate_optional_tags_form(self) -> "DeleteRequest":
+        """Reject optional tags on an explicit-key delete."""
+        if self.keys and self.optional_tags_override is not None:
+            raise ValueError("optional_tags is only supported with token_ids")
+        return self
 
 
 class DeleteResponse(BaseModel):
@@ -853,12 +863,12 @@ class DeleteResponse(BaseModel):
         instance_id: The target MP server the request was dispatched to.
         requested: Number of whole chunks the request named: those the token
             sequence resolved to, or the distinct chunks the keys name.
-        affected: Total keys removed across the tiers acted on -- L1 keys deleted
-            by the node plus L2 keys deleted by the coordinator. A chunk resident
-            in both tiers (``tier=all``) contributes to both, so ``affected`` may
-            exceed ``requested`` (which counts chunks, not per-tier keys).
-        skipped: Total keys refused because they were locked/pinned (non-force
-            only) -- L1 keys the node refused plus L2 keys held back for an L2 pin.
+        affected: Keys the node accepted for deletion. It is not a count of
+            removed keys: the node reports removals only through its delete
+            events. A chunk expands to one key per object group and kv rank,
+            so ``affected`` may exceed ``requested`` (which counts chunks).
+        skipped: Keys held back for an L2 pin (non-force only). Keys the node
+            keeps because they are locked in L1 are not counted.
         status: ``"deleted"`` / ``"noop"``.
     """
 

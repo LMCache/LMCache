@@ -108,8 +108,12 @@ inherit from ``ConnectorBase<YourConnectionType>``. You need to override 4 requi
       // 5. DELETE: remove key (optional, has default no-op)
       bool do_single_delete(MyConn& conn,
                             const std::string& key) override {
-        // send DELETE, return true if deleted, false if not found
+        // send DELETE, return true if deleted, false otherwise
       }
+      // If the backend can tell an absent key from a failed delete,
+      // override do_single_delete_result() instead and return
+      // DeleteResult::NOT_FOUND for an absent key, so eviction stops
+      // tracking it.
 
       // Optional: clean shutdown
       void shutdown_connections() override {
@@ -595,7 +599,7 @@ Use this checklist when adding a new native connector:
 3. ``setup.py`` entry for the new ``CppExtension``
 4. Python client inheriting ``ConnectorClientBase`` (non-MP mode)
 5. L2 adapter module with config class + factory self-registration (MP mode)
-6. Unit tests (see ``tests/v1/distributed/test_native_connector_l2_adapter.py``)
+6. Unit tests (see ``tests/v1/distributed/l2_adapters/native_connector/test_native_connector_l2_adapter.py``)
 7. Rebuild with ``pip install -e .`` and verify both modes work
 
 For **external** native connector plugins (``native_plugin``):

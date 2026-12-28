@@ -33,9 +33,7 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
             :sync: mp
 
             Start the LMCache server. ``--host`` / ``--port`` set the request
-            address vLLM connects to; ``--transport`` selects gRPC (the default)
-            or the deprecated ZMQ. The defaults are spelled out here so the two
-            commands line up:
+            address vLLM connects to:
 
             .. code-block:: bash
 
@@ -54,11 +52,8 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
             Start vLLM with the MP connector in a separate terminal. Point the
             connector at the server above via ``lmcache.mp.host`` /
             ``lmcache.mp.port`` in ``kv_connector_extra_config``. The host may
-            include a transport prefix: ``tcp://`` for ZMQ or ``grpc://`` for
-            gRPC. A bare ``host``/``host:port`` is also accepted and is
-            normalized to ``grpc://`` automatically. ZMQ endpoints still work
-            but are deprecated. See :doc:`/mp/request_transport` for supported
-            endpoint schemes and transport-selection behavior:
+            use ``grpc://`` or a bare host.
+            See :doc:`/mp/request_transport` for the supported addresses:
 
             .. code-block:: bash
 
@@ -89,6 +84,9 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
                  The LMCache-shipped connector tracks the latest LMCache server
                  protocol and ships fixes/features ahead of the version vendored
                  into vLLM, so prefer it whenever you are on vLLM 0.20.0 or newer.
+
+            To set a client minimum in ``kv_connector_extra_config``, see the
+            vLLM example in :doc:`/mp/chunk_size_negotiation`.
 
             **Test** -- open a new terminal and send two requests whose
             prompts share a prefix:
@@ -180,6 +178,9 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
       ``mp_host`` and ``mp_port`` identify the standalone LMCache request
       server. A bare host uses the default gRPC transport.
 
+      To set a client minimum under ``extra_config``, see the SGLang example
+      in :doc:`/mp/chunk_size_negotiation`.
+
       Engine-driven transfer can be selected under ``extra_config`` with the
       same name as the vLLM connector:
 
@@ -211,8 +212,7 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
       typed inline transport, which serialises every chunk through the request
       channel and is much slower; see :ref:`mp-transfer-mode`.
 
-      gRPC is the default; the ``grpc://`` scheme is explicit for clarity and
-      for the case where a deployment still names ZMQ elsewhere:
+      Set the request endpoint in the SGLang configuration:
 
       .. code-block:: bash
 
@@ -346,6 +346,10 @@ This guide helps you get LMCache running end-to-end in a couple of minutes. Use 
                lmcache server \
                    --l1-size-gb 10 --eviction-policy LRU --chunk-size 256
 
+            The TensorRT-LLM adapter rounds the server minimum up to a multiple
+            of ``KvCacheConfig.tokens_per_block``. See
+            :doc:`/mp/chunk_size_negotiation`.
+
             In a separate terminal, point TRT-LLM at the server via
             ``server_url``:
 
@@ -393,9 +397,6 @@ host, pass ``lmcache.mp.host`` / ``lmcache.mp.port`` in
 
    vllm serve Qwen/Qwen3-8B --kv-transfer-config \
      '{"kv_connector":"LMCacheMPConnector", "kv_role":"kv_both", "kv_connector_extra_config": {"lmcache.mp.host": "grpc://10.0.0.1", "lmcache.mp.port": 6555}}'
-
-A server started with the deprecated ``--transport zmq`` needs a
-``tcp://10.0.0.1`` connector host instead.
 
 **CPU-only (no GPU)** -- the server runs with a ``StubCPUDevice`` and shares
 KV tensors with vLLM over POSIX shared memory. Start ``lmcache server``
