@@ -146,9 +146,13 @@ def test_partial_copy_keeps_binding_until_abort_despite_duplicate_store(
     ctx.resolve_obj_keys.return_value = [objects]
     reserved = {obj: MagicMock() for obj in objects}
     for memory in reserved.values():
-        memory.get_l1_manager.return_value = 3
         memory.get_size.return_value = 4096
-    ctx.storage_manager.reserve_write.side_effect = [reserved, {}, {}]
+    owners = dict.fromkeys(objects, 3)
+    ctx.storage_manager.reserve_write.side_effect = [
+        (reserved, owners),
+        ({}, {}),
+        ({}, {}),
+    ]
     cache.transfer_object_group.side_effect = [RuntimeError("partial copy"), None, None]
     blocks = [list(range(1, 33))]
     assert not module.store(key, 1, blocks, b"producer")[1]
@@ -180,9 +184,7 @@ def test_partial_copy_keeps_binding_until_abort_despite_duplicate_store(
         _, kind, payload = call.args
         handlers[kind](payload)
     bus.stop()
-    ctx.storage_manager.abort_write.assert_called_once_with(
-        objects, dict.fromkeys(objects, 3)
-    )
+    ctx.storage_manager.abort_write.assert_called_once_with(objects, owners)
     assert all(events.get_store_binding(obj) is None for obj in objects)
     assert module.store(conflicting, 1, blocks, b"producer")[1]
 
