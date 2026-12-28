@@ -1200,8 +1200,10 @@ class TestAddressManagerSegments:
 
     def test_tensor_allocator_batched_free_respects_segment_boundaries(self) -> None:
         """batched_free must not coalesce adjacent pages across segment_bytes."""
+        # Third Party
         import torch
 
+        # First Party
         from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
             TensorMemoryAllocator,
         )
