@@ -554,9 +554,10 @@ class MPCacheServerContext:
         )
         self._storage_manager = StorageManager(storage_manager_config)
         self._stores_unfull_chunks = any(
-            m.config.tag == UNFULL_CHUNK_L1_TAG
-            for m in self._storage_manager.l1_managers()
+            c.tag == UNFULL_CHUNK_L1_TAG
+            for c in storage_manager_config.l1_manager_configs
         )
+        self._is_multi_l1 = len(storage_manager_config.l1_manager_configs) > 1
         if not self._stores_unfull_chunks:
             logger.info(
                 "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
@@ -643,15 +644,19 @@ class MPCacheServerContext:
         return self._storage_manager
 
     def get_read_owners(self, request_id: str) -> dict[ObjectKey, L1ManagerId] | None:
-        """Get the exact prefetch owners for a request, or None for legacy single L1.
+        """Get the L1 owner of each key a request's lookup read-locked.
 
         Args:
             request_id: Request whose lookup acquired the read locks.
 
+        Returns:
+            The lookup's map from key to the id of the L1 that holds it, or
+            ``None`` when a single L1 holds every key.
+
         Raises:
             ValueError: A multi-L1 retrieve has no live lookup session.
         """
-        if not self._storage_manager.is_multi_l1:
+        if not self._is_multi_l1:
             return None
         session = self._session_manager.get(request_id)
         if session is None:

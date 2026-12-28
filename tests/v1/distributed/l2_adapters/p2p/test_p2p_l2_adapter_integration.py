@@ -40,9 +40,6 @@ nixl = pytest.importorskip("nixl")
 # First Party
 from lmcache.v1.distributed.api import (  # noqa: E402
     MemoryLayoutDesc,
-    MemoryResidency,
-    MemorySegment,
-    MemoryTags,
     ObjectKey,
 )
 from lmcache.v1.distributed.config import (  # noqa: E402
@@ -91,11 +88,20 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_builder import (  # noqa
     build_grpc_request_server,
 )
 from tests.v1.distributed.utils import (  # noqa: E402
+    l1_managers_of,
+    record_l1_managers,
     single_row_spec,
     wait_for_prefetch_result,
 )
 
 _PAGE = 4096
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
+
 _NUM_KEYS = 3
 _port_counter = itertools.count(18300)
 
@@ -239,9 +245,7 @@ def _peer_side(
     peer_tc_ctx = None
     request_server: GrpcMultiprocessServerBase | None = None
     try:
-        peer_l1 = peer_sm.get_l1_manager_by_tags(
-            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-        )
+        (peer_l1,) = l1_managers_of(peer_sm)
         peer_l1_desc = peer_l1.get_l1_memory_desc()
         assert peer_l1_desc is not None
         peer_tc_url = _next_url()
@@ -498,9 +502,7 @@ def test_p2p_store_policy_keeps_objects_local_until_the_usage_threshold() -> Non
         )
         adapter_id = None
         try:
-            main_l1 = main_sm.get_l1_manager_by_tags(
-                MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-            )
+            (main_l1,) = l1_managers_of(main_sm)
             main_l1_desc = main_l1.get_l1_memory_desc()
             assert main_l1_desc is not None
             main_tc_url = _next_url()
