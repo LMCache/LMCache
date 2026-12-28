@@ -480,6 +480,10 @@ Options
      - No
      - Coordinator base URL (default: ``http://127.0.0.1:9300``). The scheme
        may be omitted.
+   * - ``--api-key-file PATH``
+     - No
+     - API key file for a server that requires one. See
+       :ref:`cli-authentication`.
    * - ``--instance ID``
      - No
      - Instance id. Narrows ``--api usage`` to one server; required by

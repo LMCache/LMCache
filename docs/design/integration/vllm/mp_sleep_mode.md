@@ -99,10 +99,10 @@ one restore.
 
 ## Testing
 
-- Unit tests: `tests/v1/test_vllm_mp_adapter.py` (the
+- Unit tests: `tests/integration/vllm/test_vllm_mp_adapter.py` (the
   `unregister`/`restore` group, both transfer modes with real transfer
   contexts and a stubbed request client) and
-  `tests/v1/test_mp_connector_kv_roles.py::test_worker_sleep_hooks_drop_and_redo_registration`.
+  `tests/integration/vllm/test_mp_connector_kv_roles.py::test_worker_sleep_hooks_drop_and_redo_registration`.
 - End to end: the `sleep_mode` workload of the k3 multiprocess CI
   (`.buildkite/k3_tests/multiprocess/scripts/workloads/vllm/sleep-mode.sh`,
   with the checks in `sleep_mode.py` next to it). It launches vLLM with

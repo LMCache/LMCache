@@ -160,7 +160,7 @@ mixed-device configurations by raising an error.
 
 | Context | What is transferred | Who performs copy work | Completion style |
 |---|---|---|---|
-| LMCacheDrivenTransferContext | Device handle/reference | Server pulls/pushes via IPC | Async MQ future |
+| LMCacheDrivenTransferContext | Device handle/reference | Server pulls/pushes via IPC | Async request future |
 | EngineDrivenTransferContext | Actual CPU chunk data | Worker gather/scatter + transport commit | Synchronous worker-side flow |
 | AsyncEngineDrivenTransferContext | Actual CPU chunk data | Worker gather/scatter (copy stream) + background commit | Async future (resolved in background thread) |
 
@@ -232,7 +232,7 @@ are removed.
 
 ## 3. Protocol & Data Flow
 
-### 3.1 MQ Request Types Used by Engine-Driven Path
+### 3.1 Request Types Used by Engine-Driven Path
 
 The engine-driven path uses five request types:
 

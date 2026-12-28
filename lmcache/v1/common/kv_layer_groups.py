@@ -13,8 +13,9 @@ import torch
 
 # First Party
 from lmcache.v1.common.attn_window import AttnWindowDesc, GroupKind
+from lmcache.v1.common.frozen_interface import deprecated_interface
 from lmcache.v1.common.group_view import EXCLUDED_ENGINE_GROUP
-from lmcache.v1.common.logging import init_logger, lmcache_deprecate
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 import lmcache.lmcache_native as lmcache_native
 
@@ -496,7 +497,7 @@ class KVLayerGroupsManager:
         return self._kernel_groups[0].shape_desc.nb
 
     @property
-    @lmcache_deprecate("`kv_layer_groups` is an outdated alias for `kernel_groups`")
+    @deprecated_interface("kernel_groups")
     def kv_layer_groups(self) -> list[KernelGroupInfo]:
         """List of :class:`KernelGroupInfo`, one per kernel group."""
         return self._kernel_groups
@@ -520,7 +521,7 @@ class KVLayerGroupsManager:
         return len(self._object_groups)
 
     @property
-    @lmcache_deprecate("`num_groups` is an outdated alias for `num_kernel_groups`")
+    @deprecated_interface("num_kernel_groups")
     def num_groups(self) -> int:
         """Number of :class:`KernelGroupInfo` entries.
 
@@ -539,7 +540,7 @@ class KVLayerGroupsManager:
         """
         return self._kernel_groups[kernel_group_idx].shape_desc
 
-    @lmcache_deprecate("It does not have hybrid model support")
+    @deprecated_interface()
     def get_slots_per_chunk(self, kernel_group_idx: int) -> int:
         """Return the per-chunk slot count for *kernel_group_idx*.
 

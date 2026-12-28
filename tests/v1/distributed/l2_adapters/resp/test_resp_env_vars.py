@@ -103,6 +103,35 @@ class TestRESPL2AdapterFromDict:
         assert target[:2] == ("cfg-host", 6379)
 
     @pytest.mark.parametrize(
+        "env, expected",
+        [
+            ({}, ("", "")),
+            (
+                {
+                    "LMCACHE_RESP_USERNAME": "env-user",
+                    "LMCACHE_RESP_PASSWORD": "env-pass",
+                },
+                ("env-user", "env-pass"),
+            ),
+        ],
+    )
+    def test_null_credentials_count_as_unset(self, monkeypatch, env, expected):
+        """A JSON ``null`` username or password is unset, not the text "None"."""
+        for name in _ENV_VARS:
+            monkeypatch.delenv(name, raising=False)
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+
+        spec = {
+            "type": "resp",
+            "host": "cfg-host",
+            "port": 6379,
+            "username": None,
+            "password": None,
+        }
+        assert _native_client_target(monkeypatch, spec)[2:] == expected
+
+    @pytest.mark.parametrize(
         "spec, field",
         [
             ({"type": "resp", "port": 6379}, "host"),

@@ -119,9 +119,18 @@ TEST_FAILURE_JOB = {
 }
 
 
-def _run(jobs, annotations, run=None):
-    """Classify with the fixtures, defaulting to the linked PR run."""
-    return classifier.classify(run or RUN_PR, jobs, annotations)
+def _run(jobs, annotations, run=None, current_attempt=None):
+    """Classify with the fixtures, defaulting to the linked PR run.
+
+    Unless ``current_attempt`` says otherwise, no newer attempt has started.
+    """
+    run = run or RUN_PR
+    return classifier.classify(
+        run,
+        jobs,
+        annotations,
+        current_attempt=current_attempt or run["run_attempt"],
+    )
 
 
 class TestPositive:
@@ -254,6 +263,41 @@ class TestNegatives:
         assert decision.jobs[0].reason == classifier.REASON_UNKNOWN_EVIDENCE
 
 
+class TestSuperseded:
+    """A completed attempt is processed after a maintainer started a newer one."""
+
+    def test_completed_attempt_after_a_newer_attempt_started_is_not_rerun(self):
+        decision = _run(
+            [LOST_RUNNER_JOB],
+            {LOST_RUNNER_JOB["id"]: [LOST_RUNNER_ANNOTATION]},
+            current_attempt=2,
+        )
+
+        assert decision.rerun_job_ids == ()
+        assert decision.attempt == 1
+        assert decision.current_attempt == 2
+        assert decision.superseded is True
+        (job,) = decision.jobs
+        assert job.job_id == LOST_RUNNER_JOB["id"]
+        assert job.reason == classifier.REASON_SUPERSEDED
+
+    def test_summary_reports_the_attempts_and_the_superseded_recovery(self):
+        decision = _run(
+            [LOST_RUNNER_JOB],
+            {LOST_RUNNER_JOB["id"]: [LOST_RUNNER_ANNOTATION]},
+            current_attempt=2,
+        )
+
+        summary = classifier.render_summary(decision)
+
+        assert "No rerun requested." in summary
+        assert "Triggering attempt: 1" in summary
+        assert "Current attempt: 2" in summary
+        assert "Superseded: yes" in summary
+        assert str(LOST_RUNNER_JOB["id"]) in summary
+        assert classifier.REASON_SUPERSEDED in summary
+
+
 class TestSummary:
     def test_summary_mentions_the_decision_and_the_job(self):
         decision = _run(
@@ -266,6 +310,7 @@ class TestSummary:
         assert "Rerun requested" in summary
         assert str(LOST_RUNNER_JOB["id"]) in summary
         assert classifier.REASON_RERUN in summary
+        assert "Superseded: no" in summary
 
     def test_summary_says_no_rerun_when_skipping(self):
         decision = _run([LOST_RUNNER_JOB], {})
@@ -301,6 +346,8 @@ class TestCli:
                 str(jobs_path),
                 "--annotations",
                 str(annotations_path),
+                "--current-attempt",
+                "1",
                 "--decision-out",
                 str(decision_path),
                 "--summary-out",

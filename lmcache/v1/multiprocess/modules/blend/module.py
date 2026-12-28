@@ -71,6 +71,7 @@ class BlendModule(
     RetrieveMixin,
     StoreMixin,
     InstanceLivenessTarget,
+    EngineModule,
 ):
     """Paged-aware blend. Wraps LMCacheDrivenTransfer STORE to register
     fingerprints; serves CB rope/lookup/retrieve RPCs; reads cross-module
@@ -308,7 +309,9 @@ class BlendModule(
             return
         keys = [key for hash_keys in stash["per_hash"].values() for key in hash_keys]
         # No retrieve consumed anything, so the full reservation is still held.
-        finish_lookup_read(self._ctx, stash["key"], keys, stash.get("l1_owners"))
+        assert session.lookup_layout is not None
+        desc = session.lookup_layout.shard_replication_desc
+        finish_lookup_read(self._ctx, stash["key"], keys, stash.get("l1_owners"), desc)
         logger.info(
             "Released %d unretrieved read lock(s) for ended request %s",
             len(keys),

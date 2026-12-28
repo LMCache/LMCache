@@ -29,12 +29,13 @@ class EventType(Enum):
     L1_KEYS_ACCESSED = "l1.keys.accessed"
     L1_EVICTION_LOOP_TICK = "l1.eviction.loop_tick"
 
-    # L1 failure events (LM-291 health monitoring)
+    # L1 failure events (L1/L2 health monitoring)
     L1_ALLOCATION_FAILED = "l1.allocation.failed"
     L1_READ_FAILED = "l1.read.failed"
 
     # StorageManager events
-    SM_READ_PREFETCHED_FINISHED = "sm.read.prefetched_finished"
+    SM_READ_FINISHED = "sm.read.finished"
+    SM_READ_FAILED = "sm.read.failed"
     SM_WRITE_RESERVED = "sm.write.reserved"
     SM_WRITE_FINISHED = "sm.write.finished"
 
@@ -63,7 +64,7 @@ class EventType(Enum):
     L2_KEYS_ACCESSED = "l2.keys.accessed"
     L2_KEYS_DELETED = "l2.keys.deleted"
 
-    # L2 failure events (LM-291 health monitoring)
+    # L2 failure events (L1/L2 health monitoring)
     L2_PREFETCH_FAILED = "l2.prefetch.failed"
 
     # MP Server request-level events (start/end pairs)

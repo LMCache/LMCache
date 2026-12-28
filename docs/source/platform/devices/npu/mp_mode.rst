@@ -26,9 +26,10 @@ The data plane has two transfer modes, selected with the
      - The vLLM workers gather/scatter the KV copies themselves, zero-copy
        from a named shared-memory pool.
    * - KV cache formats
-     - Standard GQA/MHA, MLA/DSA multi-plane layouts (including DeepSeek-V4
-       ``(latent, scale)``), and hybrid Mamba models (for example Qwen3.5,
-       Qwen3.6, and Qwen3.8; see :doc:`hybrid_mamba`).
+     - Standard GQA/MHA; MLA/DSA multi-plane layouts (``latent`` and ``rope``
+       plus optional ``dsa`` and ``scale`` planes, for example DeepSeek-V4);
+       and hybrid Mamba models (for example Qwen3.5, Qwen3.6, and Qwen3.8; see
+       :doc:`hybrid_mamba`).
      - Single KV-cache format models only (standard GQA/MHA, for example
        Qwen3); not Mamba/GDN or MLA/DSA.
    * - Server requirements
@@ -55,35 +56,48 @@ Supported models and limitations
   ``Qwen3_5ForConditionalGeneration``) when using **``lmcache_driven``**. The
   flags that match the LMCache recipe, and the Ascend differences, are in
   :doc:`hybrid_mamba`.
-
-In the table above, "MLA/DSA multi-plane layouts" refers to attention KV
-layouts, not SSM/Mamba hybrids.
+* L2 storage adapters (``--l2-adapter``) and peer-to-peer KV sharing
+  (``--p2p-*``; see :doc:`/mp/p2p`). Both move host memory inside the
+  server process and need no device support; ``fs``, ``nixl_store`` and
+  ``mooncake_store`` were verified on NPU. For ``mooncake_store`` use
+  ``"protocol": "ascend"``. P2P needs the ``nixl`` package, whose aarch64
+  wheel runs without CUDA, and transfers over UCX, so leave ``cuda_copy``
+  out of ``UCX_TLS``.
 
 **Not supported in MP mode (current release):**
 
 * Hybrid Mamba models (for example Qwen3.5, Qwen3.6, and Qwen3.8) in
   **``engine_driven``**. Use ``lmcache_driven``.
 * ``--mamba-cache-mode all``. These models require ``align``.
+* CacheBlend and CacheGen.
+* The cuFile-based GDS backends and NIXL device-memory (``VRAM``) regions,
+  which need CUDA.
+
+Container setup
+---------------
+
+Both deployment guides run the LMCache server and vLLM inside one Ascend
+container. Start it with the ``docker run`` command from the `vLLM-Ascend
+installation guide
+<https://docs.vllm.ai/projects/ascend/en/latest/getting_started/installation.html>`_
+for your Atlas product, with the following changes for LMCache:
+
+* For ``engine_driven``, raise ``--shm-size`` to at least the server's
+  ``--l1-size-gb``: the named shared-memory pool that ``--shm-name`` creates
+  lives under ``/dev/shm``. ``lmcache_driven`` does not use the pool, so the
+  value from the installation guide is enough.
+* To use the ``raw_block`` L2 adapter, add ``--security-opt
+  seccomp=unconfined``: Docker's default seccomp profile blocks the
+  ``io_uring_*`` system calls it relies on.
+
+Then, inside the container, install LMCache and LMCache-Ascend from source as
+described in :doc:`index` and continue with the guide for your transfer mode.
 
 Further reading
 ---------------
 
-* :doc:`lmcache_driven` -- full ``lmcache_driven`` deployment guide:
-  environment preparation, container startup, source installation,
-  server/vLLM startup, and verification (DeepSeek-V4 example).
-* :doc:`engine_driven` -- deploy and run ``engine_driven`` (Qwen3 example).
+* :doc:`lmcache_driven` -- start the server and vLLM in ``lmcache_driven``
+  mode and verify a hit (DeepSeek-V4 example).
+* :doc:`engine_driven` -- the same in ``engine_driven`` mode (Qwen3 example).
 * :doc:`hybrid_mamba` -- hybrid Mamba models on Ascend: the flags that match
   the :doc:`../../../recipes/qwen3_5` recipe, plus the Ascend differences.
-
-Relationship to the LMCache dev branch
---------------------------------------
-
-The MP architecture (the ``lmcache server`` CLI, the ``LMCacheMPConnector``,
-and the transfer-mode layer) is developed on the LMCache ``dev`` branch,
-together with the Ascend MP backends: NPU platform routing and the
-block-transfer kernel (``lmcache.npu_ops``). The in-process kernels and the
-hccl/hixl bindings live in the LMCache-Ascend repository. Install both from
-the official repositories only -- see :doc:`lmcache_driven` for the exact
-procedure. Do not mix this checkout with the LMCache release used by the
-legacy in-process connector (``LMCacheAscendConnectorV1Dynamic``) in one
-environment.

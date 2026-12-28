@@ -26,6 +26,10 @@ import pytest
 # First Party
 from lmcache.cli.commands import base
 
+# Local
+# Re-exported so every test under tests/cli can request them.
+from .lmcache_auth import auth_server, lmcache_logs  # noqa: F401
+
 _MOD_NAME = "lmcache.lmcache_native"
 
 

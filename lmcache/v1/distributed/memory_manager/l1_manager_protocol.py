@@ -5,12 +5,14 @@
 from typing import Optional, Protocol, runtime_checkable
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.memory_management import MemoryObj
 
 
+@frozen_interface
 @runtime_checkable
 class L1MemoryManagerProtocol(Protocol):
     """Structural interface for an L1 memory manager.

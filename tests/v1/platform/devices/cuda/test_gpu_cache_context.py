@@ -590,6 +590,17 @@ class TestGPUCacheContextReportStatus:
             assert 0 <= group["object_group_idx"] < manager.num_object_groups
 
 
+def test_dma_streams_are_private_not_from_the_shared_pool():
+    """torch's pool repeats after 32 streams; a DMA's stream is its own."""
+    ctx = _make_context(_SINGLE_GROUP)
+    streams = [ctx.create_dma_stream() for _ in range(40)]
+    pooled = [torch.cuda.Stream(device=ctx.device) for _ in range(40)]
+    handles = {stream.cuda_stream for stream in streams}
+    assert len(handles) == 40
+    assert ctx.stream.cuda_stream not in handles
+    assert handles.isdisjoint(stream.cuda_stream for stream in pooled)
+
+
 def test_temp_buffer_hook_signature_is_stable():
     assert _shape(GPUCacheContext._make_temp_buffer) == (
         "self, kv_layer_groups_manager, lmcache_tokens_per_chunk, device, "

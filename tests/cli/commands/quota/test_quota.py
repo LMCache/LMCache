@@ -79,6 +79,7 @@ class TestQuotaCommandExecute:
             "PUT",
             "http://localhost:8080/quota/tenant1",
             data={"limit_gb": 10.5},
+            headers={},
         )
         out = capsys.readouterr().out
         assert "Quota Set" in out and "tenant1" in out
@@ -100,7 +101,9 @@ class TestQuotaCommandExecute:
         args = parser.parse_args(["quota", "get", "tenant1"])
         cmd.execute(args)
 
-        mock_http.assert_called_once_with("GET", "http://localhost:8080/quota/tenant1")
+        mock_http.assert_called_once_with(
+            "GET", "http://localhost:8080/quota/tenant1", headers={}
+        )
         out = capsys.readouterr().out
         assert "Quota Info" in out and "3.27" in out
 
@@ -121,7 +124,9 @@ class TestQuotaCommandExecute:
         args = parser.parse_args(["quota", "list"])
         cmd.execute(args)
 
-        mock_http.assert_called_once_with("GET", "http://localhost:8080/quota")
+        mock_http.assert_called_once_with(
+            "GET", "http://localhost:8080/quota", headers={}
+        )
         out = capsys.readouterr().out
         assert "tenant1" in out and "_default" in out
 
@@ -140,6 +145,7 @@ class TestQuotaCommandExecute:
         mock_http.assert_called_once_with(
             "DELETE",
             "http://localhost:8080/quota/tenant1",
+            headers={},
         )
         out = capsys.readouterr().out
         assert "Quota Delete" in out and "removed" in out
