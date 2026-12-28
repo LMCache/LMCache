@@ -73,14 +73,15 @@ def _tq_full_dequant_kv(
     FP8_E4B15: tl.constexpr = 0,  # 1 = use e4b15 (Ampere/Ada), 0 = e4nv (Hopper+)
 ):
     """Full dequant: reconstruct K (MSE centroids * norm or FP8) and V to fp16."""
-    pos = tl.program_id(0)
-    bh = tl.program_id(1)
+    # Compute base offsets in int64 so buffers past 2^31 elements do not wrap.
+    pos = tl.program_id(0).to(tl.int64)
+    bh = tl.program_id(1).to(tl.int64)
     bid = bh // NUM_KV_HEADS
     hid = bh % NUM_KV_HEADS
 
     page_idx = pos // BLOCK_SIZE
     page_off = pos % BLOCK_SIZE
-    block_num = tl.load(Block_table_ptr + bid * stride_bt_b + page_idx)
+    block_num = tl.load(Block_table_ptr + bid * stride_bt_b + page_idx).to(tl.int64)
     slot_base = (
         block_num * stride_cache_block
         + page_off * stride_cache_pos
