@@ -116,12 +116,16 @@ vLLM you want to benchmark and pass the shared config:
 
 .. code-block:: bash
 
-    lmcache bench engine \
-        --engine-url http://localhost:8000 \
-        --config bench_config.json
+    # Run with Setup A active
+    lmcache bench engine --engine-url http://localhost:8000 \
+        --config bench_config.json --output-dir results/baseline --json
 
-Run this once against Setup A's vLLM and once against Setup B's
-vLLM-plus-LMCache, recording the metrics from each run.
+    # Run after switching to Setup B
+    lmcache bench engine --engine-url http://localhost:8000 \
+        --config bench_config.json --output-dir results/lmcache --json
+
+Compare the summaries in the two directories. Each also contains the
+per-request CSV for its setup.
 
 Results
 ~~~~~~~
