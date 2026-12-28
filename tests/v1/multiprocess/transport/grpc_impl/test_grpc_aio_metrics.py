@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 # Standard
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,7 @@ import threading
 from opentelemetry import metrics as otel_metrics
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+import grpc
 import pytest
 
 # First Party
@@ -46,9 +48,17 @@ from lmcache.v1.transport.server_module import (
 _SERVER_MODULE_CALL = "lmcache.mp.ExtensionService/ServerModuleCall"
 _PING = "lmcache.mp.ManagementService/Ping"
 _SUBSCRIBE = "lmcache.mp.KVEventService/SubscribeKvEvents"
+_SYNC_SERVICE = "ext.SyncService"
+_SYNC_UNARY = f"{_SYNC_SERVICE}/UnaryEcho"
+_SYNC_UNARY_STREAM = f"{_SYNC_SERVICE}/ServerStream"
+_SYNC_STREAM_UNARY = f"{_SYNC_SERVICE}/ClientStream"
+_SYNC_STREAM_STREAM = f"{_SYNC_SERVICE}/BidiStream"
 
 
 class _TestModule:
+    def __init__(self) -> None:
+        self.sync_thread_names: list[str] = []
+
     @request_handler(HandlerType.BLOCKING)
     def server_module_call(
         self, request: ServerModuleCallRequest
@@ -85,6 +95,70 @@ class _TestModule:
             )
 
         return MessagingStream(read, lambda: None)
+
+    def register_grpc_services(self, server: Any) -> None:
+        """Register plain synchronous gRPC handlers on migration_thread_pool."""
+
+        def sync_unary(request: str, context: grpc.ServicerContext) -> str:
+            self.sync_thread_names.append(threading.current_thread().name)
+            if request == "not_found":
+                context.set_code(grpc.StatusCode.NOT_FOUND)
+                return ""
+            if request == "abort":
+                context.abort(grpc.StatusCode.PERMISSION_DENIED, "denied")
+            return f"sync:{request}"
+
+        def sync_unary_stream(
+            request: str, context: grpc.ServicerContext
+        ) -> Iterator[str]:
+            del context
+            self.sync_thread_names.append(threading.current_thread().name)
+            yield f"{request}:0"
+            yield f"{request}:1"
+
+        def sync_stream_unary(
+            request_iterator: Iterator[str], context: grpc.ServicerContext
+        ) -> str:
+            del context
+            self.sync_thread_names.append(threading.current_thread().name)
+            return "|".join(request_iterator)
+
+        def sync_stream_stream(
+            request_iterator: Iterator[str], context: grpc.ServicerContext
+        ) -> Iterator[str]:
+            del context
+            self.sync_thread_names.append(threading.current_thread().name)
+            for item in request_iterator:
+                yield item.upper()
+
+        dec = lambda raw: raw.decode("utf-8")
+        enc = lambda text: text.encode("utf-8")
+        generic_handler = grpc.method_handlers_generic_handler(
+            _SYNC_SERVICE,
+            {
+                "UnaryEcho": grpc.unary_unary_rpc_method_handler(
+                    sync_unary,
+                    request_deserializer=dec,
+                    response_serializer=enc,
+                ),
+                "ServerStream": grpc.unary_stream_rpc_method_handler(
+                    sync_unary_stream,
+                    request_deserializer=dec,
+                    response_serializer=enc,
+                ),
+                "ClientStream": grpc.stream_unary_rpc_method_handler(
+                    sync_stream_unary,
+                    request_deserializer=dec,
+                    response_serializer=enc,
+                ),
+                "BidiStream": grpc.stream_stream_rpc_method_handler(
+                    sync_stream_stream,
+                    request_deserializer=dec,
+                    response_serializer=enc,
+                ),
+            },
+        )
+        server.add_generic_rpc_handlers((generic_handler,))
 
 
 def _collect_metrics(reader: InMemoryMetricReader) -> dict[str, Any]:
@@ -294,3 +368,132 @@ def test_aio_server_exports_grpc_call_metrics_and_handles_concurrent_load(
     assert rcvd_pts[(_SERVER_MODULE_CALL, "OK")].sum > 0
     assert sent_pts[(_PING, "UNAUTHENTICATED")].sum == 0
     assert sent_pts[(_SUBSCRIBE, "OK")].sum > 0
+
+
+def test_aio_server_supports_sync_handlers_and_aggregates_unknown_methods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader], views=_grpc_metrics_views())
+    monkeypatch.setattr(otel_metrics, "get_meter", provider.get_meter)
+    monkeypatch.setattr(otel_init, "_GRPC_METRICS_ENABLED", True)
+    monkeypatch.setattr(otel_init, "_GRPC_OTEL_PLUGIN", None)
+
+    module = _TestModule()
+    server = build_grpc_request_server(
+        cast(list[Any], [module]),
+        MPServerConfig(
+            transport="grpc",
+            grpc_server_mode="aio",
+            host="127.0.0.1",
+            port=0,
+            max_cpu_workers=2,
+            max_gpu_workers=1,
+        ),
+    )
+    server.start()
+    channel = grpc.insecure_channel(f"127.0.0.1:{server.bound_port}")
+    try:
+        enc = lambda text: text.encode("utf-8")
+        dec = lambda raw: raw.decode("utf-8")
+
+        unary = channel.unary_unary(
+            f"/{_SYNC_UNARY}", request_serializer=enc, response_deserializer=dec
+        )
+        assert unary("hello", timeout=10) == "sync:hello"
+
+        with pytest.raises(grpc.RpcError) as not_found_exc:
+            unary("not_found", timeout=10)
+        assert not_found_exc.value.code() == grpc.StatusCode.NOT_FOUND
+
+        with pytest.raises(grpc.RpcError) as abort_exc:
+            unary("abort", timeout=10)
+        assert abort_exc.value.code() == grpc.StatusCode.PERMISSION_DENIED
+
+        unary_stream = channel.unary_stream(
+            f"/{_SYNC_UNARY_STREAM}",
+            request_serializer=enc,
+            response_deserializer=dec,
+        )
+        assert list(unary_stream("chunk", timeout=10)) == ["chunk:0", "chunk:1"]
+
+        stream_unary = channel.stream_unary(
+            f"/{_SYNC_STREAM_UNARY}",
+            request_serializer=enc,
+            response_deserializer=dec,
+        )
+        assert stream_unary(iter(["a", "b", "c"]), timeout=10) == "a|b|c"
+
+        stream_stream = channel.stream_stream(
+            f"/{_SYNC_STREAM_STREAM}",
+            request_serializer=enc,
+            response_deserializer=dec,
+        )
+        assert list(stream_stream(iter(["x", "y"]), timeout=10)) == ["X", "Y"]
+
+        # Unregistered paths must report UNIMPLEMENTED under grpc.method="other"
+        for bogus_path in (
+            "/unknown.Service/MethodA",
+            "/unknown.Service/MethodB",
+            "/probe.Random/Path999",
+        ):
+            bogus_call = channel.unary_unary(bogus_path)
+            with pytest.raises(grpc.RpcError) as unimpl_exc:
+                bogus_call(b"probe", timeout=10)
+            assert unimpl_exc.value.code() == grpc.StatusCode.UNIMPLEMENTED
+
+        collected = _collect_metrics(reader)
+    finally:
+        channel.close()
+        server.close(wait=True)
+        provider.shutdown()
+
+    # Sync handlers must run on migration_thread_pool ("grpc-server_*"),
+    # never on the asyncio event-loop thread ("grpc-aio-loop").
+    assert len(module.sync_thread_names) == 6
+    assert all(name.startswith("grpc-server") for name in module.sync_thread_names)
+
+    started_pts = {
+        pt.attributes["grpc.method"]: pt.value
+        for pt in collected["grpc.server.call.started"].data.data_points
+    }
+    assert started_pts[_SYNC_UNARY] == 3
+    assert started_pts[_SYNC_UNARY_STREAM] == 1
+    assert started_pts[_SYNC_STREAM_UNARY] == 1
+    assert started_pts[_SYNC_STREAM_STREAM] == 1
+    assert started_pts["other"] == 3
+    assert "unknown.Service/MethodA" not in started_pts
+    assert "unknown.Service/MethodB" not in started_pts
+    assert "probe.Random/Path999" not in started_pts
+
+    duration_pts = {
+        (pt.attributes["grpc.method"], pt.attributes["grpc.status"]): pt
+        for pt in collected["grpc.server.call.duration"].data.data_points
+    }
+    assert duration_pts[(_SYNC_UNARY, "OK")].count == 1
+    assert duration_pts[(_SYNC_UNARY, "NOT_FOUND")].count == 1
+    assert duration_pts[(_SYNC_UNARY, "PERMISSION_DENIED")].count == 1
+    assert duration_pts[(_SYNC_UNARY_STREAM, "OK")].count == 1
+    assert duration_pts[(_SYNC_STREAM_UNARY, "OK")].count == 1
+    assert duration_pts[(_SYNC_STREAM_STREAM, "OK")].count == 1
+    assert duration_pts[("other", "UNIMPLEMENTED")].count == 3
+
+    sent_pts = {
+        (pt.attributes["grpc.method"], pt.attributes["grpc.status"]): pt
+        for pt in collected[
+            "grpc.server.call.sent_total_compressed_message_size"
+        ].data.data_points
+    }
+    rcvd_pts = {
+        (pt.attributes["grpc.method"], pt.attributes["grpc.status"]): pt
+        for pt in collected[
+            "grpc.server.call.rcvd_total_compressed_message_size"
+        ].data.data_points
+    }
+    assert sent_pts[(_SYNC_UNARY, "OK")].sum == len(b"sync:hello")
+    assert rcvd_pts[(_SYNC_UNARY, "OK")].sum == len(b"hello")
+    assert sent_pts[(_SYNC_UNARY_STREAM, "OK")].sum == len(b"chunk:0") + len(b"chunk:1")
+    assert rcvd_pts[(_SYNC_STREAM_UNARY, "OK")].sum == 3
+    assert sent_pts[(_SYNC_STREAM_STREAM, "OK")].sum == 2
+    assert sent_pts[("other", "UNIMPLEMENTED")].sum == 0
+    assert rcvd_pts[("other", "UNIMPLEMENTED")].sum == 0
