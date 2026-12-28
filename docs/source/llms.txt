@@ -72,7 +72,7 @@ These docs describe LMCache's multiprocess (MP) architecture, the current recomm
 - [Community](https://docs.lmcache.ai/community/index.html): Community meetings, office hours, and blog index.
 - [LMCache on GitHub](https://github.com/LMCache/LMCache): Source, issues, releases, and pull requests. Apache-2.0 licensed.
 - [LMCache blog](https://blog.lmcache.ai/): Release announcements, benchmarks, and technical deep dives.
-- [LMCache Slack](https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA): Community Slack workspace for questions and development discussion.
+- [LMCache Slack](https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj): Community Slack workspace for questions and development discussion.
 
 ## Optional
 
