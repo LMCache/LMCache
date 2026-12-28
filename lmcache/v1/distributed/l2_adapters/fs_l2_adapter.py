@@ -150,6 +150,15 @@ def _readinto_full(
     return total
 
 
+def _is_empty_file(path: Path) -> bool:
+    """Whether *path* holds no bytes. False if its size cannot be read, for
+    example because it was just deleted. Blocking."""
+    try:
+        return os.path.getsize(path) == 0
+    except OSError:
+        return False
+
+
 async def _async_readinto_full(
     f,  # aiofiles async file handle
     buf: Union[bytearray, memoryview, bytes],
@@ -675,8 +684,10 @@ class FSL2Adapter(L2AdapterInterface):
 
         Runs on the executor thread: one open/write/replace per key, with the
         same skip-existing and failure-isolation rules as the per-key path.
-        The file-exists check runs before ``byte_array`` is touched, so a key
-        that is already on disk never depends on the source object.
+        The file check runs before ``byte_array`` is touched, so a key that is
+        already on disk never depends on the source object. An empty file, such
+        as one a host crash left behind, is replaced: skipping it would make
+        the key miss forever.
 
         Returns the stored keys, their sizes, and whether any key failed.
         """
@@ -685,7 +696,7 @@ class FSL2Adapter(L2AdapterInterface):
         failed = False
         for key, obj in pairs:
             file_path, tmp_path = self._key_to_file_and_tmp_path(key)
-            if os.path.exists(file_path):
+            if os.path.exists(file_path) and not _is_empty_file(file_path):
                 continue
             try:
                 buf = obj.byte_array
