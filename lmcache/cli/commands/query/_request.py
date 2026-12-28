@@ -260,7 +260,10 @@ def _stream(
             raise _ChatTemplateMissingError(
                 _clip(f"POST {url} failed (HTTP {e.code}):\n{_clip(err_body)}")
             ) from e
-        _raise_json_blob_error(err_body)
+        try:
+            _raise_json_blob_error(err_body)
+        except RuntimeError as json_err:
+            err_body = str(json_err)
         raise RuntimeError(
             _clip(f"POST {url} failed (HTTP {e.code}):\n{_clip(err_body)}")
         ) from e
