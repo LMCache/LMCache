@@ -269,18 +269,54 @@ def test_unsupported_groups_fail_before_opening_device_context(
 
 def test_worker_engine_layouts_and_legacy_registration(
     registration: tuple[transfer.LMCacheDrivenTransferModule, list[MagicMock]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    module, _ = registration
+    """Engine-scoped layouts, and a bound STORE that reads its own engine's."""
+    module, caches = registration
     registry = module.context.layout_desc_registry
-    module.register_kv_cache(*_payload(1, None, 256, "a"))
+    module.register_kv_cache(*_payload(1, PROFILE, 256, "a"))
     assert registry.get_chunk_size("model", 2) == 256
-    module.register_kv_cache(*_payload(2, None, 512, "b"))
+    module.register_kv_cache(*_payload(2, PROFILE, 512, "b"))
     assert registry.find("model", 2) is None
-    module.register_kv_cache(*_payload(3, None, 128))
+    module.register_kv_cache(*_payload(3, PROFILE, 128))
     assert registry.get_chunk_size("model", 2, "a") == 256
     assert registry.get_chunk_size("model", 2, "b") == 512
     assert registry.get_chunk_size("model", 2) == 128
     assert registry.find("model", 2, "unknown") is None
+
+    events, _ = _event_module(world_size=2)
+    module.bind_store_events = events.bind_store
+    ctx = cast(MagicMock, module.context)
+    ctx.event_bus.has_subscribers.return_value = False
+    cache = caches[1]
+    cache.calculate_num_blocks.return_value = 32
+    cache.kv_layer_groups_manager.num_kernel_groups = 1
+    cache.kv_layer_groups_manager.object_groups = [
+        ObjectGroupInfo(kernel_group_indices=[0])
+    ]
+    monkeypatch.setattr(transfer, "downsample_and_stage_block_ids", lambda _, ids: ids)
+    monkeypatch.setattr(transfer, "submit_callback_to_stream", MagicMock())
+    key = IPCCacheServerKey.from_token_ids(
+        "model", 2, 1, range(512), start=0, end=512, request_id="engine-b"
+    )
+    key = replace(key, event_bindings=(EventBinding(PROFILE, tuple(range(32)), None),))
+    objects = ipc_key_to_object_keys(
+        key,
+        registry.get_token_hasher("model", 2, "b").compute_packed_chunk_hashes(
+            key.token_bytes
+        ),
+        [0],
+        DEFAULT_SHARD_REPLICATION_DESC,
+    )[0]
+    ctx.resolve_obj_keys.return_value = [objects]
+    reserved = {obj: MagicMock() for obj in objects}
+    ctx.storage_manager.reserve_write.return_value = (
+        reserved,
+        dict.fromkeys(objects, 3),
+    )
+    assert module.store(key, 2, [list(range(32))], b"producer")[1]
+    assert events.get_store_binding(objects[0]) is not None
+
     module.unregister_kv_cache(1)
     assert registry.find("model", 2, "a") is None
     assert registry.get_chunk_size("model", 2, "b") == 512

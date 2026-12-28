@@ -1129,13 +1129,15 @@ class LMCacheDrivenTransferModule(
             raise InvalidRequestError(
                 "native STORE context does not match registration"
             )
-        layouts = self._ctx.layout_desc_registry
-        hasher = layouts.get_token_hasher(key.model_name, key.world_size)
+        # The engine's own registration: another engine can hold this model and
+        # world size with a different chunk size, which an ID-less lookup of
+        # either geometry would resolve ambiguously or not at all.
+        hasher = entry.token_hasher
         hashes = hasher.compute_packed_chunk_hashes(
             key.token_bytes, start=key.start, end=key.end
         )
-        replication = layouts.find_shard_replication_desc(
-            key.model_name, key.world_size
+        replication = self._ctx.layout_desc_registry.find_shard_replication_desc(
+            key.model_name, key.world_size, entry.engine_id
         )
         objects = ipc_key_to_object_keys(key, hashes, [0], replication)[0]
         self.bind_store_events(
