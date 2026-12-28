@@ -65,6 +65,10 @@ Create or update a quota for a given ``cache_salt``.
    * - ``--url``
      - No
      - LMCache HTTP server URL (default: ``http://localhost:8080``).
+   * - ``--api-key-file PATH``
+     - No
+     - API key file for a server that requires one. See
+       :ref:`cli-authentication`.
    * - ``--format``
      - No
      - Output format: ``terminal`` (default) or ``json``.
@@ -112,6 +116,10 @@ Show the current quota limit and live usage for a specific ``cache_salt``.
    * - ``--url``
      - No
      - LMCache HTTP server URL (default: ``http://localhost:8080``).
+   * - ``--api-key-file PATH``
+     - No
+     - API key file for a server that requires one. See
+       :ref:`cli-authentication`.
    * - ``--format``
      - No
      - Output format: ``terminal`` (default) or ``json``.
@@ -187,6 +195,10 @@ List all registered quotas along with their current usage.
    * - ``--url``
      - No
      - LMCache HTTP server URL (default: ``http://localhost:8080``).
+   * - ``--api-key-file PATH``
+     - No
+     - API key file for a server that requires one. See
+       :ref:`cli-authentication`.
    * - ``--format``
      - No
      - Output format: ``terminal`` (default) or ``json``.
@@ -234,6 +246,10 @@ evicted (effective limit drops to 0).
    * - ``--url``
      - No
      - LMCache HTTP server URL (default: ``http://localhost:8080``).
+   * - ``--api-key-file PATH``
+     - No
+     - API key file for a server that requires one. See
+       :ref:`cli-authentication`.
    * - ``--format``
      - No
      - Output format: ``terminal`` (default) or ``json``.

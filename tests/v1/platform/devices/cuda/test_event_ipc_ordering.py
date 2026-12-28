@@ -91,7 +91,7 @@ def _producer(buf: torch.Tensor, handle_q: "mp.Queue") -> None:
         buf.fill_(MAGIC)
         backend.record_event(event, stream)
     # Deliberately no synchronize: this mirrors the real producer, which hands
-    # the handle to the message queue while the write is still in flight.
+    # the handle to the request transport while the write is still in flight.
     handle_q.put(bytes(backend.export_event(event, device)))
     stream.synchronize()
 

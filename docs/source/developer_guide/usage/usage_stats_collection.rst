@@ -64,6 +64,13 @@ Every payload carries four common fields:
 
 These messages are serialized to JSON and POSTed to the LMCache usage server.
 
+The payload contains no IP address. The usage server sees the sender's
+public IP address on the connection and uses it only to look up the network
+it belongs to: the autonomous system number (ASN), the AS name (for example
+``AMAZON-02 - Amazon.com, Inc.``) and the country, from a local IP-to-ASN
+table. These three values are stored with each message; the IP address
+itself is not stored in the usage database.
+
 Example JSON payload
 ~~~~~~~~~~~~~~~~~~~~
 

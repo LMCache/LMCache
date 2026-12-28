@@ -13,6 +13,7 @@ ring's instance ID, so every fake ring takes a fresh instance ID.
 # Standard
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 import itertools
 import math
 import threading
@@ -33,6 +34,7 @@ from lmcache.sdk.wrapper.ring_transfer import RingSDKTransferWrapper, SDKObjectL
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_codec import TOKEN_STRIDE
 from lmcache.v1.transport.qstore import QRingInfo
+import lmcache.sdk as sdk
 
 CHUNK = 8
 RING_LAYERS = 2
@@ -112,7 +114,7 @@ class FakeServer:
             num_alloc=self.num_alloc,
         )
 
-    def get_q_ring(self, model_name: str, world_size: int):
+    def get_q_ring(self, model_name: str, world_size: int, engine_id=None):
         return _done([self.info()])
 
     def sdk_retrieve(self, key, instance_id, group_ids, piece_ids, _handle):
@@ -360,7 +362,13 @@ def test_query_rows_come_back_in_token_order_and_are_read_only():
 # Context: building the wrapper from the engine's /status.
 
 
-def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_group):
+def _connect(
+    world_size: int = 1,
+    mutate=lambda _: None,
+    kind="KV",
+    server_chunk_size=CHUNK,
+    **kernel_group,
+):
     """Connect a bare KV context as /status would: object layouts from
     qstore's report, the kernel group from the registration's layout."""
     # First Party
@@ -369,9 +377,10 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
 
     ctx = object.__new__(LMCacheSDKContext)
     ctx._kind = LMCacheSDKCacheKind[kind]
+    ctx._engine_id = None
     ctx._model_name = ctx._kind.server_model_name("m")
     ctx._world_size = world_size
-    ctx._chunk_size = CHUNK
+    ctx._chunk_size = server_chunk_size
     ctx._mq_timeout = 1.0
     ctx._mp_conf = {}
     ctx._req_client = FakeServer()  # type: ignore[assignment]
@@ -393,10 +402,25 @@ def _connect(world_size: int = 1, mutate=lambda _: None, kind="KV", **kernel_gro
             "object_groups": groups,
         }
     ]
-    ctx._connect_sdk(
-        [{"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}]
-    )
+    kernel = {"tokens_per_block": CHUNK, "slots_per_block": CHUNK, **kernel_group}
+    entry = {
+        "model_name": ctx._model_name,
+        "world_size": world_size,
+        ctx._kind.status_layout_field(): {"kernel_groups": [kernel]},
+    }
+    if server_chunk_size != CHUNK:
+        entry["chunk_size"] = CHUNK
+    ctx._engine_meta_conf = {"1": entry}
+    ctx.register_caches()
     return ctx
+
+
+@pytest.mark.parametrize("kind", ["KV", "QUERY"])
+def test_sdk_uses_registered_chunk_size(kind: str) -> None:
+    """Align to the worker's chunk even when the server default is smaller."""
+    ctx = _connect(kind=kind, server_chunk_size=CHUNK // 2)
+    assert ctx.chunk_size == CHUNK
+    assert ctx.windowed_range(CHUNK + CHUNK // 2) == (0, CHUNK)
 
 
 def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
@@ -406,6 +430,55 @@ def test_the_context_builds_the_wrapper_from_the_reported_object_layout():
     assert isinstance(wrapper, RingSDKTransferWrapper)
     assert wrapper._writable
     assert wrapper._layout == _kv_layout()
+
+
+def test_sdk_selects_the_same_engine_for_lookup_and_ring() -> None:
+    """Both RPCs use the selected ID. Selection errors list only this model's IDs."""
+    layout = _connect()._object_layouts[0]
+    kernel = dict(tokens_per_block=CHUNK, slots_per_block=CHUNK)
+    meta = dict(model_name="m", kv_cache_layout={"kernel_groups": [kernel]})
+    entries = {e: dict(meta, engine_id=e) for e in ("a", "b")}
+    entries["other"] = dict(meta, model_name="other", engine_id="c")
+    with (
+        patch.object(sdk.context.RequestClientFactory, "create") as create,
+        patch.object(sdk.context.requests, "get") as get,
+    ):
+        client = create.return_value
+        client.get_q_ring.return_value = _done([FakeServer().info()])
+        get.return_value.json.return_value = dict(
+            mp={"chunk_size": CHUNK},
+            cache_context_meta=entries,
+            object_layouts=[layout, dict(layout, engine_id="b")],
+        )
+        ctx = sdk.kvcache.connect("test", "http://test", "m", engine_id="b")
+        ctx.maybe_submit_lookup_request("req", list(range(CHUNK)))
+        client.get_q_ring.assert_called_once_with("m##query", 1, "b")
+        assert client.lookup.call_args.args[-1] == "b"
+
+        with pytest.raises(
+            sdk.context.LMCacheSDKError, match="specify engine_id"
+        ) as exc:
+            sdk.kvcache.connect("test", "http://test", "m")
+        assert "Available engine_ids: ['a', 'b']" in str(exc.value)
+
+        with pytest.raises(
+            sdk.context.LMCacheSDKError, match="engine_id='missing'"
+        ) as exc:
+            sdk.kvcache.connect("test", "http://test", "m", engine_id="missing")
+        assert "Available engine_ids: ['a', 'b']" in str(exc.value)
+
+        # An untagged KV registration may have no Q ring of its own.
+        entries["a"].pop("engine_id")
+        with pytest.raises(sdk.context.LMCacheSDKError, match="specify engine_id"):
+            sdk.kvcache.connect("test", "http://test", "m")
+        client.get_q_ring.assert_called_once()
+
+        del entries["a"]
+        client.reset_mock()
+        ctx = sdk.kvcache.connect("test", "http://test", "m")
+        ctx.maybe_submit_lookup_request("auto", list(range(CHUNK)))
+        client.get_q_ring.assert_called_once_with("m##query", 1, "b")
+        assert client.lookup.call_args.args[-1] == "b"
 
 
 @pytest.mark.parametrize(

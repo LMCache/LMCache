@@ -68,8 +68,11 @@ if [ ! -s "$SHAREGPT_PATH" ]; then
     # Pre-seeding $SHAREGPT_PATH on the agent skips this 670 MB download.
     echo "[INFO] ShareGPT not found at $SHAREGPT_PATH, downloading..."
     mkdir -p "$(dirname "$SHAREGPT_PATH")"
-    if ! wget -q "$SHAREGPT_URL" -O "$SHAREGPT_PATH"; then
-        rm -f "$SHAREGPT_PATH"
+    # Publish only complete downloads so parallel jobs cannot read partial JSON.
+    SHAREGPT_DOWNLOAD="$(mktemp "${SHAREGPT_PATH}.XXXXXX")"
+    if ! curl -fsSL --connect-timeout 30 --max-time 600 \
+        -o "$SHAREGPT_DOWNLOAD" "$SHAREGPT_URL" || ! mv -f "$SHAREGPT_DOWNLOAD" "$SHAREGPT_PATH"; then
+        rm -f "$SHAREGPT_DOWNLOAD"
         echo "[ERROR] could not download the ShareGPT dataset"
         exit 1
     fi

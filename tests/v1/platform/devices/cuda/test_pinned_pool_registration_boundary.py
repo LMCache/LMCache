@@ -20,8 +20,10 @@ from lmcache.v1.gpu_connector.gpu_ops import (
     lmcache_memcpy_async_d2h,
     lmcache_memcpy_async_h2d,
 )
-from lmcache.v1.memory_allocators.tensor_memory_allocator import TensorMemoryAllocator
 from lmcache.v1.platform import current_device_spec
+from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
+    TensorMemoryAllocator,
+)
 
 pytestmark = pytest.mark.cuda
 

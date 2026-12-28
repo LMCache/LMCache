@@ -5,6 +5,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
+import inspect
 
 # Third Party
 import grpc
@@ -13,6 +14,7 @@ import grpc
 from lmcache.v1.multiprocess.request_handler import (
     BoundRequestHandler,
     HandlerType,
+    get_handler_response_type,
     iter_request_handlers,
     validate_handler,
 )
@@ -26,7 +28,6 @@ from lmcache.v1.transport.grpc.proto_codec import (
     RequestDecoder,
     ResponseEncoder,
     compile_request_decoder,
-    compile_response_encoder,
 )
 from lmcache.v1.transport.rpc import get_rpc_spec
 
@@ -96,9 +97,9 @@ def validate_method_handler(
     _decoder, handler_payload_types = compile_request_decoder(
         codec.request_message_class, handler
     )
-    _encoder, handler_response_type = compile_response_encoder(
-        codec.response_message_class, handler
-    )
+    handler_response_type = get_handler_response_type(handler)
+    if handler_response_type is inspect.Signature.empty:
+        handler_response_type = Any
     if handler_payload_types != codec.payload_types:
         raise TypeError(
             f"{codec.full_name} handler payload annotations "

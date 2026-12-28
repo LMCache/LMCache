@@ -81,7 +81,6 @@ def contexts(monkeypatch) -> _Contexts:
 def _module() -> LMCacheDrivenTransferModule:
     ctx = MagicMock(name="ctx")
     ctx.default_chunk_size = 256
-    ctx.finalize_chunk_size.return_value = 256
     return LMCacheDrivenTransferModule(ctx)
 
 
@@ -120,12 +119,35 @@ def test_unregister_returns_while_its_release_is_blocked(contexts) -> None:
         assert not module.wait_for_releases(timeout=0.2)
         cast(
             MagicMock, module.context.layout_desc_registry.unregister
-        ).assert_called_once_with("m", 1)
+        ).assert_called_once_with("m", 1, None)
     finally:
         gate.set()
     assert module.wait_for_releases(timeout=_PROMPT_S)
     assert contexts.closed == [1]
     assert module.report_status()["pending_releases"] == {}
+    module.close()
+
+
+def test_release_waits_for_a_running_retrieve(contexts) -> None:
+    """UNREGISTER returns at once; the context closes only after the
+    retrieve handler that still uses it is done."""
+    module = _module()
+    _register(module, 1)
+    with module.context_entries_snapshot()[1].running_retrieve() as admitted:
+        assert admitted
+        # On a thread: an inline release would wait for this retrieve for ever.
+        unregister = threading.Thread(
+            target=module.unregister_kv_cache, args=(1,), daemon=True
+        )
+        unregister.start()
+        unregister.join(_PROMPT_S)
+        assert not unregister.is_alive()
+        assert not module.wait_for_releases(timeout=0.2)
+        assert contexts.closed == []
+        contexts.by_instance[1].close_dma_contexts.assert_not_called()
+    assert module.wait_for_releases(timeout=_PROMPT_S)
+    contexts.by_instance[1].close_dma_contexts.assert_called_once_with()
+    assert contexts.closed == [1]
     module.close()
 
 

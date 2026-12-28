@@ -65,7 +65,7 @@ class EngineDrivenContext(ABC):
     Args:
         metadata: Layout metadata describing the chunk format.
         req_client: Transport-neutral client used for server requests.
-        mq_timeout: Timeout in seconds for blocking MQ requests.
+        mq_timeout: Timeout in seconds for blocking server requests.
     """
 
     def __init__(
@@ -257,7 +257,7 @@ def create_engine_driven_context(
     Args:
         metadata: Layout metadata for the non-GPU context.
         req_client: Transport-neutral client used for server requests.
-        mq_timeout: Timeout in seconds for blocking MQ requests.
+        mq_timeout: Timeout in seconds for blocking server requests.
         shm_name: Shared-memory segment name. Empty values force inline mode.
         pool_size: Shared-memory pool size in bytes. Non-positive values force
             inline mode.

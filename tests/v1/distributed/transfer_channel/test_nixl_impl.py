@@ -109,6 +109,19 @@ def test_get_address_returns_matching_offsets_and_sizes(shared_contexts):
     assert (addrs[1].offset, addrs[1].size) == (1024, 256)
 
 
+def test_a_region_aligned_to_align_bytes_is_accepted_and_others_refused(
+    shared_contexts,
+):
+    """A borrower sizes its staging by align_bytes before registering it."""
+    ctx_a, _, _, _ = shared_contexts
+    assert ctx_a.align_bytes == _ALIGN
+    region = torch.empty(2 * _ALIGN, dtype=torch.uint8)
+    region_id = ctx_a.register_memory_region(region.data_ptr(), region.numel())
+    ctx_a.deregister_memory_region(region_id)
+    with pytest.raises(ValueError):
+        ctx_a.register_memory_region(region.data_ptr(), _ALIGN + 1)
+
+
 def test_get_address_out_of_region_raises_value_error(shared_contexts):
     ctx_a, _, _, _ = shared_contexts
     with pytest.raises(ValueError):

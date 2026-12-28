@@ -206,6 +206,21 @@ check_gpu_health() {
     return 0
 }
 
+# The base image may have been built on a different GPU host.  Do not reuse
+# its TORCH_CUDA_ARCH_LIST when compiling LMCache in this pod: a H200-built
+# image (sm_90) cannot launch kernels on an A100 (sm_80), for example.
+export_runtime_cuda_arch_list() {
+    local runtime_cuda_arches
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        runtime_cuda_arches="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader \
+            2>/dev/null | tr -d ' ' | sort -u | paste -sd ';' -)"
+        if [[ -n "$runtime_cuda_arches" ]]; then
+            export TORCH_CUDA_ARCH_LIST="$runtime_cuda_arches"
+            echo "Using runtime GPU architectures: ${TORCH_CUDA_ARCH_LIST}"
+        fi
+    fi
+}
+
 # Succeed when the installed vLLM still has --mamba-cache-mode. vLLM after
 # vllm-project/vllm#63830 removed it: Mamba align mode follows
 # --enable-prefix-caching there.

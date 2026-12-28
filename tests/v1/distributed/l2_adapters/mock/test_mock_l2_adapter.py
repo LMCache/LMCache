@@ -7,7 +7,9 @@ Tests only use public methods and do not access private fields.
 """
 
 # Standard
+import asyncio
 import select
+import threading
 import time
 
 # Third Party
@@ -593,6 +595,32 @@ class TestCloseInterface:
 
         # Should not raise
         adapter.close()
+
+    def test_close_before_event_loop_starts(self, monkeypatch):
+        """Immediate close must schedule shutdown before joining the thread."""
+        loop = asyncio.new_event_loop()
+        queued = threading.Event()
+        run = loop.run_forever
+        schedule = loop.call_soon_threadsafe
+
+        def delayed_run():
+            if not queued.wait(timeout=2):
+                loop.stop()  # Avoid hanging the suite if close skips shutdown.
+            run()
+
+        def notify(*args, **kwargs):
+            result = schedule(*args, **kwargs)
+            queued.set()
+            return result
+
+        monkeypatch.setattr(loop, "run_forever", delayed_run)
+        monkeypatch.setattr(loop, "call_soon_threadsafe", notify)
+        monkeypatch.setattr(asyncio, "new_event_loop", lambda: loop)
+        config = MockL2AdapterConfig(max_size_gb=0.001, mock_bandwidth_gb=10.0)
+        adapter = MockL2Adapter(config)
+        adapter.close()
+        assert queued.is_set()
+        assert loop.is_closed()
 
     def test_close_after_operations(self):
         """close() should work after store/lookup/load operations."""

@@ -40,12 +40,12 @@ from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.distributed.utils import get_dax_device_geometry
-from lmcache.v1.memory_allocators.devdax_memory_allocator import (
+from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
+from lmcache.v1.multiprocess.http_apis.reconfigure_api import router as l2_router
+from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxArenaState,
     DevDaxRemoveMode,
 )
-from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
-from lmcache.v1.multiprocess.http_apis.reconfigure_api import router as l2_router
 
 RUN_IT = os.environ.get("RUN_DEVDAX_L1_INTEGRATION") == "1"
 REAL_DEVICE_PATHS = [

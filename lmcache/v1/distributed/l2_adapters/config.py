@@ -35,6 +35,15 @@ T = TypeVar("T", bound="L2AdapterConfigBase")
 
 
 @dataclass(frozen=True)
+class L2DeviceRange:
+    """A device byte range an L2 adapter config will map."""
+
+    device_path: str
+    offset_bytes: int
+    size_bytes: int
+
+
+@dataclass(frozen=True)
 class PersistConfig:
     """
     Configuration for persist on an L2 adapter.
@@ -373,6 +382,26 @@ class L2AdapterConfigBase(ABC):
         """
         ...
 
+    def get_device_ranges(self) -> tuple[L2DeviceRange, ...]:
+        """Return the device ranges this adapter will map at construction."""
+        return ()
+
+    def requires_single_l1_memory_region(self) -> bool:
+        """Return whether this configuration requires L1 to have one memory region."""
+        return False
+
+    def validate_l1_hugepages(self, use_hugepages: bool) -> None:
+        """Check whether the available L1 backing meets the adapter's requirements.
+
+        Args:
+            use_hugepages: Whether any configured L1 uses hugepages at startup,
+                or whether the selected L1 uses them during adapter construction.
+
+        Raises:
+            ValueError: If the backing is incompatible. The default accepts either.
+        """
+        return
+
     def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
         """
         Return the L1 memory tags this adapter can use for its buffers.
@@ -384,6 +413,30 @@ class L2AdapterConfigBase(ABC):
             MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
             MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
         )
+
+    def get_borrowed_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """
+        Return the shadow L1 memory tags this adapter can also load into.
+
+        A prefetch whose caller will retrieve the objects borrows them into
+        such an L1 if one is configured. Stores, and prefetches for later use,
+        go through the L1 of get_wanted_l1_memory_tags.
+
+        Returns:
+            The tags; empty if the adapter only copies.
+        """
+        return ()
+
+    def validate_l1_borrowing(self) -> None:
+        """Check whether objects borrowed into a shadow L1 can be read.
+
+        Called before the adapter is created, if an L1 with one of
+        get_borrowed_l1_memory_tags is configured.
+
+        Raises:
+            ValueError: If they cannot. The default accepts.
+        """
+        return
 
 
 # -----------------------------------------------------------------------------
@@ -447,8 +500,8 @@ def add_l2_adapters_args(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         type=str,
         metavar="JSON",
         help='Adapter spec as JSON with a "type" field and adapter-specific configs'
-        ', e.g. \'{"type":"fs","base_path":"/data"}\'.'
-        "Repeat for multiple adapters."
+        ', e.g. \'{"type":"fs","base_path":"/data"}\'. '
+        "Repeat for multiple adapters. "
         "Supported adapters are: ["
         + ", ".join(sorted(get_registered_l2_adapter_types()))
         + "].",

@@ -97,7 +97,8 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=ccache \
     uv pip install "nixl<2" && \
     python3 -c 'import torch; print("TORCH=", torch.__version__)' && \
     python3 -c 'import importlib.metadata as m; print("NIXL=", m.version("nixl"))' && \
-    python3 setup.py bdist_wheel --dist-dir=dist_lmcache && \
+    ( . tools/ensure_rust.sh && \
+      python3 setup.py bdist_wheel --dist-dir=dist_lmcache ) && \
     bash docker/build_raw_block_wheel.sh dist_lmcache && \
     bash docker/build_nixl_wheel.sh dist_lmcache && \
     uv pip install ./dist_lmcache/*.whl --verbose && \
@@ -109,7 +110,14 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=ccache \
     python3 -c 'import confluent_kafka' && \
     python3 -c 'import nixl, lmcache_nixl' && \
     uv pip install -r requirements/valkey.txt && \
-    python3 -c 'from glide_sync import GlideClient'
+    python3 -c 'from glide_sync import GlideClient' && \
+    # nvidia-cuda-nvcc>=13.5.79 installs CUDA toolchain shims in /opt/venv/bin/
+    # that shadow /usr/local/cuda/bin/* and mismatch CUDA toolkit headers during
+    # FlashInfer JIT. Remove them while keeping the wheel metadata intact.
+    rm -f /opt/venv/bin/nvcc /opt/venv/bin/ptxas /opt/venv/bin/nvlink \
+          /opt/venv/bin/fatbinary /opt/venv/bin/bin2c && \
+    test "$(command -v nvcc)" = "/usr/local/cuda/bin/nvcc" && \
+    test "$(command -v ptxas)" = "/usr/local/cuda/bin/ptxas"
 
 WORKDIR /workspace
 USER lmcache
@@ -160,7 +168,14 @@ RUN --mount=type=bind,source=requirements/grpc_native.txt,target=/tmp/grpc_nativ
     python3 -c 'import confluent_kafka' && \
     python3 -c 'import nixl, lmcache_nixl' && \
     uv pip install -r /tmp/valkey.txt && \
-    python3 -c 'from glide_sync import GlideClient'
+    python3 -c 'from glide_sync import GlideClient' && \
+    # nvidia-cuda-nvcc>=13.5.79 installs CUDA toolchain shims in /opt/venv/bin/
+    # that shadow /usr/local/cuda/bin/* and mismatch CUDA toolkit headers during
+    # FlashInfer JIT. Remove them while keeping the wheel metadata intact.
+    rm -f /opt/venv/bin/nvcc /opt/venv/bin/ptxas /opt/venv/bin/nvlink \
+          /opt/venv/bin/fatbinary /opt/venv/bin/bin2c && \
+    test "$(command -v nvcc)" = "/usr/local/cuda/bin/nvcc" && \
+    test "$(command -v ptxas)" = "/usr/local/cuda/bin/ptxas"
 
 WORKDIR /workspace
 USER lmcache

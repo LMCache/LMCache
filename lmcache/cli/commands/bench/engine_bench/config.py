@@ -2,6 +2,7 @@
 """Configuration dataclasses and CLI-arg parsing for ``lmcache bench engine``."""
 
 # Standard
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 import argparse
@@ -19,6 +20,7 @@ except ModuleNotFoundError as exc:
     OpenAI = None  # type: ignore[assignment]
 
 # First Party
+from lmcache.cli.http import UNAUTHORIZED_HINT, lmcache_auth_headers
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
@@ -124,14 +126,20 @@ def auto_detect_model(engine_url: str) -> str:
     return model_id
 
 
-def _fetch_lmcache_status(lmcache_url: str) -> dict:
+def _fetch_lmcache_status(
+    lmcache_url: str, headers: Mapping[str, str] | None = None
+) -> dict:
     """Fetch ``/status`` from the LMCache HTTP server.
+
+    Args:
+        lmcache_url: URL of the LMCache HTTP server.
+        headers: Request headers, such as the API key's ``Authorization``.
 
     Returns:
         Parsed JSON response.
 
     Raises:
-        RuntimeError: If the server is unreachable.
+        RuntimeError: If the server is unreachable or requires an API key.
     """
     url = lmcache_url.rstrip("/")
     if not url.startswith(("http://", "https://")):
@@ -141,9 +149,17 @@ def _fetch_lmcache_status(lmcache_url: str) -> dict:
     logger.debug("Fetching LMCache status from %s", status_url)
 
     try:
-        req = urllib.request.Request(status_url)
+        req = urllib.request.Request(status_url, headers=dict(headers or {}))
         with urllib.request.urlopen(req, timeout=10) as resp:
             return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise RuntimeError(
+                f"LMCache server at {status_url} returned 401: {UNAUTHORIZED_HINT}"
+            ) from e
+        raise RuntimeError(
+            f"Cannot connect to LMCache server at {status_url}: {e}"
+        ) from e
     except (urllib.error.URLError, OSError) as e:
         raise RuntimeError(
             f"Cannot connect to LMCache server at {status_url}: {e}"
@@ -177,7 +193,9 @@ def _find_model_meta(
     )
 
 
-def server_runs_blend_module(lmcache_url: str) -> bool:
+def server_runs_blend_module(
+    lmcache_url: str, headers: Mapping[str, str] | None = None
+) -> bool:
     """Report whether the LMCache server loaded the blend module.
 
     Detected by the presence of ``active_cb_lookups`` in ``/status``, which
@@ -194,17 +212,20 @@ def server_runs_blend_module(lmcache_url: str) -> bool:
 
     Args:
         lmcache_url: URL of the LMCache HTTP server.
+        headers: Request headers, such as the API key's ``Authorization``.
 
     Returns:
         True when the server reports the blend module.
 
     Raises:
-        RuntimeError: If the server is unreachable.
+        RuntimeError: If the server is unreachable or requires an API key.
     """
-    return "active_cb_lookups" in _fetch_lmcache_status(lmcache_url)
+    return "active_cb_lookups" in _fetch_lmcache_status(lmcache_url, headers)
 
 
-def resolve_l1_capacity_gb(lmcache_url: str) -> float:
+def resolve_l1_capacity_gb(
+    lmcache_url: str, headers: Mapping[str, str] | None = None
+) -> float:
     """Query the LMCache server for the configured host-memory capacity.
 
     Reads ``storage_manager.l1_manager.memory_total_bytes`` from ``/status``.
@@ -214,15 +235,16 @@ def resolve_l1_capacity_gb(lmcache_url: str) -> float:
 
     Args:
         lmcache_url: URL of the LMCache HTTP server.
+        headers: Request headers, such as the API key's ``Authorization``.
 
     Returns:
         Configured L1 capacity in GB.
 
     Raises:
-        RuntimeError: If the server is unreachable, or ``/status`` does not
-            report an L1 capacity.
+        RuntimeError: If the server is unreachable or requires an API key,
+            or ``/status`` does not report an L1 capacity.
     """
-    data = _fetch_lmcache_status(lmcache_url)
+    data = _fetch_lmcache_status(lmcache_url, headers)
     total = (
         data.get("storage_manager", {}).get("l1_manager", {}).get("memory_total_bytes")
     )
@@ -240,7 +262,9 @@ def resolve_l1_capacity_gb(lmcache_url: str) -> float:
     return capacity_gb
 
 
-def resolve_tokens_per_gb(lmcache_url: str, model_name: str) -> int:
+def resolve_tokens_per_gb(
+    lmcache_url: str, model_name: str, headers: Mapping[str, str] | None = None
+) -> int:
     """Query the LMCache server and compute tokens per GB of KV cache.
 
     Fetches ``/status``, finds the model entry matching
@@ -256,15 +280,16 @@ def resolve_tokens_per_gb(lmcache_url: str, model_name: str) -> int:
         lmcache_url: URL of the LMCache HTTP server.
         model_name: Model name to look up (must match a model served
             by the LMCache server).
+        headers: Request headers, such as the API key's ``Authorization``.
 
     Returns:
         tokens_per_gb_kvcache value.
 
     Raises:
-        RuntimeError: If the server is unreachable, the model is not
-            found, or the layout is missing required fields.
+        RuntimeError: If the server is unreachable or requires an API key,
+            the model is not found, or the layout is missing required fields.
     """
-    data = _fetch_lmcache_status(lmcache_url)
+    data = _fetch_lmcache_status(lmcache_url, headers)
 
     gpu_meta = data.get("cache_context_meta", {})
     if not gpu_meta:
@@ -324,7 +349,9 @@ def parse_args_to_config(args: argparse.Namespace) -> EngineBenchConfig:
     if tokens_per_gb is None:
         lmcache_url = getattr(args, "lmcache_url", None)
         if lmcache_url is not None:
-            tokens_per_gb = resolve_tokens_per_gb(lmcache_url, model)
+            tokens_per_gb = resolve_tokens_per_gb(
+                lmcache_url, model, lmcache_auth_headers(args)
+            )
         else:
             raise ValueError(
                 "--tokens-per-gb-kvcache is required when --lmcache-url is not set"
