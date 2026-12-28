@@ -20,9 +20,7 @@ run the full suite anyway.
 ## Optional smoke pipeline: `k3-multiprocess-smoke`
 
 0/1-GPU checks from `smoke-pipeline.yml`. They run only on a PR that is not a
-draft and has both the `smoke` and the `full` label. Enabling auto-merge adds
-`full` (`.github/workflows/automerge-labeler.yml`); a maintainer can also add it
-by hand, which starts every other `full` lane too. `smoke` is added by hand.
+draft and has the `smoke` label (added by hand; `full` is not required).
 
 `buildkite/k3-multiprocess-smoke` is an **optional** check: do not add it to the
 required checks on `dev`.
@@ -34,7 +32,7 @@ required checks on `dev`.
 - Filter:
 
   ```text
-  build.pull_request.labels includes "smoke" && build.pull_request.labels includes "full" && build.pull_request.draft != true
+  build.pull_request.labels includes "smoke" && build.pull_request.draft != true
   ```
 
 - Rebuild on PR label change: Yes
@@ -49,11 +47,11 @@ required checks on `dev`.
 3. Set the filter and the three settings above.
 4. In the GitHub branch protection of `dev`, confirm that
    `buildkite/k3-multiprocess-smoke` is not a required check.
-5. Try it on a ready PR that changes code: `smoke` alone must not start a build;
-   adding `full` must start one that runs the test jobs.
+5. Try it on a ready PR that changes code: without `smoke` it must not start a
+   build; adding `smoke` alone must start one that runs the test jobs.
 
 **Reading the result**:
-- No build: a label is missing or the PR is a draft.
+- No build: the `smoke` label is missing or the PR is a draft.
 - Passed: open the build to see whether tests ran. If the PR changes only
   docs/`*.md`/`LICENSE`/`.github/**`, the path filter ends the build green
   without running a test. Add `force-ci` to bypass the filter. Any other change
