@@ -308,6 +308,30 @@ async def test_a_submit_forgets_abandoned_prefetches_without_a_scrape(
 
 
 @pytest.mark.asyncio
+async def test_resubmitted_id_does_not_hide_older_prefetches(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    now = 0.0
+    monkeypatch.setattr(
+        prefetch_manager, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    mgr = PrefetchManager(abandon_after_seconds=10.0)
+    request_ids = iter(["a", "b", "a"])
+
+    def submit(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(202, json={"request_id": next(request_ids), "chunks": 1})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(submit)) as client:
+        for now in (0.0, 1.0, 2.0):
+            await _submit(mgr, client)
+
+    now = 12.0  # The refreshed "a" is exactly at the cutoff. Only "b" expires.
+    stats = mgr.stats()
+    assert stats.requests_abandoned == 1
+    assert stats.requests_in_flight == {"mp-1": 1}
+
+
+@pytest.mark.asyncio
 async def test_a_submitted_reply_without_a_request_id_is_counted_not_tracked():
     mgr = PrefetchManager()
     transport = _server(
