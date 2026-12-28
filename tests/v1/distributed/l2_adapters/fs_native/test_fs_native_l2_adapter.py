@@ -5,6 +5,7 @@
 from dataclasses import replace
 from pathlib import Path
 import errno
+import mmap
 import os
 import select
 import time
@@ -62,6 +63,17 @@ def _make_memory_obj(num_floats: int) -> TensorMemoryObj:
     return TensorMemoryObj(
         torch.zeros(num_floats, dtype=torch.float32), metadata, parent_allocator=None
     )
+
+
+def _skip_unless_odirect_works(directory: Path) -> None:
+    """Skip unless *directory* takes O_DIRECT from page-aligned buffers."""
+    if os.statvfs(directory).f_bsize > mmap.PAGESIZE:
+        pytest.skip("filesystem block size larger than a page")
+    try:
+        fd = os.open(directory / "probe", os.O_CREAT | os.O_WRONLY | os.O_DIRECT)
+    except (AttributeError, OSError) as e:
+        pytest.skip(f"O_DIRECT is not usable here: {e}")
+    os.close(fd)
 
 
 class _KeyRecorder(L2AdapterListener):
@@ -399,6 +411,98 @@ def test_lookup_error_fails_batch_while_read_error_zeroes_key(
         assert dst_good == src
     finally:
         client.close()
+
+
+@pytest.mark.parametrize(
+    ("use_odirect", "read_ahead_blocks"),
+    [(False, 0), (False, 1), (True, 0)],
+    ids=["buffered", "read_ahead", "odirect"],
+)
+def test_get_misses_only_the_keys_whose_file_size_differs(
+    tmp_path: Path, use_odirect: bool, read_ahead_blocks: int
+) -> None:
+    """In one batch, a file as long as its buffer loads, while a longer file, a
+    shorter file and a missing file each miss on their own."""
+    if use_odirect:
+        _skip_unless_odirect_works(tmp_path)
+    block = os.statvfs(tmp_path).f_bsize
+    client = LMCacheFSClient(
+        str(tmp_path), 1, "", use_odirect, read_ahead_blocks * block, 4, 0
+    )
+    tracker = _CompletionTracker(client)
+    try:
+        exact, longer, shorter, missing, last = (
+            encode_storage_key(_make_key(i)) for i in range(5)
+        )
+        # Anonymous mmaps are page-aligned, which O_DIRECT requires.
+        stored = {}
+        for key, blocks in ((exact, 2), (longer, 3), (shorter, 1), (last, 2)):
+            stored[key] = mmap.mmap(-1, blocks * block)
+            stored[key].write(os.urandom(blocks * block))
+        ok, err, _ = tracker.wait(
+            client.submit_batch_set(
+                list(stored), [memoryview(buf) for buf in stored.values()]
+            )
+        )
+        assert ok, err
+
+        keys = [exact, longer, shorter, missing, last]
+        loaded = [mmap.mmap(-1, 2 * block) for _ in keys]
+        ok, err, bits = tracker.wait(
+            client.submit_batch_get(keys, [memoryview(buf) for buf in loaded])
+        )
+        assert ok, err
+        assert bits == [True, False, False, False, True]
+        assert loaded[0][:] == stored[exact][:]
+        assert loaded[4][:] == stored[last][:]
+    finally:
+        client.close()
+
+
+def test_padded_odirect_file_loads_only_with_odirect(tmp_path: Path) -> None:
+    """O_DIRECT stores pad a file up to the L1 slot. It loads again with
+    O_DIRECT on, and is a miss once O_DIRECT is turned off."""
+    _skip_unless_odirect_works(tmp_path)
+    slot = os.statvfs(tmp_path).f_bsize
+    logical = slot // 2
+
+    def make_obj(fill: float) -> TensorMemoryObj:
+        metadata = replace(
+            _make_memory_obj(logical // 4).metadata, phy_size=slot, address=0
+        )
+        raw = torch.frombuffer(mmap.mmap(-1, slot), dtype=torch.float32)
+        raw.fill_(fill)
+        return TensorMemoryObj(raw, metadata, parent_allocator=None)
+
+    key = _make_key(1)
+
+    def load(use_odirect: bool) -> tuple[bool, TensorMemoryObj]:
+        adapter = create_l2_adapter(
+            FSNativeL2AdapterConfig(str(tmp_path), use_odirect=use_odirect)
+        )
+        try:
+            obj = make_obj(0.0)
+            task_id = adapter.submit_load_task([key], [obj])
+            assert select.select([adapter.get_load_event_fd()], [], [], 5.0)[0]
+            result = adapter.query_load_result(task_id)
+            assert result is not None
+            return result.test(0), obj
+        finally:
+            adapter.close()
+
+    source = make_obj(1.5)
+    writer = create_l2_adapter(FSNativeL2AdapterConfig(str(tmp_path), use_odirect=True))
+    try:
+        writer.submit_store_task([key], [source])
+        assert select.select([writer.get_store_event_fd()], [], [], 5.0)[0]
+    finally:
+        writer.close()
+    assert (tmp_path / encode_fs_filename(key)).stat().st_size == slot
+
+    hit, obj = load(use_odirect=True)
+    assert hit
+    assert bytes(obj.byte_array) == bytes(source.byte_array)
+    assert not load(use_odirect=False)[0]
 
 
 def test_delete_tells_missing_key_from_failed_delete(tmp_path: Path) -> None:

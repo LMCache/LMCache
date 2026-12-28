@@ -157,6 +157,19 @@ void FSConnector::do_single_get(WorkerFSConn& conn, const std::string& key,
   }
 
   try {
+    // A longer file holds an object of another layout: its first `len` bytes
+    // would load as a hit.  A shorter file is caught by the read below.
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+      throw std::runtime_error("fstat failed: " + file_path.string() + ": " +
+                               strerror(errno));
+    }
+    if (st.st_size > static_cast<off_t>(len)) {
+      throw std::runtime_error("size mismatch for " + file_path.string() +
+                               ": expected " + std::to_string(len) + ", got " +
+                               std::to_string(st.st_size));
+    }
+
     size_t n;
     bool use_read_ahead =
         !do_odirect && conn.read_ahead_size > 0 && len > conn.read_ahead_size;
