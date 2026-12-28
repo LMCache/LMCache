@@ -261,6 +261,8 @@ class RawBlockCore:
             )
 
         self._lock = threading.Lock()
+        # Serialize complete checkpoint operations; always acquire before _lock.
+        self._checkpoint_lock = threading.Lock()
         self._index: dict[str, _Entry] = {}
         self._lock_refcnt: dict[str, int] = {}
         self._inflight: dict[str, _Inflight] = {}
@@ -972,7 +974,10 @@ class RawBlockCore:
             return (usage, usage)
 
     def checkpoint_now(self) -> None:
-        """Synchronously write a metadata checkpoint."""
+        """Synchronously write a metadata checkpoint.
+
+        Returns immediately as a no-op if the core has already been closed.
+        """
         self._checkpoint_once(force=True)
 
     def apply_loaded_state(self, data: dict[str, Any]) -> bool:
@@ -1069,13 +1074,14 @@ class RawBlockCore:
             self._meta_thread.join(timeout=5)
             self._meta_thread = None
 
-        try:
-            self._checkpoint_once(force=True)
-        except Exception as e:
-            logger.warning("RawBlockCore final checkpoint failed: %s", e)
+        with self._checkpoint_lock:
+            try:
+                self._checkpoint_once_locked(force=True)
+            except Exception as e:
+                logger.warning("RawBlockCore final checkpoint failed: %s", e)
 
-        assert self._io_engine is not None
-        self._io_engine.close()
+            assert self._io_engine is not None
+            self._io_engine.close()
 
     def _worker_error(self) -> str | None:
         if self._closed:
@@ -1107,13 +1113,15 @@ class RawBlockCore:
 
     def _cleanup_after_init_failure(self) -> None:
         """Close resources that may have been opened before init failed."""
+        with self._lock:
+            self._closed = True
         self._meta_stop_evt.set()
         if self._meta_thread is not None:
             self._meta_thread.join(timeout=5)
             self._meta_thread = None
-        assert self._io_engine is not None
-        self._io_engine.close()
-        self._closed = True
+        with self._checkpoint_lock:
+            assert self._io_engine is not None
+            self._io_engine.close()
 
     def _build_direct_odirect_view(
         self,
@@ -2005,7 +2013,15 @@ class RawBlockCore:
             return True
 
     def _checkpoint_once(self, force: bool) -> bool:
-        """Write a metadata checkpoint when dirty and sufficiently idle.
+        """Serialize one metadata checkpoint attempt under ``_checkpoint_lock``."""
+        with self._checkpoint_lock:
+            with self._lock:
+                if self._closed:
+                    return False
+            return self._checkpoint_once_locked(force=force)
+
+    def _checkpoint_once_locked(self, force: bool) -> bool:
+        """Write a metadata checkpoint while holding ``_checkpoint_lock``.
 
         Under steady traffic the device may never be idle for
         ``meta_idle_quiet_ms``, so metadata that has waited a full checkpoint

@@ -220,6 +220,16 @@ Rules:
   (such as io_uring including `io_uring_cmd`, and spdk) read the same headers
   through the shared batched path in `max_batch_size`-sized chunks.
 
+Background, manual `checkpoint_now()`, and close-triggered checkpoints share
+one `_checkpoint_lock` covering snapshot capture, encoding, A/B container
+writes, and sequence/persisted accounting. The lock order is
+`_checkpoint_lock` then `_lock`; `_lock` is held only for short state capture
+and accounting, not encoding or device I/O. Final checkpoint and device close
+run under `_checkpoint_lock` so a periodic checkpoint that outlives the
+five-second thread join cannot race device shutdown, and `checkpoint_now()`
+after `close()` is a no-op. Ordinary store/load/lookup/delete operations do
+not acquire `_checkpoint_lock`.
+
 The on-device format is intentionally unchanged by the MP adapter work.
 
 Recovered keys are exposed to the shared L2 eviction policy on adapter startup,

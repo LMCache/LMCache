@@ -12,6 +12,7 @@ from unittest.mock import Mock, call, patch
 import ctypes
 import dataclasses
 import importlib.util
+import json
 import stat
 import sys
 import threading
@@ -2604,3 +2605,134 @@ def test_validate_loaded_entries_uring_cmd_uses_batched_reader(
     batched_mock.assert_called_once_with(expected_offsets)
     read_mock.assert_not_called()
     assert list(core._index) == [spec.encoded for spec in specs]
+
+
+@pytest.mark.parametrize("finish_with_close", [False, True], ids=["manual", "close"])
+def test_raw_block_core_checkpoint_serializes_periodic_manual_and_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    finish_with_close: bool,
+) -> None:
+    """Serialize periodic checkpoints against manual and closing callers."""
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    core = _make_core_with_fake(
+        tmp_path / "raw-block",
+        fake,
+        "posix",
+        meta_enable_periodic=True,
+        meta_checkpoint_interval_sec=1,
+    )
+    first, second = [encode_object_key(make_object_key(i)) for i in (830, 831)]
+    first_encode_started = threading.Event()
+    rendezvous = threading.Barrier(2)
+    state_lock = threading.Lock()
+    active_encoders = 0
+    max_active_encoders = 0
+    encode_count = 0
+    device_closed = False
+    writes_after_close = 0
+    original_encode = raw_block_core.msgspec.json.encode
+    original_pwrite = fake.pwrite_from_buffer
+    original_close = fake.close
+
+    def encode_with_overlap(obj: Any) -> bytes:
+        nonlocal active_encoders, max_active_encoders, encode_count
+        with state_lock:
+            active_encoders += 1
+            max_active_encoders = max(max_active_encoders, active_encoders)
+            encode_count += 1
+            if encode_count == 1:
+                first_encode_started.set()
+        try:
+            try:
+                rendezvous.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+            return original_encode(obj)
+        finally:
+            with state_lock:
+                active_encoders -= 1
+
+    def tracked_pwrite(offset: int, buf: Any, payload_len: int, total_len: int) -> None:
+        nonlocal writes_after_close
+        with state_lock:
+            if device_closed:
+                writes_after_close += 1
+        original_pwrite(offset, buf, payload_len, total_len)
+
+    def tracked_close() -> None:
+        nonlocal device_closed
+        with state_lock:
+            device_closed = True
+        original_close()
+
+    try:
+        assert core.put_many([first], [make_memory_obj(b"first")]).results == [True]
+        with monkeypatch.context() as patcher:
+            patcher.setattr(raw_block_core.msgspec.json, "encode", encode_with_overlap)
+            patcher.setattr(fake, "pwrite_from_buffer", tracked_pwrite)
+            patcher.setattr(fake, "close", tracked_close)
+            assert first_encode_started.wait(timeout=5), (
+                "periodic checkpoint did not start"
+            )
+            assert core.put_many([second], [make_memory_obj(b"second")]).results == [
+                True
+            ]
+            if finish_with_close:
+                assert core._meta_thread is not None
+                # Simulate the 5s join timeout: close must still serialize
+                # against the active periodic checkpoint before final write
+                # and device close.
+                patcher.setattr(core._meta_thread, "join", lambda timeout: None)
+                core.close()
+            else:
+                core.checkpoint_now()
+
+        status = core.report_status()
+        assert max_active_encoders == 1
+        assert active_encoders == 0
+        assert writes_after_close == 0
+        assert status["metadata_seq"] == 2
+        assert status["metadata_persisted"] == status["metadata_dirty_total"]
+
+        latest_offset = core.metadata_container_offsets()[1]
+        state = json.loads(fake.store[latest_offset + core.block_align].rstrip(b"\x00"))
+        assert set(state["entries"]) == {first.encoded, second.encoded}
+    finally:
+        core.close()
+
+
+def test_raw_block_core_checkpoint_now_after_close_is_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Calling checkpoint_now() after close() is a no-op and writes nothing."""
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    core = _make_core_with_fake(
+        tmp_path / "raw-block",
+        fake,
+        "posix",
+        meta_enable_periodic=False,
+    )
+    key = encode_object_key(make_object_key(832))
+    assert core.put_many([key], [make_memory_obj(b"payload")]).results == [True]
+
+    # Fail the final checkpoint write during close() so metadata remains dirty
+    # after close() returns; a subsequent checkpoint_now() must still be a no-op.
+    def fail_write(offset: int, buf: Any, payload_len: int, total_len: int) -> None:
+        del offset, buf, payload_len, total_len
+        raise OSError("injected final checkpoint failure")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(fake, "pwrite_from_buffer", fail_write)
+        core.close()
+
+    writes_at_close = fake.pwrite_count
+    status_at_close = core.report_status()
+    assert (
+        status_at_close["metadata_dirty_total"] > status_at_close["metadata_persisted"]
+    )
+
+    core.checkpoint_now()
+
+    assert fake.pwrite_count == writes_at_close
+    assert core.report_status()["metadata_seq"] == status_at_close["metadata_seq"]
