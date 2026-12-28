@@ -13,6 +13,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 import threading
 import time
+import weakref
 
 # Third Party
 import pytest
@@ -26,6 +27,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
+from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.v1.multiprocess.modules.lmcache_driven_transfer as gpu_mod
 
 #: Generous bound for a call that must not wait on the blocked release.
@@ -148,6 +150,56 @@ def test_release_waits_for_a_running_retrieve(contexts) -> None:
     assert module.wait_for_releases(timeout=_PROMPT_S)
     contexts.by_instance[1].close_dma_contexts.assert_called_once_with()
     assert contexts.closed == [1]
+    module.close()
+
+
+class _Event:
+    """An imported worker event; a plain object cannot be weakly referenced."""
+
+
+def test_late_event_release_leaves_a_reused_instance_id_alone(
+    contexts, monkeypatch
+) -> None:
+    """An old context's event callback must not drop the new context's event."""
+    monkeypatch.setattr(BaseCacheContext, "__abstractmethods__", frozenset())
+
+    def hold_event(event: _Event) -> int:
+        held = cast(Any, BaseCacheContext)(
+            kv_caches=[],
+            device="cuda:0",
+            num_layers=1,
+            kv_layer_groups_manager=None,
+            block_ids_buffer=None,
+            lmcache_tokens_per_chunk=256,
+        )
+        ctx = contexts.by_instance[1]
+        ctx.release_imported_event.side_effect = held.release_imported_event
+        return held.hold_imported_event(event)
+
+    module = _module()
+    dispatcher = cast(MagicMock, gpu_mod.DeviceHostFuncDispatcher).return_value
+    callbacks = {
+        call.args[0]: call.args[1] for call in dispatcher.register.call_args_list
+    }
+    release_event = callbacks["release_imported_event"]
+
+    _register(module, 1)
+    old_token = hold_event(_Event())
+    gate = _block(contexts, 1)
+    module.unregister_kv_cache(1)
+
+    _register(module, 1)
+    event = _Event()
+    alive = weakref.ref(event)
+    new_token = hold_event(event)
+    del event
+
+    release_event((1, old_token))
+    assert alive() is not None
+    release_event((1, new_token))
+    assert alive() is None
+
+    gate.set()
     module.close()
 
 

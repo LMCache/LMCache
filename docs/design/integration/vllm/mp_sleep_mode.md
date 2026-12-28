@@ -33,9 +33,10 @@ sleep / discard / weight update
                                        (each future's server-side device
                                         work done, mq_timeout in total)
                                      detach transfer_ctx, mark released
-                                     transfer_ctx.unregister() ---------> drop context, close imports
+                                     transfer_ctx.unregister() ---------> drop context, reply;
+                                                                            close imports right after
                                      transfer_ctx.close()
-  release_physical()                 (memory freed: nothing imports it)
+  release_physical()                 (memory freed once the imports are closed)
 ...
 wake_up / weight update done
   recommit()                         (new physical chunks)
@@ -65,6 +66,12 @@ one restore.
   event. The futures stay tracked, so `get_finished()` still reports
   them after wake-up. A failed transfer counts as done. A transfer still
   running after `mq_timeout` is logged and the unregistration proceeds.
+- **The reply does not wait for the unmap.** The server answers
+  `UNREGISTER_KV_CACHE` once the context is dropped, and a release thread
+  for that device then drains the stream and closes the imports. This is
+  normally a matter of milliseconds, but the memory vLLM releases only
+  returns to the device when it is done. While it runs, `/status` counts
+  it under `pending_releases`.
 - **Transfers while unregistered fail loudly.** The adapter drops its
   transfer context, so `submit_store_request()`,
   `submit_retrieve_request()` and `create_recorded_event()` raise
