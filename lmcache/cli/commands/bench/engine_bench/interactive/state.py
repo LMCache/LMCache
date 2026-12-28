@@ -29,6 +29,7 @@ _OUTPUT_KEYS = ("output_dir", "seed", "no_csv", "export_csv", "json", "quiet")
 # file stays a command-line flag so an exported config never names a secret.
 CLI_CARRYOVER_ATTRS = (
     "output_dir",
+    "export_config",
     "seed",
     "no_csv",
     "json",
