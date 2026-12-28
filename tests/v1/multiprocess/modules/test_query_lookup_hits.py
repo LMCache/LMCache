@@ -8,6 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
+import importlib.util
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1559,22 +1562,32 @@ message QueryPrefetchStatusResponse {
 
 
 def _compile_proto_classes(proto_dir: Path, lookup_proto_path: Path) -> dict[str, Any]:
-    grpc_tools_protoc = pytest.importorskip("grpc_tools.protoc")
     from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
-    with tempfile.NamedTemporaryFile(suffix=".pb") as desc_file:
-        rc = grpc_tools_protoc.main(
+    if importlib.util.find_spec("grpc_tools.protoc") is None:
+        pytest.skip("grpc_tools.protoc is not installed")
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        desc_path = Path(tmp_dir) / "lookup.pb"
+        result = subprocess.run(
             [
+                sys.executable,
+                "-m",
                 "grpc_tools.protoc",
                 f"-I{proto_dir}",
                 f"-I{lookup_proto_path.parent}",
-                f"--descriptor_set_out={desc_file.name}",
+                f"--descriptor_set_out={desc_path}",
                 "--include_imports",
                 str(lookup_proto_path),
-            ]
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        assert rc == 0, f"protoc failed with exit code {rc}"
-        raw_desc = Path(desc_file.name).read_bytes()
+        assert result.returncode == 0, (
+            f"protoc failed with exit code {result.returncode}: {result.stderr}"
+        )
+        raw_desc = desc_path.read_bytes()
         fds = descriptor_pb2.FileDescriptorSet.FromString(raw_desc)
 
     pool = descriptor_pool.DescriptorPool()
@@ -1596,7 +1609,8 @@ def _compile_proto_classes(proto_dir: Path, lookup_proto_path: Path) -> dict[str
 
 
 def test_proto_codec_four_way_wire_compat_and_sizes() -> None:
-    pytest.importorskip("grpc_tools.protoc")
+    if importlib.util.find_spec("grpc_tools.protoc") is None:
+        pytest.skip("grpc_tools.protoc is not installed")
     _run_proto_codec_four_way_wire_compat()
 
 
