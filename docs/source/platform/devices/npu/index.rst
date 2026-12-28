@@ -119,6 +119,12 @@ Start the LMCache server:
    lmcache server --chunk-size 128 --l1-size-gb 50 \
        --eviction-policy LRU
 
+.. note::
+
+   No-Lazy L1 (``--no-l1-use-lazy``) currently does not support SSD O_DIRECT
+   (``use_odirect: true`` with the ``fs`` or ``fs_native`` L2 adapter).
+   If SSD O_DIRECT is required, keep the default Lazy L1 mode.
+
 Wait for ``LMCache INFO: LMCache gRPC cache server is running on
 localhost:5555`` before starting vLLM. The server defaults to
 ``--supported-transfer-mode lmcache_driven``, which is also the NPU worker
@@ -269,6 +275,12 @@ Workers log ``Creating EngineDrivenContextInline`` (``engine_driven`` only)
 ``third_party/hcomm`` fails to build, or HCCL fails at runtime
    The submodule tag does not match the container's CANN version. Check out
    the matching tag and rebuild LMCache-Ascend (see `Installation`_).
+
+Lazy L1 host registration across NPUs
+   Lazy L1 registers each 64 MiB chunk with ``aclrtHostRegister(MAPPED)`` on
+   every visible NPU context so all devices can use the shared host arena.
+   If a registration fails, LMCache logs a warning and DMA performance may
+   degrade; check the CANN/driver version and the reported device/error.
 
 MP mode documentation
 ---------------------
