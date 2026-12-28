@@ -1107,6 +1107,55 @@ def test_reservation_answered_after_the_deadline_is_handed_back():
         assert adapter.pop_completed_store_tasks() == {}
 
 
+def test_store_status_error_fails_only_that_store() -> None:
+    """An error while polling one store fails and aborts that store without
+    losing already-completed results or blocking later stores in flight."""
+    keys_a = [_key(0), _key(1)]
+    keys_b = [_key(2), _key(3)]
+    keys_c = [_key(4), _key(5)]
+    with _adapter(write_enabled=True) as (
+        adapter,
+        req_client,
+        _tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        commit_c: MessagingFuture = MessagingFuture()
+        req_client.p2p_reserve_write.side_effect = [
+            _answered(_PEER_BUFFERS),
+            _answered(MPRequestError("INTERNAL", "boom")),
+            _answered(_PEER_BUFFERS),
+        ]
+        req_client.p2p_finish_write.side_effect = [MessagingFuture(), commit_c]
+        tc_client.submit_write.side_effect = [1, 2]
+        tc_client.query_status.side_effect = [
+            RuntimeError("unknown engine status"),
+            TransferChannelTransferResult(finished=True, succeeded_mask=[True, True]),
+        ]
+
+        task_a = adapter.submit_store_task(keys_a, _store_objects(2))
+        task_b = adapter.submit_store_task(keys_b, _store_objects(2))
+        task_c = adapter.submit_store_task(keys_c, _store_objects(2))
+
+        completed = adapter.pop_completed_store_tasks()
+        assert set(completed) == {task_a, task_b}
+        for task_id in (task_a, task_b):
+            assert completed[task_id].is_successful() is False
+            assert completed[task_id].bytes_transferred() == 0
+        assert [c.args for c in req_client.p2p_finish_write.call_args_list] == [
+            (keys_a, [False, False]),
+            (keys_c, [True, True]),
+        ]
+
+        commit_c.set_result([True, True])
+        completed = adapter.pop_completed_store_tasks()
+        assert set(completed) == {task_c}
+        assert completed[task_c].is_successful() is True
+        assert completed[task_c].bytes_transferred() == 20
+        assert adapter.report_status()["in_flight_stores"] == 0
+        assert adapter.pop_completed_store_tasks() == {}
+
+
 def test_store_after_close_fails_without_asking_the_peer():
     with _adapter(write_enabled=True) as (
         adapter,

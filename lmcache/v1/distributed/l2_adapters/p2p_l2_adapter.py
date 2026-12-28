@@ -1178,7 +1178,28 @@ class P2PL2Adapter(PeerL2AdapterBase):
             completed = super().pop_completed_store_tasks()
             now = time.monotonic()
             for task_id, task in list(self._store_tasks.items()):
-                result = self._advance_store_task(task, now)
+                try:
+                    result = self._advance_store_task(task, now)
+                # One store's error must not drop already-collected results or
+                # wedge the loop ahead of the remaining stores on every poll.
+                except Exception:
+                    logger.exception(
+                        "P2P store to %s failed: unexpected error advancing store",
+                        self._config.peer_mq_server_url,
+                    )
+                    if task.reserved_keys and task.commit_future is None:
+                        try:
+                            self._req_client.p2p_finish_write(
+                                task.reserved_keys,
+                                [False] * len(task.reserved_keys),
+                            )
+                        except Exception:
+                            logger.exception(
+                                "P2P store to %s failed: could not abort "
+                                "reservation; the peer's write TTL reclaims it",
+                                self._config.peer_mq_server_url,
+                            )
+                    result = L2StoreResult(False, 0)
                 if result is not None:
                     del self._store_tasks[task_id]
                     completed[task_id] = result
