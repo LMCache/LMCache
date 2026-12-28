@@ -405,7 +405,7 @@ class LMCacheMPRequestMetadata:
         # always be a multiple of `lmcache_tokens_per_chunk`
         # TODO: This should be checked every time we update the num_stored_tokens
         #
-        # Why computed_tokens uses max(num_vllm_hit_tokens, num_lmcache_hit_tokens):
+        # Why the hit-based count uses max(num_vllm_hit_tokens, num_lmcache_hit_tokens):
         #
         # Both values represent a prefix of tokens whose KV data is already
         # available (either from vLLM APC or from LMCache), so they must NOT
@@ -423,12 +423,17 @@ class LMCacheMPRequestMetadata:
         #   two values, causing under-storing.  Taking the max ensures we
         #   always use the tighter (larger) of the two hit counts.
         #
-        # Lower bound: vLLM's real computed position. Partial hybrid hits
-        # (e.g. DCP) start past the floored vLLM hit.
-        computed_tokens = max(
+        # The bound is vLLM's computed position after this step. Partial
+        # hybrid hits (e.g. DCP) start past the floored vLLM hit, so it can be
+        # larger than the hit-based count. It is smaller when vLLM did not use
+        # the LMCache hit: a request that skips external KV reads (e.g. with
+        # prompt_logprobs) ignores it, and a failed asynchronous load resumes
+        # at the first failed block. The allocated blocks do not catch that,
+        # because the step's last block is often only partly computed. The
+        # hit-based count is used only when no engine position was reported.
+        computed_tokens = tracker.num_engine_computed_tokens or (
             tracker.num_scheduled_tokens
-            + max(tracker.num_vllm_hit_tokens, tracker.num_lmcache_hit_tokens),
-            tracker.num_engine_computed_tokens,
+            + max(tracker.num_vllm_hit_tokens, tracker.num_lmcache_hit_tokens)
         )
         # Each group covers ``len(block_ids) * tokens_per_block`` tokens; the
         # storable prefix is bounded by the least-covered group (e.g.
