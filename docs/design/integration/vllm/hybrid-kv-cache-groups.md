@@ -219,6 +219,17 @@ logical-block granularity. See
 limits (notably: edited groups are byte-opaque — no content-aware processing,
 no cross-backend cache sharing).
 
+### Shared prefixes without a saved state
+
+vLLM saves a recurrent state only where a prefill chunk ends. Two prompts that
+share a document and then differ leave states inside their own text, so LMCache
+can hold the document's attention data with no state at its end, and the hit
+is 0. The lookup reply also reports how far the attention data reaches
+(`PrefetchStatus.full_hit_tokens`), and the connector raises
+`request.shared_prefix_boundary` to it. vLLM then saves a state there while it
+computes the prompt, and the next prompt with the document hits. vLLM does the
+same on its own for prefixes in its GPU cache.
+
 ### MTP and the last prompt block
 
 With MTP, vLLM's scheduler runs the prompt's last full block and its tail in
@@ -241,9 +252,10 @@ is enabled by default, and chunk size equal to the Mamba block size.
 ## Tensor-parallel replicated groups
 
 vLLM marks a layer whose KV cache is identical on every TP rank with
-`max_tp_shards == 1`; an `MLAAttentionSpec` that leaves the field unset is
-treated the same, since the latent cache is one head held in full on every
-rank. The connector tags each replicated group with the number of kv ranks
+`max_tp_shards == 1`. When the field is unset, `MLAAttentionSpec` and legacy
+`SlidingWindowMLASpec` use the same replication rule: each rank holds the
+full latent head. The sliding-window size still controls token retention.
+The connector tags each replicated group with the number of kv ranks
 that share its object, whether the model is pure MLA or, like Kimi K3, mixes
 MLA with sharded KDA state:
 

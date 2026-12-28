@@ -8,6 +8,8 @@ persist, secondary lookup, and capacity management.
 
 # Standard
 from pathlib import Path
+from unittest.mock import patch
+import asyncio
 import errno
 import inspect
 import os
@@ -15,6 +17,7 @@ import select
 import shutil
 import tempfile
 import threading
+import time
 
 # Third Party
 import pytest
@@ -28,7 +31,9 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey  # noqa: E402
 from lmcache.v1.distributed.internal_api import (  # noqa: E402
     L1MemoryDesc,
     L2AdapterListener,
+    L2StoreResult,
 )
+from lmcache.v1.distributed.l2_adapters.base import L2TaskId  # noqa: E402
 from lmcache.v1.distributed.l2_adapters.config import PersistConfig  # noqa: E402
 from lmcache.v1.distributed.l2_adapters.nixl_store_agents.dynamic_nixl_store_agent import (  # noqa: E402, E501
     DynamicNixlStorageAgent,
@@ -447,6 +452,36 @@ class TestStoreInterface:
         task_id1 = adpt.submit_store_task([key1], [obj1])
         task_id2 = adpt.submit_store_task([key2], [obj2])
         assert task_id1 != task_id2
+
+    def test_waiting_store_retries_after_inflight_store_fails(self, adapter):
+        """A store that overlaps a failed in-flight store stores the key itself."""
+        adpt, buf, _ = adapter
+        key = create_object_key(1)
+        obj = create_memory_obj(buf, page_index=0)
+        agent = adpt.nixl_agent
+        real_store = agent.dynamic_store
+        calls = 0
+
+        async def first_store_fails(mem_indices, store_key):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.05)
+            if calls == 1:
+                raise RuntimeError("injected store failure")
+            await real_store(mem_indices, store_key)
+
+        with patch.object(agent, "dynamic_store", side_effect=first_store_fails):
+            task_a = adpt.submit_store_task([key], [obj])
+            task_b = adpt.submit_store_task([key], [obj])
+            completed: dict[L2TaskId, L2StoreResult] = {}
+            while len(completed) < 2:
+                assert wait_for_event_fd(adpt.get_store_event_fd(), timeout=5.0)
+                completed.update(adpt.pop_completed_store_tasks())
+
+        assert not completed[task_a].is_successful()
+        assert completed[task_b].is_successful()
+        assert completed[task_b].bytes_transferred() == PAGE_SIZE
+        assert adpt.get_usage().total_bytes_used == PAGE_SIZE
 
 
 # =============================================================================
@@ -1430,16 +1465,30 @@ class TestIndexConsistency:
         assert adpt.get_usage().total_bytes_used == 0
         adpt.close()
 
-    def test_store_during_delete_is_skipped(
+    def test_store_during_delete_waits_for_the_unlink(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """A store of a key being deleted must not publish a file.
+        """A store of a key being deleted waits, then stores the key.
 
-        The pending unlink would remove it and leave an index entry with no
-        file behind.
+        Publishing earlier would let the pending unlink remove the new file;
+        skipping the key would report success for a key that is not stored.
         """
         buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
         adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+        events: list[str] = []
+
+        class _OrderListener(_RecordingListener):
+            def on_l2_keys_stored(
+                self, keys: list[ObjectKey], sizes: list[int]
+            ) -> None:
+                events.append("stored")
+
+            def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
+                # Give a store released too early time to be announced first.
+                time.sleep(0.1)
+                events.append("deleted")
+
+        adpt.register_listener(_OrderListener())
         key = create_object_key(1)
         store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=0)])
         reached, release = _hold_delete(adpt, monkeypatch)
@@ -1447,18 +1496,58 @@ class TestIndexConsistency:
         deleter.start()
         try:
             assert reached.wait(timeout=5.0)
-            store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=1)])
+            task_id = adpt.submit_store_task(
+                [key], [create_memory_obj(buffer, page_index=1)]
+            )
+            _submitted_stores_have_started(adpt)
+            early = adpt.pop_completed_store_tasks()
         finally:
             release.set()
             deleter.join(timeout=5.0)
 
-        assert not _lookup_hit(adpt, key)
-        assert list_data_files(tmp_path) == []
-        # The key can be stored again once the delete is done.
-        store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=1)])
+        assert not early, "The store must not finish before the unlink"
+        result = _collect_store_results(adpt, 1)[task_id]
+        assert result.is_successful()
+        assert result.bytes_transferred() == PAGE_SIZE
+        # The delete is announced first: the other order would make listeners
+        # (e.g. the eviction policy) forget a key that is stored.
+        assert events == ["stored", "deleted", "stored"]
+        assert adpt.get_usage().total_bytes_used == PAGE_SIZE
         assert _lookup_hit(adpt, key)
         assert _load_ok(adpt, buffer, key)
         adpt.close()
+
+    def test_close_with_a_store_waiting_for_a_delete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """close() cancels a store waiting for a delete that ends later."""
+        buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8)
+        adpt, _, _ = create_adapter_for_path(tmp_path, buffer)
+        key = create_object_key(1)
+        store_and_wait(adpt, [key], [create_memory_obj(buffer, page_index=0)])
+        reached, release = _hold_delete(adpt, monkeypatch)
+        errors: list[BaseException] = []
+
+        def delete() -> None:
+            try:
+                adpt.delete([key])
+            except BaseException as e:
+                errors.append(e)
+
+        deleter = threading.Thread(target=delete)
+        deleter.start()
+        try:
+            assert reached.wait(timeout=5.0)
+            adpt.submit_store_task([key], [create_memory_obj(buffer, page_index=1)])
+            _submitted_stores_have_started(adpt)
+            adpt.close()
+        finally:
+            release.set()
+            deleter.join(timeout=5.0)
+
+        assert not deleter.is_alive()
+        assert errors == []
+        assert list_data_files(tmp_path) == []
 
     @pytest.mark.parametrize(
         "error",
@@ -1721,3 +1810,412 @@ def test_store_uses_hashed_layout_and_loads_back():
     finally:
         adpt.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def _store_loop_barrier() -> None:
+    """Run after the already submitted store has entered its first await."""
+
+
+def _submitted_stores_have_started(adpt) -> None:
+    asyncio.run_coroutine_threadsafe(_store_loop_barrier(), adpt._loop).result(
+        timeout=5
+    )
+
+
+def _collect_store_results(adpt, count):
+    completed = {}
+    while len(completed) < count:
+        assert wait_for_event_fd(adpt.get_store_event_fd(), timeout=5)
+        completed.update(adpt.pop_completed_store_tasks())
+    return completed
+
+
+@pytest.mark.parametrize("owner_fails", [False, True])
+def test_overlap_waits_for_owner_before_reporting_success(adapter, owner_fails):
+    """A second public submit waits and either skips a commit or repairs a failure."""
+    adpt, buf, _ = adapter
+    key = create_object_key(81)
+    started = threading.Event()
+    release = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    calls = []
+
+    async def hold_first(mem_indices, store_key):
+        calls.append(store_key)
+        if len(calls) == 1:
+            started.set()
+            await release.wait()
+            if owner_fails:
+                raise RuntimeError("controlled owner failure")
+        await real_store(mem_indices, store_key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_first):
+        first = adpt.submit_store_task([key], [create_memory_obj(buf, 0, 11)])
+        assert started.wait(timeout=5)
+        second = adpt.submit_store_task([key], [create_memory_obj(buf, 1, 22)])
+        _submitted_stores_have_started(adpt)
+        early = adpt.pop_completed_store_tasks()
+        adpt._loop.call_soon_threadsafe(release.set)
+        complete = dict(early)
+        complete.update(_collect_store_results(adpt, 2 - len(early)))
+
+    assert second not in early, "An overlapping store must not report early success"
+    assert complete[first].is_successful() is (not owner_fails)
+    assert complete[first].bytes_transferred() == (0 if owner_fails else PAGE_SIZE)
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == (PAGE_SIZE if owner_fails else 0)
+    assert len(calls) == (2 if owner_fails else 1)
+    assert adpt.get_usage().total_bytes_used == PAGE_SIZE
+
+
+def test_partial_overlap_preserves_committed_and_repaired_keys(adapter):
+    """A failed shared key must not hide another owner's successful key."""
+    adpt, buf, _ = adapter
+    failed, kept, extra = [create_object_key(i) for i in [82, 83, 84]]
+    started = threading.Event()
+    release = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts = {}
+
+    async def one_failure(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if key == failed and attempts[key] == 1:
+            started.set()
+            await release.wait()
+            raise RuntimeError("controlled partial failure")
+        await real_store(mem_indices, key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=one_failure):
+        first = adpt.submit_store_task(
+            [failed, kept], [create_memory_obj(buf, 0), create_memory_obj(buf, 1)]
+        )
+        assert started.wait(timeout=5)
+        second = adpt.submit_store_task(
+            [failed, extra], [create_memory_obj(buf, 2), create_memory_obj(buf, 3)]
+        )
+        _submitted_stores_have_started(adpt)
+        early = adpt.pop_completed_store_tasks()
+        adpt._loop.call_soon_threadsafe(release.set)
+        complete = dict(early)
+        complete.update(_collect_store_results(adpt, 2 - len(early)))
+
+    assert second not in early
+    assert not complete[first].is_successful()
+    # L2StoreResult uses a failure sentinel, not a partial byte count.
+    assert complete[first].bytes_transferred() == 0
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == 2 * PAGE_SIZE
+    assert attempts == {failed: 2, kept: 1, extra: 1}
+    assert adpt.get_usage().total_bytes_used == 3 * PAGE_SIZE
+    lookup = adpt.submit_lookup_and_lock_task([failed, kept, extra], {0: _EMPTY_LAYOUT})
+    assert wait_for_event_fd(adpt.get_lookup_and_lock_event_fd(), timeout=5)
+    found = adpt.query_lookup_and_lock_result(lookup)
+    assert found is not None and all(found.test(i) for i in range(3))
+    adpt.submit_unlock([failed, kept, extra])
+
+
+def test_overlap_stores_other_keys_without_waiting(adapter):
+    """Keys no other task is storing are stored before the owner finishes."""
+    adpt, buf, _ = adapter
+    shared, other = create_object_key(85), create_object_key(86)
+    started = threading.Event()
+    other_stored = threading.Event()
+    release = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+
+    async def hold_shared(mem_indices, key):
+        if key == shared and not started.is_set():
+            started.set()
+            await release.wait()
+        await real_store(mem_indices, key)
+        if key == other:
+            other_stored.set()
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_shared):
+        first = adpt.submit_store_task([shared], [create_memory_obj(buf, 0)])
+        assert started.wait(timeout=5)
+        second = adpt.submit_store_task(
+            [shared, other], [create_memory_obj(buf, 1), create_memory_obj(buf, 2)]
+        )
+        other_stored_early = other_stored.wait(timeout=5)
+        adpt._loop.call_soon_threadsafe(release.set)
+        complete = _collect_store_results(adpt, 2)
+
+    assert other_stored_early, "A non-overlapping key must not wait for the owner"
+    assert complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == PAGE_SIZE
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_overlap_announces_other_keys_before_owner_finishes(adapter):
+    """A stored key is counted and announced before the owner finishes."""
+    adpt, buf, _ = adapter
+    shared, other = create_object_key(87), create_object_key(88)
+    started = threading.Event()
+    other_announced = threading.Event()
+    release = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+
+    class _SignalingListener(_RecordingListener):
+        def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+            super().on_l2_keys_stored(keys, sizes)
+            if other in keys:
+                other_announced.set()
+
+    listener = _SignalingListener()
+    adpt.register_listener(listener)
+
+    async def hold_shared(mem_indices, key):
+        if key == shared and not started.is_set():
+            started.set()
+            await release.wait()
+        await real_store(mem_indices, key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_shared):
+        first = adpt.submit_store_task([shared], [create_memory_obj(buf, 0)])
+        assert started.wait(timeout=5)
+        second = adpt.submit_store_task(
+            [shared, other], [create_memory_obj(buf, 1), create_memory_obj(buf, 2)]
+        )
+        announced_early = other_announced.wait(timeout=5)
+        usage_early = adpt.get_usage().total_bytes_used
+        adpt._loop.call_soon_threadsafe(release.set)
+        complete = _collect_store_results(adpt, 2)
+
+    assert announced_early, "A stored key must be announced before the owner finishes"
+    assert usage_early == PAGE_SIZE
+    assert complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == PAGE_SIZE
+    assert listener.stored.count([other]) == 1
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_overlap_retries_failed_key_while_another_owner_runs(adapter):
+    """A failed owner's key is retried without waiting for other owners."""
+    adpt, buf, _ = adapter
+    failed, slow = create_object_key(89), create_object_key(90)
+    started = {failed: threading.Event(), slow: threading.Event()}
+    release = {failed: asyncio.Event(), slow: asyncio.Event()}
+    retried = threading.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts: dict[ObjectKey, int] = {}
+
+    async def hold_owners(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            started[key].set()
+            await release[key].wait()
+            if key == failed:
+                raise RuntimeError("controlled owner failure")
+        await real_store(mem_indices, key)
+        if key == failed:
+            retried.set()
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_owners):
+        first = adpt.submit_store_task([failed], [create_memory_obj(buf, 0)])
+        second = adpt.submit_store_task([slow], [create_memory_obj(buf, 1)])
+        assert started[failed].wait(timeout=5)
+        assert started[slow].wait(timeout=5)
+        third = adpt.submit_store_task(
+            [failed, slow], [create_memory_obj(buf, 2), create_memory_obj(buf, 3)]
+        )
+        _submitted_stores_have_started(adpt)
+        adpt._loop.call_soon_threadsafe(release[failed].set)
+        retried_early = retried.wait(timeout=5)
+        adpt._loop.call_soon_threadsafe(release[slow].set)
+        complete = _collect_store_results(adpt, 3)
+
+    assert retried_early, "A failed key must be retried before other owners finish"
+    assert not complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[third].is_successful()
+    assert complete[third].bytes_transferred() == PAGE_SIZE
+    assert attempts == {failed: 2, slow: 1}
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_overlap_retries_key_whose_owner_failed_before_the_wait(adapter):
+    """A key whose owner failed before this task waited for it is retried."""
+    adpt, buf, _ = adapter
+    failed, slow, own = [create_object_key(i) for i in [91, 92, 93]]
+    started = {key: threading.Event() for key in [failed, slow, own]}
+    release = {key: asyncio.Event() for key in [failed, slow, own]}
+    retried = threading.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts: dict[ObjectKey, int] = {}
+
+    async def hold_first_attempt(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            started[key].set()
+            await release[key].wait()
+            if key == failed:
+                raise RuntimeError("controlled owner failure")
+        await real_store(mem_indices, key)
+        if key == failed:
+            retried.set()
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_first_attempt):
+        first = adpt.submit_store_task([failed], [create_memory_obj(buf, 0)])
+        second = adpt.submit_store_task([slow], [create_memory_obj(buf, 1)])
+        assert started[failed].wait(timeout=5)
+        assert started[slow].wait(timeout=5)
+        third = adpt.submit_store_task(
+            [failed, slow, own],
+            [create_memory_obj(buf, i) for i in [2, 3, 4]],
+        )
+        assert started[own].wait(timeout=5)
+        # The owner fails while the third task is still writing its own key.
+        adpt._loop.call_soon_threadsafe(release[failed].set)
+        complete = _collect_store_results(adpt, 1)
+        adpt._loop.call_soon_threadsafe(release[own].set)
+        retried_early = retried.wait(timeout=5)
+        adpt._loop.call_soon_threadsafe(release[slow].set)
+        complete.update(_collect_store_results(adpt, 2))
+
+    assert retried_early, "A key whose owner already failed must not wait"
+    assert not complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[third].is_successful()
+    assert complete[third].bytes_transferred() == 2 * PAGE_SIZE
+    assert attempts == {failed: 2, slow: 1, own: 1}
+    assert adpt.get_usage().total_bytes_used == 3 * PAGE_SIZE
+
+
+def test_failed_key_is_released_before_the_rest_of_its_batch(adapter):
+    """A key whose write failed can be retried while its batch still writes."""
+    adpt, buf, _ = adapter
+    failed, slow = create_object_key(94), create_object_key(95)
+    started = {failed: threading.Event(), slow: threading.Event()}
+    release = {failed: asyncio.Event(), slow: asyncio.Event()}
+    retry_started = threading.Event()
+    release_retry = asyncio.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts: dict[ObjectKey, int] = {}
+
+    async def hold_writes(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            started[key].set()
+            await release[key].wait()
+            if key == failed:
+                raise RuntimeError("controlled write failure")
+        else:
+            retry_started.set()
+            await release_retry.wait()
+        await real_store(mem_indices, key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_writes):
+        first = adpt.submit_store_task(
+            [failed, slow], [create_memory_obj(buf, 0), create_memory_obj(buf, 1)]
+        )
+        assert started[failed].wait(timeout=5)
+        assert started[slow].wait(timeout=5)
+        second = adpt.submit_store_task([failed], [create_memory_obj(buf, 2)])
+        _submitted_stores_have_started(adpt)
+        adpt._loop.call_soon_threadsafe(release[failed].set)
+        retried_early = retry_started.wait(timeout=5)
+        # The first task finishes while the second one is retrying the key.
+        adpt._loop.call_soon_threadsafe(release[slow].set)
+        complete = _collect_store_results(adpt, 1)
+        reserved_after_first = adpt._total_bytes
+        adpt._loop.call_soon_threadsafe(release_retry.set)
+        complete.update(_collect_store_results(adpt, 1))
+
+    assert retried_early, "A failed key must be released before its batch ends"
+    assert not complete[first].is_successful()
+    assert reserved_after_first == 2 * PAGE_SIZE
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == PAGE_SIZE
+    assert attempts == {failed: 2, slow: 1}
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_stored_key_is_committed_before_the_rest_of_its_batch(adapter):
+    """A key whose write succeeded is usable while its batch still writes."""
+    adpt, buf, _ = adapter
+    fast, slow = create_object_key(96), create_object_key(97)
+    started = {fast: threading.Event(), slow: threading.Event()}
+    release = {fast: asyncio.Event(), slow: asyncio.Event()}
+    real_store = adpt.nixl_agent.dynamic_store
+    listener = _RecordingListener()
+    adpt.register_listener(listener)
+
+    async def hold_writes(mem_indices, key):
+        started[key].set()
+        await release[key].wait()
+        await real_store(mem_indices, key)
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_writes):
+        first = adpt.submit_store_task(
+            [fast, slow], [create_memory_obj(buf, 0), create_memory_obj(buf, 1)]
+        )
+        assert started[fast].wait(timeout=5)
+        assert started[slow].wait(timeout=5)
+        second = adpt.submit_store_task([fast], [create_memory_obj(buf, 2)])
+        _submitted_stores_have_started(adpt)
+        adpt._loop.call_soon_threadsafe(release[fast].set)
+        # The second task only needs ``fast``, so it must finish while the
+        # first task is still writing ``slow``.
+        wait_for_event_fd(adpt.get_store_event_fd(), timeout=5)
+        early = adpt.pop_completed_store_tasks()
+        announced_early = list(listener.stored)
+        usage_early = adpt.get_usage().total_bytes_used
+        adpt._loop.call_soon_threadsafe(release[slow].set)
+        complete = dict(early)
+        complete.update(_collect_store_results(adpt, 2 - len(early)))
+
+    assert second in early, "A waiter must not wait for the rest of the batch"
+    assert first not in early
+    assert announced_early == [[fast]]
+    assert usage_early == PAGE_SIZE
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == 0
+    assert complete[first].is_successful()
+    assert complete[first].bytes_transferred() == 2 * PAGE_SIZE
+    assert listener.stored == [[fast], [slow]]
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE
+
+
+def test_overlap_retries_failed_key_while_own_write_runs(adapter):
+    """A failed owner's key is retried while this task still writes others."""
+    adpt, buf, _ = adapter
+    failed, own = create_object_key(98), create_object_key(99)
+    started = {failed: threading.Event(), own: threading.Event()}
+    release = {failed: asyncio.Event(), own: asyncio.Event()}
+    retried = threading.Event()
+    real_store = adpt.nixl_agent.dynamic_store
+    attempts: dict[ObjectKey, int] = {}
+
+    async def hold_first_attempt(mem_indices, key):
+        attempts[key] = attempts.get(key, 0) + 1
+        if attempts[key] == 1:
+            started[key].set()
+            await release[key].wait()
+            if key == failed:
+                raise RuntimeError("controlled owner failure")
+        await real_store(mem_indices, key)
+        if key == failed:
+            retried.set()
+
+    with patch.object(adpt.nixl_agent, "dynamic_store", side_effect=hold_first_attempt):
+        first = adpt.submit_store_task([failed], [create_memory_obj(buf, 0)])
+        assert started[failed].wait(timeout=5)
+        second = adpt.submit_store_task(
+            [failed, own], [create_memory_obj(buf, 1), create_memory_obj(buf, 2)]
+        )
+        assert started[own].wait(timeout=5)
+        # The owner fails while the second task is still writing ``own``.
+        adpt._loop.call_soon_threadsafe(release[failed].set)
+        retried_early = retried.wait(timeout=5)
+        adpt._loop.call_soon_threadsafe(release[own].set)
+        complete = _collect_store_results(adpt, 2)
+
+    assert retried_early, "A failed key must be retried while other writes run"
+    assert not complete[first].is_successful()
+    assert complete[second].is_successful()
+    assert complete[second].bytes_transferred() == 2 * PAGE_SIZE
+    assert attempts == {failed: 2, own: 1}
+    assert adpt.get_usage().total_bytes_used == 2 * PAGE_SIZE

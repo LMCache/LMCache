@@ -29,7 +29,7 @@ from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 logger = init_logger(__name__)
 
 
-class ManagementModule(DiscoverableModule):
+class ManagementModule(DiscoverableModule, EngineModule):
     """Handles management and utility operations for the cache engine.
 
     Owns the lock used during cache clearing and provides handlers for

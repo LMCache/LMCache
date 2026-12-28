@@ -7,6 +7,7 @@ name: Build CPU Artifacts
 # 3.12. It is built against the torch version pinned in pyproject.toml.
 
 on:
+    workflow_dispatch:
     workflow_call:
         inputs:
             macos_only:
@@ -23,9 +24,14 @@ on:
             - 'pyproject.toml'
             - 'MANIFEST.in'
             - 'csrc/**'
+            - 'rust/core/**'
+            - 'tests/v1/distributed/rust_core_contract/**'
             - 'requirements/common.txt'
             - 'requirements/build.txt'
             - 'lmcache/__init__.py'
+            - 'lmcache/v1/common/identity.py'
+            - 'lmcache/v1/common/custom_types.py'
+            - 'lmcache/v1/distributed/**'
             - '.github/workflows/build_cpu_artifacts.yml'
             - '.github/actions/build-artifacts/action.yml'
 
@@ -49,6 +55,8 @@ jobs:
         if: inputs.macos_only != true && github.event.pull_request.draft != true
         name: Build CPU artifacts
         runs-on: ubuntu-24.04
+        env:
+            LMCACHE_BUILD_RUST_CORE: "1"
         steps:
             - name: "Harden Runner"
               uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -70,6 +78,11 @@ jobs:
                 pip_packages: build
                 requirements_file: requirements/build.txt
                 release_tag_pattern: '^v[0-9]+\.[0-9]+\.[0-9]+$'
+
+            - name: Install the Rust core toolchain
+              run: |
+                rustup toolchain install 1.83.0 --profile minimal
+                echo RUSTUP_TOOLCHAIN=1.83.0 >> "$GITHUB_ENV"
 
             - name: Clean up release artifacts
               run: |
@@ -113,7 +126,10 @@ jobs:
               working-directory: ${{ runner.temp }}
               run: |
                 set -e
-                pip install ${{ github.workspace }}/dist/lmcache-*.whl
+                pip install pytest "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
+                python -I -c "from lmcache.v1.distributed._rust_core import ObjectKeyIdentity"
+                python -I -m pytest --import-mode=importlib -q \
+                  "${GITHUB_WORKSPACE}/tests/v1/distributed/rust_core_contract"
                 python -c "
                 import lmcache
                 assert lmcache.torch_device_type == 'cpu', lmcache.torch_device_type
@@ -131,6 +147,17 @@ jobs:
                 assert not hasattr(lmcache.device_ops, 'TransferDirection')
                 "
 
+            - name: Verify the default CPU build excludes Rust after an opt-in build
+              run: |
+                fallback_dir="$RUNNER_TEMP/lmcache-cpu-without-rust"
+                env -u LMCACHE_BUILD_RUST_CORE NO_GPU_EXT=1 python -m build \
+                  --wheel --no-isolation --skip-dependency-check --outdir "$fallback_dir"
+                contents="$(unzip -Z1 "$fallback_dir"/lmcache-*.whl)"
+                if grep -qE '^lmcache/v1/distributed/_rust_core\.' <<< "$contents"; then
+                  echo "::error::default CPU wheel includes the optional Rust core"
+                  exit 1
+                fi
+
             - name: Upload CPU release artifacts to GHA
               uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
               with:
@@ -143,6 +170,7 @@ jobs:
         runs-on: macos-15
         env:
             MACOSX_DEPLOYMENT_TARGET: "14.0"
+            LMCACHE_BUILD_RUST_CORE: "1"
         steps:
             - name: "Harden Runner"
               uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
@@ -177,6 +205,11 @@ jobs:
             - name: Pin release version from tag (setuptools-scm)
               if: startsWith(github.ref, 'refs/tags/v')
               run: echo "SETUPTOOLS_SCM_PRETEND_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+            - name: Install the Rust core toolchain
+              run: |
+                rustup toolchain install 1.83.0 --profile minimal
+                echo RUSTUP_TOOLCHAIN=1.83.0 >> "$GITHUB_ENV"
 
             - name: Clean up release artifacts
               run: rm -rf dist/
@@ -233,7 +266,7 @@ jobs:
                 python -m venv venv-macos-cpu
                 TORCH_SPEC="$(grep -oE 'torch==[0-9][0-9.]*' "${GITHUB_WORKSPACE}/pyproject.toml" | head -1)"
                 venv-macos-cpu/bin/pip install "${TORCH_SPEC}"
-                venv-macos-cpu/bin/pip install "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
+                venv-macos-cpu/bin/pip install pytest "${GITHUB_WORKSPACE}"/dist/lmcache-*.whl
 
             - name: Smoke-test the installed Apple Silicon CPU wheel
               working-directory: ${{ runner.temp }}
@@ -246,7 +279,10 @@ jobs:
                 assert hasattr(native, 'TransferDirection')
                 import lmcache.lmcache_redis
                 import lmcache.lmcache_fs
+                from lmcache.v1.distributed._rust_core import ObjectKeyIdentity
                 "
+                venv-macos-cpu/bin/python -I -m pytest --import-mode=importlib -q \
+                  "${GITHUB_WORKSPACE}/tests/v1/distributed/rust_core_contract"
                 venv-macos-cpu/bin/lmcache server --help
 
             - name: Upload Apple Silicon CPU release artifact to GHA

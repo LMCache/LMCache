@@ -12,6 +12,7 @@ trap 'echo "ERROR: setup-sglang-client-wheel-env.sh failed at line $LINENO (exit
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${REPO_ROOT}/.buildkite/k3_tests/common_scripts/helpers.sh"
 check_gpu_health 80
+export_runtime_cuda_arch_list
 merge_pr_base_branch
 source "${REPO_ROOT}/.buildkite/k3_harness/resolve-pinned-sglang.sh"
 

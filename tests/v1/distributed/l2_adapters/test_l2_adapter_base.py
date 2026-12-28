@@ -8,13 +8,18 @@ exposes them through ``get_usage()``. Adapters drive accounting by passing
 """
 
 # Standard
+from collections.abc import Iterator
+import select
 import threading
 
 # Third Party
 import pytest
+import torch
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     MemoryLayoutDesc,
     MemoryResidency,
     MemorySegment,
@@ -27,6 +32,16 @@ from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
 )
+from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
+    MockL2Adapter,
+    MockL2AdapterConfig,
+)
+from lmcache.v1.memory_management import (
+    MemoryFormat,
+    MemoryObjMetadata,
+    TensorMemoryObj,
+)
+from lmcache.v1.platform import consume_fd
 
 
 def _make_key(chunk_id: int, salt: str = "") -> ObjectKey:
@@ -332,3 +347,126 @@ class TestListenersStillFire:
         k = _make_key(1)
         a._notify_keys_accessed([k])
         assert lst.accessed == [[k]]
+
+
+# ---------------------------------------------------------------------------
+# 2D lookup-and-lock contract, on an adapter that does not override the pair
+# ---------------------------------------------------------------------------
+
+_LAYOUT_A = MemoryLayoutDesc(shapes=[torch.Size([1])], dtypes=[torch.float32])
+_LAYOUT_B = MemoryLayoutDesc(shapes=[torch.Size([2])], dtypes=[torch.float16])
+
+
+def _memory_obj(size: int = 16) -> TensorMemoryObj:
+    meta = MemoryObjMetadata(
+        shape=torch.Size([size]),
+        dtype=torch.float32,
+        address=0,
+        phy_size=size * 4,
+        fmt=MemoryFormat.KV_2LTD,
+        ref_count=1,
+    )
+    return TensorMemoryObj(
+        torch.zeros(size, dtype=torch.float32), meta, parent_allocator=None
+    )
+
+
+def _wait_fd(event_fd: int) -> None:
+    poller = select.poll()
+    poller.register(event_fd, select.POLLIN)
+    assert poller.poll(5000), "event fd was never signaled"
+    consume_fd(event_fd)
+
+
+def _store(adapter: L2AdapterInterface, keys: list[ObjectKey]) -> None:
+    adapter.submit_store_task(keys, [_memory_obj() for _ in keys])
+    _wait_fd(adapter.get_store_event_fd())
+    adapter.pop_completed_store_tasks()
+
+
+def _bits(bitmap: Bitmap) -> list[bool]:
+    return [bitmap.test(i) for i in range(len(bitmap))]
+
+
+def _lookup_2d(
+    adapter: L2AdapterInterface,
+    key_groups: list[GroupedObjectKeys],
+    skip: list[Bitmap] | None = None,
+) -> list[list[bool]]:
+    task_id = adapter.submit_lookup_and_lock_2d_task(key_groups, skip)
+    _wait_fd(adapter.get_lookup_and_lock_event_fd())
+    result = adapter.query_lookup_and_lock_2d_result(task_id, key_groups)
+    assert result is not None
+    adapter.submit_unlock([key for row in key_groups for key in row.keys])
+    return [_bits(row) for row in result]
+
+
+@pytest.fixture
+def mock_adapter() -> Iterator[MockL2Adapter]:
+    adapter = MockL2Adapter(
+        MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+    )
+    yield adapter
+    adapter.close()
+
+
+def _uneven_key_groups() -> list[GroupedObjectKeys]:
+    """Three rows of 3, 0 and 2 keys in two object groups."""
+    return [
+        GroupedObjectKeys(
+            keys=[_make_key(0), _make_key(1), _make_key(2)],
+            object_group_id=0,
+            layout_desc=_LAYOUT_A,
+        ),
+        GroupedObjectKeys(keys=[], object_group_id=1, layout_desc=_LAYOUT_B),
+        GroupedObjectKeys(
+            keys=[_make_key(10), _make_key(11)],
+            object_group_id=1,
+            layout_desc=_LAYOUT_B,
+        ),
+    ]
+
+
+_STORED = [_make_key(0), _make_key(2), _make_key(11)]
+_FOUND_ROWS = [[True, False, True], [], [False, True]]
+
+
+class TestLookupAndLock2DContract:
+    def test_result_has_one_row_per_key_group_marking_found_cells(
+        self, mock_adapter: MockL2Adapter
+    ) -> None:
+        _store(mock_adapter, _STORED)
+
+        assert _lookup_2d(mock_adapter, _uneven_key_groups()) == _FOUND_ROWS
+
+    def test_skip_is_a_hint_and_needed_cells_are_reported(
+        self, mock_adapter: MockL2Adapter
+    ) -> None:
+        _store(mock_adapter, _STORED)
+        # Skip the first two cells of row 0 and the last cell of row 2.
+        skip = [Bitmap(3, 2), Bitmap(0), Bitmap(2)]
+        skip[2].set(1)
+
+        rows = _lookup_2d(mock_adapter, _uneven_key_groups(), skip)
+
+        assert [len(row) for row in rows] == [3, 0, 2]
+        for row, skip_row, found_row in zip(rows, skip, _FOUND_ROWS, strict=True):
+            for i, bit in enumerate(row):
+                if skip_row.test(i):
+                    # A skipped cell may be reported, but only if it is found.
+                    assert not bit or found_row[i]
+                else:
+                    assert bit == found_row[i]
+
+    def test_query_returns_none_while_the_task_is_pending(self) -> None:
+        # _StubAdapter never completes a lookup.
+        adapter = _StubAdapter()
+        key_groups = _uneven_key_groups()
+        task_id = adapter.submit_lookup_and_lock_2d_task(key_groups)
+        assert adapter.query_lookup_and_lock_2d_result(task_id, key_groups) is None
+
+    def test_query_without_key_groups_raises(self) -> None:
+        adapter = _StubAdapter()
+        task_id = adapter.submit_lookup_and_lock_2d_task(_uneven_key_groups())
+        with pytest.raises(ValueError, match="key_groups"):
+            adapter.query_lookup_and_lock_2d_result(task_id)

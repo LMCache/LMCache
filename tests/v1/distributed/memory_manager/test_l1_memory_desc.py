@@ -36,6 +36,7 @@ class _FakeMixedMemoryAllocator(MixedMemoryAllocator):
     def __init__(self, shm_name: str | None) -> None:
         self.buffer = torch.empty(_FINAL_SIZE, dtype=torch.uint8)
         self.shm_name = shm_name
+        self.use_hugepages = False
 
     def close(self) -> None:
         pass

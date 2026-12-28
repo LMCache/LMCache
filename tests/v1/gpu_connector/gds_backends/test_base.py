@@ -106,6 +106,7 @@ def extra_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
         ("12.9", None, "hipfile", "ROCm"),
         (None, None, "ugds", "ROCm or CUDA"),
         (None, None, "phx", "ROCm or CUDA"),
+        (None, "6.3", "opends", "CUDA"),
         (None, None, "auto", "no default GDS backend"),
     ],
 )
@@ -119,6 +120,7 @@ def test_existing_backend_restrictions_are_preserved(
     monkeypatch.setattr(torch.version, "cuda", cuda_version)
     monkeypatch.setattr(torch.version, "hip", hip_version)
     monkeypatch.setattr(torch, "npu", None, raising=False)
+    monkeypatch.setattr(torch.version, "xpu", None)
     with pytest.raises(ValueError, match=error):
         create_backend(name)
 
@@ -133,6 +135,7 @@ def test_explicit_backend_accepts_both_existing_builds(
 ) -> None:
     monkeypatch.setattr(torch.version, "cuda", cuda)
     monkeypatch.setattr(torch.version, "hip", hip)
+    monkeypatch.setattr(torch.version, "xpu", None)
     assert create_backend(name).name == name
 
 
@@ -145,6 +148,7 @@ def test_new_backend_needs_no_public_platform_or_dispatch_change(
     monkeypatch.setattr(torch.version, "cuda", None)
     monkeypatch.setattr(torch.version, "hip", None)
     monkeypatch.setattr(torch, "npu", None, raising=False)
+    monkeypatch.setattr(torch.version, "xpu", None)
     backend = create_backend(selection)
     assert isinstance(backend, OtherBackend)
     ctx = GDSContext(backend)

@@ -15,20 +15,15 @@ fail() {
   exit 1
 }
 
-[ -f /opt/intel/oneapi/setvars.sh ] || fail "/opt/intel/oneapi/setvars.sh not found"
+[ -f /opt/intel/oneapi/setvars.sh ] || fail "Intel oneAPI setup script not found"
 # shellcheck disable=SC1091
 log "enable Intel XPU runtime environment"
 set +u
 source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true
 set -u
 
-log "checking torch.xpu and xpu h/w availability"
-python - <<'PY'
-import torch
-
-assert hasattr(torch, "xpu") and torch.xpu.is_available(), "Intel XPU not available in pod"
-print("torch.xpu.is_available() = True")
-PY
+log "checking the XPU allocated to this pod"
+python "${SCRIPT_DIR}/record_device_identity.py"
 
 cd "${REPO_ROOT}"
 

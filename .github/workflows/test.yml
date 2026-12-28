@@ -69,6 +69,7 @@ jobs:
     outputs:
       frontend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.frontend == 'true' }}
       lmcache: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || steps.filter.outputs.lmcache == 'true' }}
+      rust_core: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || steps.filter.outputs.rust_core == 'true' }}
       raw_block: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || inputs.force_rust == true || steps.filter.outputs.raw_block == 'true' }}
       hf3fs_native: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'release' || steps.filter.outputs.hf3fs_native == 'true' }}
       token_drop: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.token_drop == 'true' }}
@@ -115,6 +116,11 @@ jobs:
               - '.github/workflows/test.yml'
               - '.github/scripts/pr-ci-scope.sh'
               - '!operator/**'
+            rust_core:
+              - 'rust/core/**'
+              - 'lmcache/v1/common/identity.py'
+              - 'tests/v1/distributed/rust_core_contract/**'
+              - '.github/workflows/test.yml'
             raw_block:
               - 'rust/raw_block/**'
               - 'lmcache/v1/distributed/l2_adapters/raw_block/**'
@@ -272,6 +278,18 @@ jobs:
           ), "Prefix-cache publication test was not executed"
           print(f"{len(cases)} token-dropping tests passed, 0 skipped")
           PY
+
+  rust-core-unit-tests:
+    needs: changes
+    if: needs.changes.outputs.rust_core == 'true'
+    name: Rust core unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+      - name: Run the Rust core unit tests on the minimum supported toolchain
+        run: |
+          rustup toolchain install 1.83.0 --profile minimal
+          PYO3_NO_PYTHON=1 cargo +1.83.0 test --locked --manifest-path rust/core/Cargo.toml
 
   rust-unit-tests:
     needs: changes

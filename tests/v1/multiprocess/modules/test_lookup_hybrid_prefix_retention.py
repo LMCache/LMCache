@@ -65,20 +65,17 @@ def _make_ctx(
         A context whose storage manager records the touched keys.
     """
     ctx = MagicMock()
-    token_hasher = MagicMock()
+    token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = [
         bytes([chunk]) * 4 for chunk in range(n_chunks)
     ]
-    ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
-    ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
-    ctx.layout_desc_registry.find.return_value = MagicMock()
-    ctx.layout_desc_registry.find_attn_desc.return_value = MagicMock(
+    registration = ctx.layout_desc_registry.get_registration.return_value
+    registration.token_hasher = token_hasher
+    registration.attn_desc = MagicMock(
         num_chunks_in_sw=[-1] * num_groups, num_object_groups=num_groups
     )
-    ctx.layout_desc_registry.find_shard_replication_desc.return_value = (
-        shard_replication_desc
-    )
-    ctx.layout_desc_registry.find_group_layout_descs.return_value = {
+    registration.shard_replication_desc = shard_replication_desc
+    registration.group_layout_descs = {
         group: MagicMock() for group in range(num_groups)
     }
     return ctx
@@ -147,7 +144,7 @@ def test_covered_prefix_touch_keeps_chunk_major_across_groups():
     LookupModule(ctx).lookup(key, 1)
 
     touched = ctx.storage_manager.touch_cached_keys.call_args.args[0]
-    hashes = ctx.layout_desc_registry.get_token_hasher.return_value
+    hashes = ctx.layout_desc_registry.get_registration.return_value.token_hasher
     per_group = ipc_key_to_object_keys(
         key,
         hashes.compute_packed_chunk_hashes.return_value,
@@ -186,7 +183,7 @@ def test_covered_prefix_touch_keeps_chunk_major_with_heterogeneous_replication()
     LookupModule(ctx).lookup(key, 1)
 
     touched = ctx.storage_manager.touch_cached_keys.call_args.args[0]
-    hashes = ctx.layout_desc_registry.get_token_hasher.return_value
+    hashes = ctx.layout_desc_registry.get_registration.return_value.token_hasher
     per_group = ipc_key_to_object_keys(
         key,
         hashes.compute_packed_chunk_hashes.return_value,

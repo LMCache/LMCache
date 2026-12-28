@@ -9,6 +9,7 @@ trap 'echo "ERROR: setup-sglang-env.sh failed at line $LINENO (exit code $?)" >&
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${REPO_ROOT}/.buildkite/k3_tests/common_scripts/helpers.sh"
 check_gpu_health 80
+export_runtime_cuda_arch_list
 merge_pr_base_branch
 
 # The official SGLang nightly wheel is currently built for CPython 3.10,
