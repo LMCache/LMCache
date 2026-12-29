@@ -685,22 +685,34 @@ steps:
                   - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
                   - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 4Gi } }
 
-  # Canary path for VERIFY_AND_PIN_VLLM=true: skips every real test group
-  # above (each group's `if` evaluates to false) and instead runs vllm_bench
-  # on gRPC. The pin is published only after it passes.
+  # Resolve once so a nightly rollover cannot split the two parallel checks.
+  - label: ":test_tube: Verify vLLM nightly / resolve candidate"
+    key: vllm-candidate
+    if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
+    command: bash .buildkite/k3_tests/multiprocess/vllm-canary.sh resolve
+    timeout_in_minutes: 10
+    agents: { queue: "k8s" }
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: container-0
+                image: lmcache/ci-base:latest
+                imagePullPolicy: Never
+
+  - label: ":test_tube: Verify vLLM nightly / K3 Unit Tests"
+    if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
+    depends_on: vllm-candidate
+    command: bash .buildkite/k3_tests/multiprocess/vllm-canary.sh unit
+    timeout_in_minutes: 60
+    agents: { queue: "k8s" }
+    plugins: [{ kubernetes: { podSpec: *pod-1gpu-dshm } }]
+    artifact_paths: ["verified_vllm_unit.txt", "coverage-test/**/*"]
+
   - label: ":test_tube: Verify {{matrix.inference_engine}} nightly / {{matrix.request_transport}}"
     if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
-    command: |
-      bash -euo pipefail <<'BASH'
-      unset PINNED_VLLM_VERSION PINNED_VLLM_FULL_SHA PINNED_VLLM_ARCHIVE_INDEX_URL
-      export USE_PINNED_VLLM=false
-      source .buildkite/k3_harness/resolve-pinned-vllm.sh
-      .buildkite/k3_tests/multiprocess/run.sh vllm_bench
-      {
-        python3 -c 'import vllm; print(vllm.__version__)'
-        printf 'cuda_variant=%s\n' "$${VLLM_CUDA_VARIANT}"
-      } > "verified_vllm_{{matrix.request_transport}}.txt"
-      BASH
+    depends_on: vllm-candidate
+    command: bash .buildkite/k3_tests/multiprocess/vllm-canary.sh grpc
     matrix: *vllm-matrix
     env:
       INFERENCE_ENGINE: "{{matrix.inference_engine}}"
@@ -758,11 +770,7 @@ steps:
 
   - label: ":pushpin: Pin verified vLLM nightly"
     if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
-    command: |
-      buildkite-agent artifact download "verified_vllm_*.txt" .
-      VLLM_VERSION="$(head -n1 verified_vllm_grpc.txt)" \
-        VLLM_CUDA_VARIANT="$(sed -n 's/^cuda_variant=//p' verified_vllm_grpc.txt)" \
-        bash .github/scripts/pin-tested-vllm.sh
+    command: bash .buildkite/k3_tests/multiprocess/vllm-canary.sh pin
     timeout_in_minutes: 10
     agents: { queue: "k8s" }
     plugins:
