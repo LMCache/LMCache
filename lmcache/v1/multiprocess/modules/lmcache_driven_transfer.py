@@ -1430,6 +1430,9 @@ class LMCacheDrivenTransferModule(
     ) -> Deferred[tuple[bytes, bool]]:
         """Retrieve the CPU KV cache and put into GPU blocks.
 
+        Stream callbacks must be submitted with the stream's owning device
+        active, including the callback that timestamps the start of the read.
+
         Args:
             key: The IPC key for the KV cache blocks.
                 Must have worker_id != None (worker retrieve operation).
@@ -1524,6 +1527,8 @@ class LMCacheDrivenTransferModule(
                 )
             )
 
+            scope.enter_context(torch_dev.device(cache_context.device))
+            scope.enter_context(torch_dev.stream(cache_context.stream))
             transfer_key = next_transfer_key(key.request_id)
             self._ctx.event_bus.publish_on_stream(
                 cache_context.cupy_stream,
@@ -1538,8 +1543,6 @@ class LMCacheDrivenTransferModule(
                     },
                 ),
             )
-            scope.enter_context(torch_dev.device(cache_context.device))
-            scope.enter_context(torch_dev.stream(cache_context.stream))
             dma_contexts = scope.enter_context(retrieve_dma_contexts())
             event = event_backend.create_event(cache_context.device)
 
