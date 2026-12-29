@@ -148,12 +148,13 @@ At KV-cache registration LMCache can bucket a hybrid model's layers into
 **object groups** — the unit it stores and retrieves as one object. By default,
 each distinct cross-chunk attention window becomes its own object group:
 full-attention layers form one group, and each sliding-window size (mamba / GDN
-included) forms another. Pass ``--no-separate-object-groups`` to make every
+included) forms another. Groups that DCP splits into a different number of
+shards are also kept apart. Pass ``--no-separate-object-groups`` to make every
 layer share a single full-attention object group.
 
 .. code-block:: bash
 
-   # default: one object group per attention window
+   # default: one object group per attention window and DCP shard count
    lmcache server --chunk-size 256 --l1-size-gb 100
 
    # explicitly disable object-group separation
