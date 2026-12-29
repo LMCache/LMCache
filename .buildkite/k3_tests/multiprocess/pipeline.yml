@@ -498,6 +498,49 @@ steps:
         plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
         artifact_paths: ["*.log"]
 
+      # vLLM on the lmcache-client wheel from its own venv, against a server
+      # from the full lmcache. Covers both lmcache_driven and engine_driven
+      # (which requires 128Gi /dev/shm). Keep soft_fail on exit 42 so an
+      # engine_driven-only failure surfaces as a warning on PRs without
+      # blocking merges; an lmcache_driven failure fails the build.
+      - label: ":compression: vllm / client_wheel / grpc"
+        command: .buildkite/k3_tests/multiprocess/run.sh client_wheel
+        env:
+          INFERENCE_ENGINE: "vllm"
+          LMCACHE_REQUEST_TRANSPORT: "grpc"
+        timeout_in_minutes: 45
+        soft_fail:
+          - exit_status: 42
+        retry:
+          automatic:
+            - exit_status: -1
+              limit: 2
+        agents: { queue: "k8s" }
+        plugins: [{ kubernetes: { podSpec: *pod-1gpu-dshm } }]
+        artifact_paths: ["*.log", "ci_results_*/client_wheel/*.txt"]
+
+      # SGLang on the lmcache-client wheel, against a server from the full
+      # lmcache wheel. SGLang itself comes from the CPython 3.12 nightly wheel
+      # pinned in latest_tested_sglang.txt (setup-sglang-client-wheel-env.sh).
+      # No soft_fail: a failure here, including one from that wheel, blocks
+      # the merge.
+      - label: ":compression: sglang / client_wheel / grpc"
+        command: .buildkite/k3_tests/multiprocess/run.sh client_wheel
+        env:
+          INFERENCE_ENGINE: "sglang"
+          BK_SETUP_ENV_SCRIPT: ".buildkite/k3_harness/setup-sglang-client-wheel-env.sh"
+          LMCACHE_REQUEST_TRANSPORT: "grpc"
+          LMCACHE_MP_TRANSFER_MODE: "lmcache_driven"
+          MAX_WAIT_SECONDS: "900"
+        timeout_in_minutes: 45
+        retry:
+          automatic:
+            - exit_status: -1
+              limit: 2
+        agents: { queue: "k8s" }
+        plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
+        artifact_paths: ["*.log", "ci_results_*/client_wheel/*"]
+
       # One vLLM, a main LMCache server with --enable-p2p-write and a headless
       # peer LMCache server (no engine) on one GPU over localhost. Prompts fill
       # the main server's small L1 past the usage threshold: the first ones

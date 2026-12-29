@@ -8,7 +8,9 @@ written against them, so they must stay as they are. The rule:
 
 The annotation lives in `lmcache/v1/common/frozen_interface.py`, the check in
 `tools/check_frozen_interfaces.py`, and the recorded surface in
-`tools/frozen_interfaces.lock`. The check runs in pre-commit and CI.
+`tools/frozen_interfaces.lock`. The check runs in pre-commit and CI. The frozen
+interface of `lmcache/v1/distributed/` is described in
+[`v1/distributed/frozen_interfaces.md`](v1/distributed/frozen_interfaces.md).
 
 ## The annotation
 

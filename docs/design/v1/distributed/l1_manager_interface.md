@@ -23,9 +23,8 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
 - **Not** members: Device-DAX hot-plug (`add_devdax_device`,
   `remove_devdax_device`, `get_devdax_arena_status(es)`), device ownership
   (`owns_range`) and `memory_region_count`. They belong to `DevDaxL1Manager`.
-  `StorageManager` reaches them by resolving the `(CXL, LOCAL)` L1 with
-  `get_l1_manager_by_tags` and narrowing it with `isinstance`
-  (`_devdax_l1()`); `add_l2_adapter` checks `memory_region_count()` only when
+  `StorageManager` reaches them by resolving the one `(CXL, LOCAL)` L1 and
+  narrowing it to `DevDaxL1Manager` (`_devdax_l1()`); `add_l2_adapter` checks `memory_region_count()` only when
   the affinity L1 is a `DevDaxL1Manager`. `test_l1_interface.py` asserts
   these names are not part of the contract.
 - `get_capacity_bytes()` is one number per manager: the boot-configured size
@@ -57,13 +56,13 @@ DramL1Manager DevDaxL1Manager GdsL1Manager
 
 ## Addressing a particular L1
 
-Callers never hold a "the L1" reference. `StorageManager.l1_managers()`
-returns every manager in placement order and
-`StorageManager.get_l1_manager_by_tags(tags)` the one manager whose
-`get_memory_tags()` equal `tags` (`ValueError` for zero or several; see
-[memory_tags.md](memory_tags.md)). The P2P controller uses the latter to find
-the local DRAM pool whose buffer the transfer channel registers; the
-Device-DAX reconfigure routes use it to find the `(CXL, LOCAL)` L1.
+Callers never hold a "the L1" reference. `StorageManager.describe_l1_memory()`
+returns the memory tags, buffer and read TTL of every L1, in placement order,
+keyed by L1 owner id (see [memory_tags.md](memory_tags.md)). The P2P
+controller finds the local DRAM pool in it: the buffer the transfer channel
+registers and the owner id of peer reads and writes. The Device-DAX
+reconfigure routes reach the `(CXL, LOCAL)` L1 through the storage manager's
+own methods.
 
 ## Tests
 

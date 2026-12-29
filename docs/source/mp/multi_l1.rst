@@ -147,7 +147,8 @@ Status and Prometheus
 
 - ``l1_managers``: status keyed by L1 tag, including object/lock counts,
   staging bytes, used/allocated/configured memory, and the manager's
-  ``backend`` (``dram``, ``devdax`` or ``gds``).
+  ``backend`` (``dram``, ``devdax``, ``gds``, or ``storage`` for a shadow L1
+  of files).
 - ``store_controllers`` and ``l1_eviction_controllers``: controller health
   and progress keyed by tag.
 - ``l1_usage``: aggregate ``[used_bytes, allocated_bytes]``. For lazy DRAM,
@@ -164,7 +165,7 @@ Prometheus exports ``lmcache_mp_l1_memory_usage_bytes``,
 ``l1_tag`` alongside existing cache-salt labels. Optional lifecycle histograms
 also use ``l1_tag`` and track each manager's copy independently. Sum across
 ``l1_tag`` for server totals; do not sum usage ratios. Each manager has one
-medium, so ``backend`` is ``dram``, ``devdax`` or ``gds``.
+medium, so ``backend`` is ``dram``, ``devdax``, ``gds`` or ``storage``.
 
 Limits and serving validation
 -----------------------------
