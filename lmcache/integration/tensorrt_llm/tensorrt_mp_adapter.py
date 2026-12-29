@@ -81,11 +81,21 @@ class _BlockSpec:
     block_ids: List[int]
     # Token range sent to the server.
     # For loads, `end` is the cached-token boundary returned by lookup.
-    # For stores, `end=None` means the last chunk-aligned prompt boundary.
+    # For stores, [start, end) is the chunk-aligned range whose KV is computed.
     start: int = 0
     end: Optional[int] = None
     # Tokens at the start of the range that TensorRT-LLM already holds.
     skip_first_n_tokens: int = 0
+
+
+@dataclass
+class _PrefillSave:
+    tokens: List[int]
+    # Block IDs from the prompt's first token, grown as TensorRT-LLM reports
+    # more of them on later context chunks.
+    block_ids: List[int]
+    # Prompt tokens stored so far (chunk-aligned).
+    saved_end: int = 0
 
 
 @dataclass
@@ -102,6 +112,9 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         self._block_size: int = self._llm_args.kv_cache_config.tokens_per_block
         # request_id -> (all_tokens, num_matched, num_computed, cached).
         self._pending: dict = {}
+        # request_id -> _PrefillSave, for a prompt whose chunk-aligned end
+        # has not been stored yet (chunked prefill computes it over steps).
+        self._prefill_saves: dict[int, _PrefillSave] = {}
 
         self._req_client: RequestClient = RequestClientFactory.create(
             _get_server_url(self._llm_args),
@@ -246,6 +259,9 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         meta = LMCacheMPConnectorMetadata()
 
         for req in scheduler_output.new_requests:
+            # A request is new once per allocation. State from an earlier
+            # allocation names blocks that may now belong to another request.
+            self._prefill_saves.pop(req.request_id, None)
             if req.request_id not in self._pending:
                 continue
 
@@ -271,16 +287,29 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
                     skip_first_n_tokens=num_computed - start,
                 )
 
+            # After this step's forward pass, KV is valid for TensorRT-LLM's
+            # prefix, the LMCache load and this step's context chunk. With
+            # chunked prefill that is less than the prompt, and the blocks
+            # past it are allocated but not written yet.
+            computed_end = req.computed_position + num_matched
+            computed_end += req.num_scheduled_tokens
             save_start = max(num_computed_blocks, num_matched // self._block_size)
-            num_full_new_blocks = len(req.new_tokens) // self._block_size
-            if (
-                save_start < len(block_ids)
-                and num_full_new_blocks > 0
-                and save_start < num_computed_blocks + num_full_new_blocks
-            ):
-                meta.saves[req.request_id] = _BlockSpec(
-                    tokens=all_tokens, block_ids=block_ids
-                )
+            if computed_end // self._block_size > save_start:
+                save = _PrefillSave(tokens=all_tokens, block_ids=block_ids)
+                self._prefill_saves[req.request_id] = save
+                self._schedule_save(meta, req.request_id, save, computed_end)
+
+        for req in scheduler_output.cached_requests:
+            if req.request_id not in self._prefill_saves:
+                continue
+            save = self._prefill_saves[req.request_id]
+            save.block_ids.extend(req.new_block_ids)
+            self._schedule_save(
+                meta,
+                req.request_id,
+                save,
+                req.computed_position + req.num_scheduled_tokens,
+            )
 
         self._pending.clear()
         return meta
@@ -292,6 +321,7 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
         deallocation — return ``False``. We still call ``END_SESSION`` to
         release the server-side token-hash/session state for the request.
         """
+        self._prefill_saves.pop(request.request_id, None)
         try:
             self._req_client.end_session(str(request.request_id))
         except Exception as e:
@@ -303,6 +333,46 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
     ) -> None:
         """No-op — block IDs are captured in :meth:`build_connector_meta`."""
         pass
+
+    def request_reset(self, request: LlmRequest) -> None:
+        """Drop the prefill state of a request whose allocation was released.
+
+        TensorRT-LLM may give the released blocks to another request before
+        this one runs again, so the recorded block IDs are no longer its own.
+        """
+        self._prefill_saves.pop(request.request_id, None)
+
+    def _schedule_save(
+        self,
+        meta: LMCacheMPConnectorMetadata,
+        request_id: int,
+        save: _PrefillSave,
+        computed_end: int,
+    ) -> None:
+        """Store the prompt chunks completed by this step, if any.
+
+        Args:
+            meta: Metadata of this step; receives the save.
+            request_id: The request whose prompt is being stored.
+            save: The request's prefill save state; advanced in place.
+            computed_end: Tokens whose KV is valid after this step.
+        """
+        chunk = self._chunk_size
+        prompt_end = len(save.tokens) // chunk * chunk
+        reported = len(save.block_ids) * self._block_size
+        end = min(computed_end, reported, prompt_end) // chunk * chunk
+        if end > save.saved_end:
+            meta.saves[request_id] = _BlockSpec(
+                tokens=save.tokens,
+                block_ids=save.block_ids[
+                    save.saved_end // self._block_size : end // self._block_size
+                ],
+                start=save.saved_end,
+                end=end,
+            )
+            save.saved_end = end
+        if save.saved_end >= prompt_end:
+            del self._prefill_saves[request_id]
 
 
 class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
@@ -499,7 +569,7 @@ class LMCacheMPKvConnectorWorker(KvCacheConnectorWorker):
             if not spec.tokens or not spec.block_ids:
                 continue
 
-            key = self._create_key(spec.tokens, req_id)
+            key = self._create_key(spec.tokens, req_id, spec.start, spec.end)
             try:
                 raw_future = self._req_client.store(
                     key,

@@ -276,10 +276,11 @@ def test_retrieve_covers_only_the_locked_range(
         request_id=7,
         new_block_ids=list(range(32)),
         computed_position=num_computed,
+        num_scheduled_tokens=len(tokens) - cached,
         new_tokens=tokens,
     )
     worker._metadata = scheduler.build_connector_meta(
-        SimpleNamespace(new_requests=[new_request])
+        SimpleNamespace(new_requests=[new_request], cached_requests=[])
     )
     worker.start_load_kv(MagicMock())
 
@@ -292,3 +293,186 @@ def test_retrieve_covers_only_the_locked_range(
     assert (key.start, key.end) == (start, cached)
     assert block_ids == [list(range(start // 4, cached // 4))]
     assert skip_first_n_tokens == skip
+
+
+def _scheduler_and_worker(module: ModuleType, monkeypatch, lmcache_hit: int = 0):
+    """A real scheduler and worker with 4-token blocks and 16-token chunks."""
+    client = MagicMock(spec=module.RequestClient)
+    client.get_chunk_size.return_value.result.return_value = 16
+    client.query_prefetch_status.return_value.result.return_value = PrefetchStatus(
+        lmcache_hit
+    )
+    client.retrieve.return_value.to_device_future.return_value.result.return_value = (
+        True
+    )
+    client.store.return_value.to_device_future.return_value.result.return_value = True
+    monkeypatch.setattr(
+        module.RequestClientFactory, "create", MagicMock(return_value=client)
+    )
+    monkeypatch.setattr(module, "RawCudaIPCWrapper", MagicMock())
+    monkeypatch.setattr(module, "get_event_ipc_backend", MagicMock())
+    monkeypatch.setattr(
+        "transformers.AutoConfig.from_pretrained",
+        lambda name: SimpleNamespace(hidden_size=128, num_attention_heads=8),
+    )
+    llm_args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(tokens_per_block=4),
+        kv_connector_config=None,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        model="m",
+    )
+    scheduler = module.LMCacheMPKvConnectorScheduler(llm_args)
+    worker = module.LMCacheMPKvConnectorWorker(llm_args)
+    worker.register_kv_caches(module.torch.empty(32, 1, 2, 512))
+    return scheduler, worker, client
+
+
+def _run_step(scheduler, worker, client, step, first: bool) -> list:
+    """Build one step's metadata, run the worker and return its STOREs."""
+    worker._metadata = scheduler.build_connector_meta(
+        SimpleNamespace(
+            new_requests=[step] if first else [],
+            cached_requests=[] if first else [step],
+        )
+    )
+    worker.start_load_kv(MagicMock())
+    client.store.reset_mock()
+    worker.wait_for_save(MagicMock())
+    return [
+        (key.start, key.end, block_ids)
+        for key, _, block_ids, _ in (c.args for c in client.store.call_args_list)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("prompt_len", "step_len", "trt_prefix", "lmcache_hit", "expected"),
+    [
+        (128, 32, 0, 0, [(32, 0, 32), (64, 32, 64), (96, 64, 96), (128, 96, 128)]),
+        (128, 32, 0, 48, [(80, 0, 80), (112, 80, 112), (128, 112, 128)]),
+        (
+            120,
+            24,
+            8,
+            0,
+            [(32, 0, 32), (56, 32, 48), (80, 48, 80), (104, 80, 96), (120, 96, 112)],
+        ),
+    ],
+    ids=["miss", "lmcache-hit", "unaligned-steps-trt-prefix"],
+)
+@pytest.mark.parametrize(
+    "all_blocks_on_first_step", [True, False], ids=["kv-manager-v1", "kv-manager-v2"]
+)
+def test_chunked_prefill_stores_only_computed_chunks(
+    trt_mp_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    all_blocks_on_first_step: bool,
+    prompt_len: int,
+    step_len: int,
+    trt_prefix: int,
+    lmcache_hit: int,
+    expected: list,
+) -> None:
+    """With chunked prefill, TensorRT-LLM reports the whole prompt in the first
+    step's ``new_tokens``. KVCacheManager (V1) also reports every block it
+    allocated for the prompt on that step; KVCacheManagerV2 reports a block once
+    its rows are computed, and the last step reports the partial block. Each
+    step may store only the whole chunks that the TensorRT-LLM prefix, the
+    LMCache load and the forward passes so far have completed."""
+    scheduler, worker, client = _scheduler_and_worker(
+        trt_mp_module, monkeypatch, lmcache_hit
+    )
+    tokens = list(range(prompt_len))
+    request = SimpleNamespace(request_id=7, get_tokens=lambda beam: tokens)
+    assert scheduler.get_num_new_matched_tokens(request, trt_prefix) == (
+        lmcache_hit,
+        False,
+    )
+
+    # TensorRT-LLM's context position starts after its prefix and the LMCache
+    # match. On the first step its scheduler output reports the position
+    # without the match.
+    num_blocks = -(-prompt_len // 4)
+    stored = []
+    position, reported_blocks, first = trt_prefix + lmcache_hit, 0, True
+    while position < prompt_len:
+        num_scheduled = min(prompt_len - position, step_len)
+        computed_end = position + num_scheduled
+        if all_blocks_on_first_step or computed_end == prompt_len:
+            blocks_after_step = num_blocks
+        else:
+            blocks_after_step = computed_end // 4
+        step = SimpleNamespace(
+            request_id=7,
+            new_tokens=tokens if first else [],
+            new_block_ids=list(range(reported_blocks, blocks_after_step)),
+            computed_position=position - lmcache_hit if first else position,
+            num_scheduled_tokens=num_scheduled,
+        )
+        reported_blocks = max(reported_blocks, blocks_after_step)
+        for start, end, block_ids in _run_step(scheduler, worker, client, step, first):
+            stored.append((computed_end, start, end, block_ids))
+        position, first = computed_end, False
+
+    assert stored == [
+        (computed_end, start, end, [list(range(start // 4, end // 4))])
+        for computed_end, start, end in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    "call_reset", [True, False], ids=["request-reset", "replay-only"]
+)
+def test_replayed_request_does_not_store_from_released_blocks(
+    trt_mp_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    call_reset: bool,
+) -> None:
+    """KVCacheManagerV2 can release a request's blocks mid-prefill and run it
+    again in a new allocation, which TensorRT-LLM reports in ``new_requests``.
+    Newer TensorRT-LLM also calls ``request_reset``; 1.3.0 does not. The
+    replay here needs no new save: TensorRT-LLM's own prefix covers every full
+    block. Later steps must not store from the released blocks."""
+    scheduler, worker, client = _scheduler_and_worker(trt_mp_module, monkeypatch)
+    tokens = list(range(130))
+    request = SimpleNamespace(request_id=7, get_tokens=lambda beam: tokens)
+
+    # First allocation, blocks 0..7: the first step computes [0, 32).
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    first_step = SimpleNamespace(
+        request_id=7,
+        new_tokens=tokens,
+        new_block_ids=list(range(8)),
+        computed_position=0,
+        num_scheduled_tokens=32,
+    )
+    assert _run_step(scheduler, worker, client, first_step, True) == [
+        (0, 32, [list(range(8))])
+    ]
+
+    # The blocks are released. The replay finds [0, 128) in TensorRT-LLM's
+    # prefix cache, in blocks 100..132, and computes the last 2 tokens.
+    if call_reset:
+        scheduler.request_reset(request)
+    assert scheduler.get_num_new_matched_tokens(request, 128) == (0, False)
+    replay = SimpleNamespace(
+        request_id=7,
+        new_tokens=tokens,
+        new_block_ids=list(range(100, 133)),
+        computed_position=128,
+        num_scheduled_tokens=2,
+    )
+    stored = _run_step(scheduler, worker, client, replay, True)
+
+    # Decode steps add a block every 4 tokens.
+    for i in range(16):
+        step = SimpleNamespace(
+            request_id=7,
+            new_tokens=[],
+            new_block_ids=[133 + i // 4] if i % 4 == 3 else [],
+            computed_position=130 + i,
+            num_scheduled_tokens=1,
+        )
+        stored += _run_step(scheduler, worker, client, step, False)
+
+    assert stored == []
