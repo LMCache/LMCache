@@ -67,6 +67,7 @@ class MLAAttentionSpec(AttentionSpec):
     ``max_tp_shards == 1`` declares it replicated on every TP rank."""
 
     max_tp_shards: "int | None" = None
+    dcp_sharded: bool = True
 
 
 @dataclass
@@ -591,6 +592,40 @@ def test_conversion_reads_kv_cache_group_manager_config() -> None:
     assert [g.sw_size_tokens for g in spec] == [-1, 64, 16]
     assert [g.tokens_per_block for g in spec] == [32, 32, 16]
     assert [g.recurrent_state for g in spec] == [False, False, True]
+
+
+@pytest.mark.parametrize("attention_sharded", [False, True])
+def test_conversion_shards_only_the_groups_dcp_shards(attention_sharded: bool) -> None:
+    """``-dcp.indexer`` can shard only the indexer's cache, or all but it."""
+    groups = [
+        KVCacheGroup(
+            {name: MLAAttentionSpec(16, max_tp_shards=1, dcp_sharded=sharded)},
+            FullAttentionManager,
+            16,
+            dcp_sharded=sharded,
+        )
+        for name, sharded in (
+            ("mla.0", attention_sharded),
+            ("indexer.0", not attention_sharded),
+        )
+    ]
+
+    infos = create_engine_group_infos_from_vllm(
+        SimpleNamespace(kv_cache_groups=groups),
+        _mla_caches(["mla.0", "indexer.0"]),
+        dcp_size=4,
+        kv_tp_size=8,
+    )
+
+    sharded, replicated = (64, 8, 4), (16, 8, 1)
+    assert [(g.tokens_per_block, g.tp_replicas, g.dcp_shards) for g in infos] == (
+        [sharded, replicated] if attention_sharded else [replicated, sharded]
+    )
+
+
+def test_unsharded_attention_spec_is_not_scaled_by_dcp() -> None:
+    spec = MLAAttentionSpec(16, max_tp_shards=1, dcp_sharded=False)
+    assert get_tokens_per_block(spec, dcp_size=4) == 16
 
 
 @pytest.mark.parametrize("prefix_caching", [True, False], ids=["on", "off"])

@@ -1142,6 +1142,14 @@ by one interleave layout from being loaded by another. It does not change the
 model name served by vLLM, but the decorated cache model name is visible in MP
 metric labels so operators can distinguish incompatible cache layouts.
 
+``-dcp.<group>`` (for example ``-dcp.indexer 4``) can shard one group's cache
+while the others stay replicated. LMCache stores the sharded cache once per
+shard and the replicated caches once, and adds the group sizes to the cache
+namespace. With ``--no-separate-object-groups`` they share one object, so the
+replicated caches are stored once per shard too. This needs
+``"kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector"``,
+because vLLM's built-in ``LMCacheMPConnector`` entry rejects mixed DCP sizes.
+
 The vLLM MP connector automatically resolves a compatible effective chunk size.
 For a
 single attention group, the required alignment is

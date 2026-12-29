@@ -195,11 +195,15 @@ def _geometry_config(
     interleave: int = 4,
     base_block_size: int = 256,
     max_num_batched_tokens: int = 4096,
+    group_sizes: dict[str, int] | None = None,
 ) -> SimpleNamespace:
+    group_sizes = group_sizes or {}
     return SimpleNamespace(
         model_config=SimpleNamespace(model="org/glm-5.3-flash"),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp_size,
+            decode_context_parallel_group_sizes=group_sizes,
+            max_dcp_size=max(dcp_size, *group_sizes.values(), 1),
             cp_kv_cache_interleave_size=interleave,
         ),
         cache_config=SimpleNamespace(
@@ -269,6 +273,41 @@ def test_dcp_interleave_participates_in_cache_identity():
 
 
 @requires_vllm
+def test_group_dcp_sizes_participate_in_cache_identity():
+    _, get_dcp_decorated_model_name, _, _ = _import_connector_geometry_helpers()
+
+    def name(dcp_size: int, group_sizes: dict[str, int] | None = None) -> str:
+        return get_dcp_decorated_model_name(
+            _geometry_config(dcp_size=dcp_size, interleave=1, group_sizes=group_sizes)
+        )
+
+    assert len({name(4), name(1, {"indexer": 4}), name(4, {"indexer": 1})}) == 3
+    assert name(4, {"indexer": 4}) == name(4) == "org/glm-5.3-flash"
+
+
+@requires_vllm
+def test_group_dcp_size_scales_only_the_sharded_group():
+    get_group_tokens_per_block, _, get_vllm_scheduler_block_size, _ = (
+        _import_connector_geometry_helpers()
+    )
+    config = _geometry_config(dcp_size=1, group_sizes={"indexer": 4})
+    kv_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                manager_config=object(),
+                prefix_cacheable=True,
+                block_size=16,
+                dcp_sharded=sharded,
+            )
+            for sharded in (False, True)
+        ]
+    )
+
+    assert get_group_tokens_per_block(config, kv_config) == [16, 64]
+    assert get_vllm_scheduler_block_size(config, kv_config) == 64
+
+
+@requires_vllm
 def test_trivial_interleave_preserves_legacy_cache_identity():
     _, get_dcp_decorated_model_name, _, _ = _import_connector_geometry_helpers()
 
@@ -331,11 +370,13 @@ def _config(
     interleave: int = 1,
     tp_size: int = 8,
     cache_block_size: int = 256,
+    indexer_dcp_size: int | None = None,
 ) -> SimpleNamespace:
     """Minimal stand-in exposing only the parallel_config fields read."""
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=dcp_size,
+            max_dcp_size=max(dcp_size, indexer_dcp_size or 1),
             prefill_context_parallel_size=pcp_size,
             pipeline_parallel_size=pp_size,
             cp_kv_cache_interleave_size=interleave,
@@ -423,6 +464,16 @@ def test_validate_rejects_servers_whose_ranks_split_a_shard_set():
     ranks."""
     with pytest.raises(ValueError, match="complete set of shards"):
         _import_validate_dcp_support()(_config(dcp_size=2, tp_size=6), 2)
+
+
+@requires_vllm
+def test_validate_checks_an_indexer_only_dcp_size():
+    validate = _import_validate_dcp_support()
+    validate(_config(indexer_dcp_size=4, tp_size=8), 2)
+    with pytest.raises(ValueError, match="complete set of shards"):
+        validate(_config(indexer_dcp_size=8, tp_size=8), 2)
+    with pytest.raises(ValueError, match="prefill-context parallelism"):
+        validate(_config(indexer_dcp_size=4, pcp_size=4), 1)
 
 
 @requires_vllm

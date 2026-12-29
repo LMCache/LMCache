@@ -45,6 +45,15 @@ def _is_mla_spec(spec: Any) -> bool:
     )
 
 
+def _is_dcp_sharded_spec(spec: Any) -> bool:
+    """Return whether DCP splits the spec's tokens across ranks. Attention specs
+    without the ``dcp_sharded`` field (older vLLM) are always sharded."""
+    inner = getattr(spec, "kv_cache_specs", None)
+    if isinstance(inner, dict) and inner:
+        spec = next(iter(inner.values()))
+    return _is_attention_spec(spec) and getattr(spec, "dcp_sharded", True)
+
+
 def is_scratch_spec(spec: Any) -> bool:
     """Return whether vLLM marks the spec as non-prefix-cacheable.
 
@@ -99,8 +108,8 @@ def get_tokens_per_block(kv_cache_spec: Any, dcp_size: int) -> int:
     """Global tokens covered by one block id of ``kv_cache_spec``.
 
     Attention blocks span ``block_size * dcp_size`` tokens under DCP
-    (vLLM's ``resolve_kv_cache_block_sizes`` rule); recurrent state is
-    replicated, not sharded, and stays at ``block_size``. Scratch specs
+    (vLLM's ``resolve_kv_cache_block_sizes`` rule); recurrent state and
+    attention with ``dcp_sharded=False`` stay at ``block_size``. Scratch specs
     (see :func:`is_scratch_spec`) cover no tokens and yield ``0``.
     """
     if is_scratch_spec(kv_cache_spec):
@@ -108,7 +117,7 @@ def get_tokens_per_block(kv_cache_spec: Any, dcp_size: int) -> int:
     block_size = kv_cache_spec.block_size
     if dcp_size <= 1:
         return block_size
-    if _is_attention_spec(kv_cache_spec):
+    if _is_dcp_sharded_spec(kv_cache_spec):
         return block_size * dcp_size
     return block_size
 
@@ -601,10 +610,11 @@ def create_engine_group_infos_from_vllm(
             group vLLM replicates on every TP rank (``max_tp_shards == 1``, or
             an MLA spec that leaves it unset) is tagged
             ``EngineGroupInfo.tp_replicas = kv_tp_size`` and
-            ``dcp_shards = dcp_size``; every other group stays ``(1, 1)``.
+            ``dcp_shards = dcp_size`` (1 if DCP does not shard the group);
+            every other group stays ``(1, 1)``.
 
     Note:
-        Under DCP each attention group's ``tokens_per_block`` is scaled by
+        Under DCP each sharded attention group's ``tokens_per_block`` is scaled by
         ``dcp_size`` to stay in the scheduler's coordinate space; its ratio
         to the physical slot count is what sizes each rank's memory object.
         Mamba groups are replicated per rank and stay unscaled. Layers of
@@ -668,6 +678,7 @@ def create_engine_group_infos_from_vllm(
     per_layer_sw_size = [-1] * num_layers
     per_layer_recurrent = [False] * num_layers
     per_layer_tp_replicated = [False] * num_layers
+    dcp_sharded_groups: set[int] = set()
     if vllm_groups:
         per_layer_group_idx = [EXCLUDED_ENGINE_GROUP] * num_layers
         for engine_group_id, group in enumerate(vllm_groups):
@@ -682,6 +693,8 @@ def create_engine_group_infos_from_vllm(
                 continue
             for name in group.layer_names:
                 per_layer_group_idx[layer_to_idx[name]] = engine_group_id
+            if any(map(_is_dcp_sharded_spec, group_specs(group))):
+                dcp_sharded_groups.add(engine_group_id)
         per_layer_sw_size = _resolve_per_layer_sw_sizes(
             vllm_groups, layer_to_idx, num_layers
         )
@@ -731,6 +744,7 @@ def create_engine_group_infos_from_vllm(
         # A group's object is stored once per TP group only if every layer in
         # it is replicated: one sharded layer makes the object differ per rank.
         replicated = all(per_layer_tp_replicated[idx] for idx in indices)
+        dcp_sharded = identity.engine_group_idx in dcp_sharded_groups
         infos.append(
             EngineGroupInfo(
                 engine_group_id=identity.engine_group_idx,
@@ -745,7 +759,7 @@ def create_engine_group_infos_from_vllm(
                 recurrent_state=_merge_layer_recurrent(per_layer_recurrent, indices),
                 tp_replicas=kv_tp_size if replicated else 1,
                 # DCP splits a replicated group's tokens across its replicas.
-                dcp_shards=dcp_size if replicated else 1,
+                dcp_shards=dcp_size if replicated and dcp_sharded else 1,
             )
         )
     return infos

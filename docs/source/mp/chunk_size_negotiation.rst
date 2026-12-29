@@ -20,7 +20,9 @@ vLLM and SGLang align to the least common multiple of the token spans of the
 cacheable KV groups. ATOM and TensorRT-LLM align to their paged KV block size.
 
 For vLLM attention groups under DCP, the effective span is
-``block_size * decode_context_parallel_size``. Recurrent-state groups use their
+``block_size * decode_context_parallel_size``. A group sharded with
+``-dcp.<group>`` uses that size instead, and a group DCP does not shard uses
+``block_size``. Recurrent-state groups use their
 physical block size because each DCP rank holds a replica of the state.
 
 Configuring each integration

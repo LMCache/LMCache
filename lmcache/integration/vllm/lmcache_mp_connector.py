@@ -274,15 +274,29 @@ def _iter_kv_cache_specs(kv_cache_config: "KVCacheConfig | None") -> Iterable[An
         yield from group_specs(group)
 
 
+def _get_dcp_size(parallel_config: Any) -> int:
+    """Return the DCP size of the KV caches that DCP shards.
+
+    ``-dcp.<group>`` can shard one group's cache while the model-wide size stays
+    1. vLLM requires every sharded cache to use the same size and reports it as
+    ``max_dcp_size``; older vLLM only has the model-wide size.
+    """
+    return getattr(
+        parallel_config,
+        "max_dcp_size",
+        getattr(parallel_config, "decode_context_parallel_size", 1),
+    )
+
+
 def get_group_tokens_per_block(
     vllm_config: VllmConfig,
     kv_cache_config: "KVCacheConfig | None",
 ) -> list[int]:
     """Return each KV cache group's effective block span in tokens.
 
-    Attention pages are local DCP shards and therefore cover
-    ``spec.block_size * dcp_size`` global tokens. Recurrent-state pages are
-    replicated and retain their physical ``spec.block_size`` span. Scratch
+    DCP-sharded attention pages cover ``spec.block_size * dcp_size`` global
+    tokens. Unsharded attention and recurrent-state pages are replicated and
+    retain their physical ``spec.block_size`` span. Scratch
     groups cover no tokens and report ``0``. When vLLM does not provide
     group metadata, preserve the legacy single-group rule.
 
@@ -294,7 +308,7 @@ def get_group_tokens_per_block(
         The effective token span of each KV cache group, ``0`` for scratch
         groups that never store or retrieve.
     """
-    dcp_size = getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1)
+    dcp_size = _get_dcp_size(vllm_config.parallel_config)
     groups = (
         getattr(kv_cache_config, "kv_cache_groups", ()) or ()
         if kv_cache_config is not None
@@ -363,22 +377,22 @@ def get_dcp_decorated_model_name(
     vllm_config: VllmConfig,
     kv_cache_config: "KVCacheConfig | None" = None,
 ) -> str:
-    """Decorate the model name with its non-trivial DCP interleave layout.
+    """Decorate the model name with its non-trivial DCP layout.
 
-    Embedding the DCP interleave size in the LMCache model name prevents a
-    changed interleave from hitting objects with an incompatible byte layout.
+    Embedding the interleave size and any per-group DCP sizes in the LMCache
+    model name prevents a changed layout from hitting incompatible objects.
 
     Args:
         vllm_config: The active vLLM configuration.
         kv_cache_config: vLLM's resolved KV cache group configuration.
 
     Returns:
-        The decorated cache model name, or the original model name when DCP or
-        interleaving is inactive.
+        The decorated cache model name, or the original model name when DCP is
+        inactive or its layout is the default one.
     """
     model_name = vllm_config.model_config.model
     parallel_config = vllm_config.parallel_config
-    dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1)
+    dcp_size = _get_dcp_size(parallel_config)
     interleave = original = getattr(parallel_config, "cp_kv_cache_interleave_size", 1)
     # adjust_dcp_kv_cache_interleave_size runs per worker, so the scheduler's
     # config keeps the pre-adjustment value. Delegate to vLLM (idempotent, and
@@ -392,9 +406,19 @@ def get_dcp_decorated_model_name(
             )
         finally:
             parallel_config.cp_kv_cache_interleave_size = original
-    if dcp_size <= 1 or interleave == 1:
+    model_dcp_size = getattr(parallel_config, "decode_context_parallel_size", 1)
+    group_sizes = getattr(parallel_config, "decode_context_parallel_group_sizes", {})
+    mixed = "".join(
+        f"-{group}{size}"
+        for group, size in sorted(group_sizes.items())
+        if size != model_dcp_size
+    )
+    if dcp_size <= 1 or (interleave == 1 and not mixed):
         return model_name
-    return f"{model_name}{_DCP_LAYOUT_NAMESPACE}d{dcp_size}-interleave{interleave}"
+    return (
+        f"{model_name}{_DCP_LAYOUT_NAMESPACE}d{model_dcp_size}{mixed}"
+        f"-interleave{interleave}"
+    )
 
 
 def _revision_cache_token(vllm_config: VllmConfig) -> str | None:
@@ -544,7 +568,7 @@ def validate_dcp_support(
             always passes).
     """
     pc = vllm_config.parallel_config
-    dcp_size = getattr(pc, "decode_context_parallel_size", 1)
+    dcp_size = _get_dcp_size(pc)
     if dcp_size <= 1:
         return
 
@@ -578,7 +602,7 @@ def validate_dcp_support(
         raise ValueError(
             "Each LMCache server's tensor-parallel ranks must hold a complete "
             f"set of shards: {n_servers} server(s) leave {kv_tp_size} rank(s) "
-            f"each for decode_context_parallel_size={dcp_size}. Use fewer "
+            f"each for a DCP size of {dcp_size}. Use fewer "
             "servers or a smaller DCP size."
         )
 
@@ -605,7 +629,7 @@ def build_parallel_strategy_from_vllm_config(
         tp_size=pc.tensor_parallel_size,
         pp_size=pc.pipeline_parallel_size,
         n_servers=n_servers,
-        dcp_size=getattr(pc, "decode_context_parallel_size", 1),
+        dcp_size=_get_dcp_size(pc),
     )
 
 
