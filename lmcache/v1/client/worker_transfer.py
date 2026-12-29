@@ -334,6 +334,15 @@ class TransferContext(ABC):
         with self._lifecycle_lock:
             self._closed = True
 
+    def unlink_shm_segments(self) -> None:
+        """Unlink named POSIX SHM segments created by this context.
+
+        Intended only for permanent teardown (e.g. worker shutdown or a
+        discarded registration after shutdown starts), NOT for heartbeat
+        recovery or sleep/wake-up where the segments remain in use.
+        """
+        return None
+
     @abstractmethod
     def register(
         self,
@@ -579,6 +588,35 @@ class LMCacheDrivenTransferContext(TransferContext):
         self._chunk_size: int | None = None
         self._inflight_stores: list[MessagingFuture] = []
         self._inflight_lock = threading.Lock()
+        self._shm_names: set[str] = set()
+
+    def _record_shm_names(self, wrappers: Sequence[object]) -> None:
+        names: set[str] = set()
+        stack: list[object] = list(wrappers)
+        while stack:
+            item = stack.pop()
+            if isinstance(item, (tuple, list)):
+                stack.extend(item)
+                continue
+            shm_name = getattr(item, "shm_name", None)
+            if isinstance(shm_name, str) and shm_name:
+                names.add(shm_name)
+        if names:
+            with self._lifecycle_lock:
+                self._shm_names.update(names)
+
+    def unlink_shm_segments(self) -> None:
+        """Unlink POSIX SHM segments recorded during registration."""
+        with self._lifecycle_lock:
+            names = list(self._shm_names)
+            self._shm_names.clear()
+        if not names:
+            return
+        # First Party
+        from lmcache.v1.platform.devices.cpu.shm import unlink_shm_segment
+
+        for shm_name in names:
+            unlink_shm_segment(shm_name)
 
     @staticmethod
     def _store_settled(future: MessagingFuture) -> bool:
@@ -640,6 +678,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         event_backend.check_event_support(device)
 
         wrappers = wrap_kv_caches(kv_caches)
+        self._record_shm_names(wrappers)
         # The server imports the wrappers while handling the request, so
         # their fds must stay claimable until it answers.
         with kv_wrapper_fds_delivered(wrappers, self._fd_channel_path, mq_timeout):
@@ -707,6 +746,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         engine_id: str | None = None,
     ) -> None:
         wrappers = wrap_kv_caches(q_caches)
+        self._record_shm_names(wrappers)
         with kv_wrapper_fds_delivered(wrappers, self._fd_channel_path, mq_timeout):
             future = self._req_client.register_q_cache(
                 self._instance_id,
