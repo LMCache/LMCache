@@ -122,8 +122,7 @@ class LRUEvictionPolicy(EvictionPolicy):
         with self._lock:
             for key in keys:
                 # Remove from LRU order tracking
-                if key in self._order:
-                    del self._order[key]
+                self._order.pop(key, None)
 
     def get_eviction_actions(
         self,
