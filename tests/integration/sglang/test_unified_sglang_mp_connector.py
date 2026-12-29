@@ -37,13 +37,21 @@ from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
     LMCacheDrivenTransferContext,
 )
-from lmcache.v1.common.custom_types import EngineType, PrefetchStatus
+from lmcache.v1.common.custom_types import (
+    EngineType,
+    IPCCacheServerKey,
+    PrefetchStatus,
+)
 from lmcache.v1.common.kv_format import detect_format
 from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    AttnWindowDesc,
+    ShardReplicationDesc,
     ipc_key_to_object_keys,
 )
+from lmcache.v1.multiprocess.modules.lookup import resolve_prefetched_obj_keys
 from lmcache.v1.transport.errors import MPRequestError
 from lmcache.v1.transport.futures import MessagingFuture
 import lmcache.lmcache_native as lmcache_native
@@ -2029,6 +2037,115 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         connector.free_lookup_locks("request", start=6, end=7)
         connector._create_key.assert_not_called()
         self.assertEqual(lookup.lock_start, 7)
+
+    def test_free_lookup_locks_aligns_start_down_after_mid_chunk_release(self) -> None:
+        """After a mid-chunk release keeps the straddled chunk locked, a
+        subsequent release crossing chunk boundaries aligns start down so
+        every locked chunk is released once."""
+        connector = _new_connector()
+        connector._lookup_leader = True
+        connector.kv_world_size = 1
+        connector.chunk_size = 4
+        connector._req_client = Mock()
+        connector._req_client.free_lookup_locks.return_value = _Future(True)
+        lookup = LMCacheLookupOperation(
+            request_id="request",
+            token_ids=list(range(12)),
+            local_hit_tokens=6,
+            cache_salt="",
+            total_hit_tokens=12,
+            locks_held=True,
+        )
+        connector._lookups = {lookup.request_id: lookup}
+
+        with patch.object(
+            connector, "_create_key", return_value="prefix-key"
+        ) as create_key:
+            connector.free_lookup_locks("request", start=0, end=6)
+            create_key.assert_called_once_with(lookup, start=0, end=4, worker_id=None)
+            self.assertEqual(lookup.lock_start, 6)
+
+            create_key.reset_mock()
+            connector.free_lookup_locks("request", start=6, end=7)
+            create_key.assert_not_called()
+            self.assertEqual(lookup.lock_start, 7)
+
+            create_key.reset_mock()
+            connector.free_lookup_locks("request", start=7, end=10)
+            create_key.assert_called_once_with(lookup, start=4, end=8, worker_id=None)
+            self.assertEqual(lookup.lock_start, 10)
+
+            create_key.reset_mock()
+            connector.free_lookup_locks("request", start=10, end=12)
+            create_key.assert_called_once_with(lookup, start=8, end=12, worker_id=None)
+            self.assertEqual(lookup.lock_start, 12)
+            self.assertFalse(lookup.locks_held)
+            self.assertNotIn("request", connector._lookups)
+
+    def test_free_lookup_locks_mid_chunk_split_resolves_all_server_keys(self) -> None:
+        """Keys emitted across a mid-chunk split must partition all locked
+        server object keys for both full-attention and sliding-window groups."""
+        connector = _new_connector()
+        connector._lookup_leader = True
+        connector.kv_world_size = 1
+        connector.chunk_size = 4
+        connector.model_name = "m"
+        sent_keys: list[IPCCacheServerKey] = []
+
+        def record_release(key: IPCCacheServerKey, _world_size: int) -> _Future:
+            sent_keys.append(key)
+            return _Future(True)
+
+        connector._req_client = Mock()
+        connector._req_client.free_lookup_locks.side_effect = record_release
+        lookup = LMCacheLookupOperation(
+            request_id="request",
+            token_ids=list(range(12)),
+            local_hit_tokens=6,
+            cache_salt="",
+            total_hit_tokens=12,
+            locks_held=True,
+        )
+        connector._lookups = {lookup.request_id: lookup}
+
+        connector.free_lookup_locks("request", start=0, end=6)
+        connector.free_lookup_locks("request", start=6, end=12)
+        self.assertEqual(len(sent_keys), 2)
+
+        hasher = TokenHasher(chunk_size=4, hash_algorithm="blake3")
+        layout = SimpleNamespace(
+            token_hasher=hasher,
+            attn_desc=AttnWindowDesc(num_chunks_in_sw=[-1, 1], world_size=1),
+            shard_replication_desc=ShardReplicationDesc(
+                group_tp_replicas=(1, 1), group_dcp_shards=(1, 1)
+            ),
+        )
+        ctx = Mock()
+        ctx.layout_desc_registry.require_registration.return_value = layout
+
+        full_key = connector._create_key(lookup, start=0, end=12, worker_id=None)
+        expected = resolve_prefetched_obj_keys(
+            ctx,
+            full_key,
+            hit_chunks=3,
+            locked_gids=(),
+            token_hasher=hasher,
+        )
+        released_per_call = [
+            resolve_prefetched_obj_keys(
+                ctx,
+                key,
+                hit_chunks=3,
+                locked_gids=(),
+                token_hasher=hasher,
+            )
+            for key in sent_keys
+        ]
+        self.assertTrue(set(released_per_call[0]).isdisjoint(released_per_call[1]))
+        self.assertEqual(
+            set(released_per_call[0]) | set(released_per_call[1]),
+            set(expected),
+        )
 
     def test_complete_load_relies_on_retrieve_to_release_read_locks(self):
         connector = _new_connector()
