@@ -8,6 +8,10 @@ from collections.abc import Sequence
 from enum import IntEnum
 from typing import Any, Set, overload
 
+def alloc_numa_ptr_multi(runs: Sequence[tuple[int, int]], alignment: int) -> memoryview:
+    """Reserve one aligned, writable mapping over ordered (node, byte count) runs."""
+    ...
+
 class EngineKVFormat(IntEnum):
     """Enumeration of different engine KV cache memory layouts."""
 

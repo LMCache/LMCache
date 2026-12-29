@@ -36,6 +36,7 @@ COMMON_EXTENSIONS: list[CommonExtSpec] = [
             "csrc/lmcache_native/bitmap.cpp",
             "csrc/lmcache_native/cache_flush.cpp",
             "csrc/lmcache_native/fold.cpp",
+            "csrc/lmcache_native/numa_buffer.cpp",
             "csrc/lmcache_native/periodic_event_notifier.cpp",
             "csrc/lmcache_native/pybind.cpp",
             "csrc/lmcache_native/ttl_lock.cpp",
