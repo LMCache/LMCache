@@ -374,6 +374,29 @@ def test_authentication_failure_zeroes_destination(tamper: str) -> None:
     assert dst.buf == b"prefix" + bytes(len(plaintext)) + b"suffix"
 
 
+def test_authentication_failure_zeroes_what_the_cipher_wrote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The serde clears the output itself: cryptography 50 leaves it there."""
+
+    class _LeakyAESGCM:
+        def __init__(self, _key: bytes) -> None: ...
+
+        def decrypt_into(
+            self, _nonce: object, _data: object, _aad: object, out: memoryview
+        ) -> int:
+            out[:] = b"\xee" * len(out)
+            raise InvalidTag
+
+    serializer, deserializer = _serde()
+    frame = _ByteBuf(_encrypt(serializer, bytes(64), _key()))
+    monkeypatch.setattr("lmcache.v1.distributed.serde.aesgcm.AESGCM", _LeakyAESGCM)
+    dst = _ByteBuf(b"\xff" * 64)
+    with pytest.raises(InvalidTag):
+        deserializer.deserialize(frame, dst, _key())  # type: ignore[arg-type]
+    assert dst.buf == bytes(64)
+
+
 def test_transforms_do_not_allocate_payload_sized_buffers() -> None:
     """Both directions write straight into the destination, without a copy."""
     serializer, deserializer = _serde()
