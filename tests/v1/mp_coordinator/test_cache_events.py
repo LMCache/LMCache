@@ -846,6 +846,28 @@ def test_dropped_events_adds_sink_drops_and_bus_overflow():
     assert batch.dropped_events == 5
 
 
+def test_bus_overflow_stays_cumulative_across_flushes():
+    """A later batch still carries the earlier discards: the count is a
+    running total, not the discards since the previous flush."""
+    sink = _RecordingSink()
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink, flush_interval=0.0))
+    for hash_byte in (1, 2, 3):
+        bus.publish(_l2_stored_event(hash_byte))
+    assert bus.dropped_events_count() == 2
+    # With no flush interval, each drained event is flushed right away.
+    bus._drain_all()
+
+    # The queue is empty again, so this event is not discarded.
+    bus.publish(_l2_stored_event(4))
+    assert bus.dropped_events_count() == 2
+    bus._drain_all()
+
+    [[first], [second]] = sink.published
+    assert first.dropped_events == 2
+    assert second.dropped_events == 2
+
+
 # -- HTTP sink end-to-end -------------------------------------------------------
 
 
