@@ -6,7 +6,9 @@ from collections.abc import Iterator, Sequence
 from typing import cast
 from unittest.mock import MagicMock
 import argparse
+import gc
 import time
+import weakref
 
 # Third Party
 import pytest
@@ -474,3 +476,30 @@ def test_shadow_publishes_no_l1_events(fake_pinned_memory: None) -> None:
         assert manager.config.tag not in tags
     finally:
         init_event_bus(EventBusConfig(enabled=False))
+
+
+def test_shadow_reports_zero_prefetch_locked_bytes(shadow: ShadowL1Manager) -> None:
+    """Borrowed views hold no local bytes, so prefetch-locked accounting stays 0."""
+    _lend(shadow, Lease())
+    shadow.track_prefetch_locked([KEY])
+    assert shadow.get_prefetch_locked_bytes() == 0
+
+
+def test_shadow_sweep_does_not_retain_tracked_lapsed_leases(
+    shadow_1s: ShadowL1Manager,
+) -> None:
+    """Sweeping a TTL-lapsed borrowed view must drop its lease closure even
+    when the prefetch controller tracked it and never polled
+    ``get_prefetch_locked_bytes``."""
+    lease = Lease()
+    lease_ref = weakref.ref(lease)
+    _lend(shadow_1s, lease)
+    shadow_1s.track_prefetch_locked([KEY])
+    del lease
+
+    time.sleep(1.2)
+    other = ObjectKey(chunk_hash=b"next", model_name="shadow", kv_rank=0)
+    _stage(shadow_1s, key=other)
+    gc.collect()
+    assert shadow_1s.unsafe_read([KEY])[KEY][0] == L1Error.KEY_NOT_EXIST
+    assert lease_ref() is None

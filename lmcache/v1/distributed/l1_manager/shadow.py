@@ -201,6 +201,15 @@ class ShadowL1Manager(BaseL1Manager):
         """Return 0: placeholders hold no local bytes."""
         return 0
 
+    def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
+        """Ignore ``keys``: borrowed views hold no local bytes, so prefetch
+        watermark accounting never polls this manager and tracking them would
+        retain lapsed entries and their lease closures."""
+
+    def get_prefetch_locked_bytes(self) -> int:
+        """Return 0: borrowed views hold no local bytes."""
+        return 0
+
     def close(self) -> None:
         """Release every view, read-locked or not; idempotent. Outstanding
         GPU work is synchronized first so no read lands from a released
