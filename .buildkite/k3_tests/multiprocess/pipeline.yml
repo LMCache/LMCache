@@ -498,6 +498,49 @@ steps:
         plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
         artifact_paths: ["*.log"]
 
+      # vLLM on the lmcache-client wheel from its own venv, against a server
+      # from the full lmcache. Covers both lmcache_driven and engine_driven
+      # (which requires 128Gi /dev/shm). Keep soft_fail on exit 42 so an
+      # engine_driven-only failure surfaces as a warning on PRs without
+      # blocking merges; an lmcache_driven failure fails the build.
+      - label: ":compression: vllm / client_wheel / grpc"
+        command: .buildkite/k3_tests/multiprocess/run.sh client_wheel
+        env:
+          INFERENCE_ENGINE: "vllm"
+          LMCACHE_REQUEST_TRANSPORT: "grpc"
+        timeout_in_minutes: 45
+        soft_fail:
+          - exit_status: 42
+        retry:
+          automatic:
+            - exit_status: -1
+              limit: 2
+        agents: { queue: "k8s" }
+        plugins: [{ kubernetes: { podSpec: *pod-1gpu-dshm } }]
+        artifact_paths: ["*.log", "ci_results_*/client_wheel/*.txt"]
+
+      # SGLang on the lmcache-client wheel, against a server from the full
+      # lmcache wheel. SGLang itself comes from the CPython 3.12 nightly wheel
+      # pinned in latest_tested_sglang.txt (setup-sglang-client-wheel-env.sh).
+      # No soft_fail: a failure here, including one from that wheel, blocks
+      # the merge.
+      - label: ":compression: sglang / client_wheel / grpc"
+        command: .buildkite/k3_tests/multiprocess/run.sh client_wheel
+        env:
+          INFERENCE_ENGINE: "sglang"
+          BK_SETUP_ENV_SCRIPT: ".buildkite/k3_harness/setup-sglang-client-wheel-env.sh"
+          LMCACHE_REQUEST_TRANSPORT: "grpc"
+          LMCACHE_MP_TRANSFER_MODE: "lmcache_driven"
+          MAX_WAIT_SECONDS: "900"
+        timeout_in_minutes: 45
+        retry:
+          automatic:
+            - exit_status: -1
+              limit: 2
+        agents: { queue: "k8s" }
+        plugins: [{ kubernetes: { podSpec: *pod-1gpu } }]
+        artifact_paths: ["*.log", "ci_results_*/client_wheel/*"]
+
       # One vLLM, a main LMCache server with --enable-p2p-write and a headless
       # peer LMCache server (no engine) on one GPU over localhost. Prompts fill
       # the main server's small L1 past the usage threshold: the first ones
@@ -642,22 +685,34 @@ steps:
                   - { name: hf-cache, hostPath: { path: /data/huggingface, type: DirectoryOrCreate } }
                   - { name: dshm, emptyDir: { medium: Memory, sizeLimit: 4Gi } }
 
-  # Canary path for VERIFY_AND_PIN_VLLM=true: skips every real test group
-  # above (each group's `if` evaluates to false) and instead runs vllm_bench
-  # on gRPC. The pin is published only after it passes.
+  # Resolve once so a nightly rollover cannot split the two parallel checks.
+  - label: ":test_tube: Verify vLLM nightly / resolve candidate"
+    key: vllm-candidate
+    if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
+    command: bash .buildkite/k3_tests/multiprocess/vllm-canary.sh resolve
+    timeout_in_minutes: 10
+    agents: { queue: "k8s" }
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: container-0
+                image: lmcache/ci-base:latest
+                imagePullPolicy: Never
+
+  - label: ":test_tube: Verify vLLM nightly / K3 Unit Tests"
+    if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
+    depends_on: vllm-candidate
+    command: bash .buildkite/k3_tests/multiprocess/vllm-canary.sh unit
+    timeout_in_minutes: 60
+    agents: { queue: "k8s" }
+    plugins: [{ kubernetes: { podSpec: *pod-1gpu-dshm } }]
+    artifact_paths: ["verified_vllm_unit.txt", "coverage-test/**/*"]
+
   - label: ":test_tube: Verify {{matrix.inference_engine}} nightly / {{matrix.request_transport}}"
     if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
-    command: |
-      bash -euo pipefail <<'BASH'
-      unset PINNED_VLLM_VERSION PINNED_VLLM_FULL_SHA PINNED_VLLM_ARCHIVE_INDEX_URL
-      export USE_PINNED_VLLM=false
-      source .buildkite/k3_harness/resolve-pinned-vllm.sh
-      .buildkite/k3_tests/multiprocess/run.sh vllm_bench
-      {
-        python3 -c 'import vllm; print(vllm.__version__)'
-        printf 'cuda_variant=%s\n' "$${VLLM_CUDA_VARIANT}"
-      } > "verified_vllm_{{matrix.request_transport}}.txt"
-      BASH
+    depends_on: vllm-candidate
+    command: bash .buildkite/k3_tests/multiprocess/vllm-canary.sh grpc
     matrix: *vllm-matrix
     env:
       INFERENCE_ENGINE: "{{matrix.inference_engine}}"
@@ -715,11 +770,7 @@ steps:
 
   - label: ":pushpin: Pin verified vLLM nightly"
     if: build.env("VERIFY_AND_PIN_VLLM") =~ /true/
-    command: |
-      buildkite-agent artifact download "verified_vllm_*.txt" .
-      VLLM_VERSION="$(head -n1 verified_vllm_grpc.txt)" \
-        VLLM_CUDA_VARIANT="$(sed -n 's/^cuda_variant=//p' verified_vllm_grpc.txt)" \
-        bash .github/scripts/pin-tested-vllm.sh
+    command: bash .buildkite/k3_tests/multiprocess/vllm-canary.sh pin
     timeout_in_minutes: 10
     agents: { queue: "k8s" }
     plugins:
