@@ -25,6 +25,7 @@ import pytest
 # First Party
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
+from lmcache.v1.mp_observability.subscribers.metrics import sm_lifecycle
 from lmcache.v1.mp_observability.subscribers.metrics.sm_lifecycle import (
     SMLifecycleSubscriber,
 )
@@ -346,12 +347,32 @@ class TestTPFanout:
 
 
 class TestBounds:
+    def test_repeated_eviction_resets_reuse_gaps(
+        self,
+        bus: EventBus,
+        subscriber: SMLifecycleSubscriber,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The first read after eviction starts a new gap for that chunk."""
+        monkeypatch.setattr(sm_lifecycle, "_REUSE_TRACK_CAP", 1)
+        a, b = _Key("a", "t-rotate"), _Key("b", "t-rotate")
+        metric = "lmcache_mp.real_reuse_gap_objects"
+        before = _totals_by_salt(metric)
+
+        bus.start()
+        bus.publish(_l1_write([a]))
+        bus.publish(_l1_write([b]))
+        for key in (a, a, b, b):
+            bus.publish(_l1_read([key]))
+        bus.stop()
+
+        # With one slot, only the second read of each pair is a hit.
+        assert not bus.subscriber_exception_counts()
+        assert _delta(before, _totals_by_salt(metric))["t-rotate"] == (2.0, 2)
+
     def test_track_dict_bounded_by_cap(self, bus, subscriber, monkeypatch):
         """Random eviction on overflow: dict size never exceeds cap."""
-        # First Party
-        from lmcache.v1.mp_observability.subscribers.metrics import sm_lifecycle as smlc
-
-        monkeypatch.setattr(smlc, "_REUSE_TRACK_CAP", 8)
+        monkeypatch.setattr(sm_lifecycle, "_REUSE_TRACK_CAP", 8)
 
         bus.start()
         for i in range(50):
