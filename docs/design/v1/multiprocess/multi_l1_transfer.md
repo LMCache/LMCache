@@ -212,7 +212,10 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   behind it on the same stream, and the step is kept until an event
   recorded behind the scatter has signalled. A write is gathered,
   zero-padded to a page, written, and checked. The next request's chunks
-  take slots as they free up.
+  take slots as they free up. A store's handler waits for the cache
+  context's event on the host before it submits the run: gather kernels
+  queued on a slot stream behind the engine's forward pass slow that pass
+  down.
 - **Completion.** `flush` queues a marker. Once the retrieve's own reads
   are checked and their scatters queued, the cache context's stream waits
   for the last scatter event of each slot stream the retrieve used. Then
