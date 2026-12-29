@@ -52,28 +52,22 @@ class NpuEventIPCBackend(DefaultEventIPCBackend):
     _DEFAULT_RING_SIZE = 2048
     _RING_SIZE_ENV = "LMCACHE_NPU_EVENT_RING_SIZE"
 
-    def __init__(
-        self,
-        event_module: Any | None = None,
-        exported_event_ring_size: int | None = None,
-    ) -> None:
+    def __init__(self, event_module: Any | None = None) -> None:
         """Create an NPU event IPC backend.
+
+        The exported-event liveness window comes from
+        ``LMCACHE_NPU_EVENT_RING_SIZE`` (default ``_DEFAULT_RING_SIZE``).
 
         Args:
             event_module: Optional torch.npu-like module. Defaults to the
                 installed torch_npu; injectable for tests.
-            exported_event_ring_size: Liveness-window size for exported
-                events. Defaults to the ``LMCACHE_NPU_EVENT_RING_SIZE``
-                environment variable or 2048.
         """
-        if exported_event_ring_size is None:
-            exported_event_ring_size = self._ring_size_from_env()
         super().__init__(
             event_module=(
                 event_module if event_module is not None else _torch_npu_module()
             ),
             device_type="npu",
-            exported_event_ring_size=exported_event_ring_size,
+            exported_event_ring_size=self._ring_size_from_env(),
         )
 
     def check_event_support(self, device: object) -> None:

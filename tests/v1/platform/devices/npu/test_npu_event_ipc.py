@@ -293,13 +293,14 @@ def test_export_pins_source_events() -> None:
     assert list(backend._exported_events) == events
 
 
-def test_export_ring_evicts_oldest_and_settles_it() -> None:
+def test_export_ring_evicts_oldest_and_settles_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Aged-out events are synchronized before their last reference drops,
     so ``aclrtDestroyEvent`` reclaims the driver resources deterministically;
     in-window events are left untouched."""
-    backend = NpuEventIPCBackend(
-        event_module=_FakeNpuModule(), exported_event_ring_size=3
-    )
+    monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", "3")
+    backend = NpuEventIPCBackend(event_module=_FakeNpuModule())
     events = [backend.create_event(_device()) for _ in range(4)]
     for event in events:
         backend.export_event(event, _device())
@@ -319,7 +320,9 @@ def test_export_ring_size_defaults_from_env(
     assert backend._exported_event_ring_size == 7
 
 
-def test_settle_failure_does_not_block_export() -> None:
+def test_settle_failure_does_not_block_export(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A failing ``synchronize()`` on eviction must not break the export
     path — the reference is still dropped and the warning is logged."""
 
@@ -331,9 +334,8 @@ def test_settle_failure_does_not_block_export() -> None:
     class _BrokenSettleModule(_FakeNpuModule):
         Event = _BrokenSettleEvent
 
-    backend = NpuEventIPCBackend(
-        event_module=_BrokenSettleModule(), exported_event_ring_size=1
-    )
+    monkeypatch.setenv("LMCACHE_NPU_EVENT_RING_SIZE", "1")
+    backend = NpuEventIPCBackend(event_module=_BrokenSettleModule())
     first = backend.create_event(_device())
     backend.export_event(first, _device())
     second = backend.create_event(_device())
