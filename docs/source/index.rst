@@ -103,7 +103,7 @@ Updates
 For more information, check out the following:
 
 * `LMCache blogs <https://lmcache.github.io>`_
-* `Join LMCache slack workspace <https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA>`_
+* `Join LMCache slack workspace <https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj>`_
 * Our papers:
 
   * `CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving <https://dl.acm.org/doi/10.1145/3651890.3672274>`_

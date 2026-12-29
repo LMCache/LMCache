@@ -250,13 +250,16 @@ Prometheus ``/metrics`` endpoint.
        allocations, plus ``model_name``.
    * - ``lmcache_mp.l1_read_failure``
      - Counter
-     - L1 ``reserve_read`` failures. Tagged by ``during`` ∈
-       {``l2_store``, ``l1_retrieve``}, ``reason`` ∈ {``not_found``,
-       ``write_locked``}, plus ``model_name``. **Post-lookup anomaly
-       counter**, not a cache-miss counter — in MP mode ``reserve_read``
-       is only called after a successful lookup, so any non-zero value
-       indicates a lookup/reserve race or unexpected eviction and should
-       stay near zero in healthy operation.
+     - L1 read failures after a successful lookup. Tagged by ``during``
+       ∈ {``l2_store`` (the L2 store path's ``reserve_read``),
+       ``l1_retrieve`` (every ``StorageManager.unsafe_read``: the
+       engine-driven, LMCache-driven and CacheBlend retrieves, the qstore
+       plugin and the P2P owner's address build)}, ``reason`` ∈
+       {``not_found``, ``write_locked``}, plus
+       ``model_name``. **Post-lookup anomaly counter**, not a cache-miss
+       counter — both reads only run on keys a lookup found, so any
+       non-zero value indicates a lookup/reserve race or unexpected
+       eviction and should stay near zero in healthy operation.
    * - ``lmcache_mp.l2_prefetch_failure``
      - Counter
      - Chunks that L2 reported present at lookup but failed to land in L1.

@@ -2,6 +2,7 @@
 """Tests for the native C++ filesystem connector."""
 
 # Standard
+from dataclasses import replace
 from pathlib import Path
 import errno
 import os
@@ -21,6 +22,7 @@ from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
     FSNativeL2AdapterConfig,
 )
 from lmcache.v1.memory_management import (
+    BorrowedMemoryObj,
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
@@ -62,15 +64,16 @@ def _make_memory_obj(num_floats: int) -> TensorMemoryObj:
     )
 
 
-class _DeleteRecorder(L2AdapterListener):
+class _KeyRecorder(L2AdapterListener):
     def __init__(self) -> None:
         self.deleted: list[ObjectKey] = []
+        self.accessed: list[ObjectKey] = []
 
     def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
         pass
 
     def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
-        pass
+        self.accessed.extend(keys)
 
     def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
         self.deleted.extend(keys)
@@ -432,7 +435,7 @@ def test_adapter_drops_key_deleted_by_peer_and_keeps_failed_delete(
     config = FSNativeL2AdapterConfig(str(tmp_path), num_workers=1, max_capacity_gb=1)
     adapter = create_l2_adapter(config)
     peer = create_l2_adapter(config)
-    recorder = _DeleteRecorder()
+    recorder = _KeyRecorder()
     adapter.register_listener(recorder)
     try:
         gone_key = _make_key(1)
@@ -453,4 +456,31 @@ def test_adapter_drops_key_deleted_by_peer_and_keeps_failed_delete(
         assert adapter.get_usage().total_bytes_used == 512 * 4
     finally:
         peer.close()
+        adapter.close()
+
+
+def test_views_hold_their_file_and_a_missing_file_is_a_miss(tmp_path: Path) -> None:
+    """Two requests borrow one key: delete skips its file until both end, and
+    eviction hears of each access."""
+    adapter = create_l2_adapter(FSNativeL2AdapterConfig(base_path=str(tmp_path)))
+    recorder = _KeyRecorder()
+    adapter.register_listener(recorder)
+    keys = [_make_key(0), _make_key(1)]
+    path = tmp_path / encode_fs_filename(keys[0])
+    path.write_bytes(bytes(16))
+    meta = _make_memory_obj(4).metadata
+    requests = [[BorrowedMemoryObj(replace(meta)) for _ in keys] for _ in range(2)]
+    try:
+        for views in requests:
+            result = adapter.query_load_result(adapter.submit_load_task(keys, [*views]))
+            assert result is not None and result.get_indices_list() == [0]
+            assert views[0].source == f"file://{path}" and not views[1].is_bound
+        assert recorder.accessed == [keys[0]] * 2
+        for views in requests:
+            adapter.delete(keys)
+            assert path.exists()
+            views[0].release()
+        adapter.delete(keys)
+        assert not path.exists()
+    finally:
         adapter.close()
