@@ -1215,12 +1215,16 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
      - Mark every store from this endpoint with
        ``lmcache.pin_prefill_writes=true`` so the server pins each admitted
        key in L1 with one read lock until a lookup on the same server takes
-       its own read lock, or the L1 read TTL lapses. Enable it only on the
-       prefill instance of prefill/decode disaggregation that shares one
-       LMCache server with decode; decode instances should leave it off so
-       their own writes are not pinned until the read TTL. While enabled, the
-       endpoint setting overrides (and logs) a caller-supplied value for the
-       same request-config key; disabled leaves request configs untouched.
+       its own read lock, or the L1 read TTL lapses. Each pin is bound to the
+       L1 object instance admitted by that store: a forced clear or forced
+       delete removes the object and its pin together, while a non-forced
+       clear or delete keeps a live pinned key while its read lock is still
+       active. Enable it only on the prefill instance of prefill/decode
+       disaggregation that shares one LMCache server with decode; decode
+       instances should leave it off so their own writes are not pinned until
+       the read TTL. While enabled, the endpoint setting overrides (and logs)
+       a caller-supplied value for the same request-config key; disabled
+       leaves request configs untouched.
    * - ``lmcache.mp.rebuild_sliding_window``
      - ``false``
      - Opt into vLLM's bounded SWA replay for DeepSeek-V4 on ROCm. With PCP

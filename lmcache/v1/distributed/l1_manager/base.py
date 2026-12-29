@@ -4,7 +4,7 @@
 # Standard
 from abc import abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 import threading
 import weakref
@@ -36,6 +36,10 @@ from lmcache.v1.mp_observability.otel_init import register_gauge
 
 logger = init_logger(__name__)
 _l1_manager_ids = count()
+# Process-local generation counter for resident/staging L1 objects. A token
+# identifies one object instance, so a reference to an object that was deleted
+# and replaced by a new object of the same key can be told apart.
+_l1_object_tokens = count()
 
 # Upper bound for the count parameter in reserve_read / finish_read
 # to prevent a single call from holding the global lock for too long.
@@ -102,6 +106,14 @@ class L1ObjectState:
     ``_pop_staging``, so a buffer whose logical size is narrowed in
     between (``MemoryObj.set_used_size`` after serialization) does not
     leave phantom staging bytes behind. """
+
+    token: int = field(default_factory=lambda: next(_l1_object_tokens))
+    """ Process-local generation of this object instance.
+
+    Assigned when the state is created; a later object of the same key gets a
+    different token. Callers outside this manager can bind a reference to the
+    object they locked and later release only if the resident object still
+    carries the same token. """
 
 
 def l1_mgr_synchronized(func):
@@ -417,6 +429,14 @@ class BaseL1Manager(L1ManagerInterface):
                 means the reader may read inconsistent data.
         """
         total = validate_read_locks(read_locks)
+        return self._finish_read_locked(keys, total)
+
+    def _finish_read_locked(
+        self,
+        keys: list[ObjectKey],
+        total: int,
+    ) -> dict[ObjectKey, L1Error]:
+        """Release ``total`` read locks per key; caller holds ``self._lock``."""
         need_to_free: list[MemoryObj] = []
         need_to_free_keys: list[ObjectKey] = []
         ret: dict[ObjectKey, L1Error] = {}
@@ -482,6 +502,41 @@ class BaseL1Manager(L1ManagerInterface):
         )
 
         return ret
+
+    @l1_mgr_synchronized
+    def _finish_read_if_object_token(
+        self,
+        key: ObjectKey,
+        token: int,
+        read_locks: int = 1,
+    ) -> L1Error:
+        """Release read locks on ``key`` only if the resident object is ``token``.
+
+        The token check and the release share one critical section, so an
+        object deleted and re-created under the same key cannot have its new
+        read lock released on behalf of the old object.
+
+        Args:
+            key: The object key.
+            token: The token of the object whose read locks to release.
+            read_locks: Read locks to release.
+
+        Returns:
+            ``SUCCESS`` when the locks were released; ``KEY_NOT_EXIST`` when
+            the key is absent or the resident object has another token (no
+            lock is touched); otherwise the result of :meth:`finish_read`.
+        """
+        entry = self._objects.get(key, None)
+        if entry is None or entry.token != token:
+            return L1Error.KEY_NOT_EXIST
+        total = validate_read_locks(read_locks)
+        return self._finish_read_locked([key], total)[key]
+
+    @l1_mgr_synchronized
+    def _object_token(self, key: ObjectKey) -> int | None:
+        """Return the token of the resident object for ``key``, or None."""
+        entry = self._objects.get(key, None)
+        return None if entry is None else entry.token
 
     @l1_mgr_synchronized
     def reserve_write(
@@ -719,7 +774,22 @@ class BaseL1Manager(L1ManagerInterface):
             always holds the object that readers see.
         """
         total = validate_read_locks(read_locks)
-        ret: dict[ObjectKey, L1OperationResult] = {}
+        admission = self._finish_write_and_reserve_read_core(keys, total, tag)
+        return {key: (err, obj) for key, (err, obj, _token) in admission.items()}
+
+    def _finish_write_and_reserve_read_core(
+        self,
+        keys: list[ObjectKey],
+        total: int,
+        tag: str,
+    ) -> dict[ObjectKey, tuple[L1Error, MemoryObj | None, int | None]]:
+        """Admit staging objects and read-lock the resident objects.
+
+        Caller holds ``self._lock``. Returns per key
+        ``(error, admitted_or_resident_memory_obj, resident_object_token)``;
+        the token is None when admission failed.
+        """
+        ret: dict[ObjectKey, tuple[L1Error, MemoryObj | None, int | None]] = {}
         successful_keys: list[ObjectKey] = []
         successful_keys_meta: list[L1ObjectMeta] = []
         resident_keys: list[ObjectKey] = []
@@ -728,7 +798,7 @@ class BaseL1Manager(L1ManagerInterface):
         for key in keys:
             err, entry = self._take_staging(key, tag, "finish_write_and_reserve_read")
             if err != L1Error.SUCCESS or entry is None:
-                ret[key] = (err, None)
+                ret[key] = (err, None, None)
                 continue
             resident = self._objects.get(key, None)
             if resident is None:
@@ -747,7 +817,7 @@ class BaseL1Manager(L1ManagerInterface):
                 entry = resident
             for _ in range(total):
                 entry.read_lock.lock()
-            ret[key] = (L1Error.SUCCESS, entry.memory_obj)
+            ret[key] = (L1Error.SUCCESS, entry.memory_obj, entry.token)
 
         self._memory_manager.free(discarded)
         if resident_keys:
@@ -766,6 +836,23 @@ class BaseL1Manager(L1ManagerInterface):
             )
         )
         return ret
+
+    @l1_mgr_synchronized
+    def _finish_write_and_reserve_read_with_tokens(
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        tag: str = "",
+    ) -> dict[ObjectKey, tuple[L1Error, MemoryObj | None, int | None]]:
+        """Like :meth:`finish_write_and_reserve_read`, including object tokens.
+
+        Returns:
+            Per key ``(error, memory_obj, resident_object_token)``. When the
+            key was already resident, the token is the resident object's, not
+            the discarded staging object's.
+        """
+        total = validate_read_locks(read_locks)
+        return self._finish_write_and_reserve_read_core(keys, total, tag)
 
     @l1_mgr_synchronized
     def delete(

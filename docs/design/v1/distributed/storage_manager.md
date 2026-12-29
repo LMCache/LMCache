@@ -327,6 +327,17 @@ whose chunk was missing or mis-shaped.
 `test_storage_manager_delete_keys.py` covers the tier selection and `force`;
 `test_multi_l1.py` covers selection among several L1 managers.
 
+Prefill write pins are keyed by `(owner, key)` and each pin records the L1
+object token it read-locked on admission. A lookup's handover releases a
+pin's read locks only while the resident object still carries that token; a
+pin for a removed or replaced object is dropped without touching L1.
+`delete_keys` drops the pins of the keys each selected L1 manager deleted or
+no longer holds (only for that manager's owner), and a forced `clear` drops
+the pins of the objects it removed. A non-forced clear or delete keeps a
+pinned key and its pin while the read lock is still active, since that lock
+makes the key non-evictable.
+`close` clears every pending pin after stopping the controllers.
+
 ## Configured peer L1 serving
 
 `StorageManagerConfig.l1_manager_configs` lists tagged DRAM, Device-DAX, GDS
