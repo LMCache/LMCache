@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use self::BatchData::{Grid, Keys};
+use self::ObjectKeyBatchData::{ChunkRankGrid, ExplicitKeys};
 use super::object_key_identity::{
-    KvRank, ObjectKeyContext, ObjectKeyData, ObjectKeyIdentity, ObjectKeyRef,
+    KvRank, ObjectKeyContext, ObjectKeyIdentity, ObjectKeyRef, OwnedObjectKey,
 };
 use num_bigint::BigInt;
 use pyo3::exceptions::{PyIndexError, PyMemoryError, PyOverflowError, PyValueError};
@@ -31,41 +31,34 @@ impl<'py> FromPyObject<'_, 'py> for BatchIndex {
     }
 }
 
-pub(super) enum BatchData {
-    Grid(Hashes, Vec<KvRank>, Arc<ObjectKeyContext>),
-    Keys(Vec<ObjectKeyData>),
+pub(super) enum ObjectKeyBatchData {
+    ChunkRankGrid {
+        hashes: PackedChunkHashes,
+        kv_ranks: Vec<KvRank>,
+        context: Arc<ObjectKeyContext>,
+    },
+    ExplicitKeys(Vec<OwnedObjectKey>),
 }
 
-pub(super) enum Hashes {
-    Variable(Vec<u8>, Vec<usize>),
-    // Erase the Python owner so standalone Rust tests need no CPython linkage.
-    Fixed(Box<dyn std::ops::Deref<Target = [u8]> + Send + Sync>, usize),
+// Erase the Python owner so standalone Rust tests need no CPython linkage.
+type ChunkHashBuffer = Box<dyn std::ops::Deref<Target = [u8]> + Send + Sync>;
+
+pub(super) struct PackedChunkHashes {
+    pub(super) bytes: ChunkHashBuffer,
+    pub(super) width: usize,
 }
 
-impl Hashes {
+impl PackedChunkHashes {
     fn is_valid(&self) -> bool {
-        match self {
-            Self::Fixed(bytes, width) => *width != 0 && bytes.len() % width == 0,
-            Self::Variable(bytes, offsets) => {
-                offsets.first() == Some(&0)
-                    && offsets.last() == Some(&bytes.len())
-                    && offsets.is_sorted()
-            }
-        }
+        self.width != 0 && self.bytes.len() % self.width == 0
     }
 
     fn len(&self) -> usize {
-        match self {
-            Self::Variable(_, offsets) => offsets.len() - 1,
-            Self::Fixed(bytes, width) => bytes.len() / width,
-        }
+        self.bytes.len() / self.width
     }
 
     fn get(&self, i: usize) -> &[u8] {
-        match self {
-            Self::Variable(bytes, offsets) => &bytes[offsets[i]..offsets[i + 1]],
-            Self::Fixed(bytes, width) => &bytes[i * width..(i + 1) * width],
-        }
+        &self.bytes[i * self.width..(i + 1) * self.width]
     }
 }
 
@@ -73,7 +66,7 @@ impl Hashes {
 // Keep the default slots so CPython leaves negative indexing to __getitem__.
 #[pyclass(frozen, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ObjectKeyBatch {
-    data: Arc<BatchData>,
+    data: Arc<ObjectKeyBatchData>,
     selection: Option<Arc<Vec<usize>>>,
     start: isize,
     step: isize,
@@ -85,11 +78,13 @@ impl ObjectKeyBatch {
         isize::try_from(chunks.checked_mul(ranks)?).ok()
     }
 
-    pub(super) fn from_data(data: BatchData) -> Option<Self> {
+    pub(super) fn from_data(data: ObjectKeyBatchData) -> Option<Self> {
         let len = match &data {
-            Grid(hashes, _, _) if !hashes.is_valid() => return None,
-            Grid(hashes, ranks, _) => Self::checked_len(hashes.len(), ranks.len())?,
-            Keys(keys) => isize::try_from(keys.len()).ok()?,
+            ChunkRankGrid { hashes, .. } if !hashes.is_valid() => return None,
+            ChunkRankGrid {
+                hashes, kv_ranks, ..
+            } => Self::checked_len(hashes.len(), kv_ranks.len())?,
+            ExplicitKeys(keys) => isize::try_from(keys.len()).ok()?,
         };
         if len == 0 {
             return Some(Self::empty());
@@ -98,11 +93,12 @@ impl ObjectKeyBatch {
     }
 
     fn empty() -> Self {
-        static EMPTY: LazyLock<Arc<BatchData>> = LazyLock::new(|| Arc::new(Keys(Vec::new())));
+        static EMPTY: LazyLock<Arc<ObjectKeyBatchData>> =
+            LazyLock::new(|| Arc::new(ExplicitKeys(Vec::new())));
         Self::root(Arc::clone(&EMPTY), 0)
     }
 
-    fn root(data: Arc<BatchData>, len: isize) -> Self {
+    fn root(data: Arc<ObjectKeyBatchData>, len: isize) -> Self {
         Self {
             data,
             selection: None,
@@ -112,7 +108,7 @@ impl ObjectKeyBatch {
         }
     }
 
-    fn build(data: BatchData) -> PyResult<Self> {
+    fn build(data: ObjectKeyBatchData) -> PyResult<Self> {
         Self::from_data(data).ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))
     }
 
@@ -130,12 +126,16 @@ impl ObjectKeyBatch {
     fn key_at(&self, index: usize) -> ObjectKeyRef<'_> {
         let position = self.position(index);
         match self.data.as_ref() {
-            Grid(hashes, ranks, context) => ObjectKeyRef {
-                chunk_hash: hashes.get(position / ranks.len()),
-                kv_rank: &ranks[position % ranks.len()],
+            ChunkRankGrid {
+                hashes,
+                kv_ranks,
+                context,
+            } => ObjectKeyRef {
+                chunk_hash: hashes.get(position / kv_ranks.len()),
+                kv_rank: &kv_ranks[position % kv_ranks.len()],
                 context,
             },
-            Keys(keys) => keys[position].as_key(),
+            ExplicitKeys(keys) => keys[position].as_key(),
         }
     }
 
@@ -170,7 +170,7 @@ impl ObjectKeyBatch {
             return Ok(Self::empty());
         }
         let keys = identities.iter().map(ObjectKeyIdentity::snapshot);
-        Self::build(Keys(keys.collect::<PyResult<_>>()?))
+        Self::build(ExplicitKeys(keys.collect::<PyResult<_>>()?))
     }
 
     /// Compare the ordered identities of the two current views.
@@ -195,9 +195,14 @@ impl ObjectKeyBatch {
         match (self.data.as_ref(), &self.selection) {
             _ if self.len() < 2 => Ok(false),
             // A complete grid repeats a key exactly when either axis repeats.
-            (Grid(hashes, ranks, _), None) if self.len() == hashes.len() * ranks.len() => {
+            (
+                ChunkRankGrid {
+                    hashes, kv_ranks, ..
+                },
+                None,
+            ) if self.len() == hashes.len() * kv_ranks.len() => {
                 let chunks = (0..hashes.len()).map(|i| hashes.get(i));
-                Ok(repeated(ranks.iter())? || repeated(chunks)?)
+                Ok(repeated(kv_ranks.iter())? || repeated(chunks)?)
             }
             _ => repeated(self.keys()),
         }
@@ -218,24 +223,48 @@ impl ObjectKeyBatch {
         if chunk_hashes.is_empty() || kv_ranks.is_empty() {
             return Ok(Self::empty());
         }
+        let kv_ranks: Vec<_> = kv_ranks.into_iter().map(KvRank::from).collect();
+        let width = chunk_hashes[0].as_bytes().len();
+        if width == 0 || chunk_hashes.iter().any(|h| h.as_bytes().len() != width) {
+            // Preserve chunk-major order for hashes that cannot share a stride.
+            let len = Self::checked_len(chunk_hashes.len(), kv_ranks.len())
+                .ok_or_else(|| PyOverflowError::new_err("too many keys in batch"))?;
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(len as usize)
+                .map_err(|_| PyMemoryError::new_err("cannot allocate batch keys"))?;
+            for hash in chunk_hashes {
+                for kv_rank in &kv_ranks {
+                    keys.push(
+                        ObjectKeyRef {
+                            chunk_hash: hash.as_bytes(),
+                            kv_rank,
+                            context: &context,
+                        }
+                        .into_owned(),
+                    );
+                }
+            }
+            return Self::build(ExplicitKeys(keys));
+        }
         let allocation = || PyMemoryError::new_err("cannot allocate batch hashes");
         let size = chunk_hashes
-            .iter()
-            .try_fold(0usize, |n, h| n.checked_add(h.as_bytes().len()))
+            .len()
+            .checked_mul(width)
             .ok_or_else(allocation)?;
-        let (mut bytes, mut offsets) = (Vec::new(), Vec::new());
-        bytes.try_reserve(size).map_err(|_| allocation())?;
-        offsets
-            .try_reserve(chunk_hashes.len() + 1)
-            .map_err(|_| allocation())?;
-        offsets.push(0);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| allocation())?;
         for hash in chunk_hashes {
             bytes.extend_from_slice(hash.as_bytes());
-            offsets.push(bytes.len());
         }
-        let hashes = Hashes::Variable(bytes, offsets);
-        let ranks = kv_ranks.into_iter().map(KvRank::from).collect();
-        Self::build(Grid(hashes, ranks, context))
+        let hashes = PackedChunkHashes {
+            bytes: Box::new(bytes),
+            width,
+        };
+        Self::build(ChunkRankGrid {
+            hashes,
+            kv_ranks,
+            context,
+        })
     }
 
     /// Build a batch from fixed-width hashes in the chunk range [start, end).
@@ -268,13 +297,22 @@ impl ObjectKeyBatch {
         // Only retain an entire immutable buffer. Copy subranges to avoid
         // pinning unused chunks, and subclasses to avoid cycles via attributes.
         let range = start * width..end * width;
-        let packed = if range == (0..bytes.len()) && hashes.is_exact_instance_of::<PyBytes>() {
-            Hashes::Fixed(Box::new(PyBackedBytes::from(hashes.clone())), width)
-        } else {
-            Hashes::Fixed(Box::new(bytes[range].to_vec()), width)
+        let packed: ChunkHashBuffer =
+            if range == (0..bytes.len()) && hashes.is_exact_instance_of::<PyBytes>() {
+                Box::new(PyBackedBytes::from(hashes.clone()))
+            } else {
+                Box::new(bytes[range].to_vec())
+            };
+        let kv_ranks = kv_ranks.into_iter().map(KvRank::from).collect();
+        let hashes = PackedChunkHashes {
+            bytes: packed,
+            width,
         };
-        let ranks = kv_ranks.into_iter().map(KvRank::from).collect();
-        Self::build(Grid(packed, ranks, context))
+        Self::build(ChunkRankGrid {
+            hashes,
+            kv_ranks,
+            context,
+        })
     }
 
     /// Gather nonnegative positions in this view, preserving order and duplicates.

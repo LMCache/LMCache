@@ -89,10 +89,15 @@ def test_batch_snapshots_concurrently_mutated_tags() -> None:
         worker.join()
 
 
-def test_batch_sequence() -> None:
-    hashes, ranks = [b"", b"a", b"bc"], [3, 2]
+@pytest.mark.parametrize(
+    "hashes", [[b"aa", b"bb", b"cc"], [b"a", b"bc", b"d"], [b"", b"", b""]]
+)
+def test_batch_sequence(hashes: list[bytes]) -> None:
+    ranks = [3, 2]
     batch = Batch(hashes, ranks, "m")
     expected = [native.ObjectKeyIdentity(h, r, "m") for h in hashes for r in ranks]
+    assert batch.matches(Batch.from_identities(expected))
+    assert batch.has_duplicates() == (len(set(hashes)) != len(hashes))
     hashes.clear()
     ranks.clear()
     assert list(batch.select([4, 1, 1])) == [expected[4], expected[1], expected[1]]

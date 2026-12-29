@@ -57,7 +57,7 @@ impl From<BigInt> for KvRank {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct ObjectKeyData {
+pub(super) struct OwnedObjectKey {
     // Common digests stay inline and hash like borrowed byte slices.
     chunk_hash: SmallVec<[u8; 32]>,
     kv_rank: KvRank,
@@ -73,8 +73,8 @@ pub(super) struct ObjectKeyRef<'a> {
 }
 
 impl ObjectKeyRef<'_> {
-    pub(super) fn into_owned(self) -> ObjectKeyData {
-        ObjectKeyData {
+    pub(super) fn into_owned(self) -> OwnedObjectKey {
+        OwnedObjectKey {
             chunk_hash: SmallVec::from_slice(self.chunk_hash),
             kv_rank: self.kv_rank.clone(),
             context: Arc::clone(self.context),
@@ -82,7 +82,7 @@ impl ObjectKeyRef<'_> {
     }
 }
 
-impl ObjectKeyData {
+impl OwnedObjectKey {
     fn from_python(
         hash: &Bound<'_, PyBytes>,
         rank: &Bound<'_, PyAny>,
@@ -106,7 +106,7 @@ impl ObjectKeyData {
 
 #[pyclass(frozen, eq, module = "lmcache.v1.distributed._rust_core")]
 pub(super) struct ObjectKeyIdentity {
-    data: ObjectKeyData,
+    data: OwnedObjectKey,
     cached_hash: OnceLock<u64>,
 }
 
@@ -117,7 +117,7 @@ impl PartialEq for ObjectKeyIdentity {
 }
 
 impl ObjectKeyIdentity {
-    pub(super) fn snapshot(identity: &Bound<'_, PyAny>) -> PyResult<ObjectKeyData> {
+    pub(super) fn snapshot(identity: &Bound<'_, PyAny>) -> PyResult<OwnedObjectKey> {
         if let Ok(native) = identity.cast::<Self>() {
             return Ok(native.get().data.clone());
         }
@@ -129,10 +129,10 @@ impl ObjectKeyIdentity {
         )?;
         let hash = identity.getattr("chunk_hash")?.cast_into::<PyBytes>()?;
         let rank = identity.getattr("kv_rank")?;
-        ObjectKeyData::from_python(&hash, &rank, context)
+        OwnedObjectKey::from_python(&hash, &rank, context)
     }
 
-    pub(super) fn from_data(data: ObjectKeyData) -> Self {
+    pub(super) fn from_data(data: OwnedObjectKey) -> Self {
         Self {
             data,
             cached_hash: OnceLock::new(),
@@ -273,7 +273,7 @@ impl ObjectKeyIdentity {
         tags: Option<&Bound<'_, PyMapping>>,
     ) -> PyResult<Self> {
         let context = ObjectKeyContext::from_python(model_name, object_group_id, cache_salt, tags)?;
-        Ok(Self::from_data(ObjectKeyData {
+        Ok(Self::from_data(OwnedObjectKey {
             chunk_hash: SmallVec::from_vec(chunk_hash),
             kv_rank: kv_rank.into(),
             context,
@@ -298,7 +298,7 @@ impl ObjectKeyIdentity {
         let mut keys = Vec::new();
         for item in std::iter::once(Ok(first)).chain(chunks) {
             let (hash, rank) = unpack_pair(&item?, "expected a (chunk_hash, kv_rank) pair")?;
-            let key = ObjectKeyData::from_python(hash.cast()?, &rank, Arc::clone(&context))?;
+            let key = OwnedObjectKey::from_python(hash.cast()?, &rank, Arc::clone(&context))?;
             keys.push(Self::from_data(key));
         }
         Ok(keys)
@@ -383,20 +383,20 @@ impl ObjectKeyIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_key_batch::{BatchData, Hashes, ObjectKeyBatch};
+    use crate::object_key_batch::{ObjectKeyBatch, ObjectKeyBatchData, PackedChunkHashes};
 
     #[test]
     fn batch_rejects_invalid_hash_layouts() {
         let context = Arc::new(ObjectKeyContext::from(ContextFields::default()));
-        for hashes in [
-            Hashes::Fixed(Box::new(vec![1]), 0),
-            Hashes::Fixed(Box::new(vec![1; 3]), 2),
-            Hashes::Variable(vec![], vec![]),
-            Hashes::Variable(vec![1], vec![1, 1]),
-            Hashes::Variable(vec![1], vec![0, 2]),
-            Hashes::Variable(vec![1; 2], vec![0, 2, 1, 2]),
-        ] {
-            let grid = BatchData::Grid(hashes, vec![KvRank::Small(0)], context.clone());
+        for (bytes, width) in [(vec![1], 0), (vec![1; 3], 2)] {
+            let grid = ObjectKeyBatchData::ChunkRankGrid {
+                hashes: PackedChunkHashes {
+                    bytes: Box::new(bytes),
+                    width,
+                },
+                kv_ranks: vec![KvRank::Small(0)],
+                context: context.clone(),
+            };
             assert!(ObjectKeyBatch::from_data(grid).is_none());
         }
     }
@@ -404,22 +404,32 @@ mod tests {
     #[test]
     fn batch_borrows_keys_and_hashes_them_like_owned_identities() {
         let context = || Arc::new(ContextFields::default().into());
-        let hashes = Hashes::Variable(vec![1; 65], vec![0, 0, 32, 65]);
-        let ranks = vec![KvRank::Small(3), KvRank::Small(5)];
-        assert_eq!(ObjectKeyBatch::checked_len(usize::MAX, 2), None);
-        assert_eq!(ObjectKeyBatch::checked_len(isize::MAX as usize, 2), None);
-        let batch = ObjectKeyBatch::from_data(BatchData::Grid(hashes, ranks, context())).unwrap();
-        assert_eq!(batch.len(), 6);
-        let hash = |i| batch.get_key(i).unwrap().chunk_hash;
-        assert!(std::ptr::eq(hash(2), hash(3)));
-        let state = std::collections::hash_map::RandomState::new();
-        for key in batch.keys() {
-            let mut owned = key.into_owned();
-            assert_eq!(owned.chunk_hash.spilled(), key.chunk_hash.len() > 32);
-            // An equivalent request can come from a different worker.
-            owned.context = context();
-            assert!(key == owned.as_key());
-            assert_eq!(state.hash_one(key), state.hash_one(&owned));
+        for width in [32, 33] {
+            let hashes = PackedChunkHashes {
+                bytes: Box::new(vec![1; 3 * width]),
+                width,
+            };
+            let ranks = vec![KvRank::Small(3), KvRank::Small(5)];
+            assert_eq!(ObjectKeyBatch::checked_len(usize::MAX, 2), None);
+            assert_eq!(ObjectKeyBatch::checked_len(isize::MAX as usize, 2), None);
+            let batch = ObjectKeyBatch::from_data(ObjectKeyBatchData::ChunkRankGrid {
+                hashes,
+                kv_ranks: ranks,
+                context: context(),
+            })
+            .unwrap();
+            assert_eq!(batch.len(), 6);
+            let hash = |i| batch.get_key(i).unwrap().chunk_hash;
+            assert!(std::ptr::eq(hash(2), hash(3)));
+            let state = std::collections::hash_map::RandomState::new();
+            for key in batch.keys() {
+                let mut owned = key.into_owned();
+                assert_eq!(owned.chunk_hash.spilled(), key.chunk_hash.len() > 32);
+                // An equivalent request can come from a different worker.
+                owned.context = context();
+                assert!(key == owned.as_key());
+                assert_eq!(state.hash_one(key), state.hash_one(&owned));
+            }
         }
     }
 
