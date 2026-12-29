@@ -38,6 +38,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 import random
+import sys
 import time
 
 # Third Party
@@ -89,12 +90,12 @@ class L0LifecycleSubscriber(EventSubscriber):
         assert 0 < sample_rate <= 1.0, (
             f"sample_rate must be in (0, 1.0], got {sample_rate}"
         )
-        self._sample_rate = sample_rate
+        # One stable decision per physical block, independent across subscribers.
+        self._sample_seed = random.getrandbits(64)
+        self._sample_threshold = sample_rate * (sys.maxsize + 1)
 
         # Shadow map: (instance_id, block_id) -> lifecycle state.
         self._shadow: dict[tuple[int, int], _L0BlockState] = {}
-        # Set of (instance_id, block_id) we decided NOT to sample.
-        self._skipped: set[tuple[int, int]] = set()
         # Reverse index: req_id -> set of (instance_id, block_id) owned.
         self._req_blocks: dict[str, set[tuple[int, int]]] = {}
 
@@ -163,7 +164,7 @@ class L0LifecycleSubscriber(EventSubscriber):
     def _process_record(
         self, instance_id: int, model_name: str, record: object, now: float
     ) -> None:
-        """Process a single BlockAllocationRecord."""
+        """Process only the sampled blocks of one allocation record."""
         req_id: str = record.req_id  # type: ignore[attr-defined]
         block_ids: list[int] = record.new_block_ids  # type: ignore[attr-defined]
         token_ids: list[int] = record.new_token_ids  # type: ignore[attr-defined]
@@ -177,6 +178,8 @@ class L0LifecycleSubscriber(EventSubscriber):
         )
 
         for i, block_id in enumerate(block_ids):
+            if not self._should_sample(instance_id, block_id):
+                continue
             start = i * block_size
             end = min(start + block_size, len(token_ids))
             chunk_tokens = token_ids[start:end]
@@ -195,19 +198,11 @@ class L0LifecycleSubscriber(EventSubscriber):
         req_id: str,
         now: float,
     ) -> None:
-        """Update shadow map for a single physical block."""
+        """Update the shadow map for a sampled physical block."""
         block_key = (instance_id, block_id)
         existing = self._shadow.get(block_key)
 
         if existing is None:
-            # Block not in shadow map.
-            if block_key in self._skipped:
-                return
-
-            if not self._should_sample():
-                self._skipped.add(block_key)
-                return
-
             # New allocation — start tracking.
             self._shadow[block_key] = _L0BlockState(
                 instance_id=instance_id,
@@ -286,5 +281,7 @@ class L0LifecycleSubscriber(EventSubscriber):
 
     # -- Sampling ----------------------------------------------------------
 
-    def _should_sample(self) -> bool:
-        return random.random() < self._sample_rate
+    def _should_sample(self, instance_id: int, block_id: int) -> bool:
+        """Keep the same sample across reallocations without storing skipped IDs."""
+        bucket = hash((self._sample_seed, instance_id, block_id)) & sys.maxsize
+        return bucket < self._sample_threshold
