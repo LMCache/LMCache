@@ -58,7 +58,6 @@ impl Entry {
             Op::Publish(_, count) => {
                 self.writer = None;
                 self.readers = count;
-                return Ok(self.temporary && count == 0);
             }
             Op::Abort(_) => return Ok(true),
             Op::Delete(false) if self.writer.is_some() || self.readers > 0 => {

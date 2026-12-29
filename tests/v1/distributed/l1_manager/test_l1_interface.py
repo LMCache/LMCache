@@ -215,18 +215,27 @@ def test_aborted_write_returns_its_memory_to_the_allocator(
     assert l1.get_memory_usage()[0] == used_before
 
 
-@pytest.mark.parametrize("l1", ["rust"], indirect=True)
-def test_temporary_finish_write_frees_memory(l1: L1ManagerInterface) -> None:
+@pytest.mark.parametrize("l1", ["python", "rust"], indirect=True)
+def test_temporary_finish_write_keeps_buffer_until_last_read(
+    l1: L1ManagerInterface,
+) -> None:
     obj_key = key(1)
+    listener = RecordingListener()
+    l1.register_listener(listener)
     initial = l1.get_memory_usage()[0]
-    for _ in range(3):
-        assert (
-            l1.reserve_write([obj_key], [True], LAYOUT)[obj_key][0] is L1Error.SUCCESS
-        )
-        assert l1.get_memory_usage()[0] > initial
-        assert l1.finish_write([obj_key]) == {obj_key: L1Error.SUCCESS}
-        assert l1.get_memory_usage()[0] == initial
-        assert l1.reserve_read([obj_key])[obj_key] == (L1Error.KEY_NOT_EXIST, None)
+    assert l1.reserve_write([obj_key], [True], LAYOUT)[obj_key][0] is L1Error.SUCCESS
+    assert l1.finish_write([obj_key]) == {obj_key: L1Error.SUCCESS}
+    assert listener.written == []
+
+    error, view = l1.reserve_read([obj_key], read_locks=2)[obj_key]
+    assert error is L1Error.SUCCESS
+    assert view is not None
+    del view
+    assert l1.finish_read([obj_key]) == {obj_key: L1Error.SUCCESS}
+    assert l1.get_memory_usage()[0] > initial
+    assert l1.finish_read([obj_key]) == {obj_key: L1Error.SUCCESS}
+    assert l1.get_memory_usage()[0] == initial
+    assert l1.reserve_read([obj_key])[obj_key] == (L1Error.KEY_NOT_EXIST, None)
 
 
 @pytest.mark.parametrize("l1", ["rust"], indirect=True)
