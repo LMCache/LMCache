@@ -93,6 +93,10 @@ def _create_dynamic_nixl_storage_agent(
 # ---------------------------------------------------------------
 
 
+class _CapacityExceededError(Exception):
+    """The store has no room left for a key."""
+
+
 class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     """Nixl L2 adapter using dynamic per-operation file registration.
 
@@ -156,7 +160,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
 
         # Cache data structures
         self._memory_objects: dict[ObjectKey, NixlStoreObj] = {}
-        self._inflight_stores: set[ObjectKey] = set()
+        self._inflight_stores: dict[ObjectKey, asyncio.Future[None]] = {}
         self._total_bytes: int = 0
 
         # Task ID management
@@ -385,6 +389,15 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     def _signal_load_event(self) -> None:
         self._load_efd.notify()
 
+    def _release_inflight_store_locked(self, key: ObjectKey) -> None:
+        """Remove ``key`` from the in-flight set and wake its waiters.
+
+        The caller must hold ``self._lock``.
+        """
+        waiter = self._inflight_stores.pop(key, None)
+        if waiter is not None and not waiter.done():
+            waiter.set_result(None)
+
     async def _execute_store_in_the_loop(
         self,
         keys: list[ObjectKey],
@@ -393,105 +406,112 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     ) -> None:
         """Store each key-object pair to its own file via concurrent DMA writes.
 
-        All eligible keys in the batch are reserved under the lock first, then
-        their ``dynamic_store_file`` coroutines are launched concurrently via
-        ``asyncio.gather`` so the underlying io_uring ring can pipeline multiple
-        SQE submissions in a single pass -- the same pattern used by the load
-        path (``_execute_load_in_loop``).
+        Every key is stored by its own ``_store_key`` coroutine. They all run
+        concurrently via ``asyncio.gather`` so the underlying io_uring ring
+        can pipeline multiple SQE submissions in a single pass -- the same
+        pattern used by the load path (``_execute_load_in_loop``).
 
-        Per-key failure isolation: ``return_exceptions=True`` means one file's
-        failure does not abort the rest of the batch; each key is committed or
-        un-reserved independently based on its own coroutine result.
+        Per-key failure isolation: ``return_exceptions=True`` means one key's
+        failure does not abort the others. The task reports success only when
+        every key is stored, by this task or by another one.
         """
         success = True
-        stored_keys: list[ObjectKey] = []
-        stored_sizes: list[int] = []
-        reserved_keys: list[tuple[ObjectKey, int]] = []
+        bytes_transferred = 0
+        pairs = list(zip(keys, objects, strict=False))
         try:
-            # ── Phase 1: reserve capacity and build the coroutine list ────────
-            # Each entry in ``prepared`` carries everything needed to either
-            # commit or roll back after the gather completes.
-            coros = []
-            prepared: list[tuple[ObjectKey, int, MemoryObj]] = []
-
-            for key, obj in zip(keys, objects, strict=False):
-                mem_size = obj.meta.phy_size
-
-                with self._lock:
-                    if key in self._memory_objects or key in self._inflight_stores:
-                        continue
-                    if self._total_bytes + mem_size > self._max_capacity_bytes:
-                        logger.warning(
-                            "Storage capacity exceeded, skipping store for key %s",
-                            key,
-                        )
-                        success = False
-                        break
-                    self._inflight_stores.add(key)
-                    self._total_bytes += mem_size
-                    reserved_keys.append((key, mem_size))
-
-                mem_indices = self.nixl_agent.get_memory_indices(
-                    obj.meta.address, mem_size
-                )
-                coros.append(self.nixl_agent.dynamic_store(mem_indices, key))
-                prepared.append((key, mem_size, obj))
-
-            # ── Phase 2: run all DMA writes concurrently ──────────────────────
-            if coros:
-                # return_exceptions=True: one file's failure does not abort the
-                # rest of the batch -- commit each key independently below.
-                results = await asyncio.gather(*coros, return_exceptions=True)
-
-                for (key, mem_size, obj), result in zip(prepared, results, strict=True):
-                    if isinstance(result, BaseException):
-                        logger.error(
-                            "Dynamic NIXL store failed for key %s: %r", key, result
-                        )
-                        # Un-reserve so capacity accounting stays correct.
-                        with self._lock:
-                            self._inflight_stores.discard(key)
-                            self._total_bytes -= mem_size
-                        success = False
-                    else:
-                        store_obj = NixlStoreObj(
-                            page_indices=[],  # not used in dynamic mode
-                            size=mem_size,
-                            layout=MemoryLayoutDesc(
-                                [obj.meta.shape],
-                                [obj.meta.dtype],
-                            ),
-                            pin_count=1,
-                        )
-                        with self._lock:
-                            self._inflight_stores.discard(key)
-                            self._memory_objects[key] = store_obj
-                            store_obj.decrease_pin_count()
-                        stored_keys.append(key)
-                        stored_sizes.append(mem_size)
-
+            outcomes = await asyncio.gather(
+                *(self._store_key(key, obj) for key, obj in pairs),
+                return_exceptions=True,
+            )
+            for (key, _), outcome in zip(pairs, outcomes, strict=True):
+                if isinstance(outcome, _CapacityExceededError):
+                    logger.warning(
+                        "Storage capacity exceeded, skipping store for key %s", key
+                    )
+                    success = False
+                elif isinstance(outcome, BaseException):
+                    logger.error(
+                        "Dynamic NIXL store failed for key %s: %r", key, outcome
+                    )
+                    success = False
+                else:
+                    bytes_transferred += outcome
         except Exception:
             logger.exception("Dynamic NIXL store task %d failed", task_id)
             success = False
-        finally:
-            if not success:
-                # Un-reserve any reserved keys that were not successfully
-                # stored and committed
-                with self._lock:
-                    for key, mem_size in reserved_keys:
-                        if key in self._inflight_stores:
-                            self._inflight_stores.discard(key)
-                            self._total_bytes -= mem_size
 
-        if stored_keys:
-            self._notify_keys_stored(stored_keys, stored_sizes)
-
-        bytes_transferred = sum(stored_sizes)
         with self._lock:
             self._completed_store_tasks[task_id] = L2StoreResult(
                 success, bytes_transferred
             )
         self._signal_store_event()
+
+    async def _store_key(self, key: ObjectKey, obj: MemoryObj) -> int:
+        """Store one key and return the bytes this call wrote.
+
+        Returns 0 when the key is already stored, including when another
+        task finished storing it while this call waited. If that task's
+        store failed instead, this call stores the key itself. So a task
+        never reports success for a key that was not stored.
+
+        The key is committed and announced (usage and listeners) as soon as
+        its own write finishes. Nothing here waits for any other key, so one
+        key's write, retry, or failure never delays another key.
+
+        Raises:
+            _CapacityExceededError: If the store has no room for the key.
+            Exception: If the write fails.
+        """
+        mem_size = obj.meta.phy_size
+
+        # Reserve the key, or wait for the task that is storing it.
+        while True:
+            with self._lock:
+                if key in self._memory_objects:
+                    return 0
+                owner = self._inflight_stores.get(key)
+                if owner is None:
+                    if self._total_bytes + mem_size > self._max_capacity_bytes:
+                        raise _CapacityExceededError()
+                    self._inflight_stores[key] = (
+                        asyncio.get_running_loop().create_future()
+                    )
+                    self._total_bytes += mem_size
+                    break
+            # The owner's future completes whether its store succeeded or
+            # failed, so the loop checks the key again after waking up.
+            # ``asyncio.wait`` is used because awaiting the future directly
+            # would cancel it for every waiter if this task were cancelled.
+            await asyncio.wait([owner])
+
+        try:
+            mem_indices = self.nixl_agent.get_memory_indices(obj.meta.address, mem_size)
+            await self.nixl_agent.dynamic_store(mem_indices, key)
+        except BaseException:
+            # Release the key so a task waiting for it can store it.
+            with self._lock:
+                self._release_inflight_store_locked(key)
+                self._total_bytes -= mem_size
+            raise
+
+        # Commit and announce the key. There is no ``await`` between the
+        # commit and the announcement, so no lookup sees the key before it
+        # is counted.
+        store_obj = NixlStoreObj(
+            page_indices=[],  # not used in dynamic mode
+            size=mem_size,
+            layout=MemoryLayoutDesc(
+                [obj.meta.shape],
+                [obj.meta.dtype],
+            ),
+            pin_count=1,
+        )
+        with self._lock:
+            self._release_inflight_store_locked(key)
+            self._memory_objects[key] = store_obj
+            store_obj.decrease_pin_count()
+        self._notify_keys_stored([key], [mem_size])
+        return mem_size
 
     def _execute_lookup_in_the_loop(
         self, keys: list[ObjectKey], task_id: L2TaskId

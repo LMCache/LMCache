@@ -104,7 +104,6 @@ class _PendingTransferTask:
     object_count: int
     pending_batches: dict[int, int | None]
     succeeded_mask: list[bool]
-    undrained_mask: list[bool]
 
 
 ############################################################
@@ -212,14 +211,16 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                     batch_id,
                 )
             elif status == -2:
-                if obj_idx is None:
-                    task.undrained_mask = [True] * task.object_count
-                else:
-                    task.undrained_mask[obj_idx] = True
+                # The engine freed the batch handle, so this channel can no
+                # longer learn when the transfer stops touching the buffers.
                 logger.error(
-                    "Transfer timed out or left sibling DMA in flight %s batch_id %s",
+                    "Transfer timed out or left a sibling transfer in flight "
+                    "%s batch_id %s; reporting %d object(s) as failed. The "
+                    "engine may still be accessing their local buffers, which "
+                    "the caller is free to reuse from now on",
                     self._remote_session_id,
                     batch_id,
+                    task.object_count if obj_idx is None else 1,
                 )
             elif unexpected_status is None:
                 unexpected_status = status
@@ -248,7 +249,6 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                 return TransferChannelTransferResult(
                     finished=True,
                     succeeded_mask=list(task.succeeded_mask),
-                    undrained_mask=list(task.undrained_mask),
                 )
             pending_ids = list(task.pending_batches.keys())
 
@@ -281,7 +281,6 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             return TransferChannelTransferResult(
                 finished=True,
                 succeeded_mask=list(task.succeeded_mask),
-                undrained_mask=list(task.undrained_mask),
             )
 
     def close(self) -> None:
@@ -350,7 +349,6 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
                 object_count=0,
                 pending_batches={},
                 succeeded_mask=[],
-                undrained_mask=[],
             )
             with self._lock:
                 task_id = self._task_counter
@@ -421,7 +419,6 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
             object_count=object_count,
             pending_batches=pending_batches,
             succeeded_mask=[False] * object_count,
-            undrained_mask=[False] * object_count,
         )
         with self._lock:
             task_id = self._task_counter

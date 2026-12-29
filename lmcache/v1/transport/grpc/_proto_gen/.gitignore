@@ -2,5 +2,5 @@
 *_pb2.py
 *_pb2.pyi
 !common_pb2.pyi
-!p2p_service_pb2.pyi
+!cache_server/p2p/p2p_service_pb2.pyi
 *_pb2_grpc.py

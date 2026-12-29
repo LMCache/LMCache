@@ -49,6 +49,7 @@ from lmcache.cli.commands.trace._dispatch import (
     CallDispatcher,
     ReplayContext,
     build_default_dispatcher,
+    release_open_reads,
 )
 from lmcache.cli.commands.trace._stats import ReplayStatsCollector
 from lmcache.v1.common.logging import init_logger
@@ -339,21 +340,9 @@ class StorageReplayDriver:
                     on_record(record.qualname, latency, dispatch_failed)
 
         finally:
-            # A normal exit retains read locks for a later finish_read_prefetched;
-            # dangling contexts must instead take the aborted-read cleanup path.
-            for key_tuple, pending in list(context.open_read_contexts.items()):
-                while pending:
-                    cm = pending.popleft()
-                    try:
-                        cm.__exit__(GeneratorExit, GeneratorExit(), None)
-                    except Exception:
-                        logger.warning(
-                            "trace replay: forced exit of dangling "
-                            "read_prefetched_results raised (keys=%d)",
-                            len(key_tuple),
-                            exc_info=True,
-                        )
-                context.open_read_contexts.pop(key_tuple, None)
+            # A normal exit retains read locks for a later finish_read;
+            # dangling reads must instead take the aborted-read cleanup path.
+            release_open_reads(context)
 
         stats.mark_end(time.time())
 

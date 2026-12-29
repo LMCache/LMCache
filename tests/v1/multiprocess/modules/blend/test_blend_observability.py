@@ -191,7 +191,7 @@ class TestPrefixLegNoGpuContext:
 
         handle, gids, windows, n_chunks, no_gpu_context = _bind(
             eng, "_submit_prefix_leg"
-        )(self._key(), 2)
+        )(self._key(), None)
 
         assert handle is None
         assert (gids, windows, n_chunks) == ((), (), 0)
@@ -215,7 +215,7 @@ class TestPrefixLegNoGpuContext:
         eng._ctx.default_token_hasher.compute_packed_chunk_hashes.return_value = []
 
         handle, _, _, _, no_gpu_context = _bind(eng, "_submit_prefix_leg")(
-            self._key(), 2
+            self._key(), MagicMock()
         )
 
         assert handle is None
@@ -441,6 +441,7 @@ class TestLookupOnlyRequestEnds:
         later = match(3 * _CHUNK, b"later")
         job = _CBUnifiedJob(
             matches=[later, overlapping, covered, first],
+            registration=MagicMock(),
             num_tokens=5 * _CHUNK,
             prefix_chunks=1,
             prefix_handle=MagicMock(),

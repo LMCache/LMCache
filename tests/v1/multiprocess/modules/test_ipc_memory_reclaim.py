@@ -272,3 +272,22 @@ def test_close_with_empty_registry_does_not_reclaim(monkeypatch) -> None:
     module.close()
 
     assert dev.calls == []
+
+
+def test_close_stops_the_dispatcher_after_closing_the_contexts(monkeypatch) -> None:
+    """Closing a context can queue a read-lock release (a retrieve still
+    pending); the dispatcher must still be there to run it."""
+    monkeypatch.setattr(gpu_mod, "torch_dev", _FakeTorchDev())
+    calls: list[str] = []
+    dispatcher = MagicMock()
+    dispatcher.stop.side_effect = lambda: calls.append("stop")
+    monkeypatch.setattr(
+        gpu_mod, "DeviceHostFuncDispatcher", MagicMock(return_value=dispatcher)
+    )
+    module = LMCacheDrivenTransferModule(MagicMock(name="ctx"))
+    ctx = _register(module, monkeypatch, 7)
+    ctx.close.side_effect = lambda: calls.append("close")
+
+    module.close()
+
+    assert calls == ["close", "stop"]

@@ -26,6 +26,7 @@ from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
     MemoryLayoutDesc,
@@ -144,7 +145,9 @@ def _bare_gpu_module() -> LMCacheDrivenTransferModule:
     liveness methods can be exercised without GPU hardware.
     """
     module = LMCacheDrivenTransferModule.__new__(LMCacheDrivenTransferModule)
-    module._ctx = MagicMock(name="ctx")
+    ctx = MagicMock(name="ctx", default_chunk_size=256)
+    ctx.layout_desc_registry.get_token_hasher.return_value = TokenHasher(256)
+    module._ctx = ctx
     module._cache_contexts = {}
     module._lock = threading.Lock()
     return module
@@ -215,7 +218,9 @@ def test_gpu_noop_register_refreshes_without_latching(monkeypatch) -> None:
 def test_gpu_touch_latches_get_does_not() -> None:
     """touch_instance marks ping-proven; get_and_touch_context_entry only refreshes."""
     module = _bare_gpu_module()
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, last_seen=0.0)
+    module._cache_contexts[1] = ContextEntry(
+        MagicMock(), "m", 1, TokenHasher(256), last_seen=0.0
+    )
 
     module.get_and_touch_context_entry(1)
     assert module._cache_contexts[1].last_seen > 0.0
@@ -231,10 +236,15 @@ def test_gpu_reap_two_tier_windows() -> None:
     until the larger registration grace."""
     module = _bare_gpu_module()
     old = time.monotonic() - 1000.0
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, old, True)
-    module._cache_contexts[2] = ContextEntry(MagicMock(), "m", 1, 256, old, False)
+    token_hasher = TokenHasher(256)
+    module._cache_contexts[1] = ContextEntry(
+        MagicMock(), "m", 1, token_hasher, old, True
+    )
+    module._cache_contexts[2] = ContextEntry(
+        MagicMock(), "m", 1, token_hasher, old, False
+    )
     module._cache_contexts[3] = ContextEntry(
-        MagicMock(), "m", 1, 256, time.monotonic(), True
+        MagicMock(), "m", 1, token_hasher, time.monotonic(), True
     )
 
     reaped = module.reap_stale_instances(120.0, 3600.0)
@@ -243,19 +253,21 @@ def test_gpu_reap_two_tier_windows() -> None:
     assert module.tracked_instance_count() == 2
     cast(
         MagicMock, module._ctx.layout_desc_registry.unregister
-    ).assert_called_once_with("m", 1)
+    ).assert_called_once_with("m", 1, None)
 
 
 def test_gpu_unregister_cleans_up() -> None:
     """unregister_kv_cache pops and releases; missing id is a no-op."""
     module = _bare_gpu_module()
-    module._cache_contexts[1] = ContextEntry(MagicMock(), "m", 1, 256, time.monotonic())
+    module._cache_contexts[1] = ContextEntry(
+        MagicMock(), "m", 1, TokenHasher(256), time.monotonic()
+    )
 
     module.unregister_kv_cache(1)
     assert module.tracked_instance_count() == 0
     cast(
         MagicMock, module._ctx.layout_desc_registry.unregister
-    ).assert_called_once_with("m", 1)
+    ).assert_called_once_with("m", 1, None)
 
     module.unregister_kv_cache(1)  # already gone -> no exception
 
@@ -265,12 +277,13 @@ def test_non_gpu_reap_pops_strategy_as_pair() -> None:
     'strategy present iff entry present'."""
     module = _bare_non_gpu_module()
     old = time.monotonic() - 1000.0
+    token_hasher = TokenHasher(256)
     module._engine_driven_contexts[1] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, old, True, worker_set_id="p1"
+        MagicMock(), "m", 1, token_hasher, old, True, worker_set_id="p1"
     )
     module._strategies[1] = MagicMock()
     module._engine_driven_contexts[2] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, old, False, worker_set_id="p1"
+        MagicMock(), "m", 1, token_hasher, old, False, worker_set_id="p1"
     )
     module._strategies[2] = MagicMock()
 
@@ -287,7 +300,7 @@ def test_non_gpu_resolve_for_transfer_refreshes_and_raises() -> None:
     last_seen; an unknown id raises ValueError."""
     module = _bare_non_gpu_module()
     module._engine_driven_contexts[1] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, 256, 0.0, False
+        MagicMock(), "m", 1, TokenHasher(256), 0.0, False
     )
     strategy = MagicMock()
     module._strategies[1] = strategy
@@ -353,9 +366,9 @@ def test_registration_probe_detects_reaped_context_on_live_server(
     """A successful ordinary PING must not hide a missing KV registration."""
     gpu = _bare_gpu_module()
     engine = _bare_non_gpu_module()
-    gpu._cache_contexts[42] = ContextEntry(MagicMock(), "m", 1, chunk_size=256)
+    gpu._cache_contexts[42] = ContextEntry(MagicMock(), "m", 1, TokenHasher(256))
     engine._engine_driven_contexts[42] = non_gpu_mod.EngineDrivenContextEntry(
-        MagicMock(), "m", 1, chunk_size=256
+        MagicMock(), "m", 1, token_hasher=TokenHasher(256)
     )
     engine._strategies[42] = MagicMock()
     management = ManagementModule(
@@ -465,6 +478,34 @@ def test_worker_set_cleanup_preserves_other_registrations(
         server.close()
         management.close()
         engine.close()
+
+
+def test_lmcache_driven_worker_set_unregister_drops_mirrored_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module built by create() fans set cleanup out to the liveness targets."""
+    monkeypatch.setattr(gpu_mod, "DeviceHostFuncDispatcher", MagicMock())
+    # create() derives the fd channel path from the port; "" disables it.
+    monkeypatch.setattr(gpu_mod, "fd_channel_path", lambda port: "")
+    build = ModuleBuildContext(
+        MagicMock(),
+        MPServerConfig(supported_transfer_mode="lmcache_driven"),
+        CoordinatorConfig(),
+    )
+    module = LMCacheDrivenTransferModule.create(build)
+    assert isinstance(module, LMCacheDrivenTransferModule)
+    mirror = _FakeTarget()
+    build.liveness_targets.append(mirror)
+    for instance_id, set_id in ((1, "p1"), (2, "p1"), (3, "p2")):
+        module._cache_contexts[instance_id] = ContextEntry(
+            MagicMock(), "m", 1, token_hasher=TokenHasher(256), worker_set_id=set_id
+        )
+    try:
+        module.unregister_kv_cache(worker_set_id="p1")
+        assert mirror.dropped == [1, 2]
+        assert set(module._cache_contexts) == {3}
+    finally:
+        module.close()
 
 
 def test_management_clear_defaults_to_non_force() -> None:
@@ -910,6 +951,74 @@ def test_bus_loss_during_notification_cannot_replay_an_evicted_completion() -> N
     assert [
         r.kind for r in module.read_kv_events("model", lost.next_cursor, 8).events
     ] == ["stored"]
+
+
+def test_bus_loss_ends_when_only_unsubscribed_events_remain_queued() -> None:
+    """An event this channel never receives cannot hold recovery open.
+
+    Recovery discards queued events through an observed empty boundary.  An
+    unsubscribed event is never dispatched here, so counting it towards that
+    boundary leaves the module discarding records no producer can clear.
+    """
+    bus = EventBus(EventBusConfig(max_queue_size=1))
+    key = _event_key(1)
+    refilled = False
+
+    def refill_during_loss() -> None:
+        nonlocal refilled
+        if not refilled:
+            refilled = True
+            bus.publish(Event(EventType.L1_EVICTION_LOOP_TICK, metadata={}))
+
+    bus.subscribe_drops(refill_during_loss)
+    module, _ = _event_module(bus=bus)
+    _bind_kv(bus, [key])
+    lookup = Event(EventType.MP_LOOKUP, metadata={"l1_tag": "_default"})
+    bus.publish(lookup)
+    bus.publish(lookup)  # Overflows, and neither event reaches this channel.
+    bus.stop()  # The drop callback records the loss and refills the queue.
+    bus.stop()  # Drains the refill, which no subscriber here consumes.
+
+    lost = module.read_kv_events("model", 0, 8)
+    assert lost.lost and lost.events == []
+    _publish_kv(bus, EventType.L1_WRITE_FINISHED, keys=[key])
+    assert [
+        r.kind for r in module.read_kv_events("model", lost.next_cursor, 8).events
+    ] == ["stored"]
+
+
+def test_repeat_loss_notification_keeps_a_post_recovery_commit() -> None:
+    """A second notification for a recorded drop must not discard live events.
+
+    The bus dispatches its queue before notifying, so recovery can reach the
+    empty boundary inside that drain.  The notification that follows belongs
+    to the overflow already recorded, and re-entering recovery there would
+    discard an event published after the reset, with no marker reporting it.
+    """
+    bus = EventBus(EventBusConfig(max_queue_size=1))
+    key = _event_key(1)
+    write = Event(
+        EventType.L1_WRITE_FINISHED, metadata={"keys": [key], "l1_tag": "_default"}
+    )
+    published = False
+
+    def publish_during_notification() -> None:
+        nonlocal published
+        if not published:
+            published = True
+            bus.publish(write)  # The queue is empty, so this one is not dropped.
+
+    bus.subscribe_drops(publish_during_notification)
+    module, _ = _event_module(bus=bus)
+    _bind_kv(bus, [key])
+    bus.publish(write)
+    bus.publish(write)  # Overflows; the queued copy ends recovery in the drain.
+    bus.stop()  # Recovers inside the drain, then notifies the drop callbacks.
+    bus.stop()  # Drains the commit published after the reset.
+
+    recorded = module.read_kv_events("model", 0, 8)
+    assert recorded.lost  # The gap itself is still reported.
+    assert [r.kind for r in recorded.events] == ["stored"]
 
 
 @pytest.mark.parametrize("other", ["model", "salt", "world", "tags"])

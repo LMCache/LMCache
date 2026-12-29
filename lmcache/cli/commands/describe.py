@@ -7,6 +7,7 @@ Usage::
 """
 
 # Standard
+from collections.abc import Mapping
 from http.client import IncompleteRead
 from typing import TYPE_CHECKING, Iterable
 import argparse
@@ -23,9 +24,11 @@ from lmcache.cli.commands.base import BaseCommand
 from lmcache.cli.http import (
     DEFAULT_URLS,
     CLIHTTPError,
+    add_api_key_file_arg,
 )
 from lmcache.cli.http import fetch_json as _fetch_json
 from lmcache.cli.http import (
+    lmcache_auth_headers,
     normalize_url,
 )
 
@@ -85,14 +88,21 @@ HIT_COUNTER_NAMES: tuple[str, ...] = (
 )
 
 
-def fetch_json(url: str, timeout: int = 10) -> dict:
+def fetch_json(
+    url: str, timeout: int = 10, headers: Mapping[str, str] | None = None
+) -> dict:
     """GET *url* and return the parsed JSON body.
+
+    Args:
+        url: The URL to fetch.
+        timeout: Request timeout in seconds.
+        headers: Extra request headers, such as an API key.
 
     Raises:
         DescribeError: On network/HTTP errors.
     """
     try:
-        return _fetch_json(url, timeout=timeout)
+        return _fetch_json(url, timeout=timeout, headers=headers)
     except CLIHTTPError as exc:
         raise DescribeError(str(exc)) from exc
 
@@ -122,7 +132,10 @@ def fetch_health(url: str, timeout: int = 10) -> bool:
 
 
 def fetch_metric_totals(
-    url: str, names: Iterable[str], timeout: int = METRICS_TIMEOUT
+    url: str,
+    names: Iterable[str],
+    timeout: int = METRICS_TIMEOUT,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, float]:
     """Sum Prometheus metric families from a ``/metrics`` page.
 
@@ -137,6 +150,7 @@ def fetch_metric_totals(
         names: Metric family names to read.
         timeout: Socket timeout in seconds. It bounds inactivity (connecting
             and each read), not the total time of the fetch.
+        headers: Extra request headers, such as an API key.
 
     Returns:
         A mapping from each requested family found on the page to its sum.
@@ -147,7 +161,7 @@ def fetch_metric_totals(
     wanted = set(names)
     try:
         with urllib.request.urlopen(
-            urllib.request.Request(url), timeout=timeout
+            urllib.request.Request(url, headers=dict(headers or {})), timeout=timeout
         ) as resp:
             text = resp.read().decode()
     except (urllib.error.URLError, OSError, IncompleteRead, UnicodeDecodeError):
@@ -632,10 +646,16 @@ class DescribeCommand(BaseCommand):
                 "http://localhost:8000 for engine)."
             ),
         )
+        add_api_key_file_arg(parser)
 
     def execute(self, args: argparse.Namespace) -> None:
         if getattr(args, "url", None) is None:
             args.url = DEFAULT_URLS[args.target]
+        if args.target == "engine" and getattr(args, "api_key_file", None):
+            # The key authenticates to LMCache; sending it to the engine
+            # would hand an LMCache credential to another service.
+            print("--api-key-file applies only to describe kvcache", file=sys.stderr)
+            sys.exit(2)
         if args.target == "kvcache":
             self._describe_kvcache(args)
         elif args.target == "engine":
@@ -643,13 +663,16 @@ class DescribeCommand(BaseCommand):
 
     def _describe_kvcache(self, args: argparse.Namespace) -> None:
         base_url = normalize_url(args.url)
+        headers = lmcache_auth_headers(args)
         try:
-            data = fetch_json(f"{base_url}/status")
+            data = fetch_json(f"{base_url}/status", headers=headers)
         except DescribeError as exc:
             print(str(exc), file=sys.stderr)
             sys.exit(1)
 
-        hit_totals = fetch_metric_totals(f"{base_url}/metrics", HIT_COUNTER_NAMES)
+        hit_totals = fetch_metric_totals(
+            f"{base_url}/metrics", HIT_COUNTER_NAMES, headers=headers
+        )
         metrics = self.create_metrics("LMCache KV Cache Service", args, width=50)
         KVCacheDescriber(metrics, data, base_url, hit_totals).describe()
 

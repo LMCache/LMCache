@@ -33,7 +33,10 @@ from lmcache.v1.mp_coordinator.controllers.base import (
     ControllerRuntime,
 )
 from lmcache.v1.mp_coordinator.controllers.eviction_http_api import build_routers
+from lmcache.v1.mp_coordinator.http_routes import HttpRoutes
+from lmcache.v1.mp_coordinator.ingest.event_broadcaster import CacheEventConsumer
 from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    Durability,
     DurableComponent,
     PersistenceType,
 )
@@ -71,7 +74,9 @@ class PinnedKey:
     pin_count: int
 
 
-class FleetEvictionController(Controller):
+class FleetEvictionController(
+    Controller, CacheEventConsumer, Durability, DurableComponent, HttpRoutes
+):
     """Per-``cache_salt`` L2 eviction controller for the fleet.
 
     Owns the quota registry it enforces (exposed for the ``/quota``

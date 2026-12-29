@@ -288,6 +288,44 @@ class TestRequestSenderSendRequest:
         callback.assert_called_once_with(result, "ThinkingAnswer")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("completion_tokens", "expected_speed"), [(1, 0.0), (3, 1.0)]
+    )
+    @patch(
+        "lmcache.cli.commands.bench.engine_bench.request_sender.time.time",
+    )
+    @patch(
+        "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
+    )
+    async def test_decode_speed_excludes_the_first_token(
+        self,
+        mock_openai_cls: MagicMock,
+        clock: MagicMock,
+        completion_tokens: int,
+        expected_speed: float,
+    ) -> None:
+        """The first token is part of TTFT, so N tokens have N - 1 decode steps."""
+        # First token at 11 s, stream finished at 13 s.
+        chunks = [
+            _make_chat_chunk(content="Hello"),
+            _make_chat_chunk(usage=_usage(prompt=10, completion=completion_tokens)),
+        ]
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+        mock_client.chat.completions.create = AsyncMock(
+            return_value=_timed_stream(chunks, clock)
+        )
+        sender = RequestSender("http://localhost:8000", "m")
+        clock.return_value = 10.0
+
+        result = await sender.send_request("r1", [{"role": "user", "content": "Hi"}])
+
+        assert result.successful is True
+        assert result.ttft == 1.0
+        assert result.num_output_tokens == completion_tokens
+        assert result.decode_speed == pytest.approx(expected_speed)
+
+    @pytest.mark.asyncio
     @patch(
         "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
     )

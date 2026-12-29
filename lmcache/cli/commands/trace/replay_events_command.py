@@ -12,6 +12,11 @@ import sys
 
 # First Party
 from lmcache.cli.commands.base import BaseCommand
+from lmcache.cli.http import (
+    UNAUTHORIZED_HINT,
+    add_api_key_file_arg,
+    lmcache_auth_headers,
+)
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.metrics import Metrics, StreamHandler, get_formatter
 
@@ -44,6 +49,7 @@ class ReplayEventsCommand(BaseCommand):
             metavar="URL",
             help="Coordinator base URL to deliver the cache-event stream to.",
         )
+        add_api_key_file_arg(parser)
         parser.add_argument(
             "--speed",
             type=float,
@@ -75,9 +81,10 @@ def run_events_replay(args: argparse.Namespace) -> None:
     Every record is logged as it goes; unless ``--quiet``, a summary follows:
     files, servers, records, batches and how the coordinator counted them.
     Exits with status 2 if a file is not an events trace this build replays,
-    and with status 1 if the coordinator cannot be reached or refuses a
-    call, at which point the replay stops: a partly delivered stream would
-    leave views that look complete and are not.
+    or the API key cannot be loaded, and with status 1 if the coordinator
+    cannot be reached or refuses a call, at which point the replay stops: a
+    partly delivered stream would leave views that look complete and are
+    not.
 
     Args:
         args: Parsed CLI arguments.
@@ -92,6 +99,7 @@ def run_events_replay(args: argparse.Namespace) -> None:
         replay,
     )
 
+    headers = lmcache_auth_headers(args)
     try:
         trace = EventsTrace.load(list(args.trace_path))
     except ValueError as e:
@@ -107,7 +115,7 @@ def run_events_replay(args: argparse.Namespace) -> None:
 
     async def _run() -> EventsReplayResult:
         async with (
-            httpx.AsyncClient(timeout=30.0) as client,
+            httpx.AsyncClient(timeout=30.0, headers=headers) as client,
             CoordinatorTarget(
                 client,
                 args.coordinator_url,
@@ -118,6 +126,14 @@ def run_events_replay(args: argparse.Namespace) -> None:
 
     try:
         result = asyncio.run(_run())
+    except httpx.HTTPStatusError as e:
+        detail = UNAUTHORIZED_HINT if e.response.status_code == 401 else str(e)
+        logger.error(
+            "trace replay-events: stopped, coordinator at %s refused a call: %s",
+            args.coordinator_url,
+            detail,
+        )
+        sys.exit(1)
     except httpx.HTTPError as e:
         logger.error(
             "trace replay-events: stopped, coordinator at %s failed a call: %s",

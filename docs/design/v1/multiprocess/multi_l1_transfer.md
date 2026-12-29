@@ -1,7 +1,6 @@
 # DMA Transfer Interface: One DMAContext per Engine
 
-Status: **implemented** for GPU DMA and NVMe DMA; NIC DMA is a placeholder
-that rejects its steps. The copy paths are described in
+Status: **implemented**. The copy paths are described in
 [lmcache_driven_transfer_copy_paths.md](lmcache_driven_transfer_copy_paths.md).
 
 Goal: several L1s can be enabled at once. Shared transfer code branches on no
@@ -49,7 +48,7 @@ class DMAContext(ABC):
     def run_step(self, step: StepTransfer) -> None:
         """H2D: stage, then kernels. D2H: kernels, then stage out."""
 
-    def flush(self, on_done) -> None: ...   # reports when all is queued
+    def flush(self, on_done) -> None: ...   # reports how the retrieve ended
 
     @abstractmethod
     def close(self) -> None: ...            # release what it holds
@@ -59,19 +58,25 @@ class DMAContext(ABC):
 |---|---|---|---|
 | context class | `GpuDmaContext` | `NvmeDmaContext` | `NicDmaContext` |
 | `maybe_execute_bulky_transfer` | direct copy, else native plan, else False | aligned I/O overlapped on slot streams, else False | False |
-| `run_step`, `flush` | default (on-stream) | default (on-stream), in its own slots | `run_step` rejects the step: not implemented |
-| `close` | nothing to release | drains its slot streams, deregisters its slots | nothing to release |
+| `run_step` | default (on-stream) | default (on-stream), in its own slots; with slot streams, queued for its pipeline thread | keeps the step |
+| `flush` | default (on-stream) | default (on-stream); with slot streams, reports from its pipeline thread | reads the kept steps, then queues their kernels |
+| `settle` | default (nothing in flight) | with slot streams, waits for what is queued | reads the kept steps and waits until their kernels are queued |
+| `close` | nothing to release | finishes what is queued, drains its slot streams, deregisters its slots | waits for reads in flight, then deregisters its staging |
 
 Every engine states its bulky-transfer path and what it releases; only
-`run_step` and `flush` have a default.
+`run_step`, `flush` and `settle` have a default.
 
-GPU DMA and NIC DMA stage in the cache context's slots and queue on its one
-stream. NVMe DMA stages in slots of its own, registered with the GDS slab;
-see [NVMe DMA](#nvme-dma-overlapped-aligned-io).
+GPU DMA stages in the cache context's slots and queues on its one stream.
+NVMe DMA stages in slots of its own, registered with the GDS slab; see
+[NVMe DMA](#nvme-dma-overlapped-aligned-io). NIC DMA reads into slots of its
+own, registered with the transfer channel, and queues its kernels on the
+cache context's stream.
 
 `register_kv_cache` calls `build_dma_contexts(cache_context, ...)` once, on
 whatever its `_create_cache_context` hook returned, so an override of the
-hook needs no change. Code that creates a cache context itself calls it
+hook needs no change. It builds GPU DMA and each engine an L1 of the server
+selects, so NIC DMA, which registers staging when it is built, exists only on
+a server with a DRAM shadow L1. Code that creates a cache context itself calls it
 before the first transfer; a second call raises. The cache context holds the
 contexts (`attach_dma_contexts`, `dma_context(kind)`) and its `close` closes
 them first (`close_dma_contexts`). `lmcache/v1/platform` cannot import the
@@ -80,7 +85,9 @@ transfer package, so it sees them as `AttachedDMA` objects that only need
 
 `dma_context.py` also holds `RetrieveDMAContexts` and
 `retrieve_dma_contexts`, which note the contexts one retrieve used and flush
-them.
+them. A flush reports a `DMAFlushResult`: `OK`, `FAILED`
+(the cache context's stream waits for anything still in flight) or
+`UNCONFIRMED` (a DMA may still run, and nothing waits for it).
 
 ## Adding resources to an engine
 
@@ -107,7 +114,7 @@ class NvmeDmaContext(DMAContext):
     def maybe_execute_bulky_transfer(self, run): ...     # its own path
 ```
 
-- `SlotStaging` lays its slots out like the cache context's own, so a slot holds an object exactly as before; each slot starts on a multiple of `alignment` bytes. `buffer` is the one allocation, for the engine's driver to register.
+- `SlotStaging` lays its slots out like the cache context's own, so a slot holds an object exactly as before; each object group in each slot starts on a multiple of `alignment` bytes, so an engine that reads in aligned pages (NIXL) can read every group of a hybrid model's chunk. `buffer` is the one allocation, for the engine's driver to register.
 - `create_dma_stream` returns a new stream on `cuda` (also `rocm`), `gcu`, `musa`, `npu` and `cpu` (a `StubStream`); a backend without the override returns the context's own stream.
 - The engine orders its stream against the cache context's stream and drains it in `close`, which runs before the cache context releases its KV mappings.
 
@@ -131,15 +138,17 @@ def select_engine(cache_context, memory_obj) -> TransferEngine:
     l1_manager_id = memory_obj.get_l1_manager()     # stamped at reserve
     if l1_manager_id is None:                       # no L1 owns it: host memory
         return GPU_DMA
-    return ENGINE_BY_MEMORY_TAGS[get_l1_memory_tags(l1_manager_id)]
+    return ENGINE_BY_MEMORY_TAGS[l1_memory_tags[l1_manager_id]]
 ```
 
-`get_l1_memory_tags` is `StorageManager.get_l1_memory_tags`: the storage
-manager owns the id-to-L1 mapping. `register_kv_cache` hands the method to
-`build_dma_contexts(cache_context, get_l1_memory_tags)`, which keeps it with
-the cache context's DMA contexts, so the transfer package needs no storage
-manager and no global. An id the storage manager does not know raises
-`LookupError`. Every L1 that exists today selects the engine it did before. No
+`l1_memory_tags` is the tags of the server's L1s by L1 manager id; the L1
+topology is fixed at startup. The module reads it once from
+`StorageManager.describe_l1_memory()` (the `memory_tags` of each entry) and
+`register_kv_cache` hands it to `build_dma_contexts(cache_context,
+l1_memory_tags)`, which builds a context for each engine those tags select
+and keeps the mapping with the cache context's DMA contexts, so the transfer
+package needs no storage manager and no global. An id that is not in it
+raises `KeyError`. Every L1 that exists today selects the engine it did before. No
 L1 reports `(CXL, SHADOW)` yet; the entry is covered by a test double.
 
 ## Dispatch
@@ -185,15 +194,57 @@ on the `DMAContext` interface, in `NvmeDmaContext`.
   `io_concurrency > 0`, each the size of its staging region with whole
   aligned pages of slab space. A retrieve also needs host block ids with no
   block written twice. Any other run is staged in order.
-- **Overlap.** Chunk i goes to slot stream i % n, after the cache context's
-  stream. A read is checked (`synchronize_and_check`), then scattered and
-  waited for before its slot is reused. A write is gathered, zero-padded to
-  a page, written, and checked. Nothing is in flight when the run returns.
-- **Failure.** A short transfer raises `GdsIOError` after every slot stream
-  drained. If one cannot be drained, the context raises
-  `UnconfirmedDMAError` and never uses or frees its slots again. `retrieve`
-  then keeps the read locks and `store` keeps the write reservations, and
-  both raise, so the engine gets no completion event.
+- **Pipeline thread.** One thread per context alone queues on the slot
+  streams and drains them. A retrieve handler (inside
+  `retrieve_dma_contexts`) clones the run's block ids, queues the run and
+  returns. The handler waits instead when order matters: for an ordered
+  step (it stages in the same slots, on the cache context's stream), and
+  for a run with a block that another chunk of the group also writes, since
+  the handler queues that chunk next, maybe on another engine's stream. A
+  caller outside `retrieve_dma_contexts` (a store) always waits. A waited
+  run owns a clone of its block ids too: if its slot stream will not drain,
+  a kernel may still read them after the next request restaged the buffer.
+- **Overlap.** Chunks take the slot streams round robin. Each waits for an
+  event recorded on the cache context's stream when its run was queued, not
+  for the whole stream: the next request may have queued on it since. A
+  read is checked (`synchronize_and_check`), then its scatter is queued.
+  The host does not wait for the scatter: the slot's next read is queued
+  behind it on the same stream, and the step is kept until an event
+  recorded behind the scatter has signalled. A write is gathered,
+  zero-padded to a page, written, and checked. The next request's chunks
+  take slots as they free up.
+- **Completion.** `flush` queues a marker. Once the retrieve's own reads
+  are checked and their scatters queued, the cache context's stream waits
+  for the last scatter event of each slot stream the retrieve used. Then
+  the pipeline reports `OK`, and the handler's completion records its event
+  on the cache context's stream, behind those waits. The engine waits for
+  that event before it uses the blocks, as with GPU DMA. The reply is a
+  `Deferred`.
+- **Requests overlap.** The context answers `requests_may_overlap()` with
+  True, so the client's next request starts before the reply. Measured in
+  cuFile compat mode (Llama-3.1-8B, 16 clients, `io_concurrency` 4): 20.4
+  to 21.9 req/s and 623 to 680 ms TTFT p50, against 15.0 to 15.2 req/s and
+  960 to 972 ms with the reply awaited.
+- **Failure.** A short transfer drains every slot stream and reports
+  `FAILED` for every request with a chunk in the slots (the drain loses
+  their reads too): read locks are released and the reply is False. A
+  request that only found the failed chunk in the slot it needed lost
+  nothing and runs. If a
+  slot stream cannot be drained, the slots are never used or freed again,
+  and the pipeline synchronizes the whole device. If that returns, nothing
+  is in flight and those requests report `FAILED`. If it fails, the DMA
+  may still run: each of those requests makes the cache context's
+  stream wait for an event recorded on that slot stream. It reports
+  `FAILED`, so the completion event and the read-lock release come after
+  the DMA. If the DMA never ends, neither does the event: the engine keeps
+  the blocks. Only if that event cannot be recorded or waited for is the
+  request `UNCONFIRMED`: `retrieve` keeps the read locks and the reply is
+  an `UnconfirmedDMAError`. Later requests use no slot and report `FAILED`.
+  Outside `retrieve_dma_contexts` (a store) the two cases raise
+  `GdsIOError` and `UnconfirmedDMAError`, as before.
+- **Close.** The pipeline finishes what is queued, then the slot streams
+  and slots are released. A transfer that arrives during or after it
+  raises.
 - **Config.** `--gds-l1-io-concurrency` / `io_concurrency` (0 to 4, default
   0). It needs a backend with aligned streams (cuFile, flag 0x8 on top of
   0x7) and direct IO; otherwise the slab logs a warning and stays at 0.

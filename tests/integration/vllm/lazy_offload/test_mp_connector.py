@@ -35,6 +35,7 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
     LMCacheMPRequestState,
     LMCacheMPRequestTracker,
     LMCacheMPWorkerMetadata,
+    StorePins,
 )
 from lmcache.integration.vllm.lmcache_mp_metrics import (  # noqa: E402
     LMCacheMPConnectorStats,
@@ -225,8 +226,10 @@ def _make_connector() -> _Harness:
     connector._request_snapshot_enabled = False
     connector._observed_requests = {}
     connector._delay_free_req_ids = set()
+    connector._store_pins = StorePins(num_workers=1)
     connector._group_tokens_per_block = [TOKENS_PER_BLOCK]
     connector._hit_alignment_tokens = TOKENS_PER_BLOCK
+    connector._boundary_state_groups = []
     connector._lazy_offload_manager = manager  # type: ignore[assignment]
     connector.scheduler_adapter = adapter  # type: ignore[assignment]
     connector._connector_stats = LMCacheMPConnectorStats()

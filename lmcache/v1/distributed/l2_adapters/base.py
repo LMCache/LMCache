@@ -15,8 +15,8 @@ import threading
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.lmcache_native import Bitmap
     from lmcache.v1.distributed.api import (
+        GroupedObjectKeys,
         KeyListPage,
         MemoryLayoutDesc,
         MemoryTags,
@@ -26,6 +26,11 @@ if TYPE_CHECKING:
     from lmcache.v1.memory_management import MemoryObj
 
 # First Party
+from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.frozen_interface import (
+    deprecated_interface,
+    frozen_interface,
+)
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import get_event_bus
@@ -38,6 +43,7 @@ L2TaskId = int
 _EMPTY_BY_CACHE_SALT: Mapping[str, int] = MappingProxyType({})
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class AdapterUsage:
     """Unified usage report for an L2 adapter.
@@ -82,6 +88,7 @@ class AdapterUsage:
         return self.total_bytes_used / self.total_capacity_bytes
 
 
+@frozen_interface
 class L2AdapterInterface(ABC):
     """
     The abstracted interface for L2 I/O adapters.
@@ -250,6 +257,7 @@ class L2AdapterInterface(ABC):
     #####################
 
     @abstractmethod
+    @deprecated_interface("submit_lookup_and_lock_2d_task")
     def submit_lookup_and_lock_task(
         self,
         keys: list[ObjectKey],
@@ -258,6 +266,11 @@ class L2AdapterInterface(ABC):
         """
         Submit a lookup and lock task to look up and lock a batch of objects
         by the given keys.
+
+        Deprecated in favour of the 2D pair
+        (:meth:`submit_lookup_and_lock_2d_task` /
+        :meth:`query_lookup_and_lock_2d_result`). The prefetch controller no
+        longer calls it. Adapters keep implementing it. It is frozen as is.
 
         Args:
             keys (list[ObjectKey]): the list of keys to be looked up and locked.
@@ -272,6 +285,7 @@ class L2AdapterInterface(ABC):
         pass
 
     @abstractmethod
+    @deprecated_interface("query_lookup_and_lock_2d_result")
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
         """
         Non-blockingly query the result of a lookup and lock task by its task id.
@@ -280,6 +294,11 @@ class L2AdapterInterface(ABC):
 
         For a single task id, this function will ONLY return a non-None value ONCE.
         (Which means this function is not idempotent)
+
+        Deprecated in favour of the 2D pair
+        (:meth:`submit_lookup_and_lock_2d_task` /
+        :meth:`query_lookup_and_lock_2d_result`). The prefetch controller no
+        longer calls it. Adapters keep implementing it. It is frozen as is.
 
         Args:
             task_id (L2TaskId): the task id of the lookup and lock task.
@@ -290,6 +309,95 @@ class L2AdapterInterface(ABC):
             None is returned when the lookup and lock task is not completed.
         """
         pass
+
+    def submit_lookup_and_lock_2d_task(
+        self,
+        key_groups: list[GroupedObjectKeys],
+        skip: list[Bitmap] | None = None,
+    ) -> L2TaskId:
+        """
+        Submit a task that looks up and locks the objects of a request, given
+        as the request's rows.
+
+        Non-blocking and thread-safe.
+
+        Args:
+            key_groups (list[GroupedObjectKeys]): the rows of the request, as
+                they are. Each row carries its own memory layout.
+            skip (list[Bitmap] | None): parallel to ``key_groups``, one bitmap
+                per row. Bit ``i`` of a row's bitmap refers to that row's
+                ``keys[i]``. A set bit means the caller does not need that
+                cell. ``None`` means skip nothing. This is a hint: the
+                adapter may still look up and lock a skipped cell.
+
+        Returns:
+            L2TaskId: the task id, to pass to
+            :meth:`query_lookup_and_lock_2d_result`.
+        """
+        keys = [key for row in key_groups for key in row.keys]
+        group_layout_descs = {
+            row.object_group_id: row.layout_desc for row in key_groups
+        }
+        return self.submit_lookup_and_lock_task(keys, group_layout_descs)
+
+    def query_lookup_and_lock_2d_result(
+        self,
+        task_id: L2TaskId,
+        key_groups: list[GroupedObjectKeys] | None = None,
+    ) -> list[Bitmap] | None:
+        """
+        Query the result of a task submitted with
+        :meth:`submit_lookup_and_lock_2d_task`.
+
+        Non-blocking and thread-safe. For a single task id, this function
+        returns a non-None value only once.
+
+        The result is the truth about locks: a set bit always means this
+        adapter holds a lock on that cell, also when the cell was marked in
+        ``skip``. The caller must release every set bit it does not load
+        from, with :meth:`submit_unlock`.
+
+        Args:
+            task_id (L2TaskId): the task id returned by
+                :meth:`submit_lookup_and_lock_2d_task`.
+            key_groups (list[GroupedObjectKeys] | None): TRANSITIONAL, will be
+                removed in the future. Must be the same rows the task was
+                submitted with. The prefetch controller always passes it.
+
+        Returns:
+            list[Bitmap] | None: one bitmap per submitted row, in row order.
+            Bit ``i`` of a row's bitmap refers to that row's ``keys[i]``,
+            skipped cells included. 1 means found and locked, 0 means not.
+            None is returned when the task is not completed.
+
+        Raises:
+            ValueError: if ``key_groups`` is None or does not match the
+                submitted rows.
+        """
+        if key_groups is None:
+            raise ValueError(
+                "query_lookup_and_lock_2d_result needs the key_groups the "
+                "task was submitted with"
+            )
+        flat_result = self.query_lookup_and_lock_result(task_id)
+        if flat_result is None:
+            return None
+        row_lengths = [len(row.keys) for row in key_groups]
+        if len(flat_result) != sum(row_lengths):
+            raise ValueError(
+                f"Lookup result has {len(flat_result)} bits, but key_groups "
+                f"has {sum(row_lengths)} keys"
+            )
+        rows = [Bitmap(length) for length in row_lengths]
+        row_idx = 0
+        row_start = 0
+        # Set bits come in ascending order, so the row cursor only advances.
+        for idx in flat_result.get_indices_list():
+            while idx >= row_start + row_lengths[row_idx]:
+                row_start += row_lengths[row_idx]
+                row_idx += 1
+            rows[row_idx].set(idx - row_start)
+        return rows
 
     @abstractmethod
     def submit_unlock(
@@ -557,6 +665,10 @@ class L2AdapterInterface(ABC):
     def delete(self, keys: list[ObjectKey]) -> None:
         """
         Delete a batch of objects from L2 storage.
+
+        Synchronous, non-blocking, submit-only function that submits a
+        delete request. Deletion is best-effort and whether the keys are
+        deleted is indicated by cache events.
 
         Args:
             keys (list[ObjectKey]): The keys of the objects to delete.

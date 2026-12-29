@@ -53,6 +53,7 @@ from lmcache.cli.commands.bench.engine_bench.workloads.random_prefill import (
     RandomPrefillConfig,
     RandomPrefillWorkload,
 )
+from lmcache.cli.http import lmcache_auth_headers
 from lmcache.v1.common.logging import init_logger
 
 __all__ = [
@@ -170,10 +171,11 @@ def create_workload(
         # against the cache rather than against a figure the user retyped.
         # Only needed when no explicit pool size was given.
         lmcache_url = getattr(args, "lmcache_url", None) or ""
+        lmcache_headers = lmcache_auth_headers(args) if lmcache_url else {}
         l1_capacity_gb = 0.0
         if not args.ktp_pool_size and lmcache_url:
             try:
-                l1_capacity_gb = resolve_l1_capacity_gb(lmcache_url)
+                l1_capacity_gb = resolve_l1_capacity_gb(lmcache_url, lmcache_headers)
             except RuntimeError as exc:
                 logger.warning("Could not read L1 capacity: %s", exc)
         # A cheap early signal only. The server reporting the blend module
@@ -185,7 +187,7 @@ def create_workload(
         # has run -- so warn here, do not refuse.
         if lmcache_url and args.ktp_docs_per_request > 1:
             try:
-                runs_blend = server_runs_blend_module(lmcache_url)
+                runs_blend = server_runs_blend_module(lmcache_url, lmcache_headers)
             except RuntimeError as exc:
                 logger.warning("Could not read the server status: %s", exc)
             else:
@@ -223,6 +225,7 @@ def create_workload(
             seed=config.seed,
             model_name=config.model,
             lmcache_url=lmcache_url,
+            lmcache_headers=lmcache_headers,
         )
 
     if config.workload == "long-doc-qa":

@@ -26,6 +26,7 @@ from lmcache.v1.memory_orchestrator.state import RegionState, StateError
 logger = init_logger(__name__)
 
 _REPLY_WINDOW_SIZE = 1024
+_CLOSED_REPLY_CACHE_SIZE = 1024
 _ReplyT = TypeVar("_ReplyT", bound=Message)
 
 
@@ -74,6 +75,13 @@ class OrchestratorServicer(MemoryOrchestratorServicer):
         # client_id -> window of its registered incarnation; holds exactly the
         # client_ids registered in self._state. Guarded by self._lock.
         self._windows: dict[str, _ReplyWindow] = {}
+        # (client_id, client_incarnation) -> (request_id, request sha256, reply bytes)
+        # Bounded FIFO cache of retired CloseClient replies so a retry after a lost
+        # reply gets the recorded CloseClientReply instead of FAILED_PRECONDITION.
+        # Guarded by self._lock.
+        self._closed_replies: OrderedDict[tuple[str, int], tuple[int, bytes, bytes]] = (
+            OrderedDict()
+        )
 
     def DescribeRegion(
         self, request: pb2.Envelope, context: grpc.ServicerContext
@@ -105,6 +113,7 @@ class OrchestratorServicer(MemoryOrchestratorServicer):
             window = self._windows.get(env.client_id)
             if window is None or window.incarnation != env.client_incarnation:
                 self._windows[env.client_id] = _ReplyWindow(env.client_incarnation)
+                self._closed_replies.pop((env.client_id, env.client_incarnation), None)
             return pb2.RegisterClientReply(
                 region_epoch=result.region_epoch,
                 retired_writes=result.retired_writes,
@@ -193,7 +202,14 @@ class OrchestratorServicer(MemoryOrchestratorServicer):
                 released_leases=result.released_leases,
             )
 
-        return self._run_mutation(env, request, context, pb2.CloseClientReply, execute)
+        return self._run_mutation(
+            env,
+            request,
+            context,
+            pb2.CloseClientReply,
+            execute,
+            record_closed_reply=True,
+        )
 
     def DeleteObjects(
         self, request: pb2.DeleteObjectsRequest, context: grpc.ServicerContext
@@ -251,6 +267,8 @@ class OrchestratorServicer(MemoryOrchestratorServicer):
         context: grpc.ServicerContext,
         reply_class: type[_ReplyT],
         execute: Callable[[], _ReplyT],
+        *,
+        record_closed_reply: bool = False,
     ) -> _ReplyT:
         """Run ``execute`` with ``self._lock`` held, once per request id."""
         digest = hashlib.sha256(request.SerializeToString(deterministic=True)).digest()
@@ -268,14 +286,35 @@ class OrchestratorServicer(MemoryOrchestratorServicer):
                             "was already used for a different request",
                         )
                     return reply_class.FromString(recorded_reply)
+            elif record_closed_reply:
+                closed = self._closed_replies.get(
+                    (env.client_id, env.client_incarnation)
+                )
+                if closed is not None and closed[0] == env.request_id:
+                    recorded_digest, recorded_reply = closed[1], closed[2]
+                    if recorded_digest != digest:
+                        _abort(
+                            context,
+                            grpc.StatusCode.ALREADY_EXISTS,
+                            f"request_id {env.request_id} of client {env.client_id!r} "
+                            "was already used for a different request",
+                        )
+                    return reply_class.FromString(recorded_reply)
             try:
                 reply = execute()
             except StateError as exc:
                 _abort_state_error(context, exc)
+            serialized = reply.SerializeToString()
             # Re-read: execute registers or retires the window of env's client.
             window = self._windows.get(env.client_id)
             if window is not None and window.incarnation == env.client_incarnation:
-                window.replies[env.request_id] = (digest, reply.SerializeToString())
+                window.replies[env.request_id] = (digest, serialized)
                 if len(window.replies) > _REPLY_WINDOW_SIZE:
                     window.replies.popitem(last=False)
+            elif record_closed_reply:
+                closed_key = (env.client_id, env.client_incarnation)
+                self._closed_replies[closed_key] = (env.request_id, digest, serialized)
+                self._closed_replies.move_to_end(closed_key)
+                if len(self._closed_replies) > _CLOSED_REPLY_CACHE_SIZE:
+                    self._closed_replies.popitem(last=False)
             return reply

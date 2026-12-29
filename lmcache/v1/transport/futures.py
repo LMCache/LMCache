@@ -7,7 +7,8 @@ import threading
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.common.errors import LMCacheTimeoutError
-from lmcache.v1.common.logging import init_logger, lmcache_deprecate
+from lmcache.v1.common.frozen_interface import deprecated_interface
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
     get_event_ipc_backend,
@@ -225,7 +226,7 @@ class MessagingFuture(Generic[T]):
             event_backend,
         )
 
-    @lmcache_deprecate("Use to_device_future() instead")
+    @deprecated_interface("to_device_future()")
     def to_cuda_future(
         self,
         device: Any | None = None,
