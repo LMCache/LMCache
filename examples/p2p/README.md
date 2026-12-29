@@ -118,7 +118,7 @@ NODE_IP=10.0.0.2          # this node's address (change per node)
 COORDINATOR=10.0.0.1
 
 # RDMA tuning for UCX (adjust transports/rails to your fabric).
-export UCX_TLS=rc,sm,self
+export UCX_TLS=rc,sm,self,cuda_copy    # cuda_copy is required by nixl >= 1.5 on GPU hosts
 export UCX_MAX_RMA_RAILS=8
 
 # 1. LMCache server with P2P enabled. Bind 0.0.0.0, advertise NODE_IP.
@@ -204,7 +204,8 @@ above).
 
 ## Notes
 
-- **Read-only:** a node reads KV from its peers; it never writes into a peer's
-  memory.
+- **Read-only by default:** a node reads KV from its peers; it does not write
+  into a peer's memory unless it is started with `--enable-p2p-write`. See
+  [`docs/source/mp/p2p_deployment.rst`](../../docs/source/mp/p2p_deployment.rst).
 - **One hop:** a node reads directly from the peer that holds the prefix; reads
   are not chained across multiple peers.
