@@ -27,10 +27,16 @@ def test_request_contract_matches_generated_grpc_methods() -> None:
 
 def test_rpc_types_come_from_request_client_annotations() -> None:
     lookup = get_rpc_spec("lookup")
-    assert lookup.payload_types == (IPCCacheServerKey, int, str | None)
+    assert lookup.payload_types == (IPCCacheServerKey, int, str | None, bool)
     key = IPCCacheServerKey.from_token_ids("m", 1, None, ())
-    assert lookup.bind_payloads((key, 1), {}) == (key, 1, None)
-    assert lookup.response_type is type(None)
+    assert lookup.bind_payloads((key, 1), {}) == (key, 1, None, False)
+    assert lookup.bind_payloads((key, 1), {"return_status": True}) == (
+        key,
+        1,
+        None,
+        True,
+    )
+    assert lookup.response_type == (PrefetchStatus | None)
 
     query = get_rpc_spec("query_prefetch_status")
     assert query.payload_types == (str,)
