@@ -118,21 +118,30 @@ class LRUCache:
         self._map[key] = self._clock
         self._sl.add((self._clock, key))
 
-    def insert(self, key: Any) -> None:
-        """Insert or refresh an entry; do nothing at zero capacity. O(log n)."""
+    def insert(self, key: Any) -> Any | None:
+        """Insert or refresh an entry in O(log n) time.
+
+        Args:
+            key: Hashable cache key to mark as most recently used.
+
+        Returns:
+            The evicted key, or ``None`` if no entry was evicted. A zero-capacity
+            cache never admits or evicts an entry.
+        """
         if self.capacity == 0:
-            return
+            return None
         if key in self._map:
             self.access(key)
-            return
+            return None
+        evicted = None
         if len(self._map) >= self.capacity:
-            lru_clock, lru_key = self._sl[0]
-            self._sl.remove((lru_clock, lru_key))
-            del self._map[lru_key]
+            _, evicted = self._sl.pop(0)
+            del self._map[evicted]
             self.eviction_count += 1
         self._clock += 1
         self._map[key] = self._clock
         self._sl.add((self._clock, key))
+        return evicted
 
     def __len__(self) -> int:
         return len(self._map)
