@@ -796,6 +796,41 @@ def test_flush_during_drain_reports_bus_overflow():
     assert batch.dropped_events == 2
 
 
+def _l2_stored_event(hash_byte: int) -> Event:
+    return Event(
+        event_type=EventType.L2_KEYS_STORED,
+        metadata={"keys": [_key(hash_byte)], "sizes": [100], "backend": "fs"},
+    )
+
+
+def test_bus_overflow_of_a_non_l2_event_is_reported():
+    """The bus counts every event it discards, whatever its type, so a
+    discarded token event shows up on the next cache-event batch."""
+    sink = _RecordingSink()
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink))
+    # The bus is never started: the L2 event fills the queue and the two
+    # token events are discarded.
+    bus.publish(_l2_stored_event(1))
+    for _ in range(2):
+        bus.publish(
+            Event(
+                event_type=EventType.MP_TOKENS,
+                metadata={
+                    "chunk_hashes": [_key(2).chunk_hash],
+                    "token_chunks": [[1, 2]],
+                    "token_offsets": [0],
+                },
+            )
+        )
+    assert bus.dropped_events_count() == 2
+
+    bus.stop()
+
+    [[batch]] = sink.published
+    assert batch.dropped_events == 2
+
+
 # -- HTTP sink end-to-end -------------------------------------------------------
 
 
