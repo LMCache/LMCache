@@ -34,9 +34,7 @@ the Rust wheel's version, so pin it yourself to guarantee a matching pair:
   The region holds two checkpoint copies, and each copy must fit the whole
   index. A checkpoint larger than one copy is skipped, so newer entries are
   lost on restart; the core logs a warning when a checkpoint passes 80% of a
-  copy. ``report_status()`` shows the size of the last checkpoint
-  (``metadata_last_payload_bytes``), the size of one copy
-  (``metadata_payload_capacity_bytes``) and how many checkpoints were skipped
+  copy. ``report_status()`` shows how many checkpoints were skipped
   (``metadata_checkpoint_skipped_count``), so this can be alerted on. Changing
   this value changes the device layout, so the existing cache is not
   recovered.

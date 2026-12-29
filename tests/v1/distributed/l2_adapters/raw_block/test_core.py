@@ -1423,24 +1423,13 @@ def test_raw_block_core_reports_skipped_checkpoints_in_status(tmp_path):
     try:
         put(range(10))
         core.checkpoint_now()
-        status = core.report_status()
-        assert status["metadata_checkpoint_skipped_count"] == 0
-        assert (
-            0
-            < status["metadata_last_payload_bytes"]
-            <= status["metadata_payload_capacity_bytes"]
-        )
+        assert core.report_status()["metadata_checkpoint_skipped_count"] == 0
 
         # The index no longer fits in one metadata copy, so the checkpoint is
         # skipped. The status should show it, not only the log.
         put(range(10, 500))
         core.checkpoint_now()
-        status = core.report_status()
-        assert status["metadata_checkpoint_skipped_count"] == 1
-        assert (
-            status["metadata_last_payload_bytes"]
-            > status["metadata_payload_capacity_bytes"]
-        )
+        assert core.report_status()["metadata_checkpoint_skipped_count"] == 1
     finally:
         core.close()
 
