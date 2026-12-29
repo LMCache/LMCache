@@ -16,11 +16,49 @@
 #include <torch/torch.h>
 #include <torch/extension.h>
 #include <iostream>
+#include <memory>
+
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  #include <c10/cuda/CUDACachingAllocator.h>
+  #include <c10/cuda/CUDAGuard.h>
+#endif
 
 namespace py = pybind11;
 
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+namespace {
+
+struct CudaIpcMapping {
+  std::shared_ptr<void> mapping;
+};
+
+CudaIpcMapping preopen_cuda_ipc_mapping(c10::DeviceIndex device_index,
+                                        const std::string& handle) {
+  namespace allocator = c10::cuda::CUDACachingAllocator;
+  if (allocator::name() != "native") {
+    return {};
+  }
+  const c10::cuda::CUDAGuard device_guard(device_index);
+  // The allocator caches a weak reference. Keep it alive until Torch's
+  // storage takes its own reference to the same mapping.
+  return {allocator::getIpcDevPtr(handle)};
+}
+
+}  // namespace
+#endif
+
 PYBIND11_MODULE(cuda_ops, m) {
   py::module_::import("lmcache.lmcache_native");
+
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  py::class_<CudaIpcMapping>(m, "_CudaIpcMapping")
+      .def(
+          "close", [](CudaIpcMapping& mapping) { mapping.mapping.reset(); },
+          py::call_guard<py::gil_scoped_release>());
+  m.def("preopen_ipc_mapping", &preopen_cuda_ipc_mapping,
+        py::arg("device_index"), py::arg("handle"),
+        py::call_guard<py::gil_scoped_release>());
+#endif
 
   // NOTE: ``TransferDirection`` / ``EngineKVFormat`` plus the portable
   // descriptors (``PageBufferShapeDesc``, ``KernelGroupSpec``) live in
@@ -61,8 +99,6 @@ PYBIND11_MODULE(cuda_ops, m) {
       py::arg("lmc_key_value_cache"), py::arg("vllm_key_value_cache"),
       py::arg("slot_mapping"), py::arg("direction"),
       py::arg("engine_kv_format"), py::arg("token_major") = false);
-  m.def("load_and_reshape_flash", &load_and_reshape_flash);
-  m.def("reshape_and_cache_back_flash", &reshape_and_cache_back_flash);
   m.def(
       "lmcache_memcpy_async",
       [](uintptr_t dest, uintptr_t src, size_t nbytes, int direction,
@@ -97,6 +133,7 @@ PYBIND11_MODULE(cuda_ops, m) {
         py::call_guard<py::gil_scoped_release>());
   m.def("free_shm_pinned_ptr", &free_shm_pinned_ptr,
         py::call_guard<py::gil_scoped_release>());
+  m.def("pinned_registration_span", &pinned_registration_span, py::arg("size"));
   m.def("batched_memcpy", &batched_memcpy, py::arg("src_ptrs"),
         py::arg("dst_ptrs"), py::arg("sizes"),
         py::call_guard<py::gil_scoped_release>());
@@ -108,7 +145,7 @@ PYBIND11_MODULE(cuda_ops, m) {
   m.def(
       "multi_layer_block_kv_transfer",
       [](const torch::Tensor& paged_buffer_ptrs_tensor,
-         std::vector<int64_t> lmcache_objects_ptrs,
+         std::vector<uintptr_t> lmcache_objects_ptrs,
          const torch::Tensor& block_ids, const torch::Device& device,
          int direction, PageBufferShapeDesc shape_desc, int lmcache_chunk_size,
          int engine_kv_format, int skip_prefix_n_blocks) {
@@ -213,11 +250,11 @@ PYBIND11_MODULE(cuda_ops, m) {
   m.def("batch_memcpy_supported", &batch_memcpy_supported);
   m.def(
       "direct_copy_format_supported",
-      [](int engine_kv_format) {
+      [](int engine_kv_format, const PageBufferShapeDesc& shape_desc) {
         return direct_copy_format_supported(
-            static_cast<EngineKVFormat>(engine_kv_format));
+            static_cast<EngineKVFormat>(engine_kv_format), shape_desc);
       },
-      py::arg("engine_kv_format"));
+      py::arg("engine_kv_format"), py::arg("shape_desc"));
   m.def(
       "execute_direct_copy_transfer",
       [](int direction, const torch::Device& device,
@@ -278,7 +315,7 @@ PYBIND11_MODULE(cuda_ops, m) {
   // The whole plan arrives as four int64 numpy tables and is unpacked into
   // CBRetrieveStep vectors in C++ (microseconds), replacing ~5 pybind object
   // constructions per chunk on the Python side. Tables:
-  //   staging  [n_staging, 4]: dest, src, nbytes, host_offset
+  //   staging  [n_staging, 4]: dest, src, nbytes, host_offset (-1 = D2D)
   //   ropes    [n_ropes,  4]: group_idx, slot_idx, old_st, cur_st
   //   scatters [n_scatter,4]: group_idx, slot_idx, slot_mapping_offset, n_tok
   //   step_offsets [n_steps, 3]: end index into each table (exclusive,

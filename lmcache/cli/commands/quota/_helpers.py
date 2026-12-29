@@ -2,6 +2,7 @@
 """Shared helpers for ``lmcache quota`` subcommands."""
 
 # Standard
+from collections.abc import Mapping
 from typing import Any, Optional
 import json
 import sys
@@ -9,20 +10,15 @@ import urllib.error
 import urllib.request
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.cli.http import UNAUTHORIZED_HINT
+from lmcache.cli.http import normalize_url as normalize_url
+from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
 
 # The MP HTTP server uses "_default" as a sentinel for the empty-string
 # cache_salt (anonymous / un-salted traffic).
 DEFAULT_SALT_SENTINEL = "_default"
-
-
-def normalize_url(url: str) -> str:
-    """Ensure *url* has an ``http://`` or ``https://`` scheme."""
-    if not url.startswith(("http://", "https://")):
-        url = f"http://{url}"
-    return url.rstrip("/")
 
 
 def escape_salt(salt: str) -> str:
@@ -40,6 +36,7 @@ def http_request(
     url: str,
     data: Optional[dict[str, Any]] = None,
     timeout: int = 10,
+    headers: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Send an HTTP request and return the parsed JSON response.
 
@@ -48,6 +45,7 @@ def http_request(
         url: Full URL to request.
         data: Optional JSON body to send.
         timeout: HTTP timeout in seconds.
+        headers: Extra request headers, such as an API key.
 
     Returns:
         Parsed JSON response as a dict.
@@ -56,16 +54,19 @@ def http_request(
         SystemExit: On connection error or non-2xx HTTP response.
     """
     body = None
-    headers: dict[str, str] = {}
+    request_headers = dict(headers or {})
     if data is not None:
         body = json.dumps(data).encode()
-        headers["Content-Type"] = "application/json"
+        request_headers["Content-Type"] = "application/json"
 
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    req = urllib.request.Request(url, data=body, headers=request_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
+        if e.code == 401:
+            logger.error("Server error: HTTP 401 from %s: %s", url, UNAUTHORIZED_HINT)
+            sys.exit(1)
         try:
             error_body = json.loads(e.read().decode())
             msg = error_body.get("error") or error_body.get("message") or str(e)

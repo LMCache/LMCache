@@ -17,13 +17,12 @@ from __future__ import annotations
 
 # Standard
 from collections import deque
-from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
 from lmcache.v1.distributed.storage_manager import StorageManager
 
 logger = init_logger(__name__)
@@ -36,6 +35,22 @@ _SM_PREFIX = "lmcache.v1.distributed.storage_manager.StorageManager"
 
 
 @dataclass
+class OpenRead:
+    """A replayed read of an old trace whose context has not exited yet.
+
+    Attributes:
+        read_keys: The keys ``unsafe_read`` returned.  Their read locks
+            are released when the read gives up.
+        complete: Whether every requested key was read.  A complete read
+            that exits normally keeps its locks for a later
+            ``finish_read`` record.
+    """
+
+    read_keys: list[ObjectKey]
+    complete: bool
+
+
+@dataclass
 class ReplayContext:
     """State carried across dispatcher invocations during one replay.
 
@@ -45,7 +60,13 @@ class ReplayContext:
 
     Attributes:
         sm: The live StorageManager that receives replayed calls.
-        open_read_contexts: FIFO queue of
+        write_owners: The L1 manager that admitted each key in a replayed
+            ``reserve_write`` whose ``finish_write`` has not been replayed
+            yet, by the recorded writer tag (``None`` in traces recorded
+            without one) and the key.  The recorder redacts owner ids
+            because they are process-local, so replay rebuilds them from
+            its own reservations.
+        open_read_contexts: FIFO queue of the reads of an old trace's
             ``read_prefetched_results`` contexts entered but not yet
             exited.  Matching ``__enter__``/``__exit__`` records are
             popped in the order they were entered for the same
@@ -55,8 +76,11 @@ class ReplayContext:
     """
 
     sm: StorageManager
-    open_read_contexts: dict[tuple[ObjectKey, ...], deque[AbstractContextManager]] = (
-        field(default_factory=dict)
+    write_owners: dict[tuple[str | None, ObjectKey], L1ManagerId] = field(
+        default_factory=dict
+    )
+    open_read_contexts: dict[tuple[ObjectKey, ...], deque[OpenRead]] = field(
+        default_factory=dict
     )
 
 
@@ -143,8 +167,7 @@ def _call_sm_method(method_name: str) -> Handler:
 
     The returned callable invokes ``getattr(ctx.sm, method_name)(**args)``
     and discards the result.  Used for every "plain" traced method on
-    StorageManager — ``reserve_write``, ``finish_write``,
-    ``submit_prefetch_task``, ``finish_read_prefetched``.
+    StorageManager — ``submit_prefetch_task``, ``finish_read``.
 
     Args:
         method_name: Attribute name on the live StorageManager.
@@ -161,31 +184,79 @@ def _call_sm_method(method_name: str) -> Handler:
     return _handler
 
 
-def _enter_read_prefetched(ctx: ReplayContext, args: dict[str, Any]) -> None:
-    """Handle a ``read_prefetched_results.__enter__`` record.
+def _reserve_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
+    """Handle a ``reserve_write`` record.
 
-    Enters the live context manager and stashes it under
-    ``tuple(keys)``.  The matching ``__exit__`` handler pops the top
-    entry for that key tuple, preserving FIFO order when multiple
-    contexts are simultaneously open for identical key lists.
+    Reserves on the live StorageManager and remembers which L1 manager
+    took each key, so the matching ``finish_write`` record can name the
+    owners the recorder left out.
+
+    Args:
+        ctx: Active replay context.
+        args: Decoded record arguments, forwarded as keyword arguments.
+    """
+    _, owners = ctx.sm.reserve_write(**args)
+    writer_tag = args.get("writer_tag")
+    ctx.write_owners.update({(writer_tag, k): o for k, o in owners.items()})
+
+
+def _finish_write(ctx: ReplayContext, args: dict[str, Any]) -> None:
+    """Handle a ``finish_write`` record.
+
+    Finishes the keys with the owners stashed by :func:`_reserve_write`.
+    A key without a stashed owner — the trace was truncated before its
+    reservation, or the replay target had no room for it — is logged
+    and left out so replay does not abort.
 
     Args:
         ctx: Active replay context.
         args: Decoded record arguments.  Must contain ``"keys"``.
     """
     keys = args["keys"]
-    cm = ctx.sm.read_prefetched_results(keys)
-    cm.__enter__()
-    key_tuple = tuple(keys)
-    ctx.open_read_contexts.setdefault(key_tuple, deque()).append(cm)
+    writer_tag = args.get("writer_tag")
+    owners = {
+        key: ctx.write_owners.pop((writer_tag, key))
+        for key in keys
+        if (writer_tag, key) in ctx.write_owners
+    }
+    if len(owners) != len(keys):
+        logger.warning(
+            "trace replay: finish_write with no matching reserve_write for "
+            "%d of %d keys; finishing the rest",
+            len(keys) - len(owners),
+            len(keys),
+        )
+    if owners:
+        ctx.sm.finish_write(**{**args, "keys": list(owners)}, l1_owners=owners)
+
+
+def _enter_read_prefetched(ctx: ReplayContext, args: dict[str, Any]) -> None:
+    """Handle an old trace's ``read_prefetched_results.__enter__`` record.
+
+    StorageManager no longer has that context manager, so the read is
+    replayed through ``unsafe_read`` and stashed under ``tuple(keys)``.
+    The matching ``__exit__`` handler pops the oldest entry for that key
+    tuple, preserving FIFO order when multiple contexts are
+    simultaneously open for identical key lists.
+
+    Args:
+        ctx: Active replay context.
+        args: Decoded record arguments.  Must contain ``"keys"``.
+    """
+    keys = args["keys"]
+    read_keys, _ = ctx.sm.unsafe_read(keys)
+    ctx.open_read_contexts.setdefault(tuple(keys), deque()).append(
+        OpenRead(read_keys=read_keys, complete=len(read_keys) == len(keys))
+    )
 
 
 def _exit_read_prefetched(ctx: ReplayContext, args: dict[str, Any]) -> None:
-    """Handle a ``read_prefetched_results.__exit__`` record.
+    """Handle an old trace's ``read_prefetched_results.__exit__`` record.
 
-    Pops and exits the oldest context opened for ``tuple(keys)``.  If
-    no matching open context exists — typically because the trace was
-    truncated between the enter and exit events — logs a warning and
+    Pops the oldest read opened for ``tuple(keys)``.  If it did not read
+    every key, releases the keys it read, as the recorded context did on
+    exit.  If no matching open read exists — typically because the trace
+    was truncated between the enter and exit events — logs a warning and
     continues so replay does not abort.
 
     Args:
@@ -202,13 +273,41 @@ def _exit_read_prefetched(ctx: ReplayContext, args: dict[str, Any]) -> None:
             len(keys),
         )
         return
-    cm = pending.popleft()
+    read = pending.popleft()
     if not pending:
         del ctx.open_read_contexts[key_tuple]
-    # Pass a clean exit — replay does not reproduce caller-side
-    # exceptions.  The context manager's ``finally`` block runs
-    # regardless, so read locks are released.
-    cm.__exit__(None, None, None)
+    # Replay does not reproduce caller-side exceptions, so this is a clean
+    # exit: only an incomplete read gives its locks back here.
+    if not read.complete and read.read_keys:
+        ctx.sm.finish_read(keys=read.read_keys)
+
+
+def release_open_reads(ctx: ReplayContext) -> None:
+    """Release the read locks of every read whose context never exited.
+
+    The recorded run released them when the context was torn down, so a
+    replay that stops early (truncated trace, interruption) does the same
+    before it closes the StorageManager.
+
+    Args:
+        ctx: Active replay context.  Its ``open_read_contexts`` is empty
+            afterwards.
+    """
+    for key_tuple, pending in list(ctx.open_read_contexts.items()):
+        while pending:
+            read = pending.popleft()
+            if not read.read_keys:
+                continue
+            try:
+                ctx.sm.finish_read(keys=read.read_keys)
+            except Exception:
+                # Keep releasing the other reads: this runs while replay
+                # unwinds, possibly from an interruption.
+                logger.exception(
+                    "trace replay: releasing a dangling read raised (keys=%d)",
+                    len(key_tuple),
+                )
+        ctx.open_read_contexts.pop(key_tuple, None)
 
 
 def build_default_dispatcher() -> CallDispatcher:
@@ -219,25 +318,30 @@ def build_default_dispatcher() -> CallDispatcher:
     * ``StorageManager.reserve_write``
     * ``StorageManager.finish_write``
     * ``StorageManager.submit_prefetch_task``
-    * ``StorageManager.finish_read_prefetched``
-    * ``StorageManager.read_prefetched_results.__enter__``
-    * ``StorageManager.read_prefetched_results.__exit__``
+    * ``StorageManager.finish_read`` (also under its former qualname
+      ``StorageManager.finish_read_prefetched``, so older traces replay)
+    * ``StorageManager.read_prefetched_results.__enter__`` and
+      ``__exit__``, which only older traces carry: replayed through
+      ``StorageManager.unsafe_read``
 
     Returns:
         A ready-to-use dispatcher.  Callers may further register
         additional handlers on it for future trace levels.
     """
     dispatcher = CallDispatcher()
-    for method_name in (
-        "reserve_write",
-        "finish_write",
-        "submit_prefetch_task",
-        "finish_read_prefetched",
-    ):
+    for method_name in ("submit_prefetch_task", "finish_read"):
         dispatcher.register(
             f"{_SM_PREFIX}.{method_name}",
             _call_sm_method(method_name),
         )
+    # Older trace files carry the former qualname; keep them replayable.
+    dispatcher.register(
+        f"{_SM_PREFIX}.finish_read_prefetched", _call_sm_method("finish_read")
+    )
+    dispatcher.register(f"{_SM_PREFIX}.reserve_write", _reserve_write)
+    dispatcher.register(f"{_SM_PREFIX}.finish_write", _finish_write)
+    # Older trace files record reads as a context manager StorageManager no
+    # longer has; keep them replayable.
     dispatcher.register(
         f"{_SM_PREFIX}.read_prefetched_results.__enter__",
         _enter_read_prefetched,

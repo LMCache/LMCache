@@ -4,9 +4,11 @@
 # Standard
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
+import logging
 import socket
 
 # Third Party
@@ -14,6 +16,7 @@ import grpc
 import pytest
 
 # First Party
+from lmcache.v1.distributed.api import ObjectKeyIdentity
 from lmcache.v1.memory_orchestrator._proto_gen import memory_orchestrator_pb2 as pb2
 from lmcache.v1.memory_orchestrator._proto_gen.memory_orchestrator_pb2_grpc import (
     MemoryOrchestratorStub,
@@ -22,6 +25,7 @@ from lmcache.v1.memory_orchestrator._proto_gen.memory_orchestrator_pb2_grpc impo
 from lmcache.v1.memory_orchestrator.api import (
     DEFAULT_LAYOUT_FINGERPRINT,
     CloseResult,
+    DeleteStatus,
     OrchestratorUnavailableError,
     ReadRequest,
     ReadStatus,
@@ -39,7 +43,8 @@ from lmcache.v1.memory_orchestrator.client import MemoryOrchestratorClient
 from lmcache.v1.memory_orchestrator.server import OrchestratorConfig, parse_args, serve
 from lmcache.v1.memory_orchestrator.service import OrchestratorServicer
 from lmcache.v1.memory_orchestrator.state import RegionState
-from lmcache.v1.multiprocess.transport.grpc_impl._proto_gen import p2p_service_pb2
+from lmcache.v1.transport.grpc._proto_gen import common_pb2
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
 from tests.v1.memory_orchestrator.harness import (
     REGION_ID,
     STARTUP_TIMEOUT_S,
@@ -86,7 +91,9 @@ def connect(orchestrator: Orchestrator, client_id: str) -> MemoryOrchestratorCli
 def key(name: str) -> WireObjectKey:
     """Return the key of the object named ``name``."""
     return WireObjectKey(
-        name.encode(), "model", kv_rank=0, object_group_id=0, cache_salt=""
+        identity=ObjectKeyIdentity(
+            chunk_hash=name.encode(), model_name="model", kv_rank=0
+        )
     )
 
 
@@ -110,7 +117,9 @@ def raw_reserve_write(
         entries=[
             pb2.WriteEntry(
                 key=p2p_service_pb2.ObjectKey(
-                    chunk_hash=name.encode(), model_name="model"
+                    identity=common_pb2.ObjectKeyIdentity(
+                        chunk_hash=name.encode(), model_name="model"
+                    )
                 ),
                 payload_bytes=ALIGN,
                 layout=p2p_service_pb2.MemoryLayoutDesc(
@@ -210,6 +219,30 @@ def test_write_finish_read_flow_in_split_batches(clients):
     assert [g.status for g in again] == [WriteStatus.EXISTS_VALID] * count
 
 
+def test_delete_objects_and_published_in_split_batches(clients):
+    writer = clients("mp-deleter")
+    reader = clients("mp-delete-reader")
+    names = [f"delete-{i}" for i in range(MAX_BATCH + 2)]
+    tokens = [g.token for g in writer.reserve_write([write(name) for name in names])]
+    assert writer.finish_write(tokens) == [TokenStatus.OK] * len(names)
+    pending = writer.reserve_write([write("delete-pending")])[0]
+    leases = list(reader.reserve_read([ReadRequest(key(names[0]), 1)])[0].leases)
+    allocated = reader.usage().allocated_bytes
+    statuses = reader.delete_objects(
+        [key(name) for name in names[:-1]] + [key("delete-pending"), key("absent")]
+    )
+    deleted = [DeleteStatus.DELETED] * (len(names) - 1)
+    assert statuses == [*deleted, DeleteStatus.BUSY_WRITING, DeleteStatus.MISS]
+    assert reader.finish_read(leases) == [TokenStatus.OK]
+    assert writer.finish_write([pending.token]) == [TokenStatus.OK]
+    # Only the writer's own committed objects go; extents are never reclaimed.
+    assert reader.delete_published() == 0
+    assert writer.delete_published() == 2
+    found = reader.reserve_read([ReadRequest(key(name), 1) for name in names])
+    assert {r.status for r in found} == {ReadStatus.MISS}
+    assert reader.usage().allocated_bytes == allocated
+
+
 def test_repeated_request_id_replays_or_rejects(shared, clients):
     client = clients("mp-replay")
     request = raw_reserve_write(client, ["replay-0", "replay-1"])
@@ -252,7 +285,7 @@ def test_invalid_wire_key_rejects_entire_batch(
     client = clients("mp-invalid-key")
     valid_name = f"validation-{operation}-{field_name}-{field_value}"
     request = raw_reserve_write(client, [valid_name, "invalid"])
-    setattr(request.entries[1].key, field_name, field_value)
+    setattr(request.entries[1].key.identity, field_name, field_value)
     if operation == "read":
         grant = client.reserve_write([write(valid_name)])[0]
         assert grant.token is not None
@@ -459,6 +492,145 @@ def test_close_client_retires_writes(clients):
     assert regrant.handle.offset > busy.handle.offset
 
 
+@contextmanager
+def _inproc_server(
+    servicer_cls: type[OrchestratorServicer] = OrchestratorServicer,
+) -> Iterator[tuple[RegionState, str]]:
+    state = RegionState(
+        REGION_ID,
+        CAPACITY,
+        ALIGN,
+        DEFAULT_LAYOUT_FINGERPRINT,
+        MODE,
+        MAX_BATCH,
+        region_epoch=1,
+        reset_required=False,
+    )
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        server = grpc.server(executor)
+        add_MemoryOrchestratorServicer_to_server(servicer_cls(state), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        server.start()
+        try:
+            yield state, f"127.0.0.1:{port}"
+        finally:
+            server.stop(0).wait()
+
+
+def test_close_client_reply_loss_replays_recorded_reply(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    requests: list[pb2.Envelope] = []
+
+    class LosingCloseReplyServicer(OrchestratorServicer):
+        def CloseClient(
+            self, request: pb2.Envelope, context: grpc.ServicerContext
+        ) -> pb2.CloseClientReply:
+            reply = super().CloseClient(request, context)
+            if request.client_id == "closer":
+                requests.append(request)
+                if len(requests) == 1:
+                    context.abort(grpc.StatusCode.UNAVAILABLE, "injected reply loss")
+            return reply
+
+    with _inproc_server(LosingCloseReplyServicer) as (_, endpoint):
+        closer = MemoryOrchestratorClient(endpoint, REGION_ID, "closer")
+        observer = MemoryOrchestratorClient(endpoint, REGION_ID, "observer")
+        try:
+            register(closer)
+            register(observer)
+            committed = closer.reserve_write([write("close-retry-valid")])[0]
+            assert committed.token is not None
+            closer.finish_write([committed.token])
+            closer.reserve_read([ReadRequest(key("close-retry-valid"), 1)])
+            closer.reserve_write([write("close-retry-busy")])
+
+            caplog.clear()
+            with caplog.at_level(
+                logging.ERROR, logger="lmcache.v1.memory_orchestrator"
+            ):
+                result = closer.close()
+
+            assert result == CloseResult(aborted_writes=1, released_leases=1)
+            assert (
+                len(requests) == 2 and requests[0].request_id == requests[1].request_id
+            )
+            assert not caplog.records
+            usage = observer.usage()
+            assert (usage.clients, usage.writing, usage.read_leases) == (1, 0, 0)
+        finally:
+            closer.close()
+            observer.close()
+
+
+def test_close_client_replay_validation_and_cache_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "lmcache.v1.memory_orchestrator.service._CLOSED_REPLY_CACHE_SIZE", 2
+    )
+
+    def env(client_id: str = "c1", request_id: int = 2, epoch: int = 1) -> pb2.Envelope:
+        return pb2.Envelope(
+            region_id=REGION_ID,
+            expected_region_epoch=epoch,
+            client_id=client_id,
+            client_incarnation=1,
+            request_id=request_id,
+        )
+
+    def assert_rpc_error(call: Callable[[], object], code: grpc.StatusCode) -> None:
+        with pytest.raises(grpc.RpcError) as excinfo:
+            call()
+        assert excinfo.value.code() is code
+
+    with _inproc_server() as (state, endpoint), grpc.insecure_channel(endpoint) as ch:
+        stub = MemoryOrchestratorStub(ch)
+
+        def register_raw(client_id: str) -> None:
+            stub.RegisterClient(
+                pb2.RegisterClientRequest(
+                    env=env(client_id, request_id=1),
+                    layout_fingerprint=DEFAULT_LAYOUT_FINGERPRINT,
+                    mapped_bytes=CAPACITY,
+                    visibility_mode=MODE,
+                ),
+                timeout=5,
+            )
+
+        register_raw("c1")
+        close_env = env("c1", request_id=2)
+        first = stub.CloseClient(close_env, timeout=5)
+        assert stub.CloseClient(close_env, timeout=5) == first
+
+        assert_rpc_error(
+            lambda: stub.CloseClient(env("c1", request_id=2, epoch=2), timeout=5),
+            grpc.StatusCode.ALREADY_EXISTS,
+        )
+        assert_rpc_error(
+            lambda: stub.CloseClient(env("c1", request_id=3), timeout=5),
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
+        assert_rpc_error(
+            lambda: stub.DeletePublished(close_env, timeout=5),
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
+
+        # Re-registering clears cached close reply; two more closes evict c1 (size 2).
+        register_raw("c1")
+        assert state.registered_clients() == 1
+        assert stub.CloseClient(close_env, timeout=5) == first
+        assert state.registered_clients() == 0
+
+        for cid in ("c2", "c3"):
+            register_raw(cid)
+            stub.CloseClient(env(cid, request_id=2), timeout=5)
+        assert_rpc_error(
+            lambda: stub.CloseClient(close_env, timeout=5),
+            grpc.StatusCode.FAILED_PRECONDITION,
+        )
+
+
 def test_new_incarnation_fences_the_previous_client(shared):
     old = connect(shared, "mp-restarted")
     grant = old.reserve_write([write("restart-busy")])[0]
@@ -482,6 +654,15 @@ def test_wrong_region_is_fenced(shared):
         client.describe_region()
     assert excinfo.value.reset_required is False
     assert client.close() is None
+
+
+def test_client_connects_directly_when_a_proxy_is_set(shared, monkeypatch):
+    monkeypatch.setenv("grpc_proxy", "http://127.0.0.1:1")
+    monkeypatch.delenv("no_grpc_proxy", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    client = MemoryOrchestratorClient(shared.endpoint, REGION_ID, "mp-proxied")
+    assert register(client).region_epoch == client.region_epoch
+    client.close()
 
 
 def test_unreachable_orchestrator_raises_unavailable():

@@ -51,7 +51,7 @@ resolve_engine_workload() {
     local common_workload
     local engine_workload
     local transfer_mode="${LMCACHE_MP_TRANSFER_MODE:-lmcache_driven}"
-    local request_transport="${LMCACHE_REQUEST_TRANSPORT:-zmq}"
+    local request_transport="${LMCACHE_REQUEST_TRANSPORT:-grpc}"
 
     case "$transfer_mode" in
         lmcache_driven | engine_driven) ;;
@@ -61,7 +61,7 @@ resolve_engine_workload() {
             ;;
     esac
     case "$request_transport" in
-        zmq | grpc) ;;
+        grpc) ;;
         *)
             echo "Unknown LMCACHE_REQUEST_TRANSPORT='$request_transport'" >&2
             return 2

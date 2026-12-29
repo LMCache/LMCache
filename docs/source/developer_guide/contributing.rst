@@ -66,6 +66,13 @@ Please try to classify PRs for easy understanding of the type of changes. The PR
 
     If the PR spans more than one category, please include all relevant prefixes
 
+A conventional-commit type is equally acceptable in place of the bracket, and is in wide use
+on :code:`dev`: :code:`fix:`, :code:`feat:`, :code:`docs:`, :code:`ci:`, :code:`refactor:`,
+:code:`perf:`, :code:`test:`, :code:`chore:`, :code:`build:`.
+
+Naming the component as well helps reviewers spot their area quickly -- as a second bracket
+(:code:`[MP][Bugfix] ...`) or as a conventional-commit scope (:code:`fix(mp): ...`).
+
 It's best to break your contribution into smaller PRs with incremental changes, and include a good description of the changes. We require new unit tests to be contributed with any new functionality added and docs if user facing changes.
 
 Before sending pull requests, make sure your changes pass code quality checks and unit tests. These checks will run when the pull request builds. Alternatively, you can run the checks manually on your local machine `as specified in Development <#development>`_ .
@@ -100,7 +107,7 @@ Once you've created a pull request, maintainers will review your code and may ma
 Opening a pull request does not notify anyone in particular. `CODEOWNERS <https://github.com/LMCache/LMCache/blob/dev/.github/CODEOWNERS>`_
 automatically requests review from the owners of the paths you touched, but the reliable way to get
 a reviewer is to ask for one: after you open your PR, post the link in :code:`#pr-reviews` in the
-`LMCache Slack workspace <https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA>`_
+`LMCache Slack workspace <https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj>`_
 with a one-line summary of what it does. If you would rather not use Slack, comment on your own PR
 and mention the ``CODEOWNERS`` for the paths you changed.
 
@@ -175,11 +182,8 @@ Run the same suite CI runs:
 
 .. code-block:: bash
 
-    pytest -xvs --ignore=tests/disagg \
-      --ignore=tests/v1/multiprocess/ \
-      --ignore=tests/v1/distributed/ \
-      --ignore=tests/skipped \
-      --ignore=tests/v1/storage_backend/test_eic.py
+    pytest -xvs \
+      --ignore=tests/skipped
 
 .. note::
 

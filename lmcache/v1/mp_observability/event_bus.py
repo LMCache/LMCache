@@ -9,13 +9,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 import collections
 import threading
 import time
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.errors import register_timeout_observer
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
 
@@ -121,7 +122,8 @@ class EventBus:
         self._last_discard_warning: float = 0.0
         self._subscriber_exception_counts: dict[str, int] = {}
 
-        self._register_self_gauges()
+        if config.enabled:
+            self._register_self_gauges()
 
     def _register_self_gauges(self) -> None:
         """Register the two self-monitoring gauges via ``register_gauge``."""
@@ -295,6 +297,25 @@ class EventBus:
         """
         return len(self._queue)
 
+    def queue_depth_of(self, event_types: Collection[EventType]) -> int:
+        """Number of queued events whose type is in *event_types*.
+
+        A subscriber recovering from a drop needs to know whether anything it
+        will actually receive is still queued; plain ``queue_depth`` also counts
+        events that no subscriber of its own is listening for.
+
+        Args:
+            event_types: Types to count, normally a subscriber's own.
+
+        Returns:
+            Count of matching events queued for dispatch.
+
+        Notes:
+            Snapshots the deque with a single C-level copy, as ``queue_depth``
+            reads ``len``, so no bus lock is held and publishers are not blocked.
+        """
+        return sum(event.event_type in event_types for event in tuple(self._queue))
+
     def oldest_event_lag_seconds(self) -> float:
         """Wall-clock age of the oldest queued event, or 0.0 when empty.
 
@@ -414,9 +435,18 @@ def get_event_bus() -> EventBus:
 def init_event_bus(config: EventBusConfig | None = None) -> EventBus:
     """Replace the global singleton with a new EventBus built from *config*.
 
+    Also registers the ``TIMEOUT_RAISED`` publisher as the
+    ``LMCacheTimeoutError`` observer, so an enabled bus reports timeouts raised
+    by modules that never import MP observability.
+
     Returns the newly created bus.
     """
     global _global_bus, _observability_enabled
+    # errors imports this module, so import it at call time.
+    # First Party
+    from lmcache.v1.mp_observability.errors import publish_timeout
+
+    register_timeout_observer(publish_timeout)
     _global_bus = EventBus(config)
     _observability_enabled = config.enabled if config else True
     return _global_bus

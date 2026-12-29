@@ -4,19 +4,34 @@ Adding a New Device Backend
 ===========================
 
 This guide explains how to add a **new accelerator** to LMCache in
-**Multiprocess (MP) mode**. Device vendors can choose either supported
-ownership model:
+**Multiprocess (MP) mode**. Device vendors can choose one of three supported
+integration and ownership models:
 
 - **In-tree integration:** contribute and maintain the backend under
-  ``lmcache/v1/platform/devices/<backend>/`` in the LMCache repository. This fits
-  backends that should ship, test, and release with LMCache.
-- **External wheel integration:** maintain the backend in a vendor repository
-  and publish a wheel through the ``lmcache.device_plugins`` entry-point
-  group. This fits backends that need an independent release cadence or own
-  native-package distribution.
+  ``lmcache/v1/platform/devices/<backend>/`` in the LMCache repository. Every
+  built-in backend must have CI coverage in the main repository and is released
+  together with LMCache.
+- **LMCache-hosted out-of-tree plugin:** maintain the backend in the
+  `LMCache device plugins repository
+  <https://github.com/LMCache/lmcache_device_plugins>`_. LMCache maintainers
+  consider the devices in this repository when changing platform APIs and open
+  companion PRs there when compatibility updates are required.
+- **Vendor-hosted out-of-tree plugin:** maintain the backend in the vendor's
+  own repository. The vendor owns compatibility, testing, and releases, and can
+  iterate independently on its own schedule.
 
-Both models implement the same ``DeviceSpec`` and ``DeviceOps`` interfaces
-and use the same runtime detection and dispatch paths.
+Both out-of-tree models publish a wheel through the
+``lmcache.device_plugins`` entry-point group. All three models implement the
+same ``DeviceSpec`` and ``DeviceOps`` interfaces and use the same runtime
+detection and dispatch paths.
+
+.. important::
+
+   Every new device integration must add user-facing documentation under
+   ``docs/source/platform/devices/<backend>/`` and link it from
+   ``docs/source/platform/index.rst``, regardless of the ownership model. For
+   an out-of-tree plugin, submit this documentation change to the LMCache main
+   repository even though the plugin implementation lives elsewhere.
 
 **For basic users:** read :ref:`Part 1 <part-1-basic>` only — a ``DeviceSpec``
 and a ``DeviceOps`` subclass are all you need to use the built-in torch
@@ -72,12 +87,32 @@ Define ``FooDeviceSpec`` in ``__init__.py``. LMCache scans its built-in
 ``platform.devices`` packages, so this option needs no entry point or
 registration list.
 Submit the code, tests, and device documentation in an LMCache PR; after
-merge, the backend follows the LMCache release lifecycle.
+merge, the backend is covered by the main repository's CI and follows the
+LMCache release lifecycle.
 
-Option B — maintain an external wheel
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Option B — use the LMCache device plugins repository
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Use a ``src`` layout so the wheel owns only its vendor namespace::
+Device vendors can maintain an out-of-tree backend in the
+`LMCache device plugins repository
+<https://github.com/LMCache/lmcache_device_plugins>`_. The plugin remains a
+separate wheel rather than becoming part of the LMCache package. When LMCache
+platform APIs change, LMCache maintainers consider the devices hosted there
+and open companion PRs when compatibility updates are required.
+
+Option C — maintain a plugin in a vendor repository
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A vendor can instead maintain and release the plugin from its own repository.
+This provides full control over CI, native dependencies, compatibility policy,
+and release cadence. The vendor is responsible for tracking LMCache platform
+API changes and publishing compatible plugin versions.
+
+Out-of-tree project layout
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Options B and C use the same external-wheel structure. Use a ``src`` layout so
+the wheel owns only its vendor namespace::
 
     lmcache-foo-device/
     ├── pyproject.toml
@@ -111,7 +146,8 @@ The project must declare one entry point in the
 
 Pin ``lmcache`` to the version range tested by your plugin before publishing
 it. LMCache treats ``DeviceSpec`` and ``DeviceOps`` as the plugin interface;
-incompatible interface changes should be caught by that dependency range.
+incompatible interface changes should be caught by that dependency range for
+both out-of-tree ownership models.
 
 Step 2: Implement ``FooDeviceSpec``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -119,9 +155,9 @@ Step 2: Implement ``FooDeviceSpec``
 Create the spec in the location selected in Step 1:
 
 - In-tree: ``lmcache/v1/platform/devices/foo/__init__.py``.
-- External wheel: ``src/lmcache_foo/device.py``.
+- Out-of-tree plugin: ``src/lmcache_foo/device.py``.
 
-The implementation is the same in both layouts:
+The implementation is the same in all three ownership models:
 
 .. code-block:: python
 
@@ -168,9 +204,10 @@ The implementation is the same in both layouts:
             except Exception:
                 return False
 
-For an external wheel, the entry-point target must be the class itself, not a
-class instance or factory. For either model, the class must have a no-argument
-constructor; LMCache instantiates it once per process and caches it.
+For an out-of-tree plugin, the entry-point target must be the class itself, not
+a class instance or factory. For every ownership model, the class must have a
+no-argument constructor; LMCache instantiates it once per process and caches
+it.
 
 Step 3: Implement ``FooDeviceOps``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -178,7 +215,7 @@ Step 3: Implement ``FooDeviceOps``
 Create ``device_ops.py`` next to the spec package:
 
 - In-tree: ``lmcache/v1/platform/devices/foo/device_ops.py``.
-- External wheel: ``src/lmcache_foo/device_ops.py``.
+- Out-of-tree plugin: ``src/lmcache_foo/device_ops.py``.
 
 .. code-block:: python
 
@@ -250,9 +287,9 @@ For an in-tree backend, build or install LMCache normally from the branch
 containing the platform package. Once merged and released, users receive the
 backend with LMCache itself.
 
-For an external backend, build the vendor project with any PEP 517 frontend,
-then install its wheel in the same Python environment as LMCache and the
-serving engine:
+For an LMCache-hosted or vendor-hosted out-of-tree plugin, build the plugin
+project with any PEP 517 frontend, then install its wheel in the same Python
+environment as LMCache and the serving engine:
 
 .. code-block:: bash
 
@@ -260,21 +297,21 @@ serving engine:
     python -m build --wheel
     python -m pip install dist/lmcache_foo_device-0.1.0-py3-none-any.whl
 
-Restart every LMCache and serving-engine process after installing either
+Restart every LMCache and serving-engine process after installing the selected
 integration. The platform registry is built once and cached for the lifetime
 of each process.
 
-Neither model requires editing a global device-name list. All ops route
-through ``torch_ops.py`` until the backend overrides them.
+None of the three models requires editing a global device-name list. All ops
+route through ``torch_ops.py`` until the backend overrides them.
 
-External wheel loading rules
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Out-of-tree plugin loading rules
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 - ``DeviceSpec.device_type`` is the torch-facing device category (for example,
   ``"cuda"``). Multiple backends may intentionally share one ``device_type``.
 - ``DeviceSpec.backend_name`` is the LMCache-specific selector for one concrete
   backend implementation. It must be a unique, non-empty lowercase string.
-- For external wheels, the entry-point name must match
+- For out-of-tree plugins, the entry-point name must match
   ``DeviceSpec.backend_name``.
 - Duplicate ``backend_name`` values are ignored after the first deterministic
   match.
@@ -294,12 +331,16 @@ Verification
 Start LMCache server.  The worker below uses the engine-driven
 transfer path, which the server only loads when
 ``--supported-transfer-mode`` is ``engine_driven`` or ``auto`` (the
-default is ``lmcache_driven``):
+default is ``lmcache_driven``).  ``--shm-name`` together with
+``--no-l1-use-lazy`` gives the engine-driven path a shared-memory pool;
+without them KV chunks are serialised through the request channel, which
+is much slower (see :ref:`mp-transfer-mode`):
 
 .. code-block:: bash
 
     lmcache server --l1-size-gb 10 --eviction-policy LRU --port 5555 \
-        --supported-transfer-mode engine_driven
+        --supported-transfer-mode engine_driven \
+        --shm-name lmcache_pool --no-l1-use-lazy
 
 Run vLLM with MP connector. If you want a specific torch device category, set
 ``DEVICE_TYPE``. Backends that share one device type are selected automatically
@@ -317,7 +358,7 @@ when exactly one reports available. If multiple backends report available, set
             "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
-                "lmcache.mp.host": "tcp://localhost",
+                "lmcache.mp.host": "grpc://localhost",
                 "lmcache.mp.port": "5555",
                 "lmcache.mp.mp_transfer_mode": "engine_driven"
             }
@@ -346,8 +387,11 @@ the backend whose ``backend_name`` matches that value.
 
 Debugging checklist:
 
+- [ ] Device documentation exists under
+  ``docs/source/platform/devices/foo/`` and is linked from
+  ``docs/source/platform/index.rst``.
 - [ ] ``torch.foo.is_available()`` returns ``True``.
-- [ ] For an external wheel,
+- [ ] For an out-of-tree plugin,
   ``importlib.metadata.entry_points(group="lmcache.device_plugins")`` includes
   ``foo`` and points to ``FooDeviceSpec``.
 - [ ] If another available backend shares ``device_type="foo"``, set
@@ -469,6 +513,14 @@ checks — both must succeed, otherwise the factory raises
    :attr:`~lmcache.v1.platform.base.device_spec.DeviceSpec.ipc_wrapper_cls`.
    :func:`~lmcache.v1.platform.resolve_kv_wrapper_factory` reads that
    binding off the registered spec — no separate registry / auto-scan.
+   The wrapper names its MessagePack descriptor in ``wire_type``: a
+   ``msgspec.Struct`` subclass of
+   :class:`~lmcache.v1.platform.base.ipc_wire.IPCData` with a unique
+   ``tag``, defined in your device package. Only wire types of registered
+   wrappers decode on the receiving side. If the exporting process can
+   choose among several wrappers, also override
+   :attr:`~lmcache.v1.platform.base.device_spec.DeviceSpec.ipc_wrapper_types`
+   to list all of them.
 2. ``DeviceSpec.is_lmcache_driven_available()`` must return ``True``
    (the base-class default is ``False``; a device with the complete
    handle-transfer stack overrides it to ``True``).
@@ -485,6 +537,36 @@ that hook; the default ``DeviceSpec.create_cache_context`` raises
 ``NotImplementedError`` so a missing override surfaces loudly instead
 of silently falling back.  The cache context itself manages the KV
 cache layout and pointers used for IPC transfer.
+
+The KV and Q-ring server factories pass their default ``ObjectGroupTransfer``
+callback as the keyword-only ``object_group_transfer`` constructor argument.
+Custom contexts must accept and forward it to ``BaseCacheContext.__init__``
+when using the default full-chunk transfer implementation. A custom
+``LMCacheDrivenTransferModule._create_cache_context`` override must supply the
+callback when constructing such a context. ``transfer_object_group`` remains
+the device override point. The callback defaults to ``None`` for layout-only
+contexts; invoking the base transfer method without it raises ``RuntimeError``.
+Transfer completion and storage commit remain the caller's responsibility.
+
+Storage registration is supplied separately by the server through
+``create_cache_context(..., buffer_registration=...)``. The factory builds
+the context with the existing ``DeviceSpec`` arguments, then invokes
+``BaseCacheContext.register_staging_buffer``. A device with a registerable
+staging allocation overrides this hook, registers on its transfer stream,
+and retains the supplied ``common.buffer_registration.BufferRegistration``
+implementation only after success. Its ``close`` drains the stream and
+deregisters before releasing the allocation. The default hook is a no-op.
+If registration fails, the factory closes the context before propagating
+the error. Direct CUDA/MUSA context construction does not implicitly
+register with GDS; custom server factories using GDS must supply the adapter
+or invoke the registration hook before submitting transfers.
+
+The LMCache-driven transfer path also keeps one DMA context per transfer
+engine on the cache context; ``register_kv_cache`` builds them. A cache
+context's ``close`` must call ``self.close_dma_contexts()`` before it
+releases the KV mappings. Optionally override ``create_dma_stream(self)`` to
+return a new stream on the device; an engine that wants a stream of its own
+asks for one there, and without the override it gets the context's stream.
 
 Host-side pinning via ``pin_memory_backend`` is *optional* and only
 affects staging-buffer performance; it is not required to enable
@@ -625,7 +707,7 @@ References
    * - Torch ops baseline
      - ``lmcache/v1/platform/torch_ops.py``
    * - Ops types and enums
-     - ``lmcache/v1/platform/ops_types.py``
+     - ``lmcache/v1/common/ops_types.py``
    * - Event IPC base
      - ``lmcache/v1/platform/base/event_ipc.py``
    * - Backend loading (``resolve_device_ops`` / ``_detect_device``)
@@ -650,5 +732,5 @@ References
    * - Reference ``DeviceOps`` (Neuron, torch baseline)
      - ``lmcache/v1/platform/devices/neuron/device_ops.py``
    * - Engine-driven call site
-     - ``lmcache/v1/multiprocess/transfer_context/worker_transfer.py``
+     - ``lmcache/v1/client/worker_transfer.py``
        (``EngineDrivenTransferContext``, ``create_transfer_context``)

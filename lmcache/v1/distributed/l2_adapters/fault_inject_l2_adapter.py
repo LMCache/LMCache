@@ -28,13 +28,18 @@ import threading
 if TYPE_CHECKING:
     # First Party
     from lmcache.lmcache_native import Bitmap
-    from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+    from lmcache.v1.distributed.api import (
+        GroupedObjectKeys,
+        MemoryLayoutDesc,
+        ObjectKey,
+    )
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
     from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
     from lmcache.v1.memory_management import MemoryObj
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemoryTags
 from lmcache.v1.distributed.l2_adapters.base import (
     AdapterUsage,
     L2AdapterInterface,
@@ -97,7 +102,7 @@ class FaultInjectL2AdapterConfig(L2AdapterConfigBase):
         The ``"inner"`` sub-dict is dispatched through the L2 adapter config
         registry (lazy-importing its module if needed), mirroring
         ``parse_args_to_l2_adapters_config`` so the inner adapter's own
-        eviction / persist / serde keys are honored.
+        shared / eviction / persist / serde keys are honored.
 
         Args:
             d: The adapter spec dict (see the class docstring for fields).
@@ -127,6 +132,7 @@ class FaultInjectL2AdapterConfig(L2AdapterConfigBase):
 
         inner_cls = get_l2_adapter_config_class(inner_type)
         inner_config = inner_cls.from_dict(inner)
+        inner_config.shared = bool(inner.get("shared", False))
         inner_config.eviction_config = cls._parse_eviction_config(inner)
         inner_config.persist_config = cls._parse_persist_config(inner)
         inner_config.serde_config = cls._parse_serde_config(inner)
@@ -176,6 +182,10 @@ class FaultInjectL2AdapterConfig(L2AdapterConfigBase):
             "- gap_tail_ratios (list[float]): distance-from-tail / load-length "
             "in [0,1] (0=last, 0.5=middle, 1=first); workload-agnostic"
         )
+
+    def get_wanted_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
+        """Return the wrapped adapter's wanted L1 memory tags."""
+        return self.inner_config.get_wanted_l1_memory_tags()
 
 
 # -----------------------------------------------------------------------------
@@ -322,6 +332,26 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         """
         return self._inner.query_lookup_and_lock_result(task_id)
 
+    def submit_lookup_and_lock_2d_task(
+        self,
+        key_groups: list[GroupedObjectKeys],
+        skip: list[Bitmap] | None = None,
+    ) -> L2TaskId:
+        """Delegate the 2D lookup-and-lock task to the inner adapter (not faulted)."""
+        return self._inner.submit_lookup_and_lock_2d_task(key_groups, skip)
+
+    def query_lookup_and_lock_2d_result(
+        self,
+        task_id: L2TaskId,
+        key_groups: list[GroupedObjectKeys] | None = None,
+    ) -> list[Bitmap] | None:
+        """Delegate to the inner adapter. Lookup results are passed through.
+
+        Like the flat pair, the 2D pair is not faulted. Only the load
+        primitive is.
+        """
+        return self._inner.query_lookup_and_lock_2d_result(task_id, key_groups)
+
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         """Delegate the unlock to the inner adapter."""
         self._inner.submit_unlock(keys)
@@ -416,6 +446,10 @@ class FaultInjectL2Adapter(L2AdapterInterface):
             "gap_tail_ratios": list(self._gap_tail_ratios),
         }
         return status
+
+    def get_memory_tags(self) -> MemoryTags:
+        """Return the inner adapter's memory tags."""
+        return self._inner.get_memory_tags()
 
     def close(self) -> None:
         """Clear the per-task key map, then close the inner adapter."""

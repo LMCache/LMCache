@@ -50,7 +50,6 @@ Welcome to LMCache!
   :class: only-dark no-scaled-link
 
 :raw-html:`<br />`
-
 Key features
 ------------
 
@@ -104,7 +103,7 @@ Updates
 For more information, check out the following:
 
 * `LMCache blogs <https://lmcache.github.io>`_
-* `Join LMCache slack workspace <https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA>`_
+* `Join LMCache slack workspace <https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj>`_
 * Our papers:
 
   * `CacheGen: KV Cache Compression and Streaming for Fast Large Language Model Serving <https://dl.acm.org/doi/10.1145/3651890.3672274>`_
@@ -122,6 +121,20 @@ Documentation
    :maxdepth: 2
 
    getting_started/index
+
+:raw-html:`<br />`
+
+.. toctree::
+   :maxdepth: 3
+
+   platform/index
+
+:raw-html:`<br />`
+
+.. toctree::
+   :maxdepth: 2
+
+   client/index
 
 :raw-html:`<br />`
 
@@ -192,12 +205,5 @@ Documentation
    :maxdepth: 2
 
    non_kv_cache/index
-
-:raw-html:`<br />`
-
-.. toctree::
-   :maxdepth: 2
-
-   legacy/index
 
 :raw-html:`<br />`

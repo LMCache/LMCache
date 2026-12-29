@@ -3,9 +3,37 @@ let currentNode = null;
 let currentProxy = null;
 let proxyNodes = {};
 let allProxies = []; // Store all proxies for filtering
+const nativeFetch = window.fetch.bind(window);
+
+window.fetch = (resource, options = {}) => {
+    const apiKey = sessionStorage.getItem('lmcacheFrontendApiKey');
+    const url = new URL(resource instanceof Request ? resource.url : resource, window.location.href);
+    if (!apiKey || url.origin !== window.location.origin) {
+        return nativeFetch(resource, options);
+    }
+    const headers = new Headers(options.headers || (resource instanceof Request ? resource.headers : {}));
+    headers.set('Authorization', `Bearer ${apiKey}`);
+    return nativeFetch(resource, {...options, headers});
+};
 
 // Initialize after DOM is loaded
 window.addEventListener('DOMContentLoaded', () => {
+    const apiKeyInput = document.getElementById('apiKeyInput');
+    apiKeyInput.value = sessionStorage.getItem('lmcacheFrontendApiKey') || '';
+    document.getElementById('saveApiKeyBtn').addEventListener('click', () => {
+        const apiKey = apiKeyInput.value.trim();
+        if (apiKey) {
+            sessionStorage.setItem('lmcacheFrontendApiKey', apiKey);
+        } else {
+            sessionStorage.removeItem('lmcacheFrontendApiKey');
+        }
+        loadProxies();
+    });
+    document.getElementById('clearApiKeyBtn').addEventListener('click', () => {
+        sessionStorage.removeItem('lmcacheFrontendApiKey');
+        apiKeyInput.value = '';
+    });
+
     // Initialize proxy selector
     loadProxies();
 
@@ -194,6 +222,7 @@ function selectProxy(proxy) {
 
 // Load target nodes for selected proxy
 async function loadTargetNodes(proxyName, filteredNodes = null) {
+    const proxy = currentProxy;
     try {
         let nodes;
         if (filteredNodes) {
@@ -204,6 +233,7 @@ async function loadTargetNodes(proxyName, filteredNodes = null) {
             nodes = data.nodes;
         }
 
+        if (currentProxy !== proxy) return;
         const selector = document.getElementById('targetSelector');
         selector.innerHTML = '<option value="">-- Select Target --</option>';
         selector.disabled = false;
@@ -244,54 +274,67 @@ async function refreshNodes() {
 }
 
 // ==== Node Management Functions ====
+function managementNodeUrl(name, isProxy, proxyId) {
+    let url = `/api/nodes/${encodeURIComponent(name)}`;
+    if (isProxy !== undefined) {
+        url += `?is_proxy=${isProxy}`;
+        if (!isProxy) url += `&proxy_id=${encodeURIComponent(proxyId)}`;
+    }
+    return url;
+}
+
+function matchesManagementIdentity(input, name, isProxy, proxyId) {
+    return (input.dataset.originalName || input.value) === name
+        && (isProxy === undefined || (input.dataset.originalIsProxy === String(isProxy)
+            && (isProxy || input.dataset.originalProxyId === proxyId)));
+}
+
 async function loadNodeListForManagement() {
     try {
         const response = await fetch('/api/nodes');
         const data = await response.json();
+        const nodes = data.nodes.concat(data.nodes.flatMap(proxy => proxy.children || []));
         
         const tableBody = document.getElementById('nodeListBody');
         tableBody.innerHTML = '';
         
-        data.nodes.forEach(node => {
+        nodes.forEach(node => {
             const row = document.createElement('tr');
-            row.innerHTML = `
-                <td>${node.name}</td>
-                <td>${node.host}</td>
-                <td>${node.port}</td>
-                <td>${node.is_proxy ? 'Yes' : 'No'}</td>
-                <td>${node.proxy_id || '-'}</td>
-                <td>
-                    <button class="btn btn-sm btn-warning edit-node me-1" data-name="${node.name}">Edit</button>
-                    <button class="btn btn-sm btn-danger delete-node" data-name="${node.name}">Delete</button>
-                </td>
-            `;
+            // Discovery supplies these values; keep them out of HTML parsing.
+            for (const value of [node.name, node.host, node.port,
+                node.is_proxy ? 'Yes' : 'No', node.proxy_id || '-']) {
+                const cell = document.createElement('td');
+                cell.textContent = value;
+                row.appendChild(cell);
+            }
+            const actions = document.createElement('td');
+            for (const [label, className] of [
+                ['Edit', 'btn btn-sm btn-warning edit-node me-1'],
+                ['Delete', 'btn btn-sm btn-danger delete-node'],
+            ]) {
+                const button = document.createElement('button');
+                button.className = className;
+                button.dataset.name = node.name;
+                button.textContent = label;
+                button.addEventListener('click', () => {
+                    if (label === 'Edit') {
+                        const input = document.getElementById('nodeName');
+                        input.value = node.name;
+                        input.dataset.originalName = node.name;
+                        input.dataset.originalIsProxy = String(node.is_proxy === true);
+                        input.dataset.originalProxyId = node.proxy_id || '';
+                        document.getElementById('nodeHost').value = node.host;
+                        document.getElementById('nodePort').value = node.port;
+                        document.getElementById('isProxyCheck').checked = node.is_proxy || false;
+                        document.getElementById('proxyIdInput').value = node.proxy_id || '';
+                    } else if (confirm(`Are you sure you want to delete node ${node.name}?`)) {
+                        return deleteNode(node.name, node.is_proxy, node.proxy_id);
+                    }
+                });
+                actions.appendChild(button);
+            }
+            row.appendChild(actions);
             tableBody.appendChild(row);
-        });
-        
-        // Add event listeners to edit/delete buttons
-        document.querySelectorAll('.edit-node').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                const nodeName = e.target.dataset.name;
-                const node = data.nodes.find(n => n.name === nodeName);
-                if (node) {
-                    document.getElementById('nodeName').value = node.name;
-                    document.getElementById('nodeHost').value = node.host;
-                    document.getElementById('nodePort').value = node.port;
-                    
-                    // Auto-set proxy fields
-                    document.getElementById('isProxyCheck').checked = node.is_proxy || false;
-                    document.getElementById('proxyIdInput').value = node.proxy_id || '';
-                }
-            });
-        });
-        
-        document.querySelectorAll('.delete-node').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                const nodeName = e.target.dataset.name;
-                if (confirm(`Are you sure you want to delete node ${nodeName}?`)) {
-                    deleteNode(nodeName);
-                }
-            });
         });
         
     } catch (error) {
@@ -313,8 +356,14 @@ async function addNode() {
         return;
     }
     
+    if (!isProxy && !proxyId) {
+        alert('Please enter a proxy node name for a child node');
+        return;
+    }
+
     try {
-        const response = await fetch('/api/nodes', {
+        const url = isProxy ? '/api/proxies' : `/api/proxies/${encodeURIComponent(proxyId)}/nodes`;
+        const response = await fetch(url, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
@@ -333,6 +382,9 @@ async function addNode() {
         
         // Refresh UI
         document.getElementById('nodeName').value = '';
+        delete document.getElementById('nodeName').dataset.originalName;
+        delete document.getElementById('nodeName').dataset.originalIsProxy;
+        delete document.getElementById('nodeName').dataset.originalProxyId;
         document.getElementById('nodeHost').value = '';
         document.getElementById('nodePort').value = '';
         
@@ -360,7 +412,12 @@ async function updateNode() {
     }
     
     try {
-        const response = await fetch(`/api/nodes/${encodeURIComponent(name)}`, {
+        const input = document.getElementById('nodeName');
+        const originalName = input.dataset.originalName || name;
+        const originalIsProxy = input.dataset.originalIsProxy === undefined
+            ? undefined : input.dataset.originalIsProxy === 'true';
+        const originalProxyId = input.dataset.originalProxyId;
+        const response = await fetch(managementNodeUrl(originalName, originalIsProxy, originalProxyId), {
             method: 'PUT',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
@@ -381,6 +438,9 @@ async function updateNode() {
         loadNodeListForManagement();
         loadNodes(); // Refresh node selector
         
+        if (matchesManagementIdentity(input, originalName, originalIsProxy, originalProxyId)) {
+            input.dataset.originalName = name;
+        }
         alert('Node updated successfully');
     } catch (error) {
         console.error('Update node error:', error);
@@ -389,9 +449,9 @@ async function updateNode() {
 }
 
 
-async function deleteNode(nodeName) {
+async function deleteNode(nodeName, isProxy, proxyId) {
     try {
-        const response = await fetch(`/api/nodes/${encodeURIComponent(nodeName)}`, {
+        const response = await fetch(managementNodeUrl(nodeName, isProxy, proxyId), {
             method: 'DELETE'
         });
         
@@ -405,7 +465,11 @@ async function deleteNode(nodeName) {
         loadNodes(); // Refresh node selector
         
         // Clear form if deleting the currently edited node
-        if (document.getElementById('nodeName').value === nodeName) {
+        const nameInput = document.getElementById('nodeName');
+        if (matchesManagementIdentity(nameInput, nodeName, isProxy, proxyId)) {
+            delete nameInput.dataset.originalName;
+            delete nameInput.dataset.originalIsProxy;
+            delete nameInput.dataset.originalProxyId;
             document.getElementById('nodeName').value = '';
             document.getElementById('nodeHost').value = '';
             document.getElementById('nodePort').value = '';
@@ -457,6 +521,7 @@ function refreshActiveTab() {
 // Load overview information
 async function loadOverview() {
     if (!currentNode) return;
+    const node = currentNode;
 
     const contentDiv = document.getElementById('overviewContent');
     contentDiv.innerHTML = '<div class="spinner-border" role="status">'
@@ -467,6 +532,7 @@ async function loadOverview() {
         const statusResp = await fetch(transformPath('api/status'));
         if (statusResp.ok) {
             const statusData = await statusResp.json();
+            if (currentNode !== node) return;
             renderMpOverview(contentDiv, statusData);
             return;
         }
@@ -474,11 +540,14 @@ async function loadOverview() {
         // not a multiProcess node – fall through
     }
 
+    if (currentNode !== node) return;
+
     // Basic overview for inProcess / legacy nodes
     try {
         const response = await fetch(transformPath('version'));
         const versionInfo = await response.text();
 
+        if (currentNode !== node) return;
         contentDiv.innerHTML = `
             <div class="card">
                 <div class="card-body">
@@ -496,6 +565,7 @@ async function loadOverview() {
             </div>
         `;
     } catch (error) {
+        if (currentNode !== node) return;
         contentDiv.innerHTML = '<div class="alert alert-danger">'
             + 'Failed to load overview: '
             + escapeHtmlStr(error.message) + '</div>';
@@ -709,40 +779,38 @@ function escapeHtmlStr(str) {
     return div.innerHTML;
 }
 
-// Load metrics information
-async function loadMetrics() {
+// Keep text diagnostics and their stale-response checks together.
+async function loadTextTab(path, contentId, label) {
     if (!currentNode) return;
-
-    const contentDiv = document.getElementById('metricsContent');
+    const node = currentNode;
+    const contentDiv = document.getElementById(contentId);
     contentDiv.textContent = 'Loading...';
 
     try {
-        const response = await fetch(transformPath('metrics'));
-        const metrics = await response.text();
-        contentDiv.textContent = metrics;
+        const response = await fetch(transformPath(path));
+        const text = await response.text();
+        if (currentNode !== node) return;
+        contentDiv.textContent = text;
     } catch (error) {
-        contentDiv.textContent = `Failed to load metrics: ${error.message}`;
+        if (currentNode !== node) return;
+        contentDiv.textContent = `Failed to load ${label}: ${error.message}`;
     }
 }
 
-// Load threads information
-async function loadThreads() {
-    if (!currentNode) return;
-    const contentDiv = document.getElementById('threadsContent');
-    contentDiv.textContent = 'Loading...';
+// Load metrics information
+function loadMetrics() {
+    return loadTextTab('metrics', 'metricsContent', 'metrics');
+}
 
-    try {
-        const response = await fetch(transformPath('threads'));
-        const threads = await response.text();
-        contentDiv.textContent = threads;
-    } catch (error) {
-        contentDiv.textContent = `Failed to load threads: ${error.message}`;
-    }
+// Load threads information
+function loadThreads() {
+    return loadTextTab('threads', 'threadsContent', 'threads');
 }
 
 // Load log level
 async function loadLogLevel() {
     if (!currentNode) return;
+    const node = currentNode;
 
     const contentDiv = document.getElementById('logLevelContent');
     const loggerInput = document.getElementById('loggerInput');
@@ -754,9 +822,11 @@ async function loadLogLevel() {
         const response = await fetch(transformPath('loglevel'));
 
         const text = await response.text();
+        if (currentNode !== node) return;
 
         contentDiv.textContent = text;
     } catch (error) {
+        if (currentNode !== node) return;
         contentDiv.textContent = `Failed to load log levels: ${error.message}`;
     }
 }
@@ -807,9 +877,23 @@ async function setLogLevel() {
     }
 }
 
+// Read a top-level section from the MP configuration endpoint.
+async function readConfig(configKey = '') {
+    const response = await fetch(transformPath('config'));
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+    }
+    if (configKey) {
+        const data = await response.json();
+        return JSON.stringify(Object.hasOwn(data, configKey) ? {[configKey]: data[configKey]} : {}, null, 2);
+    }
+    return response.text();
+}
+
 // Load configuration
 async function loadConfig() {
     if (!currentNode) return;
+    const node = currentNode;
 
     const contentDiv = document.getElementById('configContent');
     const configKeyInput = document.getElementById('configKeyInput');
@@ -820,10 +904,11 @@ async function loadConfig() {
     configValueInput.value = '';
 
     try {
-        const response = await fetch(transformPath('conf'));
-        const text = await response.text();
+        const text = await readConfig();
+        if (currentNode !== node) return;
         contentDiv.textContent = text;
     } catch (error) {
+        if (currentNode !== node) return;
         contentDiv.textContent = `Failed to load configuration: ${error.message}`;
     }
 }
@@ -836,13 +921,7 @@ async function getConfig() {
     const configKey = configKeyInput.value.trim();
 
     try {
-        let url = transformPath('conf');
-        if (configKey) {
-            url += `?key=${encodeURIComponent(configKey)}`;
-        }
-        const response = await fetch(url);
-        const text = await response.text();
-        alert(text);
+        alert(await readConfig(configKey));
     } catch (error) {
         alert(`Failed to get configuration: ${error.message}`);
     }
@@ -883,41 +962,20 @@ async function setConfig() {
 }
 
 // Load meta information
-async function loadMeta() {
-    if (!currentNode) return;
-
-    const contentDiv = document.getElementById('metaContent');
-    contentDiv.textContent = 'Loading...';
-
-    try {
-        const response = await fetch(transformPath('meta'));
-        const text = await response.text();
-        contentDiv.textContent = text;
-    } catch (error) {
-        contentDiv.textContent = `Failed to load meta information: ${error.message}`;
-    }
+function loadMeta() {
+    return loadTextTab('meta', 'metaContent', 'meta information');
 }
 
 // Load inference information
-async function loadInference() {
-    if (!currentNode) return;
-
-    const contentDiv = document.getElementById('inferenceContent');
-    contentDiv.textContent = 'Loading...';
-
-    try {
-        const response = await fetch(transformPath('inference_info'));
-        const text = await response.text();
-        contentDiv.textContent = text;
-    } catch (error) {
-        contentDiv.textContent = `Failed to load inference information: ${error.message}`;
-    }
+function loadInference() {
+    return loadTextTab('inference_info', 'inferenceContent', 'inference information');
 }
 
 // Load environment variables
 let envVariablesData = null; // Store as object instead of string
 async function loadEnvironment() {
     if (!currentNode) return;
+    const node = currentNode;
 
     const contentDiv = document.getElementById('envContent');
     const searchInput = document.getElementById('envSearchInput');
@@ -927,6 +985,7 @@ async function loadEnvironment() {
     try {
         const response = await fetch(transformPath('env'));
         const text = await response.text();
+        if (currentNode !== node) return;
         
         // Parse JSON and format for display
         try {
@@ -942,6 +1001,7 @@ async function loadEnvironment() {
             contentDiv.textContent = text;
         }
     } catch (error) {
+        if (currentNode !== node) return;
         contentDiv.textContent = `Failed to load environment variables: ${error.message}`;
         envVariablesData = null;
     }
@@ -1178,6 +1238,12 @@ async function filterNodesByEnv() {
 // Clear environment filter
 function clearEnvFilter() {
     document.getElementById('envFilterInput').value = '';
+    document.getElementById('proxySearchInput').value = '';
+    document.getElementById('proxySelector').value = '';
+    currentProxy = null;
+    currentNode = null;
+    document.getElementById('currentNode').textContent = 'No Node Selected';
+    clearAllTabs();
     
     // Restore original proxy list
     loadProxies();

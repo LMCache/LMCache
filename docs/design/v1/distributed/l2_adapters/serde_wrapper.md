@@ -12,7 +12,7 @@ that stitches serde into the distributed storage pipeline.
 ## Design Summary
 
 `SerdeL2AdapterWrapper` implements `L2AdapterInterface` by composing
-an inner L2 adapter with a `SerdeProcessor` and an `L1Manager`. The
+an inner L2 adapter with a `SerdeProcessor` and a `BaseL1Manager`. The
 caller sees the wrapper's public API only; the wrapper's internal
 thread is the sole consumer of the inner adapter's and serde's event
 fds.
@@ -188,6 +188,7 @@ itself, to avoid an unnecessary thread hop per lookup.
 |---|---|
 | `get_lookup_and_lock_event_fd` | Returns the inner adapter's fd (pass-through) |
 | `submit_lookup_and_lock_task` / `query_lookup_and_lock_result` | Delegated directly |
+| `submit_lookup_and_lock_2d_task` / `query_lookup_and_lock_2d_result` | Delegated directly |
 | `submit_unlock` | Delegated directly |
 | `delete` / `get_usage` / `supports_global_eviction` | Delegated directly |
 | `register_listener` | Registers on the inner adapter (listeners track real storage state) |
@@ -287,7 +288,7 @@ interacts with them only through their documented APIs.
 ## Known Limitations / Follow-ups
 
 - **Temp buffer allocation per submit.** Every store / load call
-  issues an `L1Manager.reserve_write` for fresh temp keys. A free-list
+  issues a `BaseL1Manager.reserve_write` for fresh temp keys. A free-list
   keyed on `(shape, dtype)` would skip the allocator on the hot path.
   Not done in the initial version — correctness first.
 - **Bookkeeping-dict duplication.** Six of the existing L2 adapters

@@ -18,7 +18,10 @@ import httpx
 
 # First Party
 from lmcache.v1.mp_coordinator.background_loops import BackgroundLoops
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 
 if TYPE_CHECKING:
     # First Party
@@ -46,7 +49,7 @@ class ControllerRuntime:
     background_loops: BackgroundLoops = field(default_factory=BackgroundLoops)
 
 
-class ControllerStatus:
+class ControllerStatus(MetricSource):
     """Which controllers started.
 
     Every controller starts out not started; the app marks each one whose

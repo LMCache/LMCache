@@ -13,9 +13,9 @@ I/O queue depth on a single Python thread.
 **Optional fields:**
 
 - ``num_workers`` (int, default ``4``, > 0): Number of C++ worker threads
-  inside the connector.  This is the real I/O queue depth -- raise to
-  push throughput on filesystems whose aggregate BW exceeds per-stream
-  BW.
+  inside the connector.  With ``num_read_workers`` at ``0`` this is also the
+  read queue depth against the device, since each worker reads one object
+  at a time.
 - ``relative_tmp_dir`` (str, default ``""``): Relative sub-directory for
   temporary files during writes (atomic rename on completion).
 - ``use_odirect`` (bool, default ``false``): Bypass the page cache via
@@ -26,6 +26,21 @@ I/O queue depth on a single Python thread.
   for reads that use ``O_DIRECT`` because direct I/O bypasses the page cache.
 - ``max_capacity_gb`` (float, default ``0``): Maximum L2 capacity in GB
   for client-side usage tracking.  Default ``0`` disables tracking.
+- ``num_read_workers`` (int, default ``256``): Threads that run lookups
+  and reads, and so the maximum reads in flight.  Lookups and reads go
+  straight to these threads, so they do not queue behind writes on the
+  ``num_workers`` threads.  ``0`` keeps the legacy path, where both run on
+  the ``num_workers`` threads and the read depth equals ``num_workers``,
+  usually far below what an array of several devices needs.  Each reader
+  thread holds one file open at a time.
+- ``read_max_bytes_in_flight`` (int, default ``0``): With ``num_read_workers``
+  positive, the bytes kept outstanding against the device.  ``0``
+  selects 1536 MiB, chosen for its worst
+  case across local and network-latency storage; a single slow device
+  does better with a smaller value.  Bytes in flight also never exceed
+  ``num_read_workers`` x object size, so ``num_read_workers`` must be
+  large enough for the budget to bind.  Sizing notes:
+  ``docs/design/v1/distributed/l2_adapters/fs_native_read_depth.md``.
 
 .. important::
 
@@ -50,6 +65,15 @@ I/O queue depth on a single Python thread.
       the buffer is misaligned, the connector reports a runtime error instead
       of silently falling back to buffered I/O.  This protects real-disk
       benchmark runs from accidentally measuring the page cache.
+
+   The block size here is ``statvfs().f_bsize`` of ``base_path``; on NFS,
+   mounting with ``bsize=4096`` sets it to 4096.  With ``use_odirect: true``
+   the adapter logs a warning at startup unless both ``--l1-align-bytes``
+   and the L1 base address are multiples of it.  Only the lazy L1 allocator
+   (``--l1-use-lazy``, the default) aligns its base to ``--l1-align-bytes``;
+   the others guarantee page alignment only.  ``lmcache bench l2-adapter``
+   defaults to ``--l1-align-bytes 1``, so pass a multiple of the block size
+   when benchmarking with ``use_odirect: true``.
 
    If unsure, start with ``use_odirect: false`` and confirm correctness
    before enabling ``O_DIRECT``.
@@ -80,3 +104,24 @@ drains them to disk; nothing is retained in L1 once a store completes:
         --eviction-policy noop \
         --l2-store-policy skip_l1 \
         --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2", "num_workers": 32, "use_odirect": true}'
+
+**Loading without a DRAM copy.**  Add a shadow L1 for storage beside the DRAM
+L1.  A lookup's hits are then read from their files when the engine retrieves
+them, so they take no L1 memory while the request waits.  Stores and warm-up
+prefetches still go through the DRAM L1:
+
+.. code-block:: bash
+
+    lmcache server \
+        --l1-manager '{"type": "DRAM", "tag": "dram", "size_gb": 32}' \
+        --l1-manager '{"type": "SHADOW", "tag": "fs", "segment": "storage"}' \
+        --eviction-policy LRU \
+        --l2-store-policy skip_l1 \
+        --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2"}'
+
+This needs an NVIDIA GPU with cuFile, which GPUDirect Storage installs, a file
+system that supports ``O_DIRECT``, and an engine that uses LMCache-driven
+transfer.  Without ``O_DIRECT`` the server refuses to start.  With engine-driven
+transfer every hit is recomputed, so do not add the shadow L1 there.  Remote file
+systems are untested; a slow one can delay all prefetches.  An adapter with a
+``serde`` always loads through the DRAM L1.

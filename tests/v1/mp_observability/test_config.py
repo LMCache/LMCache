@@ -44,9 +44,7 @@ class TestExtraLoggingArgs:
 
     def test_grpc_metrics_auto_resolves_from_transport(self):
         assert resolve_grpc_metrics_enabled(None, "grpc") is True
-        assert resolve_grpc_metrics_enabled(None, "zmq") is False
         assert resolve_grpc_metrics_enabled(False, "grpc") is False
-        assert resolve_grpc_metrics_enabled(True, "zmq") is True
 
     def test_flags(self):
         config = _parse(["--enable-extra-logging", "--extra-logging-interval", "2.5"])

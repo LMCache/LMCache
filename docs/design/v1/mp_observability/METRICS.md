@@ -5,7 +5,7 @@
 The observability system uses an **EventBus with pub/sub dispatch** and
 **OpenTelemetry** for metrics instrumentation.
 
-- **Producers** (`L1Manager`, `StorageManager`, `MPCacheServer`) publish `Event` objects
+- **Producers** (`BaseL1Manager`, `StorageManager`, `MPCacheServer`) publish `Event` objects
   to the EventBus.
 - **Metrics subscribers** (e.g. `L1MetricsSubscriber`, `L2MetricsSubscriber`) subscribe to
   specific event types and update OTel counters.
@@ -27,8 +27,8 @@ registered separately from this transport setup and use the
 When `ObservabilityConfig.grpc_metrics_enabled` resolves to true,
 `init_otel_metrics()` also registers gRPC Python's official OpenTelemetry
 observability plugin with the same `MeterProvider`. The MP server resolves the
-default (`None`) from the request transport: enabled for gRPC, disabled for
-ZMQ. These metrics come from gRPC Core rather than the LMCache EventBus and
+default (`None`) from the request transport: enabled for gRPC, the default
+transport. These metrics come from gRPC Core rather than the LMCache EventBus and
 therefore use the upstream `grpc.*` namespace instead of the `lmcache_mp.*`
 prefix. The integration depends on `grpcio-observability`, which upstream
 currently distributes for Linux.
@@ -109,15 +109,15 @@ datapoints and are orthogonal to these Resource attributes.
 | `lmcache_mp.l1_evicted` | `lmcache_mp_l1_evicted_chunks_total` | Counter (attr: `cache_salt`) | `L1_KEYS_EVICTED` | `+len(keys)` per `cache_salt` |
 | `lmcache_mp.l1_eviction_loop_ticks` | `lmcache_mp_l1_eviction_loop_ticks_total` | Counter | `L1_EVICTION_LOOP_TICK` | +1 per loop iteration |
 | `lmcache_mp.l1_eviction_loop_triggered` | `lmcache_mp_l1_eviction_loop_triggered_total` | Counter | `L1_EVICTION_LOOP_TICK` | +1 when `triggered=True` |
-| `lmcache_mp.l1_usage_ratio` | `lmcache_mp_l1_usage_ratio` | Observable Gauge | (callback on `L1Manager`) | `used / total` at scrape time |
+| `lmcache_mp.l1_usage_ratio` | `lmcache_mp_l1_usage_ratio` | Observable Gauge | (callback on `BaseL1Manager`) | `used / total` at scrape time |
 
 **What it answers:** How aggressively is the eviction controller clearing L1?  Is the eviction loop alive but staying below the watermark, or actively firing?  What is the current L1 fullness?
 
-The two loop counters distinguish "loop is alive" from "eviction fired" — important when debugging short-lived benchmarks (a workload that completes in <1 s never gives the 1Hz polling loop a chance to fire even when usage exceeds the watermark).  `l1_usage_ratio` is registered via :func:`register_gauge` against `L1Manager`, so its value reflects current state at scrape time, not a per-tick sample.
+The two loop counters distinguish "loop is alive" from "eviction fired" — important when debugging short-lived benchmarks (a workload that completes in <1 s never gives the 1Hz polling loop a chance to fire even when usage exceeds the watermark).  `l1_usage_ratio` is registered via :func:`register_gauge` against `BaseL1Manager`, so its value reflects current state at scrape time, not a per-tick sample.
 
 ---
 
-## L1 Failure Metrics (LM-291 health monitoring)
+## L1 Failure Metrics (health monitoring)
 
 Tagged counters covering L1 allocation and read failures. The subscriber
 groups keys by `ObjectKey.model_name` to emit a `model_name` OTel
@@ -131,11 +131,11 @@ require a cross-cutting API change out of scope for this PR.
 | OTel metric name | Prometheus name | Type | Source event | Calculation | Tags |
 |---|---|---|---|---|---|
 | `lmcache_mp.l1_allocation_failure` | `lmcache_mp_l1_allocation_failure_chunks_total` | Counter | `L1_ALLOCATION_FAILED` | `+count` per `(during, model_name)` bucket | `during` ∈ {`l1_store`, `l2_prefetch`}, `model_name` |
-| `lmcache_mp.l1_read_failure` | `lmcache_mp_l1_read_failure_chunks_total` | Counter | `L1_READ_FAILED` | `+count` per `(during, reason, model_name)` bucket | `during` ∈ {`l2_store`, `l1_retrieve`}, `reason` ∈ {`not_found`, `write_locked`}, `model_name` |
+| `lmcache_mp.l1_read_failure` | `lmcache_mp_l1_read_failure_chunks_total` | Counter | `L1_READ_FAILED` (`during=l2_store`), `SM_READ_FAILED` (`during=l1_retrieve`) | `+count` per `(during, reason, model_name)` bucket | `during` ∈ {`l2_store`, `l1_retrieve`}, `reason` ∈ {`not_found`, `write_locked`}, `model_name` |
 
 **What it answers:**
 - `l1_allocation_failure` — how often is L1 rejecting writes for lack of memory, split by whether the pressure is user stores or L2 prefetch?
-- `l1_read_failure` — a **post-lookup anomaly counter**, not a cache-miss counter. Should stay near zero in healthy operation; any non-zero value indicates a lookup/reserve race or unexpected eviction in MP mode.
+- `l1_read_failure` — a **post-lookup anomaly counter**, not a cache-miss counter. Should stay near zero in healthy operation; any non-zero value indicates a lookup/reserve race or unexpected eviction in MP mode. `during=l1_retrieve` counts every `StorageManager.unsafe_read` caller: the engine-driven inline and SHM retrieves, the LMCache-driven retrieve, the CacheBlend retrieve, the qstore plugin and the P2P controller's owner-side address build (which tolerates the failure, but it is the same race).
 
 ---
 
@@ -152,7 +152,7 @@ the timeout rate per class.
 
 **What it answers:** how often are operations timing out, and of which kind?
 Should stay near zero in healthy operation; a rising rate signals an
-overloaded or stuck MQ/transfer/adapter path.
+overloaded or stuck request/transfer/adapter path.
 
 ---
 
@@ -167,8 +167,8 @@ contribute to histograms; counters above always count all events.
 | `lmcache_mp.l1_chunk_idle_before_evict` | `lmcache_mp_l1_chunk_idle_before_evict_seconds` | Histogram | `L1_KEYS_EVICTED` | `eviction_time - last_access_time` per sampled chunk |
 | `lmcache_mp.l1_chunk_reuse_gap` | `lmcache_mp_l1_chunk_reuse_gap_seconds` | Histogram | `L1_READ_FINISHED`, `L1_WRITE_FINISHED`, `L1_WRITE_FINISHED_AND_READ_RESERVED` | Time gap between consecutive touches of the same chunk |
 | `lmcache_mp.l1_chunk_evict_reuse_gap` | `lmcache_mp_l1_chunk_evict_reuse_gap_seconds` | Histogram | `L1_KEYS_EVICTED` → `L1_WRITE_FINISHED` | Time from eviction to next reuse (capped at 300 s) |
-| `lmcache_mp.real_reuse_gap` | `lmcache_mp_real_reuse_gap_seconds` | Histogram (tagged `cache_salt`) | `SM_READ_PREFETCHED_FINISHED`, `SM_WRITE_FINISHED` | Time gap between a chunk's last access (read or write) and the next read.  Captures **storage cost**.  Emitted only on read events. |
-| `lmcache_mp.real_reuse_gap_objects` | `lmcache_mp_real_reuse_gap_objects_chunks` | Histogram (tagged `cache_salt`) | `SM_READ_PREFETCHED_FINISHED`, `SM_WRITE_FINISHED` | Per-`cache_salt` access-counter gap between two reads of the same chunk.  Counter bumps on every read and write of every chunk; histogram emitted only on read events for sampled chunks.  Captures **storage volume**. |
+| `lmcache_mp.real_reuse_gap` | `lmcache_mp_real_reuse_gap_seconds` | Histogram (tagged `cache_salt`) | `SM_READ_FINISHED`, `SM_WRITE_FINISHED` | Time gap between a chunk's last access (read or write) and the next read.  Captures **storage cost**.  Emitted only on read events. |
+| `lmcache_mp.real_reuse_gap_objects` | `lmcache_mp_real_reuse_gap_objects_chunks` | Histogram (tagged `cache_salt`) | `SM_READ_FINISHED`, `SM_WRITE_FINISHED` | Per-`cache_salt` access-counter gap between two reads of the same chunk.  Counter bumps on every read and write of every chunk; histogram emitted only on read events for sampled chunks.  Captures **storage volume**. |
 
 **What it answers:** How long do L1 chunks live? How idle are they before eviction? How quickly are evicted chunks reused?
 
@@ -183,8 +183,23 @@ contribute to histograms; counters above always count all events.
 | `lmcache_mp.l2_store_submitted_objects` | `lmcache_mp_l2_store_submitted_objects_chunks_total` | Counter (attr: `cache_salt`) | `L2_STORE_SUBMITTED` | `+count` per `cache_salt` via `key_count_per_salt` |
 | `lmcache_mp.l2_store_completed` | `lmcache_mp_l2_store_completed_requests_total` | Counter (attr: `l2_name`) | `L2_STORE_COMPLETED` | +1 per event |
 | `lmcache_mp.l2_store_completed_objects` | `lmcache_mp_l2_store_completed_objects_chunks_total` | Counter (attr: `cache_salt`) | `L2_STORE_COMPLETED` | `+count` per `cache_salt` via `key_count_per_salt` |
+| `lmcache_mp.l2_store_bytes` | `lmcache_mp_l2_store_bytes_total` | Counter (attr: `l2_name`) | `L2_STORE_COMPLETED` | `+bytes_transferred` per event |
 
 **What it answers:** How many chunks are being pushed to L2? What fraction fail?
+How many bytes does each backend actually write?
+
+**Write volume and endurance.**  `l2_store_bytes` counts the bytes the adapter
+reports in `L2StoreResult.bytes_transferred`, so keys the adapter skips because
+they are already stored add nothing, and a failed task adds only the bytes the
+adapter reports writing before it failed.  This is the number that wears flash, unlike `total_bytes` on `L2_STORE_SUBMITTED`, which
+is what was offered.  Drive writes per day for a backend that owns a device of
+`C` bytes:
+
+```promql
+increase(lmcache_mp_l2_store_bytes_total{l2_name="fs"}[1d]) / C
+```
+
+Adapters that do not report `bytes_transferred` (it stays `0`) are undercounted.
 
 ---
 
@@ -200,6 +215,9 @@ contribute to histograms; counters above always count all events.
 | `lmcache_mp.l2_load_completed` | `lmcache_mp_l2_load_completed_requests_total` | Counter (attr: `l2_name`) | `L2_LOAD_TASK_COMPLETED` | +1 per event |
 
 **What it answers:** How effective is L2 prefetching? What is the L2 hit rate?
+
+Requests that L1 alone serves submit no L2 lookup, so neither
+`l2_prefetch_lookup` counter includes them.
 
 **Per-backend IOPS.**  `lmcache_mp.l2_store_completed` (attr `l2_name`) counts
 completed L1→L2 store tasks; `lmcache_mp.l2_load_completed` (attr `l2_name`)
@@ -241,20 +259,33 @@ scrape time with `metric_relabel_configs` if storage cost matters.
 | `lmcache_mp.lookup_hit_l2` | `lmcache_mp_lookup_hit_l2_tokens_total` | Counter (attrs: `model_name`, `cache_salt`) | `MP_LOOKUP_PREFETCH_END` | `+l2_hit_tokens` (0 if absent); `l1 + l2 == lookup_hit` per event |
 | `lmcache_mp.lookup_hit_l1_keys` | `lmcache_mp_lookup_hit_l1_keys_total` | Counter (attrs: `model_name`, `cache_salt`) | `MP_LOOKUP_PREFETCH_END` | `+l1_hit_keys` (0 if absent) |
 | `lmcache_mp.lookup_hit_l2_keys` | `lmcache_mp_lookup_hit_l2_keys_total` | Counter (attrs: `model_name`, `cache_salt`) | `MP_LOOKUP_PREFETCH_END` | `+l2_hit_keys` (0 if absent) |
+| `lmcache_mp.lookup_prompt` | `lmcache_mp_lookup_prompt_tokens_total` | Counter (attrs: `model_name`, `cache_salt`) | `MP_LOOKUP_PREFETCH_END` | `+prompt_tokens` (0 if absent); whole prompt, request-level denominator |
+| `lmcache_mp.lookup_request_hit` | `lmcache_mp_lookup_request_hit_tokens_total` | Counter (attrs: `model_name`, `cache_salt`) | `MP_LOOKUP_PREFETCH_END` | `+request_hit_tokens` (0 if absent); prefix served by the engine's prefix cache or LMCache, request-level numerator |
 | `lmcache_mp.lookups` | `lmcache_mp_lookups_requests_total` | Counter (attrs: `model_name`, `cache_salt`) | `MP_LOOKUP_PREFETCH_END` | `+1` per completed lookup |
 | `lmcache_mp.lookup_early_exit` | `lmcache_mp_lookup_early_exit_requests_total` | Counter (attrs: `model_name`, `cache_salt`, `reason` ∈ {`no_gpu_context`, `empty_chunk_hashes`, `no_group_layout_descs`}) | `MP_LOOKUP_PREFETCH_END` | `+1` when `early_exit_reason != ""` |
 
-**What it answers:** What fraction of tokens requested by a lookup were served from cache (L1 or L2)?
+**What it answers:** What share of each request's prompt did LMCache serve,
+and what share did the engine's prefix cache plus LMCache serve together?
+Both use the whole prompt as the denominator (see the
+`MP_LOOKUP_PREFETCH_END` notes in [EVENTS.md](EVENTS.md) for what the
+request-level view does and does not count):
 
 ```promql
-# Aggregate hit rate (all models, all salts):
+# LMCache token hit rate, share of prompt tokens (all models, all salts):
 rate(lmcache_mp_lookup_hit_tokens_total[5m])
-/ rate(lmcache_mp_lookup_requested_tokens_total[5m])
+/ rate(lmcache_mp_lookup_prompt_tokens_total[5m])
 
-# Per-model hit rate:
+# Request-level: share of prompt tokens served by the engine or LMCache:
+rate(lmcache_mp_lookup_request_hit_tokens_total[5m])
+/ rate(lmcache_mp_lookup_prompt_tokens_total[5m])
+
+# Per-model:
 sum(rate(lmcache_mp_lookup_hit_tokens_total[5m])) by (model_name)
-/ sum(rate(lmcache_mp_lookup_requested_tokens_total[5m])) by (model_name)
+/ sum(rate(lmcache_mp_lookup_prompt_tokens_total[5m])) by (model_name)
 ```
+
+`lookup_hit / lookup_requested` instead gives LMCache's hit rate on only the
+range it was asked to look up, i.e. past the prefix the engine already held.
 
 **Per-tier split and early exits:**
 
@@ -279,12 +310,11 @@ sum(rate(lmcache_mp_lookup_early_exit_requests_total[5m])) by (reason)
 > context matches, empty `chunk_hashes`) contribute `0` tokens to all four
 > token counters, `0` keys to both key counters, and `+1` to `lookups` and `lookup_early_exit{reason}`, and
 > abandoned lookups (client never polls `query_prefetch_status`)
-> contribute to neither.  See
-> [L1_L2_HIT_RATE_PLAN.md](L1_L2_HIT_RATE_PLAN.md) for the full rationale.
+> contribute to neither.
 
 ---
 
-## L2 Failure Metrics (LM-291 health monitoring)
+## L2 Failure Metrics (health monitoring)
 
 | OTel metric name | Prometheus name | Type | Source event | Calculation | Tags |
 |---|---|---|---|---|---|
@@ -604,9 +634,9 @@ the same backend type — same shape as the existing
 
 | OTel metric name | Prometheus name | Type | Source of truth | Calculation |
 |---|---|---|---|---|
-| `lmcache_mp.l1_memory_usage_bytes` | `lmcache_mp_l1_memory_usage_bytes` | ObservableGauge | `L1Manager.get_memory_usage()` | Bytes currently held in L1 at scrape time |
-| `lmcache_mp.l1_staging_bytes` | `lmcache_mp_l1_staging_bytes` | ObservableGauge | `L1Manager.get_staging_memory_usage()` | Bytes held by L1 staging objects (write-reserved, not yet admitted: in-flight stores and L2 prefetch loads) at scrape time; a subset of `l1_memory_usage_bytes` |
-| `lmcache_mp.l2_usage_bytes` | `lmcache_mp_l2_usage_bytes` | ObservableGauge (attr: `l2_name`) | `StorageManager.get_l2_usages()` (calls `L2AdapterInterface.get_usage().total_bytes_used`) | Per-adapter bytes currently held in L2 at scrape time; one observation per configured adapter.  Adapters whose `get_usage()` raises are skipped silently. |
+| `lmcache_mp.l1_memory_usage_bytes` | `lmcache_mp_l1_memory_usage_bytes` | ObservableGauge | `BaseL1Manager.get_memory_usage()` | Bytes currently held in L1 at scrape time |
+| `lmcache_mp.l1_staging_bytes` | `lmcache_mp_l1_staging_bytes` | ObservableGauge | `BaseL1Manager.get_staging_memory_usage()` | Bytes held by L1 staging objects (write-reserved, not yet admitted: in-flight stores and L2 prefetch loads) at scrape time; a subset of `l1_memory_usage_bytes` |
+| `lmcache_mp.l2_usage_bytes` | `lmcache_mp_l2_usage_bytes` | ObservableGauge (attr: `l2_name`) | `StorageManager._get_l2_usages()` (calls `L2AdapterInterface.get_usage().total_bytes_used`) | Per-adapter bytes currently held in L2 at scrape time; one observation per configured adapter.  Adapters whose `get_usage()` raises are skipped silently. |
 | `lmcache_mp.num_inflight_l2_stores` | `lmcache_mp_num_inflight_l2_stores` | ObservableGauge (attrs: `l2_name`, `adapter_index`) | `StoreController.get_inflight_count_by_adapter()` | Snapshot of in-flight L2 store tasks grouped by adapter |
 | `lmcache_mp.num_inflight_l2_loads` | `lmcache_mp_num_inflight_l2_loads` | ObservableGauge (attrs: `l2_name`, `adapter_index`) | `PrefetchController.get_inflight_load_state_by_adapter()` | Per-adapter count from the same snapshot |
 | `lmcache_mp.inflight_load_memory_usage_bytes` | `lmcache_mp_inflight_load_memory_usage_bytes` | ObservableGauge (attrs: `l2_name`, `adapter_index`) | `PrefetchController.get_inflight_load_state_by_adapter()` | Per-adapter reserved bytes from the same snapshot |
@@ -619,7 +649,7 @@ plateauing).
 that have not landed yet? A high or climbing value means many concurrent
 stores / prefetch loads (input for in-flight prefetch planning); a value
 that never returns to zero means abandoned reservations waiting for their
-write TTL to expire. See `../../distributed/l1_manager.md`.
+write TTL to expire. See `../distributed/l1_manager/staging-and-write-tags.md`.
 
 **What `l2_usage_bytes` answers:** How full is each L2 backend? Lets
 operators query how much each L2 tier currently holds, decide whether
@@ -647,7 +677,7 @@ prefetch reservations are crowding out cacheable data.
 > each in-flight byte is attributed to exactly one `(l2_name,
 > adapter_index)` pair — sums across adapters are not double-counted.
 
-> **Singleton dispatch.** L1Manager / StoreController / PrefetchController
+> **Singleton dispatch.** BaseL1Manager / StoreController / PrefetchController
 > are singletons in MP mode.  Each controller registers its gauge once
 > (guarded by a class-level `_gauge_registered` flag) and the callback
 > dispatches via a class-level `_gauge_target` so the most recently
@@ -740,7 +770,7 @@ registers the stored chunks as fingerprints (below).
 | OTel metric name | Prometheus name | Type | Source event | Calculation |
 |---|---|---|---|---|
 | `lmcache_blend.fingerprints_registered` | `lmcache_blend_fingerprints_registered_total` | Counter | `CB_FINGERPRINTS_REGISTERED` | `+num_chunks` (chunks newly indexed; re-stores of known content add 0) |
-| `lmcache_blend.chunks_evicted` | `lmcache_blend_chunks_evicted_total` | Counter | `CB_CHUNKS_EVICTED` | `+num_chunks` |
+| `lmcache_blend.chunks_evicted` | `lmcache_blend_chunks_evicted_total` | Counter | `CB_CHUNKS_EVICTED` | `+num_chunks` (stale chunks of a lookup, or fingerprints removed on a storage key event) |
 
 **What it answers:** How many chunks are indexed into the fingerprint table? How many stale entries are evicted?
 

@@ -19,7 +19,7 @@ Call graph::
         v  -------- on DeviceHostFuncDispatcher drain thread (Python) --
         v  drain_recorded_completions  (returns list of (kind, bytes))
         v  msgspec.msgpack.decode(bytes) with the kind's registered type
-        v  handler(decoded_payload)  ← finish_write / finish_read_prefetched
+        v  handler(decoded_payload)  ← finish_write / finish_read
 
 Payload round-trips as a single opaque blob. For multi-arg handlers, wrap
 the args in a tuple/struct matching the registered ``payload_type``.
@@ -40,8 +40,8 @@ import torch  # noqa: F401 — must be imported before native extensions
 
 # First Party
 from lmcache import device_ops as _device_ops
-from lmcache.logging import init_logger
-from lmcache.v1.periodic_thread import (
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.periodic_thread import (
     PeriodicThread,
     PeriodicThreadRegistry,
     ThreadLevel,

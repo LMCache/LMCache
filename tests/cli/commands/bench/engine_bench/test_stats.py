@@ -7,6 +7,9 @@ import json
 import threading
 import time
 
+# Third Party
+import pytest
+
 # First Party
 from lmcache.cli.commands.bench.engine_bench.config import EngineBenchConfig
 from lmcache.cli.commands.bench.engine_bench.stats import (
@@ -96,25 +99,6 @@ class TestPercentile:
 
 
 # ---------------------------------------------------------------------------
-# RequestResult
-# ---------------------------------------------------------------------------
-
-
-class TestRequestResult:
-    def test_construction(self) -> None:
-        r = _make_result(request_id="r1", ttft=0.5)
-        assert r.request_id == "r1"
-        assert r.ttft == 0.5
-        assert r.successful is True
-        assert r.error == ""
-
-    def test_failed_result(self) -> None:
-        r = _make_result(successful=False, error="timeout")
-        assert r.successful is False
-        assert r.error == "timeout"
-
-
-# ---------------------------------------------------------------------------
 # StatsCollector — basic operations
 # ---------------------------------------------------------------------------
 
@@ -170,6 +154,16 @@ class TestStatsCollector:
         assert s.failed_requests == 1
         # Means over successful only
         assert abs(s.mean_ttft_ms - 300.0) < 1e-9
+
+    def test_requests_without_decode_do_not_lower_decode_speed(self) -> None:
+        c = StatsCollector()
+        c.on_request_finished(_make_result(request_id="r0", decode_speed=0.0))
+        c.on_request_finished(_make_result(request_id="r1", decode_speed=20.0))
+        c.on_request_finished(_make_result(request_id="r2", decode_speed=40.0))
+        final = c.get_final_stats()
+        assert final.successful_requests == 3
+        assert final.mean_decode_speed == pytest.approx(30.0)
+        assert final.p50_decode_speed == pytest.approx(30.0)
 
     def test_get_all_results_returns_copy(self) -> None:
         c = StatsCollector()
@@ -312,6 +306,18 @@ class TestStatsCollectorExport:
             reader = csv.DictReader(f)
             rows = list(reader)
         assert len(rows) == 0
+
+    def test_export_json_creates_missing_output_dir(self, tmp_path) -> None:
+        # ``--no-csv --json`` exports only the JSON summary, so nothing else
+        # creates ``--output-dir`` beforehand.
+        c = StatsCollector()
+        c.on_request_finished(_make_result())
+        path = tmp_path / "new_dir" / "summary.json"
+        c.export_json(str(path), _make_config())
+
+        with open(path) as f:
+            data = json.load(f)
+        assert data["results"]["total_requests"] == 1
 
     def test_export_json(self, tmp_path) -> None:
         c = StatsCollector()

@@ -243,9 +243,13 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 | ``DELETE`` | ``/quota/{cache_salt}`` | Remove quota |
 | ``GET`` | ``/quota/{cache_salt}`` | Quota + usage for one salt (``tier``: ``l1`` or ``l2``) |
 | ``GET`` | ``/quota`` | Quota + usage for all salts (``tier``: ``l1`` or ``l2``) |
-| ``POST`` | ``/cache/pins`` | Pin a token sequence's keys against eviction |
+| ``POST`` | ``/cache/pins`` | Pin keys against eviction, given as ``keys`` or resolved from ``token_ids`` |
 | ``DELETE`` | ``/cache/pins`` | Release them |
 | ``GET`` | ``/cache/pins`` | Page through the pin table, filterable by ``cache_salt`` / ``model_name`` |
+| ``POST`` | ``/cache/delete`` | Resolve a delete request and dispatch the selected object keys |
+
+For token deletes, the directory uses optional tags when expanding keys for
+the existing delete flow.
 
 Both status reads are **wholly scoped to the requested tier** — quota fields
 included. Quotas are enforced on L2, so an ``l1`` read reports L1 usage with
@@ -268,7 +272,7 @@ resulting seq gap flags replay). See
 drop the key from its usage accounting and LRU tracking. The L1 side needs
 no new emission: ``l1.write_finished`` / ``l1.keys.evicted`` /
 ``l1.keys.accessed`` already become ``STORE`` / ``DELETE`` / ``ACCESS``
-batches (one per ``L1BackendType``, carrying per-object sizes) for the key
+batches (one per L1 medium, carrying per-object sizes) for the key
 directory.
 
 ## Configuration

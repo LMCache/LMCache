@@ -29,9 +29,9 @@ from fastapi import APIRouter, HTTPException, Query, Request
 import torch
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.utils import compress_slot_mapping
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import Tier
+from lmcache.v1.distributed.utils import compress_slot_mapping
 from lmcache.v1.multiprocess.http_apis.dependencies import get_context
 from lmcache.v1.multiprocess.http_apis.schemas import (
     ChecksumRequest,
@@ -85,10 +85,11 @@ async def delete_cache_objects(
     """Delete a caller-supplied list of object keys from L1, L2, or both.
 
     ``tier`` selects the tier(s) (``l1`` / ``l2`` / ``all``); ``force`` deletes
-    L1 keys even if locked.
+    L1 keys even if locked. The reply says the keys were accepted, not which
+    were removed: outcomes are reported by the key-deleted events.
 
     Responses:
-        200: ``{"deleted", "skipped", "ok"[, "error"]}``.
+        200: ``{"accepted", "ok"[, "error"]}``.
         400: batch too large or an ``ObjectKey`` invariant violation.
             404: adapter matches none. 422: body validation.
         503: server not initialized, or no L2 adapters configured (tier
@@ -106,22 +107,35 @@ async def delete_cache_objects(
 
 @router.post("/cache/prefetches", response_model=None, status_code=202)
 async def submit_prefetch(body: PrefetchRequest, request: Request) -> dict[str, object]:
-    """Submit a warm prefetch of a token sequence from L2 into L1.
+    """Submit a warm prefetch of keys, or a token sequence, from L2 into L1.
 
     Responses:
         202: ``{"request_id", "chunks", "status": "submitted"}``, or
             ``{"chunks": 0, "status": "noop"}`` for a sub-chunk sequence.
-        400: token cap exceeded, invalid ``cache_salt``, or unsupported tiers.
-        422: body validation.
-        503: not initialized, or no layout registered for the model.
+        400: token cap exceeded, invalid ``cache_salt``, keys that disagree
+            on model/salt/tags/world size, or unsupported tiers.
+        422: body validation, including both or neither of ``keys`` /
+            ``token_ids``.
+        503: not initialized, or no matching layout can be selected for
+            the model, world size and optional engine_id.
     """
-    return get_context(request).prefetch_service.submit(
+    service = get_context(request).prefetch_service
+    if body.keys:
+        return service.submit_keys(
+            [encoded.to_object_key() for encoded in body.keys],
+            body.source_tier,
+            body.target_tier,
+            engine_id=body.engine_id,
+        )
+    return service.submit(
         body.model_name,
         body.world_size,
         body.token_ids,
         body.cache_salt,
         body.source_tier,
         body.target_tier,
+        tags=body.tags,
+        engine_id=body.engine_id,
     )
 
 

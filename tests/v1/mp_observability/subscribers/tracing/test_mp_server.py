@@ -23,6 +23,7 @@ from lmcache.v1.mp_observability.subscribers.tracing import (
 from lmcache.v1.mp_observability.subscribers.tracing.span_registry import (
     SpanRegistry,
 )
+from tests.v1.distributed.utils import wait_until
 import lmcache.v1.mp_observability.subscribers.tracing.mp_server as mp_server_module
 
 
@@ -91,8 +92,7 @@ class TestMPServerTracingSubscriber:
     def test_root_span_created_on_request_start(self, bus, registry, subscriber):
         bus.start()
         bus.publish(Event(event_type=EventType.MP_REQUEST_START, session_id="req-root"))
-        time.sleep(0.15)
-        assert registry.get("req-root", "request") is not None
+        assert wait_until(lambda: registry.get("req-root", "request") is not None)
         bus.stop()
 
     def test_no_root_span_before_any_event(self, registry):
@@ -174,7 +174,8 @@ class TestMPServerTracingSubscriber:
                 timestamp=now + 0.005,
             )
         )
-        time.sleep(0.15)
+        # The drain thread runs asynchronously: wait until it has handled the end.
+        assert wait_until(lambda: sid in subscriber._deferred_session_ends)
 
         # Root should still be open (store in flight)
         assert registry.get(sid, "request") is not None
@@ -242,7 +243,8 @@ class TestMPServerTracingSubscriber:
                 timestamp=now + 0.005,
             )
         )
-        time.sleep(0.15)
+        # The drain thread runs asynchronously: wait until it has handled the end.
+        assert wait_until(lambda: sid in subscriber._deferred_session_ends)
 
         # count=2 — still open
         assert registry.get(sid, "request") is not None
@@ -264,7 +266,7 @@ class TestMPServerTracingSubscriber:
                 metadata={"stored_count": 1, "device": f"{torch_device_type}:0"},
             )
         )
-        time.sleep(0.15)
+        assert wait_until(lambda: subscriber._pending_store_count.get(sid) == 1)
         assert registry.get(sid, "request") is not None
 
         # Second store ends — count=0, closes now
@@ -315,9 +317,7 @@ class TestMPServerTracingSubscriber:
                 metadata={"device": f"{torch_device_type}:0"},
             )
         )
-        time.sleep(0.15)
-
-        assert registry.get(sid, "request") is not None
+        assert wait_until(lambda: registry.get(sid, "request") is not None)
 
         bus.publish(
             Event(
@@ -372,7 +372,8 @@ class TestMPServerTracingSubscriber:
                 timestamp=now + 0.005,
             )
         )
-        time.sleep(0.15)
+        # The drain thread runs asynchronously: wait until it has handled the end.
+        assert wait_until(lambda: sid in subscriber._deferred_session_ends)
 
         # Root should still be open (retrieve in flight)
         assert registry.get(sid, "request") is not None
@@ -439,7 +440,8 @@ class TestMPServerTracingSubscriber:
                 timestamp=now + 0.005,
             )
         )
-        time.sleep(0.15)
+        # The drain thread runs asynchronously: wait until it has handled the end.
+        assert wait_until(lambda: sid in subscriber._deferred_session_ends)
 
         # Both in flight — root still open
         assert registry.get(sid, "request") is not None
@@ -461,7 +463,7 @@ class TestMPServerTracingSubscriber:
                 metadata={"stored_count": 1, "device": f"{torch_device_type}:0"},
             )
         )
-        time.sleep(0.15)
+        assert wait_until(lambda: subscriber._pending_store_count.get(sid) == 0)
         assert registry.get(sid, "request") is not None
 
         # Retrieve finishes — now both counters are zero → root closes
@@ -505,8 +507,7 @@ class TestMPServerTracingSubscriber:
                 metadata={"device": f"{torch_device_type}:0"},
             )
         )
-        time.sleep(0.15)
-        assert registry.get("req-reg", "retrieve") is not None
+        assert wait_until(lambda: registry.get("req-reg", "retrieve") is not None)
         bus.stop()
 
     def test_retrieve_span_deregistered_after_close(self, bus, registry, subscriber):
@@ -750,6 +751,67 @@ class TestHitRateAttributes:
         assert root.attributes["hit_tokens"] == 0
         assert root.attributes["requested_tokens"] == 0
         assert root.attributes["hit_rate"] == 0.0
+        # Emitters predating the request-level fields: rates read 0.0.
+        assert root.attributes["prompt_tokens"] == 0
+        assert root.attributes["engine_hit_rate"] == 0.0
+        assert root.attributes["request_hit_rate"] == 0.0
+
+    def test_request_level_attrs_set_on_root_span(self, exporter):
+        """LP_END with prompt_tokens=2000, engine_hit_tokens=500 and
+        request_hit_tokens=1500 → engine_hit_rate=0.25, request_hit_rate=0.75."""
+        bus = EventBus(EventBusConfig(enabled=True, max_queue_size=100))
+        registry = SpanRegistry()
+        bus.register_subscriber(MPServerTracingSubscriber(registry))
+        bus.start()
+        now = time.time()
+        sid = "req-hr-request-level"
+
+        bus.publish(
+            Event(event_type=EventType.MP_REQUEST_START, session_id=sid, timestamp=now)
+        )
+        bus.publish(
+            Event(
+                event_type=EventType.MP_LOOKUP_PREFETCH_START,
+                session_id=sid,
+                timestamp=now + 0.001,
+            )
+        )
+        bus.publish(
+            Event(
+                event_type=EventType.MP_LOOKUP_PREFETCH_END,
+                session_id=sid,
+                timestamp=now + 0.010,
+                metadata={
+                    "hit_tokens": 1024,
+                    "requested_tokens": 1536,
+                    "found_count": 6,
+                    "apc_covered_tokens": 512,
+                    "l1_hit_tokens": 1024,
+                    "l2_hit_tokens": 0,
+                    "prompt_tokens": 2000,
+                    "engine_hit_tokens": 500,
+                    "request_hit_tokens": 1500,
+                    "early_exit_reason": "",
+                },
+            )
+        )
+        bus.publish(
+            Event(
+                event_type=EventType.MP_REQUEST_END,
+                session_id=sid,
+                timestamp=now + 0.020,
+            )
+        )
+        time.sleep(0.15)
+        bus.stop()
+
+        root = _root_span(exporter, sid)
+        assert root is not None
+        assert root.attributes["prompt_tokens"] == 2000
+        assert root.attributes["engine_hit_tokens"] == 500
+        assert root.attributes["request_hit_tokens"] == 1500
+        assert abs(root.attributes["engine_hit_rate"] - 0.25) < 1e-9
+        assert abs(root.attributes["request_hit_rate"] - 0.75) < 1e-9
 
     def test_no_hit_rate_attrs_on_store_only_path(self, exporter):
         """Store-only request (no LP_END) leaves root span without hit rate attrs."""

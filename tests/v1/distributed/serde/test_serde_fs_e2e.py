@@ -134,6 +134,8 @@ class TestFp8SerdeFsRoundTrip:
             ),
             eviction_config=EvictionConfig(eviction_policy="LRU"),
             l2_adapter_config=L2AdaptersConfig(adapters=[fs_cfg]),  # type: ignore[list-item]
+            # The leak check expects loaded keys to leave L1 after the read.
+            prefetch_policy="skip_l1",
         )
 
         sm = StorageManager(sm_cfg)
@@ -150,13 +152,13 @@ class TestFp8SerdeFsRoundTrip:
         originals = [torch.randn(kv_shape, dtype=kv_dtype) for _ in keys]
 
         # ---- Step 1: write to L1 ----
-        reserved = sm.reserve_write(keys, layout)
+        reserved, owners = sm.reserve_write(keys, layout)
         assert len(reserved) == len(keys)
         for k, orig in zip(keys, originals, strict=True):
             mem_obj = reserved[k]
             assert mem_obj.tensor is not None
             mem_obj.tensor.view(kv_shape).view(kv_dtype).copy_(orig)
-        sm.finish_write(keys)
+        sm.finish_write(list(reserved), owners)
 
         # ---- Step 2: wait for L2 store to disk ----
         # The FS adapter writes one file per key (staged as "*.tmp" in the
@@ -200,18 +202,17 @@ class TestFp8SerdeFsRoundTrip:
         )
 
         # ---- Step 5: verify fp8 round-trip ----
-        with sm.read_prefetched_results(keys) as mem_objs:
-            assert mem_objs is not None
-            assert len(mem_objs) == len(keys)
-            for orig, mem_obj in zip(originals, mem_objs, strict=True):
-                assert mem_obj.tensor is not None
-                got = mem_obj.tensor.view(kv_shape).view(kv_dtype)
-                corr = torch.corrcoef(
-                    torch.stack([got.float().flatten(), orig.float().flatten()])
-                )[0, 1].item()
-                assert corr > 0.95, f"fp8 round-trip correlation too low: {corr:.4f}"
+        _, mem_objs = sm.unsafe_read(keys)
+        assert len(mem_objs) == len(keys)
+        for orig, mem_obj in zip(originals, mem_objs, strict=True):
+            assert mem_obj.tensor is not None
+            got = mem_obj.tensor.view(kv_shape).view(kv_dtype)
+            corr = torch.corrcoef(
+                torch.stack([got.float().flatten(), orig.float().flatten()])
+            )[0, 1].item()
+            assert corr > 0.95, f"fp8 round-trip correlation too low: {corr:.4f}"
 
-        sm.finish_read_prefetched(keys)
+        sm.finish_read(keys)
 
         # ---- Step 6: verify no memory leak ----
         ok = wait_for_condition(

@@ -13,28 +13,26 @@ import torch
 
 # First Party
 from lmcache import torch_dev
-from lmcache.lmcache_native import EngineKVFormat
-from lmcache.logging import init_logger
-from lmcache.utils import EngineType
-from lmcache.v1.gpu_connector.gds_context import (
-    deregister_gds_gpu_buffer,
-    register_gds_gpu_buffer,
-)
-from lmcache.v1.gpu_connector.kv_format.types import DiscoverableKVCache
-from lmcache.v1.gpu_connector.utils import (
+from lmcache.v1.common.buffer_registration import BufferRegistration
+from lmcache.v1.common.custom_types import EngineType
+from lmcache.v1.common.group_view import engine_group_layer_indices
+from lmcache.v1.common.kv_format import get_spec_class
+from lmcache.v1.common.kv_format.types import DiscoverableKVCache
+from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import (
     LayoutHints,
     get_device,
     get_group_data_ptrs,
     normalize_and_discover_per_layer_formats,
 )
-from lmcache.v1.kv_layer_groups import KVLayerGroupsManager
-from lmcache.v1.multiprocess.custom_types import KVCache
-from lmcache.v1.multiprocess.group_view import engine_group_layer_indices
-from lmcache.v1.platform.base.cache_context import BaseCacheContext
+from lmcache.v1.platform.base.cache_context import DeviceStagingCacheContext
+from lmcache.v1.platform.base.ipc_wrapper import KVCache
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.multiprocess.group_view import EngineGroupInfo
+    from lmcache.v1.common.group_view import EngineGroupInfo
+    from lmcache.v1.platform.base.object_group_transfer import ObjectGroupTransfer
 
 logger = init_logger(__name__)
 
@@ -220,10 +218,15 @@ class _TempMUSABuffer:
             self._kv_groups_manager.get_slots_per_chunk_in_sw(kernel_group_idx)
             * num_chunks
         )
-        if group.engine_kv_format == EngineKVFormat.NL_X_NB_BS_HS:
-            return torch.Size((group.num_layers, num_slots, group.hidden_dim_size))
+        engine_kv_format = group.engine_kv_format
+        assert engine_kv_format is not None
         return torch.Size(
-            (sd.kv_size, group.num_layers, num_slots, group.hidden_dim_size)
+            get_spec_class(engine_kv_format).staging_shape(
+                group.num_layers,
+                num_slots,
+                group.hidden_dim_size,
+                int(sd.kv_size),
+            )
         )
 
     def _get_size_for_kernel_group(self, kernel_group_idx: int) -> int:
@@ -248,7 +251,7 @@ class _TempMUSABuffer:
         )
 
 
-class MUSACacheContext(BaseCacheContext):
+class MUSACacheContext(DeviceStagingCacheContext):
     """Cache context for MUSA-backed KV tensors in MP handle mode."""
 
     device_type = "musa"
@@ -262,6 +265,8 @@ class MUSACacheContext(BaseCacheContext):
         engine_type: EngineType = EngineType.VLLM,
         separate_object_groups: bool = True,
         full_sw_kv: bool = False,
+        *,
+        object_group_transfer: ObjectGroupTransfer | None = None,
     ) -> None:
         """Build a MUSA cache context from IPC-wrapped KV tensors.
 
@@ -273,11 +278,14 @@ class MUSACacheContext(BaseCacheContext):
             engine_type: Serving engine that produced the KV cache.
             separate_object_groups: Whether to split object groups by window.
             full_sw_kv: Whether sliding-window groups transfer their full KV.
+            object_group_transfer: Optional callback for the base full-chunk
+                transfer method; device overrides remain active.
 
         Raises:
             ValueError: If reconstructed tensors are not MUSA tensors.
         """
         self._ipc_wrappers = tuple(kv_caches)
+        self._buffer_registration: BufferRegistration | None = None
         try:
             self._initialize(
                 kv_caches,
@@ -287,6 +295,7 @@ class MUSACacheContext(BaseCacheContext):
                 engine_type,
                 separate_object_groups,
                 full_sw_kv,
+                object_group_transfer,
             )
         except BaseException:
             self.close()
@@ -301,6 +310,7 @@ class MUSACacheContext(BaseCacheContext):
         engine_type: EngineType,
         separate_object_groups: bool,
         full_sw_kv: bool,
+        object_group_transfer: ObjectGroupTransfer | None,
     ) -> None:
         """Initialize reconstructed tensors and MUSA transfer resources."""
         unwrapped = cast(DiscoverableKVCache, unwrap_kv_cache_tensors(kv_caches))
@@ -347,6 +357,7 @@ class MUSACacheContext(BaseCacheContext):
             kv_layer_groups_manager=kv_layer_groups_manager,
             block_ids_buffer=block_ids_buffer,
             lmcache_tokens_per_chunk=lmcache_tokens_per_chunk,
+            object_group_transfer=object_group_transfer,
         )
 
         self.group_kv_pointers_: list[torch.Tensor] = []
@@ -366,15 +377,8 @@ class MUSACacheContext(BaseCacheContext):
             device=self.device_,
             max_batch_size=4,
         )
-        self._gds_buffer_registered = False
         self.stream_ = torch_dev.Stream(device=self.device_)
         self.host_callback_stream_ = _MUSAHostCallbackStream(self.stream_)
-
-        # Register the staging buffer with all active GDS L1 contexts on the
-        # context's MUSA stream (mirrors the CUDA cache context).
-        with torch_dev.stream(self.stream_):
-            register_gds_gpu_buffer(self._temp_buffer.buffer)
-        self._gds_buffer_registered = True
 
         logger.debug(
             "MUSACacheContext: %d layers, %d blocks, dtype=%s",
@@ -382,54 +386,6 @@ class MUSACacheContext(BaseCacheContext):
             self.num_blocks,
             self.kv_layer_groups_manager_.kernel_groups[0].dtype,
         )
-
-    def close(self) -> None:
-        """Synchronize transfers and release receiver-side IPC owners.
-
-        Also deregisters the GDS staging buffer on the context's MUSA stream
-        before releasing IPC wrappers.
-
-        Returns:
-            None.
-
-        Raises:
-            RuntimeError: If the MUSA stream cannot be synchronized.
-        """
-        stream = getattr(self, "stream_", None)
-        temp_buffer = getattr(self, "_temp_buffer", None)
-        wrappers = getattr(self, "_ipc_wrappers", ())
-        if not wrappers and not getattr(self, "_gds_buffer_registered", False):
-            return
-        try:
-            synchronize = getattr(stream, "synchronize", None)
-            if callable(synchronize):
-                synchronize()
-
-            # Deregister only after a complete registration succeeded. A
-            # failed constructor may have created the staging buffer without
-            # owning a registration for it.
-            if (
-                getattr(self, "_gds_buffer_registered", False)
-                and temp_buffer is not None
-                and stream is not None
-            ):
-                with torch_dev.stream(stream):
-                    deregister_gds_gpu_buffer(temp_buffer.buffer)
-                self._gds_buffer_registered = False
-
-            kv_tensors = getattr(self, "kv_caches_", None)
-            if isinstance(kv_tensors, list):
-                kv_tensors.clear()
-        finally:
-            # IPC owners are independent of GDS registration and must be
-            # released even when synchronization or deregistration fails.
-            try:
-                for wrapper in wrappers:
-                    close = getattr(wrapper, "close", None)
-                    if callable(close):
-                        close()
-            finally:
-                self._ipc_wrappers = ()
 
     @property
     def stream(self) -> Any:
@@ -497,6 +453,21 @@ class MUSACacheContext(BaseCacheContext):
             object_group_idx,
         )
 
+    def get_temp_staging_buffer(self, num_bytes: int) -> torch.Tensor | None:
+        """Return the start of the transfer staging buffer as one flat region.
+
+        Args:
+            num_bytes: Bytes the region must hold.
+
+        Returns:
+            A flat uint8 view of the buffer's first ``num_bytes`` bytes, or
+            None when the staging buffer is smaller than ``num_bytes``.
+        """
+        staging_buffer = self._temp_buffer.buffer
+        if num_bytes > staging_buffer.numel():
+            return None
+        return staging_buffer[:num_bytes]
+
     def get_kernel_group_shape_dtype(
         self,
         num_tokens: int,
@@ -519,3 +490,7 @@ class MUSACacheContext(BaseCacheContext):
     def cache_size_per_token(self) -> int:
         """Return total cache bytes per logical token across all groups."""
         return self._temp_buffer.get_cache_size_per_token()
+
+    def create_dma_stream(self) -> Any:
+        """Return a new stream on the device for a DMA to own."""
+        return torch_dev.Stream(device=self.device_)

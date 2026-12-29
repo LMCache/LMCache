@@ -14,6 +14,7 @@ from lmcache.v1.mp_coordinator.config import (
 
 def test_defaults_are_valid() -> None:
     config = MPCoordinatorConfig()
+    assert config.host == "127.0.0.1"
     assert config.instance_timeout > 0
     assert config.metrics_enabled is True
     assert config.otlp_endpoint is None
@@ -24,6 +25,11 @@ def test_non_positive_intervals_rejected():
         MPCoordinatorConfig(instance_timeout=0.0)
     with pytest.raises(ValueError):
         MPCoordinatorConfig(health_check_interval=-1.0)
+
+
+def test_unknown_http_log_level_rejected() -> None:
+    with pytest.raises(ValueError, match="http_log_level"):
+        MPCoordinatorConfig(http_log_level="loud")
 
 
 def test_no_env_loading() -> None:

@@ -4,7 +4,8 @@
 - :func:`running_coordinator` serves a coordinator on a thread.
 - :func:`running_server` starts ``lmcache server`` as a subprocess from the
   test's own interpreter, waits until the coordinator lists it, and records
-  its cache events in an ``events``-level trace.
+  its cache events in an ``events``-level trace. It uses the server's default
+  gRPC request transport without overriding ``--transport``.
 - :class:`KVClient` is one inference worker: it registers a small paged KV
   cache, which on CPU sits in POSIX shared memory, and stores token sequences
   over the server's request port, as ``lmcache bench server --mode cpu`` does.
@@ -33,10 +34,14 @@ import uuid
 import httpx
 import torch
 import uvicorn
-import zmq
 
 # First Party
-from lmcache.utils import EngineType
+from lmcache.v1.client.transport.factory import RequestClientFactory
+from lmcache.v1.client.worker_transfer import TransferContext, create_transfer_context
+from lmcache.v1.common.custom_types import EngineType, IPCCacheServerKey
+from lmcache.v1.common.group_view import EngineGroupInfo
+from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import EncodedObjectKey, ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import CacheEventBatch
 from lmcache.v1.mp_coordinator.app import create_app
@@ -44,16 +49,11 @@ from lmcache.v1.mp_coordinator.cache_events import EVENTS_TRACE_BATCH
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
 from lmcache.v1.mp_coordinator.events_replay import EventsTrace
 from lmcache.v1.mp_coordinator.schemas import CacheEventsRequest
-from lmcache.v1.multiprocess.cache_control.key_resolver import resolve_object_keys
-from lmcache.v1.multiprocess.custom_types import IPCCacheServerKey
-from lmcache.v1.multiprocess.group_view import EngineGroupInfo
-from lmcache.v1.multiprocess.token_hasher import TokenHasher
-from lmcache.v1.multiprocess.transfer_context import (
-    TransferContext,
-    create_transfer_context,
+from lmcache.v1.multiprocess.cache_control.key_resolver import (
+    hash_token_ids,
+    resolve_chunk_object_keys,
 )
-from lmcache.v1.multiprocess.transport.base import RequestClient
-from lmcache.v1.multiprocess.transport.factory import RequestClientFactory
+from lmcache.v1.transport.request_client import RequestClient
 
 CHUNK_SIZE = 4
 """Tokens per chunk, on the coordinator and every server alike."""
@@ -260,7 +260,9 @@ def keys_of(
         One key per whole chunk, in order.
     """
     hasher = TokenHasher(chunk_size=CHUNK_SIZE, hash_algorithm="blake3")
-    keys, _ = resolve_object_keys(hasher, model_name, 1, list(token_ids), cache_salt)
+    keys, _ = resolve_chunk_object_keys(
+        hash_token_ids(hasher, list(token_ids)), model_name, 1, cache_salt
+    )
     return keys
 
 
@@ -335,8 +337,8 @@ class MPServer:
 
     @property
     def rpc_url(self) -> str:
-        """The request port a :class:`KVClient` connects to."""
-        return f"tcp://127.0.0.1:{self._rpc_port}"
+        """The gRPC endpoint served by the server's default transport."""
+        return f"grpc://127.0.0.1:{self._rpc_port}"
 
     @property
     def http_url(self) -> str:
@@ -547,11 +549,7 @@ class KVClient:
             )
             for i in range(self._LAYERS)
         }
-        self._zmq = zmq.Context()
-        self._zmq.setsockopt(zmq.LINGER, 0)
-        self._client: RequestClient = RequestClientFactory.create(
-            rpc_url, context=self._zmq
-        )
+        self._client: RequestClient = RequestClientFactory.create(rpc_url)
         self._transfer: TransferContext = create_transfer_context(
             self._kv_caches,
             mode="lmcache_driven",
@@ -599,12 +597,11 @@ class KVClient:
             model_name=self.model_name,
             world_size=1,
             worker_id=0,
-            token_ids=tuple(token_ids),
+            token_bytes=pack_token_ids(token_ids),
             start=0,
             end=chunks * CHUNK_SIZE,
             request_id=request_id,
             cache_salt=cache_salt,
-            num_kv_readers=1,
         )
         event = self._transfer.create_recorded_event()
         stored = self._transfer.submit_store(
@@ -623,7 +620,6 @@ class KVClient:
             unregistered.result(timeout=_RPC_TIMEOUT_S)
         self._transfer.close()
         self._client.close()
-        self._zmq.term()
 
 
 @contextmanager

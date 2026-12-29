@@ -12,7 +12,7 @@ from lmcache.lmcache_native import (
     EngineKVFormat,
     TransferDirection,
 )
-from lmcache.v1.platform.ops_types import PageBufferShapeDesc
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform.torch_ops._kv_format import (
     _blocked_scale_views,
     _format_spec,
@@ -21,7 +21,7 @@ from lmcache.v1.platform.torch_ops._tensor_from_ptr import _tensor_from_ptr
 
 if TYPE_CHECKING:
     # First Party
-    from lmcache.v1.gpu_connector.kv_format.specs.base import KVFormatSpec
+    from lmcache.v1.common.kv_format.specs.base import KVFormatSpec
 
 _ELEMENT_SIZE_TO_DTYPE: dict[int, torch.dtype] = {
     # Maps the byte width of a KV-cache element to a representative torch dtype.
@@ -33,6 +33,35 @@ _ELEMENT_SIZE_TO_DTYPE: dict[int, torch.dtype] = {
     2: torch.float16,
     4: torch.float32,
 }
+
+
+def _reinterpret_same_width(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """View a 1-byte *src* as *dst*'s 1-byte dtype.
+
+    Staging tensors may be ``float8_e4m3fn`` while engine pages are ``uint8``;
+    ``index_copy_`` rejects the mismatch and ``copy_`` may convert (or, on
+    some backends, bit-reinterpret) the packed bytes (LMCache/LMCache#6617).
+    Only 1-byte dtypes are reinterpreted; wider dtypes are returned unchanged
+    so a real ``float16``/``bfloat16`` mismatch is left to the exact
+    ``shape_desc.dtype`` contract instead of being silently reinterpreted.
+    Every call site passes a view whose last dim has stride 1
+    (``reshape``/``permute`` of a contiguous buffer, or a last-dim slice), so
+    this ``view`` stays zero-copy.
+
+    Args:
+        src: Source tensor whose packed bytes are copied into *dst*.
+        dst: Destination tensor; only ``dtype`` is used.
+
+    Returns:
+        *src* viewed as ``dst.dtype`` when both are 1-byte and differ,
+        otherwise *src* unchanged.
+
+    Raises:
+        RuntimeError: If *src* cannot be viewed with *dst*'s dtype.
+    """
+    if src.dtype == dst.dtype or src.element_size() != 1 or dst.element_size() != 1:
+        return src
+    return src.view(dst.dtype)
 
 
 def _is_ptr_tensor(x: object) -> bool:
@@ -55,7 +84,7 @@ def _infer_kv_dtype(
     1. ``shape_desc.dtype`` — authoritative when set; correctly distinguishes
        float16 vs bfloat16 which share ``element_size == 2``).
     2. ``paged_buffer_ptrs_tensor`` — if it is a non-pointer tensor or a list
-       of tensors (including nested SGLang MHA lists), the dtype of the first
+       of tensors (including nested K/V lists), the dtype of the first
        tensor is used.
     3. ``lmcache_objects_ptrs`` — if it is a list of tensors, the dtype of the
        first chunk tensor is used.
@@ -109,7 +138,7 @@ def _normalize_paged_layers(
 
     Returns:
         - Single ``torch.Tensor`` for cross-layer formats.
-        - ``list[list[torch.Tensor]]`` (2 x NL) for SGLang MHA formats.
+        - ``list[list[torch.Tensor]]`` (2 x NL) for K/V-list formats.
         - ``list[(torch.Tensor, torch.Tensor)]`` (NL ``(K, V)`` pairs) for the
           per-layer tuple format (``NL_X_TWO_X_NB_BS_NH_HS``).
         - ``list[torch.Tensor]`` (per-layer) for all other formats.
@@ -181,16 +210,14 @@ def _normalize_paged_layers(
             # Flat list [K_L0, ..., K_LN-1, V_L0, ..., V_LN-1]
             if all(isinstance(t, torch.Tensor) for t in paged_buffer_ptrs_tensor):
                 if len(paged_buffer_ptrs_tensor) % 2 != 0:
-                    raise ValueError(
-                        "Flat SGLang MHA list must have even length (2*NL)"
-                    )
+                    raise ValueError("Flat K/V list must have even length (2*NL)")
                 half = len(paged_buffer_ptrs_tensor) // 2
                 return [
                     paged_buffer_ptrs_tensor[:half],
                     paged_buffer_ptrs_tensor[half:],
                 ]
         raise TypeError(
-            "SGLang MHA formats require a list[list[torch.Tensor]], a flat "
+            "K/V-list formats require a list[list[torch.Tensor]], a flat "
             "list[torch.Tensor] (2*NL entries), or a 1-D pointer tensor; "
             "got: " + type(paged_buffer_ptrs_tensor).__name__
         )
@@ -388,7 +415,7 @@ def multi_layer_block_kv_transfer(
             skip_prefix_n_blocks,
         )
     elif format_spec.is_kv_list:
-        _transfer_sglang_mha(
+        _transfer_kv_list(
             normalized,
             object_tensors,
             block_ids,
@@ -585,8 +612,10 @@ def _transfer_cross_layer(
                     else:
                         # [N, BS, NH, HS] → [N*BS, NH*HS]
                         flat = slice_t.reshape(n_valid * block_size, nh * hs)
-                    obj[kv, layer_idx, offset_in_object:token_end].copy_(
-                        flat, non_blocking=True
+                    obj_region = obj[kv, layer_idx, offset_in_object:token_end]
+                    obj_region.copy_(
+                        _reinterpret_same_width(flat, obj_region),
+                        non_blocking=True,
                     )
                 else:
                     obj_device = objs_on_device[object_idx]
@@ -601,10 +630,13 @@ def _transfer_cross_layer(
                         # N=n_valid, BS=block_size:
                         # [N*BS, NH*HS] -> [N, BS, NH, HS]
                         src_blocks = src.reshape(n_valid, block_size, nh, hs)
-                    paged_tensor[:, layer_idx, kv].index_copy_(0, eff_idx, src_blocks)
+                    dst_region = paged_tensor[:, layer_idx, kv]
+                    dst_region.index_copy_(
+                        0, eff_idx, _reinterpret_same_width(src_blocks, dst_region)
+                    )
 
 
-def _transfer_sglang_mha(
+def _transfer_kv_list(
     paged_tensors: list[list[torch.Tensor]],
     object_tensors: list[torch.Tensor],
     block_ids: torch.Tensor | list[int],
@@ -615,9 +647,7 @@ def _transfer_sglang_mha(
     is_d2h: bool,
     skip_prefix_n_blocks: int,
 ) -> None:
-    """Handle SGLang MHA formats: 2*NL tensors (list[list[Tensor]])."""
-    # TWO_X_NL_X_NBBS_NH_HS: each tensor [NB*BS, NH, HS]
-    # TWO_X_NL_X_NB_BS_NH_HS: each tensor [NB, BS, NH, HS]
+    """Handle formats with separate K/V lists of per-layer tensors."""
     is_flat = format_spec.is_pbs_fused
     num_layers = len(paged_tensors[0])
 
@@ -667,8 +697,10 @@ def _transfer_sglang_mha(
                             n_valid * block_size, nh, hs
                         )
                     flat = gathered.reshape(n_valid * block_size, nh * hs)
-                    obj[kv, layer_idx, offset_in_object:token_end].copy_(
-                        flat, non_blocking=True
+                    obj_region = obj[kv, layer_idx, offset_in_object:token_end]
+                    obj_region.copy_(
+                        _reinterpret_same_width(flat, obj_region),
+                        non_blocking=True,
                     )
                 else:
                     obj_device = objs_on_device[object_idx]
@@ -676,12 +708,18 @@ def _transfer_sglang_mha(
                     src_shaped = src.reshape(n_valid * block_size, nh, hs)
                     if is_flat:
                         # scatter into [NB*BS, NH, HS]
-                        layer_t.index_copy_(0, token_indices, src_shaped)
+                        layer_t.index_copy_(
+                            0,
+                            token_indices,
+                            _reinterpret_same_width(src_shaped, layer_t),
+                        )
                     else:
                         # N=n_valid, BS=block_size:
                         # [N*BS, NH, HS] -> [N, BS, NH, HS]
                         src_blocks = src_shaped.reshape(n_valid, block_size, nh, hs)
-                        layer_t.index_copy_(0, eff_idx, src_blocks)
+                        layer_t.index_copy_(
+                            0, eff_idx, _reinterpret_same_width(src_blocks, layer_t)
+                        )
 
 
 def _token_rows_as_uint8(rows: torch.Tensor, n_tokens: int) -> torch.Tensor:
@@ -810,8 +848,10 @@ def _transfer_per_layer_kv_tuple(
                     flat = layer_t.index_select(0, eff_idx).reshape(
                         n_valid * block_size, nh * hs
                     )
-                    obj[kv, layer_idx, offset_in_object:token_end].copy_(
-                        flat, non_blocking=True
+                    obj_region = obj[kv, layer_idx, offset_in_object:token_end]
+                    obj_region.copy_(
+                        _reinterpret_same_width(flat, obj_region),
+                        non_blocking=True,
                     )
                 else:
                     src = objs_on_device[object_idx][
@@ -819,7 +859,9 @@ def _transfer_per_layer_kv_tuple(
                     ]
                     # [n_valid * BS, NH * HS] -> [n_valid, BS, NH, HS]
                     src_blocks = src.reshape(n_valid, block_size, nh, hs)
-                    layer_t.index_copy_(0, eff_idx, src_blocks)
+                    layer_t.index_copy_(
+                        0, eff_idx, _reinterpret_same_width(src_blocks, layer_t)
+                    )
 
 
 def _transfer_per_layer_mla(
@@ -894,7 +936,10 @@ def _transfer_per_layer_mla(
                 else:
                     dst = chunk_gpu[layer_idx].view(n_valid, block_size, hidden_size)
                     torch.index_select(layer, 0, eff_idx, out=dst)
-            obj[:, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
+            obj_region = obj[:, offset_in_object:token_end]
+            obj_region.copy_(
+                _reinterpret_same_width(chunk_gpu, obj_region), non_blocking=True
+            )
         else:
             chunk_gpu = obj[:, offset_in_object:token_end].to(
                 target_device, non_blocking=True
@@ -904,16 +949,30 @@ def _transfer_per_layer_mla(
                 hidden_size = layer.shape[-1]
                 if is_flat:
                     src_tokens = src.reshape(n_valid * block_size, 1, hidden_size)
-                    layer.index_copy_(0, token_indices, src_tokens)
+                    layer.index_copy_(
+                        0,
+                        token_indices,
+                        _reinterpret_same_width(src_tokens, layer),
+                    )
                 elif is_blocked_scale:
                     vals, scales = _blocked_scale_views(layer)
                     src_blocks = src.reshape(n_valid, block_size, hidden_size)
                     val_units = vals.shape[-1]
-                    vals.index_copy_(0, eff_idx, src_blocks[..., :val_units])
-                    scales.index_copy_(0, eff_idx, src_blocks[..., val_units:])
+                    vals.index_copy_(
+                        0,
+                        eff_idx,
+                        _reinterpret_same_width(src_blocks[..., :val_units], vals),
+                    )
+                    scales.index_copy_(
+                        0,
+                        eff_idx,
+                        _reinterpret_same_width(src_blocks[..., val_units:], scales),
+                    )
                 else:
                     src_blocks = src.reshape(n_valid, block_size, hidden_size)
-                    layer.index_copy_(0, eff_idx, src_blocks)
+                    layer.index_copy_(
+                        0, eff_idx, _reinterpret_same_width(src_blocks, layer)
+                    )
 
 
 def _transfer_per_layer_hnd(
@@ -999,7 +1058,10 @@ def _transfer_per_layer_hnd(
                     chunk_gpu[1, layer_idx].view(n_valid, block_size, nh0, hs0).copy_(
                         selected[:, 1].permute(0, 2, 1, 3)
                     )
-            obj[:, :, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
+            obj_region = obj[:, :, offset_in_object:token_end]
+            obj_region.copy_(
+                _reinterpret_same_width(chunk_gpu, obj_region), non_blocking=True
+            )
         else:
             chunk_gpu = obj[:, :, offset_in_object:token_end].to(
                 target_device, non_blocking=True
@@ -1020,6 +1082,8 @@ def _transfer_per_layer_hnd(
                     .reshape(n_valid, block_size, nh, hs)
                     .permute(0, 2, 1, 3)
                 )
+                k_blocks = _reinterpret_same_width(k_blocks, k_t)
+                v_blocks = _reinterpret_same_width(v_blocks, v_t)
                 if not is_two_major:
                     layer.index_copy_(
                         0, eff_idx, torch.stack([k_blocks, v_blocks], dim=1)
@@ -1100,7 +1164,10 @@ def _transfer_per_layer_fused(
                     # [n, NH, BS, 2*HS] -> tokens-major [n, BS, NH, 2*HS]
                     selected = selected.permute(0, 2, 1, 3)
                 chunk_gpu[layer_idx].view(n_valid, block_size, nh0, hs0).copy_(selected)
-            obj_view[:, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
+            obj_region = obj_view[:, offset_in_object:token_end]
+            obj_region.copy_(
+                _reinterpret_same_width(chunk_gpu, obj_region), non_blocking=True
+            )
         else:
             chunk_gpu = obj_view[:, offset_in_object:token_end].to(
                 target_device, non_blocking=True
@@ -1109,7 +1176,7 @@ def _transfer_per_layer_fused(
                 blocks = chunk_gpu[layer_idx].reshape(n_valid, block_size, nh0, hs0)
                 if is_hnd:
                     blocks = blocks.permute(0, 2, 1, 3)
-                layer.index_copy_(0, eff_idx, blocks)
+                layer.index_copy_(0, eff_idx, _reinterpret_same_width(blocks, layer))
 
 
 def _transfer_per_layer_nhd(
@@ -1191,7 +1258,10 @@ def _transfer_per_layer_nhd(
                     chunk_gpu[1, layer_idx].copy_(
                         selected[:, 1].reshape(n_valid * block_size, nh0 * hs0)
                     )
-            obj[:, :, offset_in_object:token_end].copy_(chunk_gpu, non_blocking=True)
+            obj_region = obj[:, :, offset_in_object:token_end]
+            obj_region.copy_(
+                _reinterpret_same_width(chunk_gpu, obj_region), non_blocking=True
+            )
         else:
             chunk_gpu = obj[:, :, offset_in_object:token_end].to(
                 target_device, non_blocking=True
@@ -1202,12 +1272,22 @@ def _transfer_per_layer_nhd(
                     k_t.index_copy_(
                         0,
                         eff_idx,
-                        chunk_gpu[0, layer_idx].reshape(n_valid, block_size, nh0, hs0),
+                        _reinterpret_same_width(
+                            chunk_gpu[0, layer_idx].reshape(
+                                n_valid, block_size, nh0, hs0
+                            ),
+                            k_t,
+                        ),
                     )
                     v_t.index_copy_(
                         0,
                         eff_idx,
-                        chunk_gpu[1, layer_idx].reshape(n_valid, block_size, nh0, hs0),
+                        _reinterpret_same_width(
+                            chunk_gpu[1, layer_idx].reshape(
+                                n_valid, block_size, nh0, hs0
+                            ),
+                            v_t,
+                        ),
                     )
                 else:
                     k_blocks = chunk_gpu[0, layer_idx].reshape(
@@ -1216,6 +1296,8 @@ def _transfer_per_layer_nhd(
                     v_blocks = chunk_gpu[1, layer_idx].reshape(
                         n_valid, block_size, nh0, hs0
                     )
+                    k_blocks = _reinterpret_same_width(k_blocks, layer)
+                    v_blocks = _reinterpret_same_width(v_blocks, layer)
                     layer.index_copy_(
                         0, eff_idx, torch.stack([k_blocks, v_blocks], dim=1)
                     )

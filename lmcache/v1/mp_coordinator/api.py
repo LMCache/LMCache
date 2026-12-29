@@ -11,11 +11,17 @@ hex validity) belong to the HTTP envelopes in :mod:`schemas`.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
 
 # First Party
-from lmcache.v1.distributed.api import EncodedObjectKey, ObjectKey, Tier
+from lmcache.v1.distributed.api import CacheEventType as CacheEventType
+from lmcache.v1.distributed.api import (
+    EncodedObjectKey,
+    ObjectKey,
+    ObjectKeyIdentity,
+    Tier,
+)
 
 # ``token_offset`` value meaning "the emitter did not report a position".
 # Distinct from 0, which is a real position (a chunk at the start of its
@@ -31,40 +37,47 @@ so an ``events``-level trace file names the shape its records hold and a
 replayer can refuse one it does not understand."""
 
 
-class CacheEventType(str, Enum):
-    """The kind of cache-state change a :class:`CacheEventBatch` reports.
-
-    ``STORE`` commits placements; ``DELETE`` removes them (owners report
-    evictions as deletes); ``ACCESS`` refreshes recency and counts a use
-    without changing placement state. ``CONFIG`` carries no placement at
-    all: it declares one compartment's declared usable capacity, so the
-    fleet view has a denominator for the bytes the other three report.
-    """
-
-    STORE = "store"
-    DELETE = "delete"
-    ACCESS = "access"
-    CONFIG = "config"
-
-
 @dataclass(frozen=True)
 class BlendNamespace:
     """The retrieval namespace a chunk hash is reachable in.
 
     A blend match is usable only by a requester whose key expansion lands
-    in the same namespace. ``object_group_id`` is excluded: blend servers
-    must not enable ``--separate-object-groups``.
+    in the same namespace. ``object_group_id`` is excluded because object
+    groups partition a server-local layout; the Blend read set selects the
+    relevant groups when expanding a matched chunk.
 
     Attributes:
         model_name: Model the KV belongs to.
         cache_salt: Per-tenant isolation salt applied to the keys.
         world_size: Parallel world size (TP x PP) selecting the rank
             fan-out.
+        tags: Opaque matching tags, snapshotted in canonical order.
     """
 
     model_name: str
     cache_salt: str = ""
     world_size: int = 1
+    tags: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        identity = ObjectKeyIdentity(
+            chunk_hash=b"",
+            kv_rank=0,
+            model_name=self.model_name,
+            cache_salt=self.cache_salt,
+            tags=self.tags,
+        )
+        object.__setattr__(self, "tags", identity.tags)
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                self.model_name,
+                self.cache_salt,
+                self.world_size,
+                tuple(self.tags.items()),
+            )
+        )
 
     @classmethod
     def from_object_key(cls, key: "ObjectKey") -> "BlendNamespace":
@@ -80,6 +93,7 @@ class BlendNamespace:
             model_name=key.model_name,
             cache_salt=key.cache_salt,
             world_size=ObjectKey.WorldSizeFromKVRank(key.kv_rank),
+            tags=key.identity.tags,
         )
 
 
@@ -151,7 +165,10 @@ class CacheEventBatch:
             values of the same ``instance_id``.
         seq: Per-``(instance_id, incarnation)`` monotonic batch counter,
             starting at 1.
-        event_type: What happened to every entry in the batch.
+        event_type: What happened to every entry in the batch. ``STORE``
+            and ``DELETE`` add and remove placements, ``ACCESS`` refreshes
+            recency, and ``CONFIG`` declares one compartment's usable
+            capacity. Never ``RESERVE``, which stays inside the server.
         tier: The cache tier the events apply to (``l1`` or ``l2``;
             never ``all``).
         backend: The storage backend within the tier (``"dram"``,
@@ -201,11 +218,13 @@ class CacheEventBatch:
                 on a placement-bearing batch (``store``/``delete``) or on
                 ``config``, ``incarnation``, ``ts``, ``capacity_bytes`` or
                 ``capacity_revision`` is negative, ``seq`` < 1, ``tier`` is
-                not a concrete tier (``l1``/``l2``), or a ``config`` batch
-                carries entries.
+                not a concrete tier (``l1``/``l2``), a ``config`` batch
+                carries entries, or ``event_type`` is ``reserve``.
         """
         if not self.instance_id:
             raise ValueError("instance_id must be non-empty")
+        if self.event_type == CacheEventType.RESERVE:
+            raise ValueError("reserve events stay inside the server")
         if not self.backend and self.event_type != CacheEventType.ACCESS:
             raise ValueError(
                 f"backend must be non-empty for {self.event_type.value} batches"

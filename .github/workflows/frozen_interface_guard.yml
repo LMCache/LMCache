@@ -1,0 +1,71 @@
+name: Guard frozen interfaces
+
+# Fails a pull request that changes tools/frozen_interfaces.lock unless a
+# maintainer has applied the `allow-interface-change` label. The pre-commit hook
+# `check-frozen-interfaces` keeps that file in step with the code, so every
+# change to a frozen interface shows up as a change to it.
+# See docs/design/FROZEN_INTERFACES.md.
+#
+# This workflow only reads PR metadata. It never checks out or executes code
+# from the pull request.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    branches:
+      - dev
+      - "release-**"
+
+concurrency:
+  group: frozen-interface-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  pull-requests: read
+
+jobs:
+  guard:
+    if: github.event.pull_request.state == 'open'
+    name: Check frozen interfaces
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Require the label for a snapshot change
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+          SNAPSHOT: tools/frozen_interfaces.lock
+          LABEL: allow-interface-change
+        run: |
+          set -euo pipefail
+          changed=$(
+            gh api --paginate --slurp \
+              "repos/${REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
+              | jq --arg path "${SNAPSHOT}" \
+                '[.[][] | select(.filename == $path or .previous_filename == $path)]
+                 | length'
+          )
+          # Read the labels live, not from the event payload: a re-run replays
+          # the original event, so a run that failed before the label was
+          # added would otherwise keep failing.
+          labeled=$(
+            gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}" \
+              | jq --arg label "${LABEL}" '[.labels[].name] | index($label) != null'
+          )
+          if [[ "${changed}" == "0" ]]; then
+            echo "${SNAPSHOT} is unchanged."
+          elif [[ "${labeled}" == "true" ]]; then
+            echo "${SNAPSHOT} changed and the '${LABEL}' label is present."
+          else
+            echo "::error file=${SNAPSHOT}::This pull request changes a frozen" \
+              "interface (${SNAPSHOT}). A frozen interface may not gain, lose or" \
+              "change a public member, signature or documented semantics without" \
+              "an approved design change. A maintainer who approves the change" \
+              "applies the '${LABEL}' label. See docs/design/FROZEN_INTERFACES.md."
+            exit 1
+          fi

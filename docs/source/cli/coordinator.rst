@@ -20,7 +20,7 @@ Quick start
 .. code-block:: bash
 
    lmcache coordinator \
-       --host 0.0.0.0 --port 9300 \
+       --host 127.0.0.1 --port 9300 \
        --instance-timeout 30 \
        --health-check-interval 10
 
@@ -34,7 +34,7 @@ Options
    * - Flag
      - Description
    * - ``--host HOST``
-     - Bind address for the coordinator's HTTP server (default: ``0.0.0.0``).
+     - Bind address for the coordinator's HTTP server (default: ``127.0.0.1``).
    * - ``--port PORT``
      - HTTP port (default: ``9300``).
    * - ``--instance-timeout SECS``
@@ -53,9 +53,9 @@ Options
      - Eviction fires when usage reaches this fraction of the quota, ``0.0``
        (exclusive) to ``1.0`` (default: ``1.0``).
    * - ``--chunk-size N``
-     - Minimum tokens per KV chunk (default: ``256``). The first MP server
-       binds its negotiated final size for CacheBlend matching and pin-key
-       resolution; see :doc:`/mp/chunk_size_negotiation`.
+     - Fleet-wide tokens per KV chunk (default: ``256``). Every MP server's
+       configured size and every model's effective size must equal this value.
+       See :ref:`mp-global-chunk-size`.
    * - ``--hash-algorithm NAME``
      - Token hash algorithm for pin key resolution; must equal the MP servers'
        ``--hash-algorithm``. ``blake3`` (default) is self-contained; other
@@ -93,6 +93,16 @@ Options
        (default ``5``), otherwise heartbeat requests may hit a closing
        connection and fail with ``Server disconnected without sending a
        response`` (default: ``10``).
+   * - ``--http-log-level LEVEL``
+     - Log level of the HTTP server (uvicorn), including its access log:
+       ``critical``, ``error``, ``warning``, ``info``, ``debug`` or ``trace``
+       (default: ``info``). ``LMCACHE_LOG_LEVEL`` does not affect these
+       loggers.
+   * - ``--http-access-log`` / ``--no-http-access-log``
+     - Log one line per HTTP request (default: on). Heartbeats, ``/metrics``
+       scrapes and ``/directory/keys`` paging each produce a line, so
+       ``--no-http-access-log`` is the way to quiet a polled coordinator;
+       failed requests are then not logged either.
    * - ``--disable-metrics``
      - Disable OpenTelemetry metrics. Metrics are enabled by default.
    * - ``--otlp-endpoint URL``
