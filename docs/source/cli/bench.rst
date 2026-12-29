@@ -946,6 +946,10 @@ After completion, a summary table is printed:
    P99 decode (tok/s):               38.55
    ======================================================
 
+Decoding speed counts the tokens after the first, because the first token
+belongs to TTFT. Requests with a single output token have no decode phase and are
+left out of it; if every request is like that, it shows ``0.00``.
+
 A workload may append sections of its own after the shared ones.
 ``rag-qa-quality`` adds **Answer Quality**:
 

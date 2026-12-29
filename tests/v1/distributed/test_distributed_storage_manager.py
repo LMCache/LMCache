@@ -37,6 +37,8 @@ from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.event_bus import EventBusConfig, init_event_bus
 from tests.v1.distributed.utils import (
     delete_l1_keys,
+    l1_managers_of,
+    record_l1_managers,
     should_use_lazy_alloc,
     single_row_spec,
     wait_until,
@@ -61,6 +63,11 @@ except ImportError:
 # =============================================================================
 # Fixtures
 # =============================================================================
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture
@@ -202,7 +209,7 @@ def write_keys_and_wait_for_l2(
     ok = wait_for_condition(
         lambda: all(
             adapter.debug_has_key(key)  # type: ignore[attr-defined]
-            and sm.l1_managers()[0].is_key_evictable(key)
+            and l1_managers_of(sm)[0].is_key_evictable(key)
             for key in keys
         ),
         timeout=10.0,
@@ -352,7 +359,7 @@ class TestStorageManagerBasic:
 
         storage_manager.close()
 
-    def test_read_prefetched_basic(self, basic_storage_manager_config, basic_layout):
+    def test_unsafe_read_basic(self, basic_storage_manager_config, basic_layout):
         """Test reading prefetched objects."""
         storage_manager = StorageManager(basic_storage_manager_config)
 
@@ -379,9 +386,9 @@ class TestStorageManagerBasic:
         assert hit_count == len(object_keys)
 
         # Read the prefetched objects
-        with storage_manager.read_prefetched_results(object_keys) as retrieved_objects:
-            assert retrieved_objects is not None
-            assert len(retrieved_objects) == len(object_keys)
+        found_keys, retrieved_objects = storage_manager.unsafe_read(object_keys)
+        assert found_keys == object_keys
+        assert len(retrieved_objects) == len(object_keys)
 
         # Finish reading
         storage_manager.finish_read(object_keys)
@@ -391,10 +398,10 @@ class TestStorageManagerBasic:
 
         storage_manager.close()
 
-    def test_read_prefetched_not_found(
+    def test_unsafe_read_skips_unlocked_key(
         self, basic_storage_manager_config, basic_layout
     ):
-        """Test reading prefetched objects that were not found."""
+        """unsafe_read leaves out a key the caller holds no read lock on."""
         storage_manager = StorageManager(basic_storage_manager_config)
 
         object_keys = [make_object_key(i) for i in range(5)]
@@ -418,11 +425,13 @@ class TestStorageManagerBasic:
         assert hit_count is not None
         assert hit_count == len(object_keys) - 1
 
-        # Attempt to read all the objects, should get None
-        with storage_manager.read_prefetched_results(object_keys) as retrieved_objects:
-            assert retrieved_objects is None
+        # The unlocked first object is left out of the read
+        found_keys, retrieved_objects = storage_manager.unsafe_read(object_keys)
+        assert found_keys == object_keys[1:]
+        assert len(retrieved_objects) == len(object_keys) - 1
 
-        # Remaining 4 objects should be unlocked (i.e., no dangling read locks)
+        # Releasing exactly the returned keys leaves no dangling read locks
+        storage_manager.finish_read(found_keys)
         assert delete_l1_keys(storage_manager, object_keys[1:]) == (4, 0)
         storage_manager.close()
 
@@ -863,7 +872,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, keys, basic_layout)
 
         sm.clear()
-        used, _ = sm.l1_managers()[0].get_memory_usage()
+        used, _ = sm.get_l1_usage()
         assert used == 0, f"L1 should be empty after clear, but {used} bytes used"
 
         # Prefetch — L1 has 0 hits, L2 should have all 5
@@ -874,9 +883,8 @@ class TestStorageManagerL2Prefetch:
         assert hit_count == 5, f"Expected 5 hits from L2, got {hit_count}"
 
         # Verify keys are read-locked in L1 after prefetch
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == len(keys)
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == len(keys)
 
         sm.finish_read(keys)
         sm.close()
@@ -893,7 +901,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, all_keys, basic_layout)
 
         # Delete only keys 2, 3, 4 from L1 so they must come from L2
-        sm.l1_managers()[0].delete(l2_only_keys)
+        assert delete_l1_keys(sm, l2_only_keys) == (len(l2_only_keys), 0)
 
         # Prefetch all 5 keys: first 2 from L1, next 3 from L2
         handle = sm.submit_prefetch_task(single_row_spec(all_keys, basic_layout))
@@ -941,8 +949,7 @@ class TestStorageManagerL2Prefetch:
         assert wait_for_prefetch_status(sm, handle) == 3
         sm.finish_read(keys)
 
-        l1 = sm.l1_managers()[0]
-        freed = wait_for_condition(lambda: l1.get_memory_usage()[0] == 0, timeout=1.0)
+        freed = wait_for_condition(lambda: sm.get_l1_usage()[0] == 0, timeout=1.0)
         assert freed is not stays_in_l1
         sm.close()
 
@@ -1068,7 +1075,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, keys_to_write, basic_layout)
 
         sm.clear()
-        used, _ = sm.l1_managers()[0].get_memory_usage()
+        used, _ = sm.get_l1_usage()
         assert used == 0, f"L1 should be empty after clear, but {used} bytes used"
 
         handle = sm.submit_prefetch_task(single_row_spec(all_keys, basic_layout))
@@ -1080,9 +1087,8 @@ class TestStorageManagerL2Prefetch:
         )
 
         # Only prefix keys {0, 1} should be readable
-        with sm.read_prefetched_results(all_keys[:2]) as objs:
-            assert objs is not None
-            assert len(objs) == 2
+        _, objs = sm.unsafe_read(all_keys[:2])
+        assert len(objs) == 2
 
         sm.finish_read(all_keys[:2])
         sm.close()
@@ -1099,7 +1105,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, all_keys, basic_layout)
 
         # Delete keys {2,3,4} from L1 only, keeping them in L2
-        sm.l1_managers()[0].delete(all_keys[2:])
+        assert delete_l1_keys(sm, all_keys[2:]) == (3, 0)
 
         # Prefetch: L1 prefix hits = 2 (keys 0,1), L2 loads {2,3,4} → total = 5
         handle = sm.submit_prefetch_task(single_row_spec(all_keys, basic_layout))
@@ -1183,7 +1189,7 @@ class TestStorageManagerL2Prefetch:
         write_keys_and_wait_for_l2(sm, all_keys, basic_layout)
 
         # Delete chunks 2-3 of both groups from L1, keeping them in L2
-        sm.l1_managers()[0].delete(full_keys[2:] + sw_keys[2:])
+        assert delete_l1_keys(sm, full_keys[2:] + sw_keys[2:]) == (4, 0)
 
         # Prefetch: L1 has chunks 0-1, L2 should provide chunks 2-3
         handle = sm.submit_prefetch_task(
@@ -1248,6 +1254,7 @@ def captured_events():
     for et in (
         EventType.L1_ALLOCATION_FAILED,
         EventType.L1_READ_FAILED,
+        EventType.SM_READ_FAILED,
         EventType.L2_PREFETCH_FAILED,
     ):
         bus.subscribe(et, _capture)
@@ -1300,50 +1307,41 @@ class TestFailureEventProduction:
         finally:
             sm.close()
 
-    def test_unsafe_read_missing_key_emits_l1_read_failed(
-        self, basic_storage_manager_config, basic_layout, captured_events
+    @pytest.mark.parametrize("reason", ["not_found", "write_locked"])
+    def test_unsafe_read_failure_emits_sm_read_failed(
+        self, basic_storage_manager_config, basic_layout, captured_events, reason
     ):
-        """Deleting a key between reserve_read and unsafe_read must publish
-        L1_READ_FAILED with during=l1_retrieve, reason=not_found."""
+        """A key unsafe_read cannot return publishes SM_READ_FAILED with
+        its reason. The readable keys are still returned and publish no
+        failure event."""
         sm = StorageManager(basic_storage_manager_config)
         try:
             keys = [make_object_key(i) for i in range(3)]
-
-            # Write + finish_write so the keys are readable.
-            ret, owners = sm.reserve_write(keys, basic_layout)
-            assert len(ret) == len(keys)
+            # not_found: the last key was never stored. write_locked: it is
+            # stored but the caller holds no read lock on it.
+            stored = keys if reason == "write_locked" else keys[:2]
+            ret, owners = sm.reserve_write(stored, basic_layout)
+            assert len(ret) == len(stored)
             sm.finish_write(list(ret), owners)
+            handle = sm.submit_prefetch_task(single_row_spec(keys[:2], basic_layout))
+            assert wait_for_prefetch_status(sm, handle) == 2
 
-            # Prefetch to acquire read locks on all keys.
-            handle = sm.submit_prefetch_task(single_row_spec(keys, basic_layout))
-            assert wait_for_prefetch_status(sm, handle) == len(keys)
-
-            # Force a mid-read race by removing the key from L1Manager's
-            # internal state dict, bypassing the lock check that
-            # ``delete`` enforces. This simulates the exact TOCTOU
-            # anomaly the metric is designed to catch: reserve_read acquired
-            # a lock, but the key vanished before unsafe_read.
-            del sm.l1_managers()[0]._objects[keys[1]]
-
-            # Now attempt to read — unsafe_read should find the middle key
-            # missing, emitting L1_READ_FAILED(during=l1_retrieve,
-            # reason=not_found).
-            with sm.read_prefetched_results(keys) as objs:
-                assert objs is None  # all_good=False because middle key is gone
+            found_keys, objs = sm.unsafe_read(keys)
+            assert found_keys == keys[:2]
+            assert len(objs) == 2
 
             assert wait_for_condition(
                 lambda: (
-                    len(_events_of_type(captured_events, EventType.L1_READ_FAILED)) >= 1
+                    len(_events_of_type(captured_events, EventType.SM_READ_FAILED)) >= 1
                 ),
                 timeout=2.0,
             )
-
-            read_events = _events_of_type(captured_events, EventType.L1_READ_FAILED)
-            assert len(read_events) == 1
-            meta = read_events[0].metadata
-            assert meta["during"] == "l1_retrieve"
-            assert meta["reason"] == "not_found"
-            assert keys[1] in meta["keys"]
+            failed = _events_of_type(captured_events, EventType.SM_READ_FAILED)
+            assert [e.metadata for e in failed] == [
+                {"reason": reason, "keys": [keys[2]]}
+            ]
+            assert _events_of_type(captured_events, EventType.L1_READ_FAILED) == []
+            sm.finish_read(found_keys)
         finally:
             sm.close()
 
@@ -1501,7 +1499,7 @@ class TestStorageManagerSparsePrefetch:
         existing = [all_keys[i] for i in (0, 1, 3, 4)]
         write_keys_and_wait_for_l2(sm, existing, basic_layout)
         sm.clear()
-        used, _ = sm.l1_managers()[0].get_memory_usage()
+        used, _ = sm.get_l1_usage()
         assert used == 0
 
         handle = sm.submit_prefetch_task(
