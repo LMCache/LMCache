@@ -226,8 +226,20 @@ class CPUCacheContext(BaseCacheContext):
             )
 
     def close(self) -> None:
-        """Close the attached DMA contexts."""
+        """Close the attached DMA contexts and drop orphaned SHM names.
+
+        The engine normally unlinks its SHM segments when it exits, but a
+        worker killed with vLLM's default ``--shutdown-timeout 0`` never
+        runs that cleanup. Once this registration is released, unlink the
+        CPU KV segments whose creating process is already gone.
+        """
         self.close_dma_contexts()
+        # First Party
+        from lmcache.v1.platform.devices.cpu.shm import (
+            sweep_orphaned_cpu_shm_segments,
+        )
+
+        sweep_orphaned_cpu_shm_segments()
 
     # -- Properties (same API as GPUCacheContext) --
 

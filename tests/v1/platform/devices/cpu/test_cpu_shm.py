@@ -413,3 +413,231 @@ def test_cpu_shm_wire_preserves_shared_storage() -> None:
     torch.testing.assert_close(view, tensor)
     view[0, 0] = 42
     assert tensor[0, 0].item() == 42
+
+
+def _mapped_shm_segments() -> int:
+    """Count this process's mappings of ``lmcache_kv_*`` SHM segments."""
+    with open("/proc/self/maps") as maps:
+        return sum(1 for line in maps if "/lmcache_kv_" in line)
+
+
+shm_maps_only = pytest.mark.skipif(
+    not os.path.exists("/proc/self/maps"),
+    reason="mapping counts are read from /proc/self/maps",
+)
+
+
+@shm_maps_only
+def test_to_tensor_unmaps_segment_once_all_views_are_dropped():
+    """The server-side mapping must go away once every view of it is gone.
+
+    Regression for LMCache#7859: ``to_tensor`` pinned the base ``flat``
+    tensor in ``_CPU_SHM_KEEP_ALIVE``. ``flat`` shares storage with the
+    returned tensor, so the storage finalizer that calls ``munmap`` could
+    never run and the LMCache server kept every unregistered engine's KV
+    cache mapped.
+    """
+    # Standard
+    import gc
+
+    src = torch.arange(4096, dtype=torch.float32)
+    w = migrate_to_shm_and_wrap(src)
+    try:
+        baseline = _mapped_shm_segments()
+        out = w.to_tensor()
+        assert _mapped_shm_segments() == baseline + 1
+        view = out[100:].reshape(2, -1)
+        del out
+        gc.collect()
+        # The view still owns the storage, so the mapping must stay.
+        assert _mapped_shm_segments() == baseline + 1
+        expected = torch.arange(100, 4096, dtype=torch.float32)
+        assert torch.equal(view.reshape(-1), expected)
+        del view
+        gc.collect()
+        assert _mapped_shm_segments() == baseline
+    finally:
+        del src
+        gc.collect()
+        shm_unlink(w.shm_name)
+
+
+def test_to_tensor_view_survives_serialization_roundtrip():
+    """Serializing a ``to_tensor`` view keeps working and does not unmap early."""
+    # Standard
+    import gc
+    import io
+
+    src = torch.arange(1024, dtype=torch.float32)
+    w = migrate_to_shm_and_wrap(src)
+    try:
+        out = w.to_tensor()
+        view = out[10:]
+        del out
+        gc.collect()
+        buf = io.BytesIO()
+        torch.save(view, buf)
+        buf.seek(0)
+        restored = torch.load(buf)
+        expected = torch.arange(10, 1024, dtype=torch.float32)
+        assert torch.equal(restored, expected)
+        assert torch.equal(view, expected)
+    finally:
+        del src
+        gc.collect()
+        shm_unlink(w.shm_name)
+
+
+def _shm_file_exists(shm_name: str) -> bool:
+    return os.path.exists("/dev/shm/" + shm_name.lstrip("/"))
+
+
+def _create_segment_in_child_that_is_killed(counter: int) -> str:
+    """Create ``lmcache_kv_<child pid>_<counter>`` in a child killed by SIGKILL.
+
+    SIGKILL skips the child's exit cleanup, like a vLLM worker stopped with
+    ``--shutdown-timeout 0``, so the segment name is left behind.
+    """
+    # Standard
+    import subprocess
+    import sys
+
+    code = (
+        "import os, signal\n"
+        "from lmcache.v1.platform.posix_shm import shm_create_readwrite\n"
+        "name = '/lmcache_kv_%d_" + str(counter) + "' % os.getpid()\n"
+        "shm_create_readwrite(name, 4096)\n"
+        "print(name, flush=True)\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == -9, proc.stderr
+    return proc.stdout.strip()
+
+
+shm_files_only = pytest.mark.skipif(
+    not os.path.isdir("/dev/shm"), reason="POSIX SHM names are listed in /dev/shm"
+)
+
+
+@shm_files_only
+def test_sweep_unlinks_segment_left_by_killed_creator():
+    """A segment whose creating process was killed must be unlinked.
+
+    Regression for LMCache#7859: with ``--shutdown-timeout 0`` the vLLM
+    worker is killed before it can unlink ``/dev/shm/lmcache_kv_<pid>_0``.
+    """
+    # First Party
+    from lmcache.v1.platform.devices.cpu.shm import (
+        sweep_orphaned_cpu_shm_segments,
+    )
+
+    name = _create_segment_in_child_that_is_killed(0)
+    try:
+        assert _shm_file_exists(name)
+        # Either this explicit sweep or the background sweeper unlinks it.
+        sweep_orphaned_cpu_shm_segments()
+        assert not _shm_file_exists(name)
+    finally:
+        shm_unlink(name)
+
+
+@shm_files_only
+def test_sweep_keeps_segment_of_live_creator():
+    """Segments of a live creator (e.g. an engine that sleeps) are kept."""
+    # First Party
+    from lmcache.v1.platform.devices.cpu.shm import (
+        sweep_orphaned_cpu_shm_segments,
+    )
+
+    src = torch.zeros(1024, dtype=torch.float32)
+    w = migrate_to_shm_and_wrap(src)
+    try:
+        assert w.shm_name not in sweep_orphaned_cpu_shm_segments()
+        assert _shm_file_exists(w.shm_name)
+    finally:
+        del src
+        shm_unlink(w.shm_name)
+
+
+@shm_files_only
+def test_sweep_keeps_dead_pid_segment_mapped_by_another_process():
+    """A dead-looking creator PID is not enough if another process maps it.
+
+    Covers PID reuse and PID-namespace mismatches: if a live process other
+    than the sweeper still maps the segment, its name must stay so the
+    engine can register it again.
+    """
+    # Standard
+    import subprocess
+    import sys
+
+    # First Party
+    from lmcache.v1.platform.devices.cpu.shm import (
+        sweep_orphaned_cpu_shm_segments,
+    )
+
+    # The creator stays alive until the mapper has attached, so the
+    # background sweeper cannot unlink the segment in between.
+    creator = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import os, sys\n"
+                "from lmcache.v1.platform.posix_shm import shm_create_readwrite\n"
+                "name = '/lmcache_kv_%d_1' % os.getpid()\n"
+                "shm_create_readwrite(name, 4096)\n"
+                "print(name, flush=True)\n"
+                "sys.stdin.read()\n"
+            ),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    mapper = None
+    name = ""
+    try:
+        assert creator.stdout is not None
+        name = creator.stdout.readline().strip()
+        assert name.startswith("/lmcache_kv_")
+        mapper = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys\n"
+                    "from lmcache.v1.platform.posix_shm import shm_map_readwrite\n"
+                    "shm_map_readwrite(%r, 4096)\n"
+                    "print('mapped', flush=True)\n"
+                    "sys.stdin.read()\n"
+                )
+                % name,
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert mapper.stdout is not None
+        assert mapper.stdout.readline().strip() == "mapped"
+        # Kill the creator without cleanup, like ``--shutdown-timeout 0``.
+        creator.kill()
+        creator.wait(timeout=60)
+        assert name not in sweep_orphaned_cpu_shm_segments()
+        assert _shm_file_exists(name)
+        mapper.stdin.close()
+        mapper.wait(timeout=60)
+        # Once no process maps it any more, the segment is unlinked, either
+        # by this explicit sweep or by the background sweeper.
+        sweep_orphaned_cpu_shm_segments()
+        assert not _shm_file_exists(name)
+    finally:
+        for proc in (creator, mapper):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=60)
+        if name:
+            shm_unlink(name)
