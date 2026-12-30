@@ -55,6 +55,11 @@ Storage private to the instance (the default, ``false``) needs nothing.
 
     --l2-adapter '{"type": "fs", "base_path": "/mnt/nfs/lmcache", "shared": true}'
 
+On NFS, mount the export with ``lookupcache=positive``.  By default the
+Linux NFS client also caches failed lookups, so an instance that missed a
+key can keep missing it for tens of seconds after another instance stores
+it.
+
 .. toctree::
    :maxdepth: 2
 
