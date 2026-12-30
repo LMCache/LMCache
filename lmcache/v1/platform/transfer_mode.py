@@ -27,3 +27,19 @@ class MPTransferMode(str, Enum):
     AUTO = "auto"
     ENGINE_DRIVEN = "engine_driven"
     LMCACHE_DRIVEN = "lmcache_driven"
+
+
+def lmcache_driven_feature(device_type: str) -> str:
+    """Return the ``get_experimental`` name of a server's LMCache-driven path.
+
+    IPC handles only open on the device type that exported them, so the name
+    carries the server's device type, as in ``lmcache_driven:cuda``.
+
+    Args:
+        device_type: Device type the server runs on, ``"cpu"`` without an
+            accelerator.
+
+    Returns:
+        The feature name.
+    """
+    return f"{MPTransferMode.LMCACHE_DRIVEN.value}:{device_type}"

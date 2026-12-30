@@ -36,7 +36,6 @@ from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
     RequestSnapshotEntry,
-    ServerCapabilities,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
@@ -360,8 +359,10 @@ def _patch_transfer_context_factory(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del server_features
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         contexts.append(ctx)
         return ctx
@@ -423,11 +424,6 @@ def fake_adapter(monkeypatch):
     _return_future_from_request_methods(req_client, future)
     req_client.get_experimental.return_value = MagicMock()
     req_client.get_experimental.return_value.result.return_value = []
-    # A server on the workers' device type, so CUDA KV stays lmcache-driven.
-    req_client.get_server_info.return_value = MagicMock()
-    req_client.get_server_info.return_value.result.return_value = ServerCapabilities(
-        device_type="cuda", supported_transfer_modes=["lmcache_driven"]
-    )
 
     FakeHeartbeatThread.instances.clear()
     FakeHeartbeatThread.start_hook = None
@@ -921,8 +917,10 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del server_features
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)
@@ -1230,8 +1228,9 @@ def test_isolated_ipc_is_set_before_transfer_context_creation(
         mode: str | None,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
-        del instance_id, req_client, fd_channel_path, worker_set_id
+        del instance_id, req_client, fd_channel_path, worker_set_id, server_features
         calls.append(("create_transfer_context", is_isolated_ipc(), mode))
         return transfer_ctx
 
@@ -2031,8 +2030,10 @@ def test_recover_after_shutdown_discards_registered_ctx(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del server_features
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = lambda *a, **kw: adapter.shutdown()
         contexts.append(ctx)
@@ -2280,8 +2281,10 @@ def test_restore_timeout_raises_and_can_be_retried(fake_adapter, monkeypatch) ->
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del server_features
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)

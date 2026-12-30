@@ -5,7 +5,7 @@
 #
 # A server without an accelerator cannot open the worker's CUDA IPC handles,
 # so it defaults to --supported-transfer-mode auto, and the worker's
-# mp_transfer_mode=auto must resolve to engine_driven through get_server_info.
+# mp_transfer_mode=auto must then resolve to engine_driven.
 # The KV must still round-trip: a cold request stores it, the vLLM prefix
 # cache is reset, and the same request must be served by LMCache with
 # identical output.
@@ -30,13 +30,6 @@ echo "Model: $MODEL"
 echo "vLLM log: $ENGINE_LOG_FILE"
 echo ""
 
-if ! grep -q "LMCache server runs on cpu and loads .*engine_driven" \
-        "$ENGINE_LOG_FILE"; then
-    echo "FAILED: vLLM did not see a CPU-only server that loads engine_driven."
-    grep -E "LMCache server|get_server_info|Creating transfer context" \
-        "$ENGINE_LOG_FILE" | tail -n 5 || true
-    exit 1
-fi
 if ! grep -q "Creating transfer context (device_type=cuda, mode=engine_driven)" \
         "$ENGINE_LOG_FILE"; then
     echo "FAILED: vLLM did not build an engine-driven transfer context."

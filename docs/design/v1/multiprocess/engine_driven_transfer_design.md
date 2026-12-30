@@ -148,10 +148,11 @@ resolved mode and async capability. An explicit mode (extra_config /
 declared default (`DeviceSpec.default_mp_transfer_mode()` — the base
 derives it from `is_lmcache_driven_available()`, so CUDA and NPU get
 lmcache-driven while opt-in-only stacks and every other device stay
-engine-driven). A lmcache-driven default is then checked against the
-server's `get_server_info`: a server on another device type (a CPU-only
-server cannot open CUDA or NPU IPC handles) or without the lmcache-driven
-module gets engine-driven, and a server without the RPC keeps the default:
+engine-driven). A server names the paths it loaded in `get_experimental`:
+`engine_driven`, and `lmcache_driven:<its device type>`, because IPC handles
+only open on the device type that exported them. The vLLM worker reads that
+list at start, and its `auto` takes engine-driven when the server loads it and
+does not name lmcache-driven for the worker's device (a CPU-only server):
 - Resolved lmcache-driven → `_build_lmcache_driven_context()`
 - Resolved engine-driven → `_build_engine_driven_context()`, which probes async primitives:
   - async primitives available (stream, event with record/synchronize/wait, pin_memory) →
