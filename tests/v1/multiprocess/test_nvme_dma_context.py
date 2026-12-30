@@ -1061,6 +1061,8 @@ def test_a_slot_waits_only_for_what_was_queued_before_its_run(setup):
     waits = [e for e in setup.log.events if e[0] == "wait" and e[1] != MAIN]
     assert {event[2] for event in waits} == {MAIN}
     assert {event[3] for event in waits} == {threading.current_thread()}
+    # Only a store waits on the host: this would hold back the next request.
+    assert ("host_wait", MAIN) not in setup.log.events
 
 
 def test_a_store_queues_its_kernels_once_the_blocks_are_ready(setup):
