@@ -326,8 +326,18 @@ headroom for the LMCache server process.
   80% full.
 - ``--eviction-ratio 0.2`` (default) frees 20% of allocated memory per
   eviction cycle.
-- Lower the watermark or increase the ratio if you observe frequent evictions
-  under steady load.
+- Once L1 has filled up, it evicts as fast as new KV arrives, at any setting.
+  Frequent evictions are therefore no reason to lower the watermark or to raise
+  the ratio. Both leave more of L1 empty, so fewer tokens are found in it.
+- To find more tokens in the same memory, raise the watermark and lower the
+  ratio, for example to ``0.9`` and ``0.1``, or to ``0.95`` and ``0.05`` if L1
+  is large. Keep the ratio at or above ``1 - watermark``, so that one cycle
+  brings a full L1 back to the watermark.
+- The eviction loop runs once per second, so the space above the watermark must
+  hold what is written in a second. If ``lmcache_mp.l1_allocation_failure``
+  grows, lower the watermark and raise the ratio again, or make L1 larger.
+- With an L2, the two settings also limit how much of L1 stores to L2 may lock
+  (see :doc:`configuration`).
 
 **Logging:**
 Use ``LMCACHE_LOG_LEVEL=DEBUG`` during initial setup to verify L2 store/load
