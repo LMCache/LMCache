@@ -20,6 +20,11 @@ from lmcache.v1.distributed.serde.fp8 import (
     Fp8QuantizationDeserializer,
     Fp8QuantizationSerializer,
 )
+from lmcache.v1.memory_management import (
+    MemoryFormat,
+    MemoryObjMetadata,
+    TensorMemoryObj,
+)
 
 _TEST_KEY = ObjectKey(chunk_hash=b"\x00" * 32, model_name="test", kv_rank=0)
 
@@ -218,3 +223,148 @@ def test_deserialize_raises_on_missing_tensor() -> None:
     dst = _FakeMemoryObj(tensor=None)
     with pytest.raises(ValueError):
         deserializer.deserialize(src, dst, _TEST_KEY)  # type: ignore[arg-type]
+
+
+# =============================================================================
+# multi-group TensorMemoryObj (issue #4972)
+# =============================================================================
+
+
+def _make_multi_group_mem_obj(
+    shapes: list[torch.Size],
+    dtypes: list[torch.dtype],
+) -> TensorMemoryObj:
+    total_bytes = sum(
+        s.numel() * d.itemsize for s, d in zip(shapes, dtypes, strict=True)
+    )
+    raw_data = torch.zeros(total_bytes, dtype=torch.uint8)
+    meta = MemoryObjMetadata(
+        shape=shapes[0],
+        dtype=dtypes[0],
+        address=0,
+        phy_size=total_bytes,
+        ref_count=1,
+        fmt=MemoryFormat.KV_2LTD,
+        shapes=shapes,
+        dtypes=dtypes,
+    )
+    return TensorMemoryObj(raw_data=raw_data, metadata=meta, parent_allocator=None)
+
+
+def test_roundtrip_multi_group_tensor_memory_obj() -> None:
+    """Multi-group TensorMemoryObj round-trips each group without single-shape crash."""
+    shapes = [torch.Size([1, 2, 4, 8])] * 3
+    dtypes = [torch.bfloat16] * 3
+    src = _make_multi_group_mem_obj(shapes, dtypes)
+    gen = torch.Generator().manual_seed(42)
+    originals = [
+        torch.randn(s, dtype=d, generator=gen) + (idx * 5.0)
+        for idx, (s, d) in enumerate(zip(shapes, dtypes, strict=True))
+    ]
+    for idx, orig in enumerate(originals):
+        group = src.get_tensor(idx)
+        assert group is not None
+        group.copy_(orig)
+
+    serializer = Fp8QuantizationSerializer()
+    expected_bytes = serializer.estimate_serialized_size(
+        MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
+    )
+    assert expected_bytes == 3 * (1 * 2 * 4 * 8)
+
+    temp = _FakeMemoryObj(tensor=torch.zeros(expected_bytes, dtype=torch.uint8))
+    n = serializer.serialize(src, temp, _TEST_KEY)  # type: ignore[arg-type]
+    assert n == expected_bytes
+
+    dst = _make_multi_group_mem_obj(shapes, dtypes)
+    Fp8QuantizationDeserializer().deserialize(temp, dst, _TEST_KEY)  # type: ignore[arg-type]
+
+    for idx, orig in enumerate(originals):
+        rec = dst.get_tensor(idx)
+        assert rec is not None
+        expected = orig.to(torch.float8_e4m3fn).to(orig.dtype)
+        assert torch.equal(rec, expected), f"group {idx} did not match fp8 round-trip"
+        assert abs(rec.float().mean().item() - orig.float().mean().item()) < 0.25
+
+
+def test_roundtrip_multi_group_heterogeneous_shapes_and_dtypes() -> None:
+    """Mixed shapes/dtypes dequantize wide groups and copy 1-byte group verbatim."""
+    shapes = [
+        torch.Size([1, 2, 4, 8]),
+        torch.Size([1, 1, 4, 16]),
+        torch.Size([1, 2, 4, 4]),
+    ]
+    dtypes = [torch.bfloat16, torch.float16, torch.uint8]
+    src = _make_multi_group_mem_obj(shapes, dtypes)
+    gen = torch.Generator().manual_seed(7)
+    orig_bf16 = torch.randn(shapes[0], dtype=dtypes[0], generator=gen)
+    orig_fp16 = torch.randn(shapes[1], dtype=dtypes[1], generator=gen)
+    orig_u8 = torch.randint(0, 256, shapes[2], dtype=torch.uint8, generator=gen)
+    for idx, orig in enumerate((orig_bf16, orig_fp16, orig_u8)):
+        group = src.get_tensor(idx)
+        assert group is not None
+        group.copy_(orig)
+
+    serializer = Fp8QuantizationSerializer()
+    expected_bytes = serializer.estimate_serialized_size(
+        MemoryLayoutDesc(shapes=shapes, dtypes=dtypes)
+    )
+    temp = _FakeMemoryObj(tensor=torch.zeros(expected_bytes, dtype=torch.uint8))
+    n = serializer.serialize(src, temp, _TEST_KEY)  # type: ignore[arg-type]
+    assert n == expected_bytes
+
+    dst = _make_multi_group_mem_obj(shapes, dtypes)
+    Fp8QuantizationDeserializer().deserialize(temp, dst, _TEST_KEY)  # type: ignore[arg-type]
+
+    rec_bf16 = dst.get_tensor(0)
+    rec_fp16 = dst.get_tensor(1)
+    rec_u8 = dst.get_tensor(2)
+    assert rec_bf16 is not None and rec_fp16 is not None and rec_u8 is not None
+    assert (
+        torch.corrcoef(
+            torch.stack([rec_bf16.float().flatten(), orig_bf16.float().flatten()])
+        )[0, 1].item()
+        > 0.99
+    )
+    assert (
+        torch.corrcoef(
+            torch.stack([rec_fp16.float().flatten(), orig_fp16.float().flatten()])
+        )[0, 1].item()
+        > 0.99
+    )
+    assert torch.equal(rec_u8, orig_u8)
+
+
+def test_multi_group_buffer_too_small_raises() -> None:
+    """Short dst/src buffers raise ValueError without mutating destination."""
+    shapes = [torch.Size([1, 2, 4, 8])] * 2
+    dtypes = [torch.bfloat16] * 2
+    src = _make_multi_group_mem_obj(shapes, dtypes)
+    short_dst = _FakeMemoryObj(tensor=torch.full((10,), 7, dtype=torch.uint8))
+    with pytest.raises(ValueError, match="too small"):
+        Fp8QuantizationSerializer().serialize(src, short_dst, _TEST_KEY)  # type: ignore[arg-type]
+    assert short_dst.tensor is not None
+    assert torch.all(short_dst.tensor == 7)
+
+    dst = _make_multi_group_mem_obj(shapes, dtypes)
+    short_src = _FakeMemoryObj(tensor=torch.zeros(10, dtype=torch.uint8))
+    with pytest.raises(ValueError, match="too small"):
+        Fp8QuantizationDeserializer().deserialize(short_src, dst, _TEST_KEY)  # type: ignore[arg-type]
+    for idx in range(len(shapes)):
+        group = dst.get_tensor(idx)
+        assert group is not None
+        assert torch.all(group == 0)
+
+
+def test_multi_group_invalidated_memory_obj_raises() -> None:
+    """Invalidated multi-group TensorMemoryObj is rejected in both directions."""
+    shapes = [torch.Size([1, 2, 4, 8])] * 2
+    dtypes = [torch.bfloat16] * 2
+    invalid = _make_multi_group_mem_obj(shapes, dtypes)
+    invalid.invalidate()
+
+    buf = _FakeMemoryObj(tensor=torch.zeros(128, dtype=torch.uint8))
+    with pytest.raises(ValueError):
+        Fp8QuantizationSerializer().serialize(invalid, buf, _TEST_KEY)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Fp8QuantizationDeserializer().deserialize(buf, invalid, _TEST_KEY)  # type: ignore[arg-type]
