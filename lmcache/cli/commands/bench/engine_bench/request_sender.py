@@ -149,8 +149,9 @@ class RequestSender:
 
         Streams the response via SSE, measures TTFT from the first non-empty
         content or reasoning text, decode speed, and total latency. Extracts
-        token counts from server usage reports.
-        After collecting the result, invokes all registered
+        token counts from server usage reports. A stream that ends without a
+        terminal ``finish_reason`` is reported as failed, even if it produced
+        text. After collecting the result, invokes all registered
         ``on_finished`` callbacks.
 
         Args:
@@ -168,6 +169,7 @@ class RequestSender:
         tokens: list[str] = []
         num_input_tokens = 0
         num_output_tokens = 0
+        saw_finish_reason = False
 
         try:
             response = await self._create_stream(messages, max_tokens)
@@ -186,11 +188,23 @@ class RequestSender:
                     if ct:
                         num_output_tokens = ct
 
+                choices = getattr(chunk, "choices", None)
+                if any(
+                    getattr(choice, "finish_reason", None) is not None
+                    for choice in (choices or ())
+                ):
+                    saw_finish_reason = True
+
                 content = _extract_content(chunk, self._completions_mode)
                 if content:
                     if not first_token_time:
                         first_token_time = time.time()
                     tokens.append(content)
+
+            if not saw_finish_reason:
+                raise RuntimeError(
+                    "Stream ended before completion: no finish_reason was received"
+                )
 
             finish_time = time.time()
             if first_token_time == 0.0 and num_output_tokens > 0:
