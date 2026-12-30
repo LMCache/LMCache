@@ -21,7 +21,6 @@ from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import (
     EngineDrivenContextMetadata,
-    ShmSlotDescriptor,
 )
 from lmcache.v1.platform import current_device_spec
 from lmcache.v1.transport.request_client import RequestClient
@@ -86,7 +85,7 @@ class EngineDrivenContextShm(EngineDrivenContext):
         dtype = getattr(torch, dtype_str, None)
         if dtype is None or not isinstance(dtype, torch.dtype):
             raise ValueError(f"Invalid torch dtype string: {dtype_str}")
-        itemsize = torch.empty((), dtype=dtype).element_size()
+        itemsize = dtype.itemsize
         if itemsize <= 0:
             raise ValueError(f"Invalid dtype size for {dtype_str}")
         count = length // itemsize
@@ -100,16 +99,45 @@ class EngineDrivenContextShm(EngineDrivenContext):
         return tensor_1d.view(torch.Size(shape))
 
     def _build_slot_tensors(self, slots: list[dict[str, Any]]) -> list[torch.Tensor]:
-        descriptors = [ShmSlotDescriptor.from_dict(slot) for slot in slots]
-        return [
-            self._make_tensor_view(
-                offset=descriptor.offset,
-                length=descriptor.length,
-                shape=descriptor.shape,
-                dtype_str=descriptor.dtype,
+        if not slots:
+            return []
+        shm_buffer = self._shm_buffer
+        if shm_buffer is None:
+            raise RuntimeError(
+                f"Shared memory buffer not initialized for shm_name={self._shm_name}"
             )
-            for descriptor in descriptors
-        ]
+        dtype_cache: dict[str, tuple[torch.dtype, int]] = {}
+        shape_cache: dict[tuple[int, ...], torch.Size] = {}
+        frombuffer = torch.frombuffer
+        views: list[torch.Tensor] = []
+        append = views.append
+        for slot in slots:
+            offset = int(slot["offset"])
+            length = int(slot["length"])
+            shape_key = tuple(slot["shape"])
+            dtype_str = str(slot["dtype"])
+            dtype_entry = dtype_cache.get(dtype_str)
+            if dtype_entry is None:
+                dtype = getattr(torch, dtype_str, None)
+                if dtype is None or not isinstance(dtype, torch.dtype):
+                    raise ValueError(f"Invalid torch dtype string: {dtype_str}")
+                itemsize = dtype.itemsize
+                if itemsize <= 0:
+                    raise ValueError(f"Invalid dtype size for {dtype_str}")
+                dtype_entry = (dtype, itemsize)
+                dtype_cache[dtype_str] = dtype_entry
+            dtype, itemsize = dtype_entry
+            torch_shape = shape_cache.get(shape_key)
+            if torch_shape is None:
+                torch_shape = torch.Size(shape_key)
+                shape_cache[shape_key] = torch_shape
+            count = length // itemsize
+            append(
+                frombuffer(shm_buffer, dtype=dtype, count=count, offset=offset).view(
+                    torch_shape
+                )
+            )
+        return views
 
     def prepare_store(
         self, key: IPCCacheServerKey, instance_id: int

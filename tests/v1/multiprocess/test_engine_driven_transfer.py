@@ -2886,3 +2886,281 @@ def test_engine_driven_context_shm_close_is_idempotent() -> None:
     finally:
         shm_munmap(addr, 4096)
         shm_unlink(shm_name)
+
+
+def test_engine_driven_context_shm_build_slot_tensors_same_dtype_shape() -> None:
+    """Multiple chunks sharing dtype/shape keep exact views, offsets, and values."""
+    shm_name = f"lmcache_test_slots_same_{os.getpid()}"
+    pool_size = 4096
+    addr = _create_shm_segment(shm_name, pool_size)
+    try:
+        expected = [
+            torch.arange(i * 8, (i + 1) * 8, dtype=torch.bfloat16).reshape(2, 4)
+            for i in range(4)
+        ]
+        slots = []
+        mm = shm_open_pool_as_mmap(shm_name, pool_size)
+        try:
+            offset = 0
+            for tensor in expected:
+                raw = tensor.view(torch.uint8).numpy().tobytes()
+                length = len(raw)
+                mm[offset : offset + length] = raw
+                slots.append(
+                    {
+                        "offset": offset,
+                        "length": length,
+                        "shape": list(tensor.shape),
+                        "dtype": "bfloat16",
+                    }
+                )
+                offset += length + 16  # non-contiguous gap tests offset handling
+        finally:
+            mm.close()
+
+        context = EngineDrivenContextShm(
+            metadata=EngineDrivenContextMetadata(
+                layout_desc=MemoryLayoutDesc(
+                    shapes=[torch.Size([2, 4])],
+                    dtypes=[torch.bfloat16],
+                ),
+                block_size=1,
+                use_mla=False,
+            ),
+            req_client=MagicMock(),
+            mq_timeout=1.0,
+            shm_name=shm_name,
+            pool_size=pool_size,
+        )
+        try:
+            views = context._build_slot_tensors(slots)
+            assert len(views) == len(expected)
+            base_ptr = views[0].data_ptr()
+            for view, exp, slot in zip(views, expected, slots, strict=True):
+                assert view.dtype == exp.dtype
+                assert view.shape == exp.shape
+                assert view.data_ptr() - base_ptr == slot["offset"]
+                assert torch.equal(view, exp)
+        finally:
+            context.close()
+    finally:
+        shm_munmap(addr, pool_size)
+        shm_unlink(shm_name)
+
+
+def test_engine_driven_context_shm_build_slot_tensors_mixed_dtype_shape() -> None:
+    """Local dtype/shape caches must isolate interleaved mixed-layout chunks."""
+    shm_name = f"lmcache_test_slots_mixed_{os.getpid()}"
+    pool_size = 4096
+    addr = _create_shm_segment(shm_name, pool_size)
+    try:
+        specs = [
+            (torch.arange(6, dtype=torch.bfloat16).reshape(2, 3), "bfloat16"),
+            (torch.arange(8, dtype=torch.float32).reshape(2, 2, 2), "float32"),
+            (torch.arange(5, dtype=torch.uint8).reshape(5), "uint8"),
+            (torch.arange(10, 16, dtype=torch.bfloat16).reshape(2, 3), "bfloat16"),
+            (torch.arange(4, dtype=torch.float16).reshape(1, 4), "float16"),
+            (torch.arange(10, 18, dtype=torch.float32).reshape(2, 2, 2), "float32"),
+        ]
+        slots = []
+        mm = shm_open_pool_as_mmap(shm_name, pool_size)
+        try:
+            offset = 0
+            for tensor, dtype_str in specs:
+                raw = tensor.view(torch.uint8).numpy().tobytes()
+                length = len(raw)
+                mm[offset : offset + length] = raw
+                slots.append(
+                    {
+                        "offset": offset,
+                        "length": length,
+                        "shape": list(tensor.shape),
+                        "dtype": dtype_str,
+                    }
+                )
+                # Align next slot to 16 bytes for float32/bfloat16 views
+                offset += ((length + 15) // 16) * 16
+        finally:
+            mm.close()
+
+        context = EngineDrivenContextShm(
+            metadata=EngineDrivenContextMetadata(
+                layout_desc=MemoryLayoutDesc(
+                    shapes=[torch.Size([2, 3])],
+                    dtypes=[torch.bfloat16],
+                ),
+                block_size=1,
+                use_mla=False,
+            ),
+            req_client=MagicMock(),
+            mq_timeout=1.0,
+            shm_name=shm_name,
+            pool_size=pool_size,
+        )
+        try:
+            views = context._build_slot_tensors(slots)
+            assert len(views) == len(specs)
+            base_ptr = views[0].data_ptr()
+            for view, (exp, _), slot in zip(views, specs, slots, strict=True):
+                assert view.dtype == exp.dtype
+                assert view.shape == exp.shape
+                assert view.data_ptr() - base_ptr == slot["offset"]
+                assert torch.equal(view, exp)
+        finally:
+            context.close()
+    finally:
+        shm_munmap(addr, pool_size)
+        shm_unlink(shm_name)
+
+
+def test_engine_driven_context_shm_build_slot_tensors_empty_without_buffer() -> None:
+    """Empty slots preserve base behavior and return [] even when buffer is None."""
+    shm_name = f"lmcache_test_slots_empty_{os.getpid()}"
+    pool_size = 4096
+    addr = _create_shm_segment(shm_name, pool_size)
+    try:
+        context = EngineDrivenContextShm(
+            metadata=EngineDrivenContextMetadata(
+                layout_desc=MemoryLayoutDesc(
+                    shapes=[torch.Size([2, 2])],
+                    dtypes=[torch.float32],
+                ),
+                block_size=1,
+                use_mla=False,
+            ),
+            req_client=MagicMock(),
+            mq_timeout=1.0,
+            shm_name=shm_name,
+            pool_size=pool_size,
+        )
+        context.close()
+        assert context._shm_buffer is None
+        assert context._build_slot_tensors([]) == []
+        with pytest.raises(RuntimeError, match="Shared memory buffer not initialized"):
+            context._build_slot_tensors(
+                [{"offset": 0, "length": 16, "shape": [2, 2], "dtype": "float32"}]
+            )
+    finally:
+        shm_munmap(addr, pool_size)
+        shm_unlink(shm_name)
+
+
+@pytest.mark.parametrize(
+    ("bad_slot", "exc_type"),
+    [
+        (
+            {"offset": 0, "length": 16, "shape": [2, 2], "dtype": "no_such_dtype"},
+            ValueError,
+        ),
+        (
+            {"offset": 0, "length": 16, "shape": [2, 2], "dtype": "Tensor"},
+            ValueError,
+        ),
+        ({"length": 16, "shape": [2, 2], "dtype": "float32"}, KeyError),
+        ({"offset": 0, "shape": [2, 2], "dtype": "float32"}, KeyError),
+        ({"offset": 0, "length": 16, "dtype": "float32"}, KeyError),
+        ({"offset": 0, "length": 16, "shape": [2, 2]}, KeyError),
+        (
+            {"offset": "bad", "length": 16, "shape": [2, 2], "dtype": "float32"},
+            ValueError,
+        ),
+        (
+            {"offset": 0, "length": "bad", "shape": [2, 2], "dtype": "float32"},
+            ValueError,
+        ),
+        ({"offset": 0, "length": 16, "shape": 123, "dtype": "float32"}, TypeError),
+        (
+            {"offset": 0, "length": 16, "shape": [2, "bad"], "dtype": "float32"},
+            TypeError,
+        ),
+    ],
+)
+def test_engine_driven_context_shm_build_slot_tensors_validation_errors(
+    bad_slot: dict[str, Any], exc_type: type[Exception]
+) -> None:
+    """Replacing ShmSlotDescriptor.from_dict must preserve error types."""
+    shm_name = f"lmcache_test_slots_err_{os.getpid()}"
+    pool_size = 4096
+    addr = _create_shm_segment(shm_name, pool_size)
+    try:
+        context = EngineDrivenContextShm(
+            metadata=EngineDrivenContextMetadata(
+                layout_desc=MemoryLayoutDesc(
+                    shapes=[torch.Size([2, 2])],
+                    dtypes=[torch.float32],
+                ),
+                block_size=1,
+                use_mla=False,
+            ),
+            req_client=MagicMock(),
+            mq_timeout=1.0,
+            shm_name=shm_name,
+            pool_size=pool_size,
+        )
+        try:
+            with pytest.raises(exc_type):
+                context._build_slot_tensors([bad_slot])
+        finally:
+            context.close()
+    finally:
+        shm_munmap(addr, pool_size)
+        shm_unlink(shm_name)
+
+
+def test_server_shm_prepare_retrieve_slot_schema_matches_descriptor() -> None:
+    """Direct slot dicts emitted by ShmTransferStrategy match ShmSlotDescriptor."""
+    # First Party
+    from lmcache.v1.common.transfer_context import ShmSlotDescriptor
+
+    fake_objs = [
+        MagicMock(
+            tensor=torch.empty((2, 4), dtype=torch.bfloat16),
+            shm_offset=0,
+            shm_byte_length=16,
+        ),
+        MagicMock(
+            tensor=torch.empty((1, 4), dtype=torch.float32),
+            shm_offset=64,
+            shm_byte_length=16,
+        ),
+        MagicMock(
+            tensor=torch.empty((2, 4), dtype=torch.bfloat16),
+            shm_offset=128,
+            shm_byte_length=16,
+        ),
+    ]
+    fake_keys = [MagicMock(), MagicMock(), MagicMock()]
+    storage_manager = MagicMock()
+    storage_manager.unsafe_read.return_value = (fake_keys, fake_objs)
+    strategy = server_transfer.ShmTransferStrategy(
+        storage_manager=storage_manager,
+        pending_writes={},
+        pending_reads={},
+        pending_lock=threading.Lock(),
+        transfer_key_factory=lambda key, instance_id: (instance_id, key, ()),
+        fallback_strategy=MagicMock(),
+    )
+
+    resp = strategy.prepare_retrieve(
+        key=MagicMock(),
+        instance_id=7,
+        resolve_obj_keys=lambda _k, _h: fake_keys,
+        token_hasher=MagicMock(),
+    )
+    assert resp.success is True
+    expected_slots = [
+        ShmSlotDescriptor(
+            offset=obj.shm_offset,
+            length=obj.shm_byte_length,
+            shape=list(obj.tensor.shape),
+            dtype=str(obj.tensor.dtype).split(".")[-1],
+        ).to_dict()
+        for obj in fake_objs
+    ]
+    assert resp.context["slots"] == expected_slots
+    assert all(
+        set(slot.keys()) == {"offset", "length", "shape", "dtype"}
+        for slot in resp.context["slots"]
+    )
+    assert server_transfer._dtype_to_name(torch.bfloat16) == "bfloat16"
+    assert server_transfer._dtype_to_name(torch.float32) == "float32"

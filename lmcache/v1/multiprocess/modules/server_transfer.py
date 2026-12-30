@@ -40,9 +40,16 @@ TransferKey = tuple[int, IPCCacheServerKey, tuple[tuple[str, str], ...]]
 logger = init_logger(__name__)
 
 
+_DTYPE_NAME_CACHE: dict[torch.dtype, str] = {}
+
+
 def _dtype_to_name(dtype: torch.dtype) -> str:
     """Return a stable torch dtype name without module prefix."""
-    return str(dtype).split(".")[-1]
+    name = _DTYPE_NAME_CACHE.get(dtype)
+    if name is None:
+        name = str(dtype).split(".")[-1]
+        _DTYPE_NAME_CACHE[dtype] = name
+    return name
 
 
 def create_transfer_strategy(
@@ -701,13 +708,14 @@ class ShmTransferStrategy(TransferStrategy):
             for pos, memory_obj in enumerate(memory_objs):
                 if memory_obj.tensor is None:
                     return _miss()
+                tensor = memory_obj.tensor
                 slots.append(
-                    ShmSlotDescriptor(
-                        offset=memory_obj.shm_offset,
-                        length=memory_obj.shm_byte_length,
-                        shape=list(memory_obj.tensor.shape),
-                        dtype=_dtype_to_name(memory_obj.tensor.dtype),
-                    ).to_dict()
+                    {
+                        "offset": memory_obj.shm_offset,
+                        "length": memory_obj.shm_byte_length,
+                        "shape": list(tensor.shape),
+                        "dtype": _dtype_to_name(tensor.dtype),
+                    }
                 )
                 group_ids.append(gid)
                 chunk_indices.append(firsts[gid] + pos)
