@@ -30,6 +30,8 @@ class LMCacheLookupOperation:
     locks_held: bool = False
     lock_start: int = 0
     full_hit_tokens: Optional[int] = None
+    # Leader only: the one poll that may wait has run.
+    polled: bool = False
 
 
 @dataclass(frozen=True)

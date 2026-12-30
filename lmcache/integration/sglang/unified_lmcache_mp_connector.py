@@ -49,6 +49,10 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MQ_TIMEOUT_SECONDS = 300.0
 _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 10.0
 
+# A reply wakes a waiting poll at once; this only bounds how late the poll sees
+# that the batch ended.
+_FORWARD_CHECK_SECONDS = 0.001
+
 
 def pack_token_prefix(token_ids: Sequence[int], end: int) -> bytes:
     """Encode a token prefix for the SGLang connector's lookup and store APIs.
@@ -380,6 +384,8 @@ class UnifiedLMCacheMPConnector:
         self._lookups: dict[str, LMCacheLookupOperation] = {}
         self._active_sessions: set[str] = set()
         self._pending_end_sessions: set[str] = set()
+        # Set by the first load; polls do not wait before that.
+        self._forward_stream: Optional[torch.Stream] = None
         self._store_submitted_tokens: dict[str, int] = {}
         self._control_futures: list[Any] = []
         self._unlock_futures: dict[str, list[MessagingFuture[None]]] = {}
@@ -903,6 +909,10 @@ class UnifiedLMCacheMPConnector:
 
         With recurrent state on any stage, also record advisory FULL coverage
         on the completed operation on every rank.
+
+        The first poll of a lookup can block the leader until the server has
+        answered or the engine's forward stream is idle, whichever is first:
+        the running batch, and any load queued behind it, has then finished.
         """
         if operation.total_hit_tokens is not None:
             return operation.total_hit_tokens
@@ -912,6 +922,9 @@ class UnifiedLMCacheMPConnector:
             result = 0
         elif self.is_lookup_leader:
             try:
+                if not operation.polled:
+                    operation.polled = True
+                    self._query_while_forward_runs(operation)
                 if operation.submission_future is None:
                     result = 0
                 elif not operation.submission_future.query():
@@ -1198,7 +1211,12 @@ class UnifiedLMCacheMPConnector:
             Engine-driven retrieval completes its worker-side scatter before
             returning its plain future. On a cross-rank failure, successful
             ranks synchronize local work before destination slots are released.
+            :meth:`poll_lookup` watches ``stream`` from then on.
         """
+        # Polls wait on this stream. Not with PP, where it says nothing about the
+        # other stages. torch.cpu.Stream has no query().
+        if self.pp_size == 1 and isinstance(stream, torch.Stream):
+            self._forward_stream = stream
         local_success = False
         try:
             local_success = bool(
@@ -1456,6 +1474,28 @@ class UnifiedLMCacheMPConnector:
             # earliest retry boundary even when several stores are pending.
             self._store_submitted_tokens[operation.request_id] = operation.start
         return operation.result
+
+    def _query_while_forward_runs(self, operation: LMCacheLookupOperation) -> None:
+        """Take a new lookup to its first status reply, waiting for the server
+        only while the engine's previous batch runs on the GPU: the next batch
+        cannot start before that."""
+        stream = self._forward_stream
+        if stream is None:
+            return
+
+        def replied(future: Any) -> bool:
+            while not future.query():
+                if stream.query():
+                    return False
+                future.wait(_FORWARD_CHECK_SECONDS)
+            return True
+
+        if replied(operation.submission_future):
+            operation.submission_future.result(timeout=0)
+            operation.completion_future = self._req_client.query_prefetch_status(
+                operation.request_id
+            )
+            replied(operation.completion_future)
 
     def _cleanup_lookup_result(self, operation: LMCacheLookupOperation) -> None:
         """Forget client-side lookup state without releasing server read locks.

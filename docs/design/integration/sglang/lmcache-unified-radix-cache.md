@@ -299,6 +299,37 @@ A lookup operation contains two futures:
 - a **submission future**, indicating that the server accepted the LOOKUP RPC;
 - a **completion future**, representing one `QUERY_PREFETCH_STATUS` request.
 
+Under the overlap scheduler a pass lasts one GPU step, and one check per pass
+would need three passes to see a hit. The first `poll_lookup()` of a request
+therefore waits for both replies while SGLang's last batch runs on the GPU:
+
+```text
+CPU  | LOOKUP -> ack -> QUERY_PREFETCH_STATUS -> reply, build batch N, launch |
+GPU  | batch N-1 ............................................................| batch N
+```
+
+The next batch cannot start before the last one ends, so the wait costs nothing
+if the reply leaves enough time to build and launch the next batch. A later reply
+leaves the GPU idle for the rest of that time. `torch.Stream.query()` on
+SGLang's forward stream ends the wait, so there is no timeout to configure and a
+stalled server holds each lookup once. The stream is idle when the batch and any
+load that an earlier request of the pass queued behind it have finished; the
+next batch needs that load anyway. New
+lookups of one pass wait for one status round trip each, one after another; those
+that the batch does not leave time for are read by later passes.
+
+`poll_lookup()` does not wait when:
+
+- the forward stream is idle, because waiting would hold up the GPU;
+- the request was polled before, for example while an L2 load runs;
+- no load has been submitted yet. SGLang passes its forward stream with the
+  load, so the connector learns it from the first one;
+- PP is above 1, because the leader's stream does not tell whether the other
+  stages are busy.
+
+With TP only the leader waits. The other ranks wait for it in the status
+reduction that every poll already runs.
+
 `check_prefetch_progress()` polls without issuing a duplicate status query
 while a previous query is still outstanding. When prefetch finishes, SGLang
 repeats its local match because another request may have inserted or evicted the

@@ -177,6 +177,22 @@ def _submit_store(
     return operation
 
 
+def _order_load_on(connector: UnifiedLMCacheMPConnector, stream: Any) -> None:
+    """Show the connector its forward stream the way SGLang does."""
+    lookup = LMCacheLookupOperation("earlier", list(range(8)), 0, "")
+    load = LMCacheLoadOperation(
+        "earlier",
+        list(range(8)),
+        start=0,
+        end=8,
+        local_hit_tokens=0,
+        device_indices=torch.arange(8),
+        future=_ResultFuture(True, True),
+        lookup=lookup,
+    )
+    assert connector.prepare_load_on_stream(load, stream)
+
+
 def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None:
     """Verify registration and leader lookup across the scheduler mesh."""
     world_size = 4 if parallel_axis == "tp_pp" else 2
@@ -251,6 +267,24 @@ def _run_parallel_lookup(rank: int, rendezvous: str, parallel_axis: str) -> None
             assert store_syncs("store-only", 0) == 2 * reduces_per_sync
             assert store_syncs("store-only", 8) == reduces_per_sync
             connector.finish_request("store-only")
+
+            # Every rank sees what the leader waited for. With PP nobody waits,
+            # because the leader's stream says nothing about the other stages.
+            late = MessagingFuture[PrefetchStatus]()
+            client.query_prefetch_status.return_value = late
+
+            def running() -> bool:
+                late.set_result(PrefetchStatus(16))
+                return False
+
+            stream = Mock(spec=torch.Stream)
+            stream.query.side_effect = running
+            _order_load_on(connector, stream)
+            lookup = connector.submit_lookup(
+                "late", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            expected = 16 if parallel_axis == "tp" else None
+            assert connector.poll_lookup(lookup) == expected
     finally:
         dist.destroy_process_group()
 
@@ -685,6 +719,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._pending_end_sessions = set()
     connector._control_futures = []
     connector._unlock_futures = {}
+    connector._forward_stream = None
     connector.tp_size = 1
     connector.pp_size = 1
     connector.kv_world_size = 1
@@ -2205,6 +2240,124 @@ class TestSGLangLocallyCoveredLookup:
         client.lookup.assert_not_called()
         client.query_prefetch_status.assert_not_called()
         client.end_session.assert_not_called()
+
+    def test_first_poll_waits_for_both_replies_while_the_forward_runs(self) -> None:
+        """Replies that beat the running batch are returned by the same poll."""
+        client = Mock()
+        client.lookup.return_value = accepted = MessagingFuture[None]()
+        status = MessagingFuture[PrefetchStatus]()
+        client.query_prefetch_status.return_value = status
+        stream = Mock(spec=torch.Stream)
+
+        def running() -> bool:
+            if not accepted.query():
+                accepted.set_result(None)
+            else:
+                status.set_result(PrefetchStatus(16))
+            return False
+
+        stream.query.side_effect = running
+        with _store_connector(client=client) as (connector, _, _):
+            _order_load_on(connector, stream)
+            lookup = connector.submit_lookup(
+                "hit", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) == 16
+        client.query_prefetch_status.assert_called_once_with("hit")
+
+    @pytest.mark.parametrize("checks", [0, 3], ids=["idle", "batch ends"])
+    def test_poll_never_waits_past_the_running_batch(self, checks: int) -> None:
+        """An idle GPU is not held up, and a silent server holds a lookup once."""
+        client = Mock()
+        client.lookup.return_value = accepted = MessagingFuture[None]()
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus(16)
+        )
+        stream = Mock(spec=torch.Stream)
+        stream.query.side_effect = [False] * checks + [True]
+        with _store_connector(client=client) as (connector, _, _):
+            _order_load_on(connector, stream)
+            lookup = connector.submit_lookup(
+                "hit", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            with patch.object(accepted, "wait", wraps=accepted.wait) as wait:
+                assert connector.poll_lookup(lookup) is None
+            assert wait.call_count == checks
+
+            stream.query.side_effect = AssertionError("waited a second time")
+            assert connector.poll_lookup(lookup) is None
+            accepted.set_result(None)
+            assert connector.poll_lookup(lookup) is None
+            assert connector.poll_lookup(lookup) == 16
+
+    def test_lookups_after_the_batch_ended_do_not_wait(self) -> None:
+        """One pass can bring more lookups than the batch leaves time for."""
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.query_prefetch_status.side_effect = [
+            _ResultFuture(True, PrefetchStatus(16)),
+            MessagingFuture[PrefetchStatus](),
+        ]
+        stream = Mock(spec=torch.Stream)
+        stream.query.return_value = True
+        with _store_connector(client=client) as (connector, _, _):
+            _order_load_on(connector, stream)
+            first, second = (
+                connector.submit_lookup(
+                    request_id, list(range(20)), local_hit_tokens=0, cache_salt=""
+                )
+                for request_id in ("first", "second")
+            )
+            assert connector.poll_lookup(first) == 16
+            assert connector.poll_lookup(second) is None
+        assert client.query_prefetch_status.call_count == 2
+
+    def test_stream_without_query_keeps_polls_from_waiting(self) -> None:
+        """Such a stream, like the CPU one of torch, cannot tell if a batch runs."""
+        client = Mock()
+        client.lookup.return_value = accepted = MessagingFuture[None]()
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus(16)
+        )
+        with _store_connector(client=client) as (connector, _, _):
+            _order_load_on(connector, object())
+            lookup = connector.submit_lookup(
+                "hit", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) is None
+            accepted.set_result(None)
+            assert connector.poll_lookup(lookup) is None
+            assert connector.poll_lookup(lookup) == 16
+
+    def test_poll_does_not_wait_for_an_l2_load(self) -> None:
+        """Only the first reply is worth a wait; a load can outlast the batch."""
+        client = Mock()
+        client.lookup.return_value = _ResultFuture(True, None)
+        client.query_prefetch_status.return_value = _ResultFuture(
+            True, PrefetchStatus()
+        )
+        stream = Mock(spec=torch.Stream)
+        stream.query.side_effect = AssertionError("waited for an L2 load")
+        with _store_connector(client=client) as (connector, _, _):
+            _order_load_on(connector, stream)
+            lookup = connector.submit_lookup(
+                "l2", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) is None
+            assert connector.poll_lookup(lookup) is None
+
+    def test_failed_lookup_is_a_miss_without_a_status_query(self) -> None:
+        """A rejected LOOKUP has no prefetch job to ask about."""
+        client = Mock()
+        client.lookup.return_value = accepted = MessagingFuture[None]()
+        accepted.set_exception(RuntimeError("rejected"))
+        with _store_connector(client=client) as (connector, _, _):
+            _order_load_on(connector, Mock(spec=torch.Stream))
+            lookup = connector.submit_lookup(
+                "rejected", list(range(20)), local_hit_tokens=0, cache_salt=""
+            )
+            assert connector.poll_lookup(lookup) == 0
+        client.query_prefetch_status.assert_not_called()
 
     def test_skipped_lookup_leaves_prefix_eligible_for_store(self) -> None:
         """A GPU prefix hit alone cannot advance LMCache's store cursor."""
