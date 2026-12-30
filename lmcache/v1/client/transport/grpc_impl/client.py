@@ -135,7 +135,8 @@ class GrpcMultiprocessClient(RequestClient):
         call = rpc.stub_method.future(
             request,
             metadata=self._metadata,
-            wait_for_ready=True,
+            # Do not queue a new prefetch past the lifetime of its lookup.
+            wait_for_ready=rpc.codec.operation != "lookup",
         )
 
         def on_done(grpc_future: grpc.Future[Any]) -> None:
