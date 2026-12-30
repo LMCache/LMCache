@@ -829,10 +829,12 @@ class PrefetchController(StorageControllerInterface):
         """
         Give up a prefetch request whose result nobody will retrieve.
 
-        Thread-safe. A finished request loses its result; one in progress
-        releases every lock it holds when it finishes and publishes no
-        result; one already retrieved is left unchanged. Once this returns,
-        no completion callback of the request is called.
+        Thread-safe. A finished request loses its result. A request in
+        progress releases its locks and publishes no result. If a LOCK
+        request is abandoned by the end of lookup, it skips load planning.
+        Cache warming (NO_LOCK) and loads already underway continue. A
+        retrieved result is left unchanged. Once this returns, no further
+        completion callback of the request is called.
 
         Args:
             request_id: The request ID from submit_prefetch_request.
@@ -1116,7 +1118,8 @@ class PrefetchController(StorageControllerInterface):
     ) -> None:
         """State-transition dispatcher by phase: poll signaled adapters for
         the request's current phase via the per-phase helper, then trigger
-        the phase transition when done."""
+        the phase transition when done. Retire abandoned reads before
+        allocating load buffers."""
         phase_adapters = signaled_adapters[request.phase]
         if not phase_adapters:
             return
@@ -1127,6 +1130,17 @@ class PrefetchController(StorageControllerInterface):
             self._poll_lookup_results(request, phase_adapters)
             if request.all_lookups_done():
                 self._report_lookup_finished(request)
+                # A lookup callback may itself abandon the read. All adapters
+                # have reported their locks, and no staging write has started.
+                if request.lock_mode == PrefetchLockMode.LOCK:
+                    with self._prefetch_results_lock:
+                        abandoned = (
+                            request.request_id not in self._requests_awaiting_result
+                        )
+                    if abandoned:
+                        self._release_all_locks(request)
+                        self._retire_request(request)
+                        return
                 self._transition_to_load_phase(request)
         elif request.phase == PrefetchPhase.PLAN_AND_LOAD:
             self._poll_load_results(request, phase_adapters)

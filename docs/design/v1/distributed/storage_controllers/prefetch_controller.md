@@ -115,6 +115,13 @@ request still in progress publishes no result when it finishes and releases
 its own locks then; the call returns an empty map. A request whose result was
 already queried is left unchanged, and the call returns an empty map.
 
+For a `LOCK` request, the controller checks for abandonment after all
+adapters have reported and the lookup callback has returned. If abandoned,
+it returns the L1 and L2 locks without reserving staging space or issuing
+loads. A later abandonment still lets the load finish before releasing its
+buffers. A `NO_LOCK` request continues warming the cache even if nobody
+will retrieve its status.
+
 ## Admission
 
 Pending requests start while L1 has room for their loads, not up to a fixed
