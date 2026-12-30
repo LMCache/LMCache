@@ -146,7 +146,7 @@ def server_module_handler(
     return decorate
 
 
-class ExtServerModuleRouter:
+class ExtServerModuleRouter(EngineModule):
     """Dispatch the stable server-module envelope to extension handlers."""
 
     def __init__(

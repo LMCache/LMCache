@@ -17,6 +17,7 @@ from lmcache.tools.cache_simulator.simulator import (
     load_lookup_events,
     print_statistics,
     simulate,
+    simulate_capacity_sweep,
 )
 
 # ---------------------------------------------------------------------------
@@ -191,6 +192,25 @@ class TestComputeKvBytesPerChunk:
         expected = 4 * 256 * 64 * 2 + 4 * 256 * 64 * 1
         assert compute_kv_bytes_per_chunk(event) == expected
 
+    def test_torch_qualified_dtype(self):
+        # The server serialises dtypes as str(torch.dtype), so a float8 KV
+        # cache is logged as "torch.float8_e4m3fn"
+        event = {"shapes": [[32, 256, 128]], "dtypes": ["torch.float8_e4m3fn"]}
+        assert compute_kv_bytes_per_chunk(event) == 32 * 256 * 128 * 1
+
+    def test_torch_qualified_and_bare_dtypes_mixed(self):
+        event = {
+            "shapes": [[4, 256, 64], [4, 256, 64]],
+            "dtypes": ["torch.float16", "float8_e4m3fn"],
+        }
+        expected = 4 * 256 * 64 * 2 + 4 * 256 * 64 * 1
+        assert compute_kv_bytes_per_chunk(event) == expected
+
+    def test_unknown_qualified_dtype_still_warns(self):
+        event = {"shapes": [[2, 2]], "dtypes": ["torch.float64"]}
+        with pytest.warns(UserWarning, match="Unknown dtype 'torch.float64'"):
+            assert compute_kv_bytes_per_chunk(event) == 0
+
     def test_empty_shapes_returns_zero(self):
         assert compute_kv_bytes_per_chunk({"shapes": [], "dtypes": []}) == 0
 
@@ -296,6 +316,58 @@ class TestLoadLookupEvents:
 # ---------------------------------------------------------------------------
 # simulate
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "budgets",
+    [
+        [],
+        [8],
+        list(range(24)),
+        [0, 1, 7] * 10,
+        [24, 0, 7, 8, 16, 15, 8, 32, 48, 40, 56, 64, 72, 80, 88, 96],
+    ],
+)
+def test_capacity_sweep_matches_fast_replay(budgets: list[int]) -> None:
+    """Check prefix breaks, repeated keys, suffix refreshes and tail tokens."""
+    events = [
+        {"chunk_hashes": ["a", "b", "c"], "seq_len": 12, "chunk_size": 4},
+        {"chunk_hashes": ["b", "c", "b"], "seq_len": 7, "chunk_size": 2},
+        {"chunk_hashes": ["b", "x", "c"], "seq_len": 12, "chunk_size": 4},
+        {"chunk_hashes": ["c", "x"], "seq_len": 8, "chunk_size": 4},
+        {"chunk_hashes": [], "seq_len": 3, "chunk_size": 4},
+    ]
+    expected = [simulate(events, b, 8, fast=True)["token_hit_rate"] for b in budgets]
+    assert simulate_capacity_sweep(events, budgets, 8) == expected
+    assert simulate_capacity_sweep([], budgets, 8) == [0.0] * len(budgets)
+
+
+def test_capacity_sweep_uses_forward_lru_order() -> None:
+    """The second request evicts A at one slot but retains it at two."""
+    events = [
+        {"chunk_hashes": hashes, "seq_len": len(hashes), "chunk_size": 1}
+        for hashes in [["A"], ["A", "B"], ["A"]]
+    ]
+    budgets = list(range(1, 31))
+    assert simulate_capacity_sweep(events, budgets, 1) == [0.25] + [0.5] * 29
+
+
+def test_capacity_sweep_matches_replay_after_eviction() -> None:
+    """Forward insertion evicts A before B when X arrives at two slots."""
+    events = [
+        {"chunk_hashes": hashes, "seq_len": len(hashes), "chunk_size": 1}
+        for hashes in [["A", "B"], ["X"], ["A", "B"]]
+    ]
+    budgets = list(range(1, 31))
+    expected = [simulate(events, b, 1, fast=True)["token_hit_rate"] for b in budgets]
+    assert expected[1] == 0.0
+    assert simulate_capacity_sweep(events, budgets, 1) == expected
+
+
+@pytest.mark.parametrize("budget, cost", [(-1, 8), (8, 0), (8, -1)])
+def test_capacity_sweep_rejects_invalid_sizes(budget: int, cost: int) -> None:
+    with pytest.raises(ValueError):
+        simulate_capacity_sweep([], [*range(10), budget], cost)
 
 
 class TestSimulate:

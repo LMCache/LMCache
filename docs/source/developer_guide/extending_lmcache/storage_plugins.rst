@@ -68,6 +68,13 @@ The ``plugin`` adapter type lets you ship a full L2 adapter as a **separate, pip
 package**. At startup, LMCache imports your module, instantiates your adapter class, and uses it
 just like a built-in adapter -- no LMCache source modifications required.
 
+LMCache Core coordinates built-in and third-party L2 adapters through the same
+``L2AdapterInterface`` and backend-neutral capabilities. Keep backend-specific validation
+and behavior in the adapter. Register built-in adapters through the L2 adapter registry.
+See the `L2-agnostic Core coding standard
+<https://github.com/LMCache/LMCache/blob/dev/docs/coding_standards.md#keep-lmcache-core-l2-agnostic>`_
+for the rules shared Core code must follow.
+
 .. note::
 
    If your storage backend is a native C++ connector (pybind-wrapped), consider using the

@@ -13,6 +13,7 @@ from lmcache.cli.commands.query._coordinator import (
     get_text,
     normalize_url,
 )
+from lmcache.cli.http import add_api_key_file_arg, lmcache_auth_headers
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
@@ -43,6 +44,7 @@ class CoordinatorQueryCommand(BaseCommand):
             default=_DEFAULT_URL,
             help=f"Coordinator base URL (default: {_DEFAULT_URL}).",
         )
+        add_api_key_file_arg(parser)
         parser.add_argument(
             "--instance",
             default=None,
@@ -85,13 +87,14 @@ class CoordinatorQueryCommand(BaseCommand):
             sys.exit(2)
 
         url = normalize_url(args.url) + api.path(args)
+        headers = lmcache_auth_headers(args)
 
         if api.raw:
             # Prometheus text, not JSON: pass it through untouched so it can
             # be piped to promtool or grep without the report wrapper.
-            sys.stdout.write(get_text(url))
+            sys.stdout.write(get_text(url, headers))
             return
 
         metrics = self.create_metrics(f"Coordinator: {args.api}", args)
-        api.render(get_json(url), metrics)
+        api.render(get_json(url, headers), metrics)
         metrics.emit()

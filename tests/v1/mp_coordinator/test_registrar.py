@@ -66,7 +66,7 @@ def test_register_forwards_p2p_mq_and_chunk_size_fields():
             )
 
     asyncio.run(run())
-    # The MQ server is reachable at the same advertised ip, so no separate
+    # The request server is reachable at the same advertised ip, so no separate
     # mq_ip is sent -- only the port.
     assert captured["ip"] == "10.0.0.1"
     assert captured["p2p_advertised_url"] == "10.0.0.1:7600"

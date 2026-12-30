@@ -8,6 +8,7 @@ key moves. These tests pin that equivalence at each layer that hashes.
 
 # Standard
 from array import array
+from typing import Never, SupportsIndex
 import struct
 
 # Third Party
@@ -55,6 +56,20 @@ class TestTokenCodec:
         tokens = array("i", [10, 20, 30, 40, 50])
         assert pack_token_ids(tokens) == pack_token_ids([10, 20, 30, 40, 50])
         assert pack_token_ids(tokens, 1, 4) == pack_token_ids([20, 30, 40])
+
+    def test_native_int64_slice_uses_the_token_buffer(self) -> None:
+        class BufferTokens(array):
+            def __getitem__(self, index: SupportsIndex | slice) -> Never:
+                raise AssertionError("Expected to read the native token buffer")
+
+        tokens = BufferTokens("q", [-1, 258, 2**32 - 1, 2**32])
+        assert pack_token_ids(tokens, 1, -1) == struct.pack(">2I", 258, 2**32 - 1)
+        assert pack_token_ids(tokens, 2, 2) == b""
+
+    @pytest.mark.parametrize("token_id", [-1, 2**32])
+    def test_native_int64_rejects_out_of_range_tokens(self, token_id: int) -> None:
+        with pytest.raises(OverflowError):
+            pack_token_ids(array("q", [token_id]))
 
     def test_ragged_buffer_rejected(self) -> None:
         with pytest.raises(ValueError, match="not a multiple"):

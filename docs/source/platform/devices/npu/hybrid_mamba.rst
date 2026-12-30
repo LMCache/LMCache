@@ -21,9 +21,9 @@ Flags that match the LMCache recipe are not repeated here. Follow the
 * CacheBlend and CacheGen stay unsupported
 * cached and fresh generations match at score level, not token level
 
-The dense Qwen example in :doc:`index` (``--chunk-size 128``,
-``--no-enable-prefix-caching``) is a different model family. Do not use it
-here.
+The settings for dense models on :doc:`index` (``--chunk-size 128``,
+``--no-enable-prefix-caching``) belong to a different model family. Do not
+use them here.
 
 What differs on Ascend
 ----------------------

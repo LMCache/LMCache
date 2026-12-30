@@ -23,6 +23,7 @@ import torch
 # First Party
 from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     KeyListPage,
     MemoryLayoutDesc,
     MemoryResidency,
@@ -644,6 +645,62 @@ def test_non_serde_operations_pass_through_to_inner(
         "adapter": "fake-inner",
         "serde_wrapped": True,
     }
+
+
+class Inner2DAdapter(FakeInnerAdapter):
+    """Inner adapter with its own 2D lookup-and-lock pair."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lookup_2d_rows = [Bitmap(2), Bitmap(1)]
+
+    def submit_lookup_and_lock_2d_task(
+        self,
+        key_groups: list[GroupedObjectKeys],
+        skip: list[Bitmap] | None = None,
+    ) -> L2TaskId:
+        self.passthrough_calls.append(
+            ("submit_lookup_and_lock_2d_task", (key_groups, skip))
+        )
+        return INNER_LOOKUP_TASK_ID
+
+    def query_lookup_and_lock_2d_result(
+        self,
+        task_id: L2TaskId,
+        key_groups: list[GroupedObjectKeys] | None = None,
+    ) -> list[Bitmap] | None:
+        self.passthrough_calls.append(
+            ("query_lookup_and_lock_2d_result", (task_id, key_groups))
+        )
+        return self.lookup_2d_rows
+
+
+def test_2d_lookup_reaches_the_inner_adapters_own_2d_pair(
+    l1: DramL1Manager, serde: FakeSerde
+) -> None:
+    inner = Inner2DAdapter()
+    wrapper = SerdeL2AdapterWrapper(inner, serde, l1)
+    key_groups = [
+        GroupedObjectKeys(
+            keys=[make_key(1), make_key(2)], object_group_id=0, layout_desc=KV_LAYOUT
+        ),
+        GroupedObjectKeys(keys=[make_key(3)], object_group_id=1, layout_desc=KV_LAYOUT),
+    ]
+    skip = [Bitmap(2), Bitmap(1)]
+    try:
+        task_id = wrapper.submit_lookup_and_lock_2d_task(key_groups, skip)
+        rows = wrapper.query_lookup_and_lock_2d_result(task_id, key_groups)
+    finally:
+        wrapper.close()
+
+    assert task_id == INNER_LOOKUP_TASK_ID
+    assert rows is inner.lookup_2d_rows
+    # A wrapper that inherited the base default would have gone through the
+    # inner adapter's flat pair instead.
+    assert inner.passthrough_calls == [
+        ("submit_lookup_and_lock_2d_task", (key_groups, skip)),
+        ("query_lookup_and_lock_2d_result", (INNER_LOOKUP_TASK_ID, key_groups)),
+    ]
 
 
 def test_event_fds_are_pairwise_distinct(wrapper: SerdeL2AdapterWrapper) -> None:

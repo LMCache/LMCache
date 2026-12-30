@@ -15,6 +15,7 @@ from typing import TypeVar
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.distributed.config import L1ManagerConfig
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -25,6 +26,7 @@ from lmcache.v1.distributed.l2_adapters.config import (
 _K = TypeVar("_K")
 
 
+@frozen_interface
 @dataclass(frozen=True)
 class L2AdapterDescriptor:
     """

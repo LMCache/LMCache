@@ -18,6 +18,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
 # First Party
+from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import (
     FULL_ATTENTION_WINDOW_CHUNKS,
@@ -115,6 +116,7 @@ class PrefetchPlan:
     adapter into L1."""
 
 
+@frozen_interface
 class PrefetchPolicy(ABC):
     """Abstract interface for multi-tier prefetch planning for grouped object
     keys.

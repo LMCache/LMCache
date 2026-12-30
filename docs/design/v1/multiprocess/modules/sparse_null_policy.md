@@ -67,7 +67,7 @@ contract or per-kernel transfer masks and are outside this integration.
 - `tests/v1/multiprocess/test_config.py` covers the default and CLI override.
 - `tests/v1/multiprocess/test_lmcache_driven_transfer_skip.py` covers global
   null masks and reuse of the existing sparse-copy skip path.
-- `tests/v1/multiprocess/test_native_state_lookup.py` covers sparse PAGE/STATE
-  lookup with explicit object-group separation.
+- `tests/v1/multiprocess/modules/test_native_state_lookup.py` covers sparse
+  PAGE/STATE lookup with explicit object-group separation.
 - `tests/v1/multiprocess/test_native_state_alias_gpu.py` covers a real
   two-process device transfer and is skipped when no GPU is available.

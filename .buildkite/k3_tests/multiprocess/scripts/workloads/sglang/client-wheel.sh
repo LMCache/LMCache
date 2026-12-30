@@ -90,6 +90,7 @@ else
     REVISION="$(git rev-parse HEAD)"
     WHEEL_VERSION="0.0.0+ci.g${REVISION:0:12}"
     echo "--- :package: Building lmcache-client and lmcache ${WHEEL_VERSION}"
+    . tools/ensure_rust.sh
     uv pip install build -r requirements/build.txt
     # Each build step checks its own status. Wrapping the whole block in a
     # || handler would suppress errexit inside it, letting a failed client
@@ -137,13 +138,16 @@ if [[ "$full_version" != "$client_version" ]]; then
 fi
 
 echo "--- :python: Installing the wheels into separate environments"
-TORCH_VERSION="$(python3 -c 'import torch; print(torch.__version__)')"
+# The full wheel was built against the worker's Torch and CUDA variant.
+read -r TORCH_VERSION TORCH_CUDA_VERSION < <(
+    python3 -c 'import torch; print(torch.__version__, torch.version.cuda.replace(".", ""))'
+)
 # The CUDA IPC path needs cupy and cuda-python, which the client wheel does
 # not declare.
 uv pip install "$CLIENT_WHEEL" -r requirements/cuda13_core.txt
 uv venv --python "$(command -v python3)" "$SERVER_VENV"
 uv pip install --python "${SERVER_VENV}/bin/python" \
-    --extra-index-url https://download.pytorch.org/whl/cu130 \
+    --extra-index-url "https://download.pytorch.org/whl/cu${TORCH_CUDA_VERSION}" \
     --index-strategy unsafe-best-match "torch==${TORCH_VERSION}" "$FULL_WHEEL"
 
 # From here on nothing runs from the checkout, whose lmcache/ would shadow the
