@@ -7,8 +7,8 @@ is unavailable.
 """
 
 # Standard
+from collections.abc import Iterator
 import os
-import select
 import subprocess
 
 # Third Party
@@ -16,33 +16,31 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import (
-    MemoryLayoutDesc,
-    MemoryResidency,
-    MemorySegment,
-    MemoryTags,
-    ObjectKey,
-)
-from lmcache.v1.memory_management import (
-    MemoryFormat,
-    MemoryObjMetadata,
-    TensorMemoryObj,
-)
-from lmcache.v1.platform import consume_fd
+from lmcache.v1.distributed.api import MemoryLayoutDesc
+from lmcache.v1.distributed.l2_adapters import create_l2_adapter
+from lmcache.v1.distributed.l2_adapters.resp_l2_adapter import RESPL2AdapterConfig
 
-_MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
+# Local
+from .utils import (
+    assert_store_and_load,
+    assert_store_fails,
+    create_memory_obj,
+    create_object_key,
+    wait_for_event_fd,
+)
 
 _EMPTY_LAYOUT = MemoryLayoutDesc(shapes=[], dtypes=[])
 
 REDIS_HOST = os.environ.get("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", "6399"))
+_REDIS_CLI = ["redis-cli", "-h", REDIS_HOST, "-p", str(REDIS_PORT)]
 
 
 def _redis_available() -> bool:
     """Check if Redis is reachable."""
     try:
         result = subprocess.run(
-            ["redis-cli", "-h", REDIS_HOST, "-p", str(REDIS_PORT), "ping"],
+            [*_REDIS_CLI, "ping"],
             capture_output=True,
             text=True,
             timeout=3,
@@ -73,48 +71,20 @@ requires_native = pytest.mark.skipif(
 )
 
 
-def create_object_key(chunk_id: int, model_name: str = "test_model") -> ObjectKey:
-    return ObjectKey(
-        chunk_hash=ObjectKey.IntHash2Bytes(chunk_id),
-        model_name=model_name,
-        kv_rank=0,
-    )
-
-
-def create_memory_obj(size: int = 256, fill_value: float = 1.0) -> TensorMemoryObj:
-    raw_data = torch.empty(size, dtype=torch.float32)
-    raw_data.fill_(fill_value)
-    metadata = MemoryObjMetadata(
-        shape=torch.Size([size]),
-        dtype=torch.float32,
-        address=0,
-        phy_size=size * 4,
-        fmt=MemoryFormat.KV_2LTD,
-        ref_count=1,
-    )
-    return TensorMemoryObj(raw_data, metadata, parent_allocator=None)
-
-
-def wait_for_event_fd(event_fd: int, timeout: float = 10.0) -> bool:
-    poll = select.poll()
-    poll.register(event_fd, select.POLLIN)
-    events = poll.poll(timeout * 1000)
-    if events:
-        try:
-            consume_fd(event_fd)
-        except BlockingIOError:
-            pass
-        return True
-    return False
-
-
 def flush_redis():
     """Flush the test Redis database."""
     subprocess.run(
-        ["redis-cli", "-h", REDIS_HOST, "-p", str(REDIS_PORT), "FLUSHDB"],
+        [*_REDIS_CLI, "FLUSHDB"],
         capture_output=True,
         timeout=3,
     )
+
+
+def _redis_config(*args: str) -> str:
+    """Run a Redis CONFIG subcommand and return its raw reply."""
+    return subprocess.check_output(
+        [*_REDIS_CLI, "--raw", "CONFIG", *args], text=True, timeout=3
+    ).strip()
 
 
 @requires_redis
@@ -122,18 +92,17 @@ def flush_redis():
 class TestRESPL2AdapterIntegration:
     """Integration tests using real Redis + real C++ RESP connector."""
 
+    @pytest.fixture
+    def adapter_config(self) -> RESPL2AdapterConfig:
+        """Use four workers unless a test needs a single connection."""
+        return RESPL2AdapterConfig(host=REDIS_HOST, port=REDIS_PORT, num_workers=4)
+
     @pytest.fixture(autouse=True)
-    def setup_adapter(self):
+    def setup_adapter(self, adapter_config: RESPL2AdapterConfig) -> Iterator[None]:
+        """Give each test an adapter and an empty Redis database."""
         flush_redis()
 
-        # First Party
-        from lmcache.lmcache_redis import LMCacheRedisClient
-        from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
-            NativeConnectorL2Adapter,
-        )
-
-        native_client = LMCacheRedisClient(REDIS_HOST, REDIS_PORT, 4)
-        self.adapter = NativeConnectorL2Adapter(native_client, _MEMORY_TAGS)
+        self.adapter = create_l2_adapter(adapter_config)
         yield
         self.adapter.close()
         flush_redis()
@@ -170,6 +139,29 @@ class TestRESPL2AdapterIntegration:
 
         # Unlock
         self.adapter.submit_unlock(keys)
+
+    @pytest.mark.parametrize(
+        "adapter_config",
+        [
+            RESPL2AdapterConfig(
+                host=REDIS_HOST, port=REDIS_PORT, num_workers=1, max_capacity_gb=1
+            )
+        ],
+        ids=["one-worker"],
+    )
+    def test_store_recovers_after_oom(self) -> None:
+        """A worker can store and read the next key after Redis rejects a SET."""
+        if _redis_config("GET", "maxmemory").splitlines() != ["maxmemory", "0"]:
+            pytest.skip("OOM test requires an unlimited Redis maxmemory setting")
+        reply = _redis_config("SET", "maxmemory", "1")
+        if reply != "OK":
+            pytest.skip(f"Cannot set Redis maxmemory: {reply}")
+        try:
+            assert_store_fails(self.adapter)
+        finally:
+            restored = _redis_config("SET", "maxmemory", "0")
+            assert restored == "OK"
+        assert_store_and_load(self.adapter)
 
     def test_lookup_nonexistent_keys(self):
         """Lookup for keys not in Redis should return all zeros."""
@@ -285,12 +277,6 @@ class TestRESPL2AdapterIntegration:
 
     def test_factory_creates_adapter(self):
         """Verify the factory can create a RESP L2 adapter from config."""
-        # First Party
-        from lmcache.v1.distributed.l2_adapters import create_l2_adapter
-        from lmcache.v1.distributed.l2_adapters.resp_l2_adapter import (
-            RESPL2AdapterConfig,
-        )
-
         config = RESPL2AdapterConfig(host=REDIS_HOST, port=REDIS_PORT, num_workers=2)
         adapter = create_l2_adapter(config)
         try:

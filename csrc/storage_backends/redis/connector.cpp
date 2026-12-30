@@ -311,13 +311,9 @@ void RedisConnector::do_single_set(WorkerConn& conn, const std::string& key,
                        {buf, len},
                        {WorkerConn::crlf.data(), WorkerConn::crlf_len}});
 
-  // parse response which should be exactly +OK\r\n
-  char response[WorkerConn::ok_response_len];
-  conn.recv_exactly(response, WorkerConn::ok_response_len);
-
-  if (std::memcmp(response, WorkerConn::ok_response.data(),
-                  WorkerConn::ok_response_len) != 0) {
-    throw std::runtime_error("SET: response was not OK");
+  const std::string response = conn.recv_line();
+  if (response != WorkerConn::ok_response) {
+    throw std::runtime_error("SET failed: " + response);
   }
 }
 
