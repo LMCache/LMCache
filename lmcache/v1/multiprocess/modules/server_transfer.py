@@ -467,12 +467,12 @@ class InlineTransferStrategy(TransferStrategy):
                 if not g_keys:
                     group_chunks.append([])
                     continue
-                with self._storage_manager.read_prefetched_results(
+                read_keys, memory_objs = self._storage_manager.unsafe_read(
                     g_keys, l1_owners=owners
-                ) as memory_objs:
-                    if not memory_objs or len(memory_objs) != len(g_keys):
-                        break
-                release_keys.extend(g_keys)
+                )
+                release_keys.extend(read_keys)
+                if len(read_keys) != len(g_keys):
+                    break
                 chunks = [o.tensor.cpu() for o in memory_objs if o.tensor is not None]
                 if len(chunks) != len(g_keys):
                     break

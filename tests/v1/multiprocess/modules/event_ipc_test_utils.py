@@ -71,8 +71,8 @@ class FakeStorageManager:
     def abort_write(self, keys: list[object], l1_owners: dict[object, int]) -> None:
         return None
 
-    def l1_managers(self) -> list[object]:
-        return [SimpleNamespace(l1_manager_id=0)]
+    def describe_l1_memory(self) -> dict[int, object]:
+        return {0: SimpleNamespace(memory_tags=None, memory_desc=None)}
 
     def finish_read(
         self, keys: list[object], l1_owners: dict[object, int] | None = None

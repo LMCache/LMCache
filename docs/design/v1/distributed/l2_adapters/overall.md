@@ -490,13 +490,12 @@ finished.wait(timeout=1.0)
 result = sm.query_prefetch_status(handle)
 hit_chunks, retain = fold_unfold_grouped(result.hit_cells, windows=[-1])
 
-# 3. Read: access the prefetched data (holds read locks)
-with sm.read_prefetched_results(retain[0].gather(keys)) as objs:
-    # use objs ...
-    pass
+# 3. Read: access the prefetched data (the prefetch holds read locks)
+read_keys, objs = sm.unsafe_read(retain[0].gather(keys))
+# use objs ...
 
-# 4. Release: drop read locks
-sm.finish_read(retain[0].gather(keys))
+# 4. Release: drop the read locks of exactly the keys that were read
+sm.finish_read(read_keys)
 ```
 
 ### PrefetchHandle
