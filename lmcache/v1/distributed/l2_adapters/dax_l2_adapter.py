@@ -505,16 +505,19 @@ class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
 
         with self._lock:
             self._ensure_open_locked()
+            assert self._store_executor is not None
             task_id = self._get_next_task_id_locked()
             self._inflight_store_tasks += 1
-
-        assert self._store_executor is not None
-        self._store_executor.submit(
-            self._execute_store_task,
-            task_id,
-            list(keys),
-            list(objects),
-        )
+            try:
+                self._store_executor.submit(
+                    self._execute_store_task,
+                    task_id,
+                    list(keys),
+                    list(objects),
+                )
+            except Exception:
+                self._inflight_store_tasks -= 1
+                raise
         return task_id
 
     def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
@@ -548,11 +551,16 @@ class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
         """
         with self._lock:
             self._ensure_open_locked()
+            assert self._lookup_executor is not None
             task_id = self._get_next_task_id_locked()
             self._inflight_lookup_tasks += 1
-
-        assert self._lookup_executor is not None
-        self._lookup_executor.submit(self._execute_lookup_task, task_id, list(keys))
+            try:
+                self._lookup_executor.submit(
+                    self._execute_lookup_task, task_id, list(keys)
+                )
+            except Exception:
+                self._inflight_lookup_tasks -= 1
+                raise
         return task_id
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Optional[Bitmap]:
@@ -606,16 +614,19 @@ class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
 
         with self._lock:
             self._ensure_open_locked()
+            assert self._load_executor is not None
             task_id = self._get_next_task_id_locked()
             self._inflight_load_tasks += 1
-
-        assert self._load_executor is not None
-        self._load_executor.submit(
-            self._execute_load_task,
-            task_id,
-            list(keys),
-            list(objects),
-        )
+            try:
+                self._load_executor.submit(
+                    self._execute_load_task,
+                    task_id,
+                    list(keys),
+                    list(objects),
+                )
+            except Exception:
+                self._inflight_load_tasks -= 1
+                raise
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Optional[Bitmap]:
@@ -1069,11 +1080,6 @@ class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
                     moved_keys = []
                     moved_bytes = 0
                     source_slots_freed = len(deleted_keys)
-                    if deleted_keys:
-                        self._notify_keys_deleted(
-                            deleted_keys,
-                            [self._config.slot_bytes] * len(deleted_keys),
-                        )
 
                 source.state = "removing"
                 source.core.close()
@@ -1788,6 +1794,12 @@ class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
             else:
                 failed_keys.append(key)
 
+        if deleted_keys:
+            self._notify_keys_deleted(
+                deleted_keys,
+                [self._config.slot_bytes] * len(deleted_keys),
+            )
+
         if failed_keys:
             raise L2ReconfigureError(
                 409,
@@ -1843,12 +1855,7 @@ class DaxL2Adapter(L2AdapterInterface, L2DeviceOwner, L2ReconfigurableAdapter):
                 )
             elif mode == "evict" and force:
                 high_keys = [reservation.key for reservation in high_reservations]
-                deleted_keys = self._evict_keys_locked(entry, high_keys, force=True)
-                if deleted_keys:
-                    self._notify_keys_deleted(
-                        deleted_keys,
-                        [self._config.slot_bytes] * len(deleted_keys),
-                    )
+                self._evict_keys_locked(entry, high_keys, force=True)
             else:
                 raise L2ReconfigureError(
                     409,

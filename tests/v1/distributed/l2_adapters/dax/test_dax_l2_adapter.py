@@ -1469,3 +1469,120 @@ def test_storage_manager_dax_adapter_uses_global_l2_eviction(tmp_path):
         assert adapter.get_usage().usage_fraction == pytest.approx(1.0)
     finally:
         sm.close()
+
+
+def test_dax_submit_rolls_back_inflight_counter_on_executor_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = make_hotplug_adapter(tmp_path)
+    obj = create_memory_obj(fill_value=3)
+    try:
+        key = create_object_key(180)
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("executor rejected task")
+
+        monkeypatch.setattr(adapter._store_executor, "submit", _boom)
+        with pytest.raises(RuntimeError, match="executor rejected task"):
+            adapter.submit_store_task([key], [obj])
+        assert adapter._inflight_store_tasks == 0
+
+        monkeypatch.setattr(adapter._lookup_executor, "submit", _boom)
+        with pytest.raises(RuntimeError, match="executor rejected task"):
+            adapter.submit_lookup_and_lock_task([key], {})
+        assert adapter._inflight_lookup_tasks == 0
+
+        monkeypatch.setattr(adapter._load_executor, "submit", _boom)
+        with pytest.raises(RuntimeError, match="executor rejected task"):
+            adapter.submit_load_task([key], [obj])
+        assert adapter._inflight_load_tasks == 0
+    finally:
+        obj.ref_count_down()
+        adapter.close()
+
+
+def test_dax_submit_racing_close_does_not_assert_or_leak_inflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = make_hotplug_adapter(tmp_path)
+    obj = create_memory_obj(fill_value=4)
+    key = create_object_key(181)
+    close_started = threading.Event()
+    close_errors: list[BaseException] = []
+
+    orig_next_id = adapter._get_next_task_id_locked
+
+    def _hooked_next_id():
+        tid = orig_next_id()
+        close_started.set()
+        # Let close() start and contend on self._lock before we exit the lock.
+        time.sleep(0.05)
+        return tid
+
+    monkeypatch.setattr(adapter, "_get_next_task_id_locked", _hooked_next_id)
+
+    def _run_close() -> None:
+        close_started.wait(timeout=5.0)
+        try:
+            adapter.close()
+        except BaseException as exc:  # pragma: no cover
+            close_errors.append(exc)
+
+    closer = threading.Thread(target=_run_close)
+    closer.start()
+    try:
+        try:
+            adapter.submit_store_task([key], [obj])
+        except RuntimeError:
+            pass
+        closer.join(timeout=5.0)
+        assert not closer.is_alive()
+        assert close_errors == []
+        assert adapter._inflight_store_tasks == 0
+    finally:
+        obj.ref_count_down()
+        adapter.close()
+
+
+def test_dax_hotplug_evict_partial_failure_notifies_deleted_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = make_hotplug_adapter(tmp_path)
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+    obj0 = create_memory_obj(fill_value=5)
+    obj1 = create_memory_obj(fill_value=6)
+    try:
+        devices = adapter.hotplug_status()["devices"]
+        source_path = devices[0]["device_path"]
+        other_path = devices[1]["device_path"]
+        # Drain device 1 so both keys land on device 0.
+        adapter.hotplug_remove_device(other_path, "drain")
+
+        key0 = create_object_key(182)
+        key1 = create_object_key(183)
+        store_and_wait(adapter, key0, obj0)
+        store_and_wait(adapter, key1, obj1)
+
+        source_core = adapter._devices[0].core
+        orig_delete_many = source_core.delete_many
+
+        def _partial_delete(keys, *, force=False):
+            results = []
+            for k in keys:
+                if k == key0:
+                    results.append(orig_delete_many([k], force=force)[0])
+                else:
+                    results.append(False)
+            return results
+
+        monkeypatch.setattr(source_core, "delete_many", _partial_delete)
+
+        with pytest.raises(L2ReconfigureError) as exc_info:
+            adapter.hotplug_remove_device(source_path, "evict")
+        assert exc_info.value.status_code == 409
+        assert listener.deleted == [[key0]]
+    finally:
+        obj0.ref_count_down()
+        obj1.ref_count_down()
+        adapter.close()
