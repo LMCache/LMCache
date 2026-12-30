@@ -226,16 +226,25 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
         raise NotImplementedError
 
     def register_memory_region(
-        self, ptr: int, size: int, device_id: int | None = None
+        self,
+        ptr: int,
+        size: int,
+        device_id: int | None = None,
+        *,
+        peer_readable: bool = False,
     ) -> int:
         """Register a local memory region (e.g. GPU memory) to read into.
 
-        Peers never see it; only L1 is advertised.
+        Peers see only L1 and peer-readable regions.
 
         Args:
             ptr: Base address.
             size: Size in bytes, a multiple of the L1 alignment.
             device_id: GPU index; None means host memory.
+            peer_readable: Let peers that connect afterwards read this host
+                region. get_transfer_channel_address(..., region=id) then
+                returns the addresses a peer reads it at, so it is not a
+                local read target.
 
         Returns:
             The region id, to pass as ``region`` / ``local_region``.

@@ -18,6 +18,7 @@ _SIZE = 128 * 1024 * 1024
 def _config(
     memory_config: L1MemoryManagerConfig,
     gds_l1_config: GdsL1Config | None = None,
+    unfull_chunk_l1_size_in_bytes: int = 0,
 ) -> StorageManagerConfig:
     return StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(
@@ -28,6 +29,7 @@ def _config(
         ),
         eviction_config=EvictionConfig(eviction_policy="LRU"),
         l2_adapter_config=L2AdaptersConfig(adapters=[]),
+        unfull_chunk_l1_size_in_bytes=unfull_chunk_l1_size_in_bytes,
     )
 
 
@@ -54,3 +56,14 @@ def test_devdax_l1_is_not_single_region():
         )
     )
     assert l1_exposes_single_memory_region(config) is False
+
+
+def test_an_unfull_chunk_l1_beside_plain_dram_is_single_region():
+    """P2P registers the first L1; the unfull-chunk L1 appended after it
+    does not change that."""
+    config = _config(
+        L1MemoryManagerConfig(size_in_bytes=_SIZE, use_lazy=False),
+        unfull_chunk_l1_size_in_bytes=_SIZE,
+    )
+    assert len(config.l1_manager_configs) == 2
+    assert l1_exposes_single_memory_region(config) is True

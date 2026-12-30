@@ -1042,17 +1042,16 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
 
 
 def l1_exposes_single_memory_region(config: StorageManagerConfig) -> bool:
-    """Whether L1 is a single memory region a transfer channel can register.
+    """Whether the first L1, the one P2P registers, is a single memory region
+    a transfer channel can register.
 
     Args:
         config: Storage manager configuration to inspect.
 
     Returns:
-        ``True`` if L1 is a single registerable memory region, ``False`` for
-        GDS L1 or Device-DAX L1.
+        ``True`` if the first L1 is a single registerable memory region,
+        ``False`` for GDS L1 or Device-DAX L1.
     """
-    if len(config.l1_manager_configs) != 1:
-        return False
     l1_config = config.l1_manager_config
     if l1_config.gds_l1_config is not None:
         return False
