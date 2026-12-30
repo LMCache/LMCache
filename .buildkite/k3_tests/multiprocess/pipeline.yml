@@ -262,6 +262,10 @@ steps:
           CHUNK_SIZE: "256"
           CLIENT_CHUNK_SIZE: "512"
           SECOND_CLIENT_CHUNK_SIZE: "768"
+          # First-time cuda:1 KV registration on the MP server takes 5-12+s
+          # with an 80 GiB pinned L1 pool; vllm.sh defaults
+          # LMCACHE_MP_MQ_TIMEOUT to 10s. Match the 60s timeout used by SGLang.
+          LMCACHE_MP_MQ_TIMEOUT: "60"
         timeout_in_minutes: 30
         retry: *flaky-retry
         agents: { queue: "k8s" }
