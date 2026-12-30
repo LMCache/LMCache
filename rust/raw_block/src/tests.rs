@@ -346,7 +346,7 @@ fn terminal_worker_failure_is_visible_to_python_before_cleanup() {
         )
         .unwrap();
         assert!(device.worker_error().is_none());
-        let queue = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         fail_submissions(
             &queue,
@@ -675,5 +675,501 @@ fn device_rejects_offset_above_i64_max() {
         }
     );
     device.close().unwrap();
+    let _ = std::fs::remove_file(path);
+}
+
+fn thread_cpu_time(handle: &thread::JoinHandle<()>) -> Duration {
+    use std::os::unix::thread::JoinHandleExt;
+
+    let mut clock_id: libc::clockid_t = 0;
+    let rc = unsafe { libc::pthread_getcpuclockid(handle.as_pthread_t(), &mut clock_id) };
+    assert_eq!(rc, 0, "pthread_getcpuclockid failed: rc={rc}");
+
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::clock_gettime(clock_id, &mut ts) }, 0);
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+struct PipeGuard {
+    rfd: RawFd,
+    wfd: RawFd,
+}
+
+impl PipeGuard {
+    fn new() -> Self {
+        let mut fds = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        Self {
+            rfd: fds[0],
+            wfd: fds[1],
+        }
+    }
+}
+
+impl Drop for PipeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.rfd);
+            libc::close(self.wfd);
+        }
+    }
+}
+
+fn wait_until_queue_len(
+    queue: &Mutex<VecDeque<super::IoSubmission>>,
+    expected: usize,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if queue.lock().unwrap().len() == expected {
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    panic!(
+        "timed out waiting for queue len to reach {expected} (actual={})",
+        queue.lock().unwrap().len()
+    );
+}
+
+#[test]
+fn worker_sleeps_when_ring_is_full_with_queued_backlog() {
+    pyo3::prepare_freethreaded_python();
+    let path = temp_path("backpressure_sleep");
+    let fd = open_temp(&path);
+    unsafe {
+        libc::close(fd);
+    }
+
+    // Declare pipe and buffers before `device` so on unwind `device` drops
+    // (draining and joining the worker) before backing memory is freed.
+    let pipe = PipeGuard::new();
+    let ring_depth = 4usize;
+    let backlog = 64usize;
+    let total_ops = ring_depth + backlog;
+    let mut bufs = vec![0u8; total_ops];
+
+    let mut device = RawBlockDevice::new_internal(
+        path.to_string_lossy().into_owned(),
+        true,
+        false,
+        4096,
+        true,
+        false,
+        Some("io_uring".to_string()),
+        ring_depth,
+    )
+    .unwrap();
+
+    let mut completions = Vec::with_capacity(total_ops);
+    let queue = device.queue.as_ref().unwrap();
+    let shutdown = device.shutdown.as_ref().unwrap();
+    let notify = device.batch_ready.as_ref().unwrap();
+
+    for i in 0..total_ops {
+        let comp = Arc::new(super::IoCompletion::new());
+        let sub = super::IoSubmission {
+            fd: pipe.rfd,
+            offset: u64::MAX,
+            len: 1,
+            ptr_addr: unsafe { bufs.as_mut_ptr().add(i) } as usize,
+            is_write: false,
+            completion: Arc::clone(&comp),
+            ..super::IoSubmission::default()
+        };
+        super::enqueue_if_running(queue, shutdown, &device.in_flight_count, sub).unwrap();
+        completions.push(comp);
+    }
+    notify.signal_producer();
+
+    // Confirm the worker has filled the ring (4 in flight) and left 64 queued.
+    wait_until_queue_len(queue, backlog, Duration::from_secs(2));
+    // Give the worker a short moment to enter epoll_wait.
+    thread::sleep(Duration::from_millis(5));
+
+    let worker = device.worker.as_ref().expect("worker handle must exist");
+    let cpu_before = thread_cpu_time(worker);
+    thread::sleep(Duration::from_millis(80));
+    let cpu_used = thread_cpu_time(worker).saturating_sub(cpu_before);
+
+    // Unblock all pipe reads so the worker drains the backlog via cq_efd wakeups.
+    let payload = vec![0x5Au8; total_ops];
+    let written =
+        unsafe { libc::write(pipe.wfd, payload.as_ptr() as *const libc::c_void, total_ops) };
+    assert_eq!(written, total_ops as isize);
+
+    for (idx, comp) in completions.into_iter().enumerate() {
+        let res = comp
+            .wait_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("timed out waiting for completion {idx}"));
+        res.unwrap();
+    }
+    assert!(bufs.iter().all(|&b| b == 0x5A));
+
+    device.do_close().unwrap();
+    let _ = std::fs::remove_file(path);
+
+    // Without sleeping on a full ring, the worker thread burns ~80ms of CPU spinning.
+    assert!(
+        cpu_used < Duration::from_millis(10),
+        "worker spun while ring was full with queued backlog: worker_cpu={cpu_used:?}"
+    );
+}
+
+#[test]
+fn shutdown_wakes_worker_sleeping_on_full_ring() {
+    pyo3::prepare_freethreaded_python();
+    let path = temp_path("backpressure_shutdown");
+    let fd = open_temp(&path);
+    unsafe {
+        libc::close(fd);
+    }
+
+    let pipe = PipeGuard::new();
+    let ring_depth = 4usize;
+    let backlog = 16usize;
+    let total_ops = ring_depth + backlog;
+    let mut bufs = vec![0u8; total_ops];
+
+    let mut device = RawBlockDevice::new_internal(
+        path.to_string_lossy().into_owned(),
+        true,
+        false,
+        4096,
+        true,
+        false,
+        Some("io_uring".to_string()),
+        ring_depth,
+    )
+    .unwrap();
+
+    let mut completions = Vec::with_capacity(total_ops);
+    let queue = device.queue.as_ref().unwrap();
+    let shutdown = device.shutdown.as_ref().unwrap();
+    let notify = device.batch_ready.as_ref().unwrap();
+
+    for i in 0..total_ops {
+        let comp = Arc::new(super::IoCompletion::new());
+        let sub = super::IoSubmission {
+            fd: pipe.rfd,
+            offset: u64::MAX,
+            len: 1,
+            ptr_addr: unsafe { bufs.as_mut_ptr().add(i) } as usize,
+            is_write: false,
+            completion: Arc::clone(&comp),
+            ..super::IoSubmission::default()
+        };
+        super::enqueue_if_running(queue, shutdown, &device.in_flight_count, sub).unwrap();
+        completions.push(comp);
+    }
+    notify.signal_producer();
+    wait_until_queue_len(queue, backlog, Duration::from_secs(2));
+    thread::sleep(Duration::from_millis(5));
+
+    // Close must wake the sleeping worker via producer_efd, cancel in-flight I/O,
+    // fail all queued backlog items, and drain in_flight_count to 0 promptly.
+    // Run `do_close` on a helper thread with a bounded receive so a lost wakeup
+    // fails deterministically instead of hanging the test runner.
+    let in_flight_count = Arc::clone(&device.in_flight_count);
+    let (done_tx, done_rx) = mpsc::channel();
+    let closer = thread::spawn(move || {
+        // Keep `pipe` and `bufs` alive inside the thread until `device` closes.
+        let _pipe = pipe;
+        let _bufs = bufs;
+        let result = device.do_close();
+        drop(device);
+        let _ = done_tx.send(result);
+    });
+    match done_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(res) => {
+            res.unwrap();
+            closer.join().unwrap();
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = std::fs::remove_file(&path);
+            closer.join().unwrap();
+            panic!("do_close helper exited without sending result");
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let _ = std::fs::remove_file(&path);
+            panic!("do_close timed out while worker was sleeping on full ring");
+        }
+    }
+    assert_eq!(in_flight_count.load(Ordering::Relaxed), 0);
+
+    for (idx, comp) in completions.into_iter().enumerate() {
+        let res = comp
+            .wait_timeout(Duration::from_secs(2))
+            .unwrap_or_else(|| panic!("completion {idx} was never settled on shutdown"));
+        assert!(res.is_err(), "expected error on shutdown for item {idx}");
+    }
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn enqueue_batch_with_tracking_ignores_empty_batch() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Condvar;
+
+    let queue = Mutex::new(VecDeque::new());
+    let shutdown = AtomicBool::new(false);
+    let in_flight_count = AtomicU64::new(0);
+    let batch_count = Arc::new(AtomicU64::new(0));
+    let batch_cvar = Arc::new(Condvar::new());
+    let batch_in_flight = Mutex::new(HashMap::from([(
+        11u64,
+        (Arc::clone(&batch_count), Arc::clone(&batch_cvar)),
+    )]));
+    let batched_completions = Mutex::new(HashMap::new());
+    let notify = UringNotify::new().unwrap();
+
+    super::enqueue_batch_with_tracking(
+        11,
+        Vec::new(),
+        Vec::new(),
+        &queue,
+        &shutdown,
+        &in_flight_count,
+        &batch_in_flight,
+        &batched_completions,
+        &notify,
+    );
+
+    assert!(queue.lock().unwrap().is_empty());
+    assert_eq!(in_flight_count.load(Ordering::Relaxed), 0);
+    assert_eq!(batch_count.load(Ordering::Relaxed), 0);
+    assert!(!batched_completions.lock().unwrap().contains_key(&11));
+
+    let mut pfd = libc::pollfd {
+        fd: notify.producer_efd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut pfd, 1, 0) }, 0);
+}
+
+#[test]
+fn enqueue_batch_with_tracking_signals_once_and_preserves_fifo() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Condvar;
+
+    let queue = Mutex::new(VecDeque::new());
+    let shutdown = AtomicBool::new(false);
+    let in_flight_count = AtomicU64::new(0);
+    let batch_count = Arc::new(AtomicU64::new(0));
+    let batch_cvar = Arc::new(Condvar::new());
+    let batch_in_flight = Mutex::new(HashMap::from([(
+        7u64,
+        (Arc::clone(&batch_count), Arc::clone(&batch_cvar)),
+    )]));
+    let batched_completions = Mutex::new(HashMap::new());
+    let notify = UringNotify::new().unwrap();
+
+    let n = 16usize;
+    let mut subs = Vec::with_capacity(n);
+    let mut comps = Vec::with_capacity(n);
+    for i in 0..n {
+        let comp = Arc::new(super::IoCompletion::new());
+        subs.push(super::IoSubmission {
+            offset: (i as u64) * 4096,
+            completion: Arc::clone(&comp),
+            batch_id: 7,
+            ..super::IoSubmission::default()
+        });
+        comps.push(comp);
+    }
+
+    super::enqueue_batch_with_tracking(
+        7,
+        subs,
+        comps,
+        &queue,
+        &shutdown,
+        &in_flight_count,
+        &batch_in_flight,
+        &batched_completions,
+        &notify,
+    );
+
+    assert_eq!(in_flight_count.load(Ordering::Relaxed), n as u64);
+    assert_eq!(batch_count.load(Ordering::Relaxed), n as u64);
+    assert_eq!(
+        batched_completions.lock().unwrap().get(&7).unwrap().len(),
+        n
+    );
+    let queued_offsets: Vec<u64> = queue.lock().unwrap().iter().map(|s| s.offset).collect();
+    let expected_offsets: Vec<u64> = (0..n).map(|i| (i as u64) * 4096).collect();
+    assert_eq!(queued_offsets, expected_offsets);
+
+    // One eventfd write for the entire batch rather than one per item.
+    let mut counter: u64 = 0;
+    let rc = unsafe {
+        libc::read(
+            notify.producer_efd,
+            &mut counter as *mut u64 as *mut libc::c_void,
+            8,
+        )
+    };
+    assert_eq!(rc, 8);
+    assert_eq!(counter, 1);
+}
+
+#[test]
+fn enqueue_batch_with_tracking_rejects_stopped_worker_cleanly() {
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::Condvar;
+
+    pyo3::prepare_freethreaded_python();
+    let queue = Mutex::new(VecDeque::new());
+    let shutdown = AtomicBool::new(false);
+    super::stop_submissions(&queue, &shutdown);
+
+    let in_flight_count = AtomicU64::new(0);
+    let batch_count = Arc::new(AtomicU64::new(0));
+    let batch_cvar = Arc::new(Condvar::new());
+    let batch_in_flight = Mutex::new(HashMap::from([(
+        9u64,
+        (Arc::clone(&batch_count), Arc::clone(&batch_cvar)),
+    )]));
+    let batched_completions = Mutex::new(HashMap::new());
+    let notify = UringNotify::new().unwrap();
+
+    let n = 8usize;
+    let mut subs = Vec::with_capacity(n);
+    let mut comps = Vec::with_capacity(n);
+    for _ in 0..n {
+        let comp = Arc::new(super::IoCompletion::new());
+        subs.push(super::IoSubmission {
+            completion: Arc::clone(&comp),
+            batch_id: 9,
+            ..super::IoSubmission::default()
+        });
+        comps.push(comp);
+    }
+
+    super::enqueue_batch_with_tracking(
+        9,
+        subs,
+        comps,
+        &queue,
+        &shutdown,
+        &in_flight_count,
+        &batch_in_flight,
+        &batched_completions,
+        &notify,
+    );
+
+    assert!(queue.lock().unwrap().is_empty());
+    assert_eq!(in_flight_count.load(Ordering::Relaxed), 0);
+    assert_eq!(batch_count.load(Ordering::Relaxed), 0);
+
+    let recorded = batched_completions.lock().unwrap().remove(&9).unwrap();
+    assert_eq!(recorded.len(), n);
+    for comp in recorded {
+        let err = comp
+            .wait_timeout(Duration::from_secs(1))
+            .expect("completion should already be settled")
+            .unwrap_err();
+        assert!(err.to_string().contains("io_uring worker stopped"));
+    }
+
+    // Stopped worker should not be signalled (non-blocking poll reports no readable event).
+    let mut pfd = libc::pollfd {
+        fd: notify.producer_efd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    assert_eq!(rc, 0);
+}
+
+#[test]
+fn batched_write_and_read_exceeding_ring_depth_round_trip() {
+    use pyo3::types::{PyByteArray, PyBytes, PyList};
+
+    pyo3::prepare_freethreaded_python();
+    let path = temp_path("batch_over_depth");
+    let block_size = 4096usize;
+    let batch_size = 32usize;
+    let file_size = (block_size * batch_size) as u64;
+    {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        f.set_len(file_size).unwrap();
+    }
+
+    Python::with_gil(|py| {
+        let device = RawBlockDevice::new_internal(
+            path.to_string_lossy().into_owned(),
+            true,
+            false,
+            4096,
+            true,
+            false,
+            Some("io_uring".to_string()),
+            4,
+        )
+        .unwrap();
+        let device = Bound::new(py, device).unwrap();
+
+        let offsets: Vec<u64> = (0..batch_size).map(|i| (i * block_size) as u64).collect();
+        let lens: Vec<usize> = vec![block_size; batch_size];
+        let write_bufs = PyList::new(
+            py,
+            (0..batch_size)
+                .map(|i| PyBytes::new(py, &vec![(i as u8).wrapping_add(1); block_size]).into_any()),
+        )
+        .unwrap();
+        let read_bufs = PyList::new(
+            py,
+            (0..batch_size).map(|_| PyByteArray::new(py, &vec![0u8; block_size]).into_any()),
+        )
+        .unwrap();
+
+        let write_id: u64 = device
+            .call_method1("batched_write", (&offsets, &write_bufs, &lens))
+            .unwrap()
+            .extract()
+            .unwrap();
+        let (write_hits, write_errs): (Vec<bool>, Vec<(usize, String)>) = device
+            .call_method1("wait_iouring", (write_id,))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(write_hits, vec![true; batch_size]);
+        assert!(write_errs.is_empty());
+
+        let read_id: u64 = device
+            .call_method1("batched_read", (&offsets, &read_bufs, &lens))
+            .unwrap()
+            .extract()
+            .unwrap();
+        let (read_hits, read_errs): (Vec<bool>, Vec<(usize, String)>) = device
+            .call_method1("wait_iouring", (read_id,))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(read_hits, vec![true; batch_size]);
+        assert!(read_errs.is_empty());
+
+        for i in 0..batch_size {
+            let expected = vec![(i as u8).wrapping_add(1); block_size];
+            let actual: Vec<u8> = read_bufs.get_item(i).unwrap().extract().unwrap();
+            assert_eq!(actual, expected, "mismatch at block {i}");
+        }
+
+        device.call_method0("close").unwrap();
+    });
+
     let _ = std::fs::remove_file(path);
 }
