@@ -67,6 +67,11 @@ class Session:
     def set_tokens(self, packed_token_ids: bytes) -> None:
         """Update the token sequence without rolling back to an older prefix.
 
+        If ``packed_token_ids`` diverges from the already-hashed prefix (for
+        example when a ``request_id`` is reused for a different prompt), any
+        cached chunk hashes are cleared so subsequent lookups recompute from
+        the new tokens instead of returning stale hashes.
+
         Args:
             packed_token_ids: Complete packed token sequence, starting at
                 position 0.
@@ -78,6 +83,14 @@ class Session:
                 packed_token_ids
             ):
                 return
+            if self.num_chunks_processed > 0:
+                hashed_bytes = (
+                    self.num_chunks_processed * self.hasher.chunk_size * TOKEN_STRIDE
+                )
+                if len(self.tokens) < hashed_bytes or not packed_token_ids.startswith(
+                    self.tokens[:hashed_bytes]
+                ):
+                    self._reset_hash_state()
             self.tokens = packed_token_ids
 
     def update_from_key(self, key: IPCCacheServerKey) -> None:
@@ -86,7 +99,9 @@ class Session:
         For a key carrying client-computed chunk hashes of ``[0, key.end)``,
         the hashes of chunks not hashed yet are appended, as hashing the
         tokens would have; chunks already hashed keep their hashes, matching
-        the token path, where :meth:`set_tokens` never rehashes them.
+        the token path, where :meth:`set_tokens` never rehashes them. If the
+        incoming hashes diverge from the session's cached prefix, the cached
+        state is replaced instead of mixing hashes from two different prompts.
 
         Args:
             key: Key carrying ``token_bytes`` or ``chunk_hashes``.
@@ -100,13 +115,25 @@ class Session:
             return
         hashes = self.hasher.client_chunk_hashes(key)
         with self._lock:
+            hashed_tokens = len(hashes) * self.hasher.chunk_size
+            common = min(len(hashes), self.num_chunks_processed)
+            if self.chunk_hashes[:common] != hashes[:common]:
+                self._replace_client_hashes(hashes, hashed_tokens)
+                return
+            if self.tokens and self.num_chunks_processed < len(hashes):
+                token_chunks = num_packed_tokens(self.tokens) // self.hasher.chunk_size
+                if len(hashes) >= token_chunks:
+                    self._replace_client_hashes(hashes, hashed_tokens)
+                    return
+                self._compute_hash(len(hashes))
+                if self.chunk_hashes[: len(hashes)] != hashes:
+                    self._replace_client_hashes(hashes, hashed_tokens)
+                    return
             if len(hashes) > self.num_chunks_processed:
                 self.chunk_hashes.extend(hashes[self.num_chunks_processed :])
                 self.num_chunks_processed = len(hashes)
                 self.last_prefix_hash = hashes[-1]
-            self.client_hashed_tokens = max(
-                self.client_hashed_tokens, len(hashes) * self.hasher.chunk_size
-            )
+            self.client_hashed_tokens = max(self.client_hashed_tokens, hashed_tokens)
 
     @overload
     def get_hashes(self, start: int, end: int) -> list: ...
@@ -266,6 +293,21 @@ class Session:
         """Snapshot the L1 owners whose read locks this session's lookup retained."""
         with self._lock:
             return self._prefetch_owners.copy()
+
+    def _reset_hash_state(self) -> None:
+        """Clear cached rolling-hash state. Caller must hold ``self._lock``."""
+        self.chunk_hashes.clear()
+        self.num_chunks_processed = 0
+        self.last_prefix_hash = None
+        self.client_hashed_tokens = 0
+
+    def _replace_client_hashes(self, hashes: list[Any], hashed_tokens: int) -> None:
+        """Replace token and hash state with client hashes. Caller holds lock."""
+        self.tokens = b""
+        self.chunk_hashes = list(hashes)
+        self.num_chunks_processed = len(hashes)
+        self.last_prefix_hash = hashes[-1] if hashes else None
+        self.client_hashed_tokens = hashed_tokens
 
 
 class SessionManager:

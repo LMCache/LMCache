@@ -342,3 +342,135 @@ class TestSessionManagerRemoveReturnsSession:
         """remove() on a non-existent request_id should return None."""
         mgr = SessionManager(hasher, ttl=600, cleanup_interval=None)
         assert mgr.remove("no-such-id") is None
+
+
+class TestSessionPrefixInvalidation:
+    """Verify Session never returns stale hashes after non-prefix replacement."""
+
+    @pytest.mark.parametrize(
+        "new_tokens",
+        [
+            [9, 10, 11, 12, 13, 14, 15, 16],  # equal length, diverged
+            [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],  # longer, diverged
+            [9, 10, 11, 12],  # shorter, diverged
+            [1, 2, 3, 4, 99, 98, 97, 96],  # shared chunk 0, diverged at chunk 1
+        ],
+        ids=["equal-len", "longer", "shorter", "shared-first-chunk"],
+    )
+    def test_set_tokens_diverged_invalidates_cached_hashes(
+        self, hasher: TokenHasher, session: Session, new_tokens: list[int]
+    ) -> None:
+        """Replacing tokens with a non-prefix sequence must invalidate cached hashes."""
+        tokens_a = [1, 2, 3, 4, 5, 6, 7, 8]
+        session.set_tokens(pack_token_ids(tokens_a))
+        assert session.get_hashes(0, 8) == hasher.compute_chunk_hashes(tokens_a)
+
+        session.set_tokens(pack_token_ids(new_tokens))
+        assert session.get_hashes(0) == hasher.compute_chunk_hashes(new_tokens)
+
+    def test_set_tokens_out_of_order_shorter_prefix_preserved(
+        self, hasher: TokenHasher, session: Session
+    ) -> None:
+        """Out-of-order shorter prefix must not shrink the session or lose hashes."""
+        tokens_full = [1, 2, 3, 4, 5, 6, 7, 8]
+        session.set_tokens(pack_token_ids(tokens_full))
+        expected_full = hasher.compute_chunk_hashes(tokens_full)
+        assert session.get_hashes(0, 8) == expected_full
+
+        # Late shorter prefix from another TP worker is ignored.
+        session.set_tokens(pack_token_ids(tokens_full[:4]))
+        assert session.get_hashes(0, 8) == expected_full
+
+        # Normal append preserves already-hashed prefix and extends cleanly.
+        tokens_extended = tokens_full + [9, 10, 11, 12]
+        session.set_tokens(pack_token_ids(tokens_extended))
+        assert session.get_hashes(0, 12) == hasher.compute_chunk_hashes(tokens_extended)
+
+    def test_set_tokens_after_client_chunk_hashes_invalidates_stale_hashes(
+        self, hasher: TokenHasher, session: Session
+    ) -> None:
+        """Switching from client hashes to new token_bytes clears stale hashes."""
+        tokens_a = [1, 2, 3, 4, 5, 6, 7, 8]
+        tokens_b = [9, 10, 11, 12, 13, 14, 15, 16]
+        key_a = IPCCacheServerKey.from_chunk_hashes(
+            "m", 1, 0, hasher.compute_chunk_hashes(tokens_a), 0, 8, "req-1"
+        )
+        session.update_from_key(key_a)
+        assert session.get_hashes(0, 8) == hasher.compute_chunk_hashes(tokens_a)
+
+        session.set_tokens(pack_token_ids(tokens_b))
+        assert session.get_hashes(0) == hasher.compute_chunk_hashes(tokens_b)
+
+    @pytest.mark.parametrize(
+        "new_tokens",
+        [
+            [9, 10, 11, 12, 13, 14, 15, 16],  # equal length
+            [9, 10, 11, 12],  # shorter
+            [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],  # longer (no Frankenstein)
+        ],
+        ids=["equal-len", "shorter", "longer"],
+    )
+    def test_update_from_key_diverged_client_hashes_replaces_cached_hashes(
+        self, hasher: TokenHasher, session: Session, new_tokens: list[int]
+    ) -> None:
+        """Diverged client chunk_hashes replace, never mix with, cached hashes."""
+        tokens_a = [1, 2, 3, 4, 5, 6, 7, 8]
+        key_a = IPCCacheServerKey.from_chunk_hashes(
+            "m", 1, 0, hasher.compute_chunk_hashes(tokens_a), 0, 8, "req-1"
+        )
+        session.update_from_key(key_a)
+
+        # Out-of-order shorter matching client hashes must not shrink the session.
+        key_a_short = IPCCacheServerKey.from_chunk_hashes(
+            "m", 1, 0, hasher.compute_chunk_hashes(tokens_a[:4]), 0, 4, "req-1"
+        )
+        session.update_from_key(key_a_short)
+        assert session.get_hashes(0) == hasher.compute_chunk_hashes(tokens_a)
+
+        # Diverged client hashes must replace completely.
+        expected_b = hasher.compute_chunk_hashes(new_tokens)
+        key_b = IPCCacheServerKey.from_chunk_hashes(
+            "m", 1, 0, expected_b, 0, len(new_tokens), "req-1"
+        )
+        session.update_from_key(key_b)
+        assert session.get_hashes(0) == expected_b
+
+    def test_update_from_key_client_hashes_after_unhashed_tokens(
+        self, hasher: TokenHasher
+    ) -> None:
+        """Client hashes after unhashed tokens handle diverged vs matching prefixes."""
+        tokens_a = [1, 2, 3, 4, 5, 6, 7, 8]
+        tokens_b_short = [9, 10, 11, 12]
+
+        # Diverged shorter client hashes must drop stale unhashed tokens.
+        s_diverged = Session(request_id="req-div", hasher=hasher)
+        s_diverged.set_tokens(pack_token_ids(tokens_a))
+        expected_b = hasher.compute_chunk_hashes(tokens_b_short)
+        s_diverged.update_from_key(
+            IPCCacheServerKey.from_chunk_hashes("m", 1, 0, expected_b, 0, 4, "req-div")
+        )
+        assert s_diverged.get_hashes(0) == expected_b
+
+        # Matching shorter client hashes (out-of-order TP) keep the full token prefix.
+        s_match = Session(request_id="req-match", hasher=hasher)
+        s_match.set_tokens(pack_token_ids(tokens_a))
+        s_match.update_from_key(
+            IPCCacheServerKey.from_chunk_hashes(
+                "m", 1, 0, hasher.compute_chunk_hashes(tokens_a[:4]), 0, 4, "req-match"
+            )
+        )
+        assert s_match.get_hashes(0) == hasher.compute_chunk_hashes(tokens_a)
+
+    def test_get_unfull_chunk_hash_after_non_prefix_replacement(
+        self, hasher: TokenHasher, session: Session
+    ) -> None:
+        """Unfull chunk hash after non-prefix replacement ignores stale hashes."""
+        tokens_a = [1, 2, 3, 4, 5, 6, 7, 8]
+        tokens_b_unfull = [9, 10, 11, 12, 13, 14]
+        session.set_tokens(pack_token_ids(tokens_a))
+        session.get_hashes(0, 8)
+
+        session.set_tokens(pack_token_ids(tokens_b_unfull))
+        fresh = Session(request_id="fresh", hasher=hasher)
+        fresh.set_tokens(pack_token_ids(tokens_b_unfull))
+        assert session.get_unfull_chunk_hash(6) == fresh.get_unfull_chunk_hash(6)
