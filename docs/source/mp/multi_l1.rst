@@ -33,6 +33,47 @@ write those aliases concurrently. GDS uses
 an ephemeral slab that is cleared at initialization; it does not restore
 cached objects after a server restart.
 
+**NUMA placement for lazy DRAM**
+
+On Linux, opt in per pool with ``numa_sizes_gb``. Omit the field to keep
+the usual allocation behavior. Both forms require lazy allocation, the
+common ``lmcache_native`` extension, permission to call ``mbind`` and a device
+runtime that supports registering anonymous host memory.
+
+.. code-block:: bash
+
+   lmcache server --eviction-policy LRU \
+       --l1-manager '{"type":"DRAM","tag":"dram","size_gb":64,"init_size_gb":4,"numa_sizes_gb":"auto"}'
+
+   lmcache server --eviction-policy LRU \
+       --l1-manager '{"type":"DRAM","tag":"dram","size_gb":64,"numa_sizes_gb":{"0":48,"1":16}}'
+
+Auto counts visible devices by PCI NUMA node and filters the result by
+the allocating thread's allowed memory nodes. On Ascend it can use the
+device's CPU affinity when PCI locality is unknown. If any device's
+locality is ambiguous or no mapping remains after filtering, auto starts
+with equal shares across allowed online nodes with memory. It does not
+depend on a particular product name.
+
+Auto rounds each node's current ``MemFree`` down to 64 MiB chunks. Only
+shortfalls move, first within the socket, then across sockets in order of
+NUMA distance. Equally close nodes take the overflow in proportion to
+their spare capacity. Insufficient aggregate capacity fails at startup.
+
+Explicit quotas must be positive multiples of 0.0625 GiB (64 MiB) and sum
+to ``size_gb``. If a specified node has insufficient free memory, startup
+fails without redistribution. Both modes require ``align_bytes`` at most
+64 MiB. The free-memory snapshot cannot account for concurrent allocations
+or cgroup limits. Placement changes neither worker routing nor the existing
+initial registration, lazy background expansion or pin failure handling.
+
+For ``O_DIRECT``, check the alignment of individual L1 objects. With
+``fs_native``, set ``align_bytes`` to a multiple of the filesystem block size.
+A misaligned address can fail an otherwise block-sized transfer. With
+``raw_block``, use at least ``block_align``. The ``io_uring`` backend can use
+ordinary I/O on the same direct file descriptor if fixed-buffer registration
+fails.
+
 Use these combinations of ``--l1-manager`` arguments for the six profiles:
 
 .. list-table::
