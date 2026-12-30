@@ -3,16 +3,19 @@
 
 # Standard
 from contextlib import ExitStack
+from threading import Event
 from unittest.mock import patch
 import time
 
 # Third Party
+import pytest
 import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, PrefetchResult
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l2_adapters.base import L2TaskId
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
     MockL2Adapter,
     MockL2AdapterConfig,
@@ -43,8 +46,9 @@ def wait_for_result(
     return result
 
 
-def test_lookup_budget_reads_are_linear_in_a_burst() -> None:
-    """A burst must account for outstanding lookups without quadratic reads."""
+@pytest.mark.parametrize("staggered", [False, True], ids=["burst", "staggered"])
+def test_lookup_budget_reads_are_linear(staggered: bool) -> None:
+    """Account for outstanding lookups once, even across admission passes."""
     config = L1ManagerConfig(
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=1 << 20, use_lazy=False, shm_name=""
@@ -64,22 +68,54 @@ def test_lookup_budget_reads_are_linear_in_a_burst() -> None:
             adapter_descriptors=[L2AdapterDescriptor(index=0, config=adapter_config)],
             policy=RetainPrefetchPolicy(),
         )
-        # Queue before start so all misses share a pass regardless of adapter timing.
-        ids = []
-        for i in range(8):
-            key = ObjectKey(ObjectKey.IntHash2Bytes(i), "admission", 0, 0)
-            ids.append(
-                controller.submit_prefetch_request(single_row_spec([key], layout))
-            )
+        # Hold results until all requests have reached L2. The final lookup
+        # signals the loop again so earlier results can then be collected.
+        submitted = Event()
+        query = adapter.query_lookup_and_lock_result
+        submit = adapter.submit_lookup_and_lock_task
+        hold = Event()
 
+        def notify_submit(
+            keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
+        ) -> L2TaskId:
+            task = submit(keys, group_layout_descs)
+            submitted.set()
+            return task
+
+        stack.enter_context(
+            patch.object(adapter, "submit_lookup_and_lock_task", notify_submit)
+        )
+        stack.enter_context(
+            patch.object(
+                adapter,
+                "query_lookup_and_lock_result",
+                lambda task: None if hold.is_set() else query(task),
+            )
+        )
+        ids = []
         with patch.object(
             InFlightPrefetchRequest,
             "get_max_load_bytes",
             autospec=True,
             side_effect=InFlightPrefetchRequest.get_max_load_bytes,
         ) as reads:
-            controller.start()
-            stack.callback(controller.stop)
+            if staggered:
+                controller.start()
+                stack.callback(controller.stop)
+                hold.set()
+            for i in range(8):
+                if i == 7:
+                    hold.clear()
+                submitted.clear()
+                key = ObjectKey(ObjectKey.IntHash2Bytes(i), "admission", 0, 0)
+                ids.append(
+                    controller.submit_prefetch_request(single_row_spec([key], layout))
+                )
+                if staggered:
+                    assert submitted.wait(timeout=5)
+            if not staggered:
+                controller.start()
+                stack.callback(controller.stop)
             for request_id in ids:
                 result = wait_for_result(controller, request_id)
                 assert result is not None
