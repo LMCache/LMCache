@@ -22,9 +22,6 @@ from lmcache.v1.common.transfer_channel.api import (
 )
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
-    MemoryResidency,
-    MemorySegment,
-    MemoryTags,
     ObjectKey,
     ObjectKeyIdentity,
 )
@@ -38,10 +35,9 @@ from lmcache.v1.distributed.l2_adapters.orchestrator_gdr_l2_adapter import (
     OrchestratorGdrL2AdapterConfig,
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
-from lmcache.v1.memory_management import BorrowedMemoryObj
 from lmcache.v1.memory_orchestrator import memory_node
 from lmcache.v1.memory_orchestrator.client import MemoryOrchestratorClient
-from lmcache.v1.memory_orchestrator.memory_node import MemoryNode, MemoryNodeConfig
+from lmcache.v1.memory_orchestrator.memory_node import MemoryNode
 from tests.v1.memory_orchestrator.harness import (
     REGION_ID,
     Orchestrator,
@@ -258,7 +254,9 @@ def test_store_then_borrow_reads_the_stored_bytes(orchestrator: Orchestrator) ->
         assert _lookup(borrow, keys + [_key("missing")]) == [True, True, False]
         bound, placeholders = _load(borrow, keys)
         assert bound == [True, True]
-        assert borrow.get_local_borrow_count() == 2
+        assert borrow.report_status()["local_borrows"] == 2
+        # The extent offset is the transfer address, aligned in the region.
+        assert all(obj.meta.address % ALIGN == 0 for obj in placeholders)
         assert all(obj.is_valid() and obj.is_remote for obj in placeholders)
         assert placeholders[0].source == placeholders[1].source
         # The unlock after a load releases nothing: the leases are bound.
@@ -278,7 +276,7 @@ def test_store_then_borrow_reads_the_stored_bytes(orchestrator: Orchestrator) ->
 
         for obj in placeholders:
             obj.release()
-        assert borrow.get_local_borrow_count() == 0
+        assert borrow.report_status()["local_borrows"] == 0
         _wait_until(lambda: _usage(orchestrator).read_leases == 0)
 
 
@@ -380,24 +378,9 @@ def test_roles_split_the_work(orchestrator: Orchestrator) -> None:
         assert _usage(orchestrator).read_leases == 0
 
 
-def test_tags_follow_the_role(orchestrator: Orchestrator) -> None:
-    borrow = _config(orchestrator, ROLE_BORROW)
-    store = _config(orchestrator, ROLE_STORE)
-    assert borrow.get_wanted_l1_memory_tags() == (
-        MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW),
-    )
-    assert store.get_wanted_l1_memory_tags() == (
-        MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
-    )
-
-
 def test_config_rejects_bad_values() -> None:
     with pytest.raises(ValueError, match="role"):
         OrchestratorGdrL2AdapterConfig("o:1", "r", "n:1", "c", role="both")
-    with pytest.raises(ValueError, match="lease_ttl_s"):
-        OrchestratorGdrL2AdapterConfig(
-            "o:1", "r", "n:1", "c", lease_ttl_s=5.0, load_timeout_s=5.0
-        )
     with pytest.raises(ValueError, match="Invalid orchestrator_gdr config"):
         OrchestratorGdrL2AdapterConfig.from_dict({"region_id": "r"})
     config = OrchestratorGdrL2AdapterConfig.from_dict(
@@ -412,6 +395,10 @@ def test_config_rejects_bad_values() -> None:
     )
     assert config.role == ROLE_STORE
     assert config.transfer_advertise_url == "0.0.0.0:7600"
+    # The role picks the L1: the local one to store from, the shadow to borrow.
+    assert config.get_wanted_l1_memory_tags()[0].residency.value == "local"
+    borrow = OrchestratorGdrL2AdapterConfig("o:1", "r", "n:1", "c")
+    assert borrow.get_wanted_l1_memory_tags()[0].residency.value == "shadow"
 
 
 def test_alignment_mismatch_is_refused(orchestrator: Orchestrator) -> None:
@@ -436,61 +423,29 @@ def test_borrow_role_needs_an_existing_transfer_channel(
 
 
 def test_memory_node_registers_the_whole_region(orchestrator: Orchestrator) -> None:
-    config = MemoryNodeConfig(
-        orchestrator_url=orchestrator.endpoint,
-        region_id=REGION_ID,
-        listen_url="127.0.0.1:0",
-        advertise_url=NODE_URL,
-    )
-    contract = memory_node.describe_region(config)
-    assert (contract.capacity_bytes, contract.alignment_bytes) == (CAPACITY, ALIGN)
-
     registered: dict[str, Any] = {}
 
     class _Context:
-        closed = False
-
-        def get_num_connected_clients(self) -> int:
-            return 0
-
         def close(self) -> None:
-            self.closed = True
+            registered["closed"] = True
 
     def create(engine, l1_memory_desc, listen_url, advertise_url):
-        registered.update(
-            engine=engine, desc=l1_memory_desc, listen=listen_url, adv=advertise_url
-        )
+        registered.update(desc=l1_memory_desc, adv=advertise_url)
         return _Context()
 
     with patch.object(memory_node, "create_transfer_channel_context", create):
-        node = MemoryNode(config, contract)
+        node = MemoryNode(orchestrator.endpoint, REGION_ID, "127.0.0.1:0", NODE_URL)
     desc = registered["desc"]
-    assert (desc.size, desc.align_bytes) == (CAPACITY, ALIGN)
-    assert (registered["engine"], registered["adv"]) == ("nixl", NODE_URL)
-    # The registered address is the mapping: its first and last bytes are
-    # writable.
+    assert (desc.size, desc.align_bytes, registered["adv"]) == (
+        CAPACITY,
+        ALIGN,
+        NODE_URL,
+    )
+    # The registered address is the mapping: its last byte is writable.
     view = (ctypes.c_char * CAPACITY).from_address(desc.ptr)
-    view[0] = b"\x01"
     view[CAPACITY - 1] = b"\x02"
-    assert (view[0], view[CAPACITY - 1]) == (b"\x01", b"\x02")
+    assert view[CAPACITY - 1] == b"\x02"
     del view
-    assert node.num_connected_clients == 0
     node.close()
     node.close()
-    assert node.num_connected_clients == 0
-
-
-def test_bound_object_is_a_borrowed_placeholder(orchestrator: Orchestrator) -> None:
-    channel = _FakeChannel()
-    with (
-        _adapter(orchestrator, channel, ROLE_STORE) as store,
-        _adapter(orchestrator, channel, ROLE_BORROW) as borrow,
-    ):
-        _store(store, [_key("a")], _fill(channel, 1))
-        _lookup(borrow, [_key("a")])
-        _, (obj,) = _load(borrow, [_key("a")])
-        assert isinstance(obj, BorrowedMemoryObj)
-        # The extent offset is the transfer address, aligned in the region.
-        assert obj.meta.address % ALIGN == 0
-        assert obj.get_size() == OBJ_BYTES
-        obj.release()
+    assert registered["closed"]

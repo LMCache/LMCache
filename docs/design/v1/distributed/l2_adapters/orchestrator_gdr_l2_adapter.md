@@ -96,7 +96,6 @@ Constraints:
 - The adapter reuses the process's transfer channel when P2P created one.
   Otherwise the `store` role creates it from `transfer_listen_url`, so list
   the `store` adapter before the `borrow` adapter.
-- `lease_ttl_s` must exceed `load_timeout_s` by more than one second.
 
 ## Known gaps
 
@@ -106,8 +105,10 @@ Constraints:
 - The orchestrator does not reclaim space and read leases do not expire, so
   the region only fills, and a crashed borrower's leases stay until its
   client is closed or re-registered.
-- The memory node is one process with no failover. With an anonymous DRAM
-  region its bytes die with it and the orchestrator must be reset.
+- The memory node is one process with no failover. It serves anonymous DRAM
+  only, so the region's bytes die with it and the orchestrator must be reset.
+- The adapter keeps a lease until its borrowed object is released; it sets no
+  time limit of its own.
 - The transfer channel keeps one descriptor per alignment unit, so the
   descriptor count grows with region size divided by alignment.
 - The local L1 that buffers stores is still ordinary L1 memory of the server.
