@@ -142,14 +142,21 @@ def fetch_json(
         The parsed JSON response as a dictionary.
 
     Raises:
-        CLIHTTPError: On network, HTTP (including truncated bodies), or JSON
-            decoding errors, including failures while reading a 503 error body.
-            A 401 names how to supply an API key.
+        CLIHTTPError: On network, HTTP (including truncated bodies), JSON
+            decoding errors, failures while reading a 503 error body, or a
+            top-level JSON value that is not an object. A 401 names how to
+            supply an API key.
     """
     req = urllib.request.Request(url, headers=dict(headers or {}))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode())
+            data = json.loads(resp.read().decode())
+            if not isinstance(data, dict):
+                raise CLIHTTPError(
+                    f"Invalid JSON response from {url}: expected a JSON object, "
+                    f"got {type(data).__name__}"
+                )
+            return data
     except urllib.error.HTTPError as exc:
         if exc.code == 503:
             try:

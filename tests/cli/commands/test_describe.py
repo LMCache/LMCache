@@ -617,6 +617,56 @@ class TestFetchJson:
         finally:
             server.server_close()
 
+    @pytest.mark.parametrize("body", [b"[]", b"null", b'"ready"', b"42"])
+    def test_non_object_json_rejected(self, body: bytes) -> None:
+        handler = type(
+            "_H",
+            (_MockHandler,),
+            {
+                "response_body": body,
+                "response_code": 200,
+            },
+        )
+        with HTTPServer(("127.0.0.1", 0), handler) as server:
+            port = server.server_port
+            thread = Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            try:
+                with pytest.raises(DescribeError, match="expected a JSON object"):
+                    fetch_json(f"http://127.0.0.1:{port}/status")
+            finally:
+                thread.join(timeout=5)
+
+    def test_describe_engine_rejects_non_object_models_before_probes(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        paths: list[str] = []
+
+        class Handler(_MockHandler):
+            def do_GET(self) -> None:
+                paths.append(self.path)
+                body = b"[]" if self.path == "/v1/models" else b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                with pytest.raises(SystemExit) as exit_info:
+                    DescribeCommand().execute(Namespace(target="engine", url=url))
+                assert exit_info.value.code == 1
+                stderr = capsys.readouterr().err
+                assert "expected a JSON object" in stderr
+                assert "Traceback" not in stderr
+                assert paths == ["/v1/models"]
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
 
 class TestFetchHealth:
     def test_ok(self):
