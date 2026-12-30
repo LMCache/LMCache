@@ -717,3 +717,72 @@ class TestKeyNamespacing:
             adapter, adapter.submit_lookup_and_lock_task([k_b], {0: _EMPTY_LAYOUT})
         )
         assert not bm.test(0)
+
+
+class TestLifecycleAndAccountingRegressions:
+    def test_submit_after_close_does_not_crash_on_closed_eventfd(self, adapter):
+        """Post-close submits must record failed/miss results without OSError."""
+        key = create_object_key(201)
+        obj = create_memory_obj(size=8)
+        adapter.close()
+
+        store_id = adapter.submit_store_task([key], [obj])
+        store_done = adapter.pop_completed_store_tasks()
+        assert store_id in store_done
+        assert not store_done[store_id].is_successful()
+
+        lookup_id = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        lookup_bm = adapter.query_lookup_and_lock_result(lookup_id)
+        assert lookup_bm is not None
+        assert not lookup_bm.test(0)
+
+        load_id = adapter.submit_load_task([key], [create_memory_obj(size=8)])
+        load_bm = adapter.query_load_result(load_id)
+        assert load_bm is not None
+        assert not load_bm.test(0)
+
+    def test_delete_mid_batch_dispatch_error_notifies_already_deleted_keys(
+        self, adapter
+    ):
+        """A mid-batch submit_delete error must still account for earlier deletes."""
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        keys = [create_object_key(210), create_object_key(211)]
+        objs = [create_memory_obj(size=8) for _ in keys]
+        _wait_for_store(adapter, adapter.submit_store_task(keys, objs))
+        per_key_size = objs[0].get_size()
+        assert adapter.get_usage().total_bytes_used == 2 * per_key_size
+
+        orig_submit_delete = adapter._pool.submit_delete
+        calls = 0
+
+        def _failing_second_delete(wire_key: str):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("pool shutting down")
+            return orig_submit_delete(wire_key)
+
+        adapter._pool.submit_delete = _failing_second_delete
+        adapter.delete(keys)
+
+        assert adapter.get_usage().total_bytes_used == per_key_size
+        assert listener.deleted == [[keys[0]]]
+
+    def test_store_records_usage_before_exposing_completion(self, adapter):
+        """Usage bytes must be recorded before store completion is exposed."""
+        key = create_object_key(220)
+        obj = create_memory_obj(size=8)
+        completed_visible_before_record: list[bool] = []
+        orig_record = adapter._record_stored_bytes
+
+        def _spy_record(keys, sizes):
+            completed_visible_before_record.append(bool(adapter._completed_stores))
+            orig_record(keys, sizes)
+
+        adapter._record_stored_bytes = _spy_record
+        task_id = adapter.submit_store_task([key], [obj])
+        res = _wait_for_store(adapter, task_id)
+        assert res.is_successful()
+        assert completed_visible_before_record == [False]
+        assert adapter.get_usage().total_bytes_used == obj.get_size()
