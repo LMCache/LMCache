@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""OrchestratorGdrL2Adapter against a real orchestrator process and a fake
+"""The peer adapters with a real orchestrator process as their peer and a fake
 transfer channel that copies between byte buffers."""
 
 # Standard
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 from unittest.mock import patch
@@ -26,12 +26,18 @@ from lmcache.v1.distributed.api import (
     ObjectKeyIdentity,
 )
 from lmcache.v1.distributed.l2_adapters import (
+    gdr_peer_l2_adapter,
+)
+from lmcache.v1.distributed.l2_adapters import (
     orchestrator_gdr_l2_adapter as adapter_mod,
 )
+from lmcache.v1.distributed.l2_adapters import (
+    p2p_l2_adapter,
+)
+from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.orchestrator_gdr_l2_adapter import (
     ROLE_BORROW,
     ROLE_STORE,
-    OrchestratorGdrL2Adapter,
     OrchestratorGdrL2AdapterConfig,
 )
 from lmcache.v1.distributed.memory_manager import ShadowL1MemoryManager
@@ -69,6 +75,7 @@ class _LocalObj:
 
     def __init__(self, shm_offset: int) -> None:
         self.shm_offset = shm_offset
+        self.shm_byte_length = OBJ_BYTES
 
     def get_shapes(self) -> list[torch.Size]:
         return LAYOUT.shapes
@@ -157,25 +164,40 @@ def orchestrator(tmp_path: Path) -> Iterator[Orchestrator]:
         yield running
 
 
-def _config(orchestrator: Orchestrator, role: str, **kwargs: Any):
+def _config(orchestrator: Orchestrator, role: str):
     return OrchestratorGdrL2AdapterConfig(
         orchestrator.endpoint,
         REGION_ID,
         NODE_URL,
         f"server-a-{role}",
         role=role,
-        **kwargs,
     )
+
+
+def _create(
+    orchestrator: Orchestrator, channel: Any, role: str, read_ttl_s: float = 300.0
+) -> Any:
+    """Create the role's adapter on ``channel``, or on none if it is an error."""
+    answer: dict[str, Any] = (
+        {"side_effect": channel}
+        if isinstance(channel, type)
+        else {"return_value": channel}
+    )
+    with ExitStack() as patches:
+        for module in (adapter_mod, gdr_peer_l2_adapter, p2p_l2_adapter):
+            patches.enter_context(
+                patch.object(module, "get_transfer_channel_context", **answer)
+            )
+        config = _config(orchestrator, role)
+        config.read_ttl_s = read_ttl_s
+        return adapter_mod._create_orchestrator_gdr_adapter(config)
 
 
 @contextmanager
 def _adapter(
     orchestrator: Orchestrator, channel: _FakeChannel, role: str, **kwargs: Any
-) -> Iterator[OrchestratorGdrL2Adapter]:
-    with patch.object(
-        adapter_mod, "get_transfer_channel_context", return_value=channel
-    ):
-        adapter = OrchestratorGdrL2Adapter(_config(orchestrator, role, **kwargs))
+) -> Iterator[Any]:
+    adapter = _create(orchestrator, channel, role, **kwargs)
     try:
         yield adapter
     finally:
@@ -196,18 +218,18 @@ def _wait_until(condition: Callable[[], bool]) -> None:
     _wait(lambda: True if condition() else None)
 
 
-def _store(adapter: OrchestratorGdrL2Adapter, keys, objects):
+def _store(adapter: L2AdapterInterface, keys, objects):
     task_id = adapter.submit_store_task(keys, objects)
     return _wait(lambda: adapter.pop_completed_store_tasks().get(task_id))
 
 
-def _lookup(adapter: OrchestratorGdrL2Adapter, keys) -> list[bool]:
+def _lookup(adapter: L2AdapterInterface, keys) -> list[bool]:
     task_id = adapter.submit_lookup_and_lock_task(keys, {})
     bitmap = _wait(lambda: adapter.query_lookup_and_lock_result(task_id))
     return [bitmap.test(i) for i in range(len(keys))]
 
 
-def _load(adapter: OrchestratorGdrL2Adapter, keys) -> tuple[list[bool], list[Any]]:
+def _load(adapter: L2AdapterInterface, keys) -> tuple[list[bool], list[Any]]:
     _, placeholders = ShadowL1MemoryManager().allocate(LAYOUT, len(keys))
     task_id = adapter.submit_load_task(keys, placeholders)
     bitmap = adapter.query_load_result(task_id)
@@ -285,9 +307,11 @@ def test_store_of_a_committed_key_writes_nothing(orchestrator: Orchestrator) -> 
     with _adapter(orchestrator, channel, ROLE_STORE) as store:
         objects = _fill(channel, 1)
         assert _store(store, [_key("a")], objects).bytes_transferred() == OBJ_BYTES
+        # As with a peer: a key the peer reserves nothing for fails the store.
         again = _store(store, [_key("a")], objects)
-        assert again.is_successful()
+        assert not again.is_successful()
         assert again.bytes_transferred() == 0
+        assert _usage(orchestrator).valid == 1
 
 
 def test_failed_write_aborts_and_the_key_stays_a_miss(
@@ -320,6 +344,22 @@ def test_unlock_releases_a_reservation_that_was_not_loaded(
         _wait_until(lambda: _usage(orchestrator).read_leases == 0)
         # Nothing is left to bind.
         assert _load(borrow, [_key("a")])[0] == [False]
+
+
+def test_lease_past_the_read_ttl_is_returned(orchestrator: Orchestrator) -> None:
+    channel = _FakeChannel()
+    with (
+        _adapter(orchestrator, channel, ROLE_STORE) as store,
+        _adapter(orchestrator, channel, ROLE_BORROW, read_ttl_s=0.05) as borrow,
+    ):
+        _store(store, [_key("a")], _fill(channel, 1))
+        # Too short a lease to read under: the adapter drops the hit and, as
+        # with a peer's lock, never unlocks it.
+        assert _lookup(borrow, [_key("a")]) == [False]
+        assert _usage(orchestrator).read_leases == 1
+        time.sleep(0.1)
+        _lookup(borrow, [_key("missing")])
+        assert _usage(orchestrator).read_leases == 0
 
 
 def test_released_object_refuses_a_read(orchestrator: Orchestrator) -> None:
@@ -402,24 +442,15 @@ def test_config_rejects_bad_values() -> None:
 
 
 def test_alignment_mismatch_is_refused(orchestrator: Orchestrator) -> None:
-    channel = _FakeChannel(align=2 * ALIGN)
-    with (
-        patch.object(adapter_mod, "get_transfer_channel_context", return_value=channel),
-        pytest.raises(ValueError, match="alignment"),
-    ):
-        OrchestratorGdrL2Adapter(_config(orchestrator, ROLE_BORROW))
+    with pytest.raises(ValueError, match="alignment"):
+        _create(orchestrator, _FakeChannel(align=2 * ALIGN), ROLE_BORROW)
 
 
 def test_borrow_role_needs_an_existing_transfer_channel(
     orchestrator: Orchestrator,
 ) -> None:
-    with (
-        patch.object(
-            adapter_mod, "get_transfer_channel_context", side_effect=RuntimeError
-        ),
-        pytest.raises(RuntimeError, match="needs a transfer channel"),
-    ):
-        OrchestratorGdrL2Adapter(_config(orchestrator, ROLE_BORROW))
+    with pytest.raises(RuntimeError, match="needs a transfer channel"):
+        _create(orchestrator, RuntimeError, ROLE_BORROW)
 
 
 def test_memory_node_registers_the_whole_region(orchestrator: Orchestrator) -> None:

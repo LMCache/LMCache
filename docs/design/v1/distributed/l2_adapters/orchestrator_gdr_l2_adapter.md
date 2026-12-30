@@ -14,13 +14,21 @@ This design lets such a server use the region as an L2: it stores chunks into
 the region over RDMA and loads hits from the region straight into GPU memory,
 without the bytes passing through its own host memory.
 
+To the server, the orchestrator and the process that serves the region's
+bytes are one more P2P peer: the orchestrator answers what a peer MP server
+answers (lookup and lock, unlock, reserve write, finish write) and the memory
+node is the peer's transfer channel. So the existing peer adapters do the
+work, and the only new client-side code is a peer RPC client that calls the
+orchestrator.
+
 ## Components
 
 | Component | Role |
 |---|---|
 | Orchestrator (existing) | Metadata only: keys, extents, write reservations, read leases |
 | Memory node (new, `lmcache.v1.memory_orchestrator.memory_node`) | Maps the whole region and registers it with a transfer channel as one block at address 0, so an extent offset is a remote transfer address. Uses no GPU and takes no part in a transfer |
-| `orchestrator_gdr` L2 adapter (new) | Runs in the MP server. Talks to the orchestrator for metadata and to the memory node for bytes |
+| `OrchestratorPeerClient` (new) | Has the peer RPC client's methods and answers them from the orchestrator |
+| `p2p_gdr` and `p2p` L2 adapters (existing) | Run in the MP server unchanged, with the client above in place of the peer RPC client. L2 type `orchestrator_gdr` picks one by role |
 | Shadow L1 and `NicDmaContext` (existing) | Hold placeholders for borrowed objects and read them into the GPU staging region |
 
 ```
@@ -41,37 +49,38 @@ buffer and its store controller is inert, so one adapter instance cannot both
 store from a local buffer and fill the shadow L1. A server therefore
 configures the adapter twice, with different `client_id` values:
 
-| Role | Bound L1 | Serves |
-|---|---|---|
-| `store` | local DRAM L1, tags `(DRAM, LOCAL)` | stores; lookups always miss |
-| `borrow` | shadow L1, tags `(DRAM, SHADOW)` | lookups and loads; stores succeed with zero bytes |
+| Role | Adapter | Bound L1 | Serves |
+|---|---|---|---|
+| `store` | `p2p`, writes enabled | local DRAM L1, tags `(DRAM, LOCAL)` | stores; lookups always miss |
+| `borrow` | `p2p_gdr` | shadow L1, tags `(DRAM, SHADOW)` | lookups and loads; stores succeed with zero bytes |
 
 A server that only populates the region configures the `store` role alone.
 
-## Store path
+## Peer calls
 
-1. The store controller submits a chunk held in the local L1.
-2. The adapter calls `ReserveWrite` for the key and its size.
-3. It writes the chunk from the L1 buffer to the granted extent with one
-   transfer-channel write to the memory node.
-4. It calls `FinishWrite`, or `AbortWrite` when the write failed or timed out.
+| Peer call | Orchestrator call |
+|---|---|
+| lookup and lock | `ReserveRead`, one lease per hit; the hit's address is the extent's offset and the payload size |
+| unlock | `FinishRead` of the key's oldest lease |
+| reserve write | `ReserveWrite`; only a new grant gets an address |
+| finish write | `FinishWrite` for the written keys, `AbortWrite` for the others |
 
-A key that already exists in the region is not written again.
+The store and load paths are those of the peer adapters: a store is one
+transfer-channel write from the local L1 to the granted extents; a load binds
+the shadow L1 placeholder to the lease and offset, and `NicDmaContext` reads
+it from the memory node into the GPU staging region at retrieve.
 
-## Load path
+Two things differ from a peer MP server:
 
-1. Lookup calls `ReserveRead`. A grant is a hit; the adapter keeps the lease
-   as a reservation with the extent's offset and size.
-2. Load binds the shadow L1 placeholder to the lease, the offset and the
-   source `<memory_node_url>/<region_id>`. No bytes move.
-3. On retrieve, `NicDmaContext` groups placeholders by source and calls the
-   adapter's `read_many`, which issues one transfer-channel read from the
-   memory node into the GPU staging region.
-4. When the last reader releases the object, the adapter calls `FinishRead`.
-   Unlocking a reservation that was never bound releases it the same way.
+- A peer drops a read lock after its read TTL, and the borrowing adapter
+  stops tracking a lease then. The orchestrator never drops a lease, so the
+  client returns one that was not unlocked within the read TTL (300 s).
+- As with a peer, a store fails when the peer reserves nothing for one of its
+  keys. A key that is already in the region is such a key, so storing it
+  again reports a failed store and writes nothing.
 
-Orchestrator RPCs are synchronous gRPC, so lookups, lease releases and stores
-run on the adapter's worker threads, not on the caller.
+Orchestrator RPCs are synchronous gRPC; the client runs them on one worker
+thread, in order, and answers through the futures the adapters expect.
 
 ## Configuration
 
@@ -107,17 +116,19 @@ Constraints:
   client is closed or re-registered.
 - The memory node is one process with no failover. It serves anonymous DRAM
   only, so the region's bytes die with it and the orchestrator must be reset.
-- The adapter keeps a lease until its borrowed object is released; it sets no
-  time limit of its own.
 - The transfer channel keeps one descriptor per alignment unit, so the
   descriptor count grows with region size divided by alignment.
 - The local L1 that buffers stores is still ordinary L1 memory of the server.
-- The adapter imports two private read-handle classes from the GDR peer
-  adapter; they should move to a shared module.
+- `OrchestratorPeerClient` subclasses `P2PClient` without opening its gRPC
+  channel, and the peer adapter base gained a `_create_peer_client` hook for
+  it. A shared peer-client interface would be cleaner.
+- The static `p2p`/`p2p_gdr` path has no peer health check: an unreachable
+  orchestrator makes each lookup a miss.
 
 ## Testing
 
-Unit tests run the adapter against a real orchestrator process and a fake
-byte-buffer transfer channel: store then borrow round trip, lease counts,
-aborted writes, unlock of unbound reservations, close with live borrows, role
-split, alignment mismatch, and memory-node registration.
+Unit tests run the peer adapters against a real orchestrator process and a
+fake byte-buffer transfer channel: store then borrow round trip, lease counts,
+aborted writes, unlock of unbound reservations, return of a lease past the
+read TTL, close with live borrows, role split, alignment mismatch, and
+memory-node registration.
