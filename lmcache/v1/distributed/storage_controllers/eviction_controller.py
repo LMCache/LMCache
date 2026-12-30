@@ -164,31 +164,34 @@ class L1EvictionController(EvictionController):
         eviction_ratio = self._eviction_config.eviction_ratio
 
         while not self._stop_flag.wait(1):
-            used_bytes, total_bytes = self._l1_manager.get_memory_usage()
-            if self._eviction_config.extra_logging_enabled:
-                self._maybe_log_memory_usage(used_bytes, total_bytes)
-            usage = 0 if total_bytes == 0 else used_bytes / total_bytes
-            if usage < watermark:
-                logger.debug(
-                    "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
+            try:
+                used_bytes, total_bytes = self._l1_manager.get_memory_usage()
+                if self._eviction_config.extra_logging_enabled:
+                    self._maybe_log_memory_usage(used_bytes, total_bytes)
+                usage = 0 if total_bytes == 0 else used_bytes / total_bytes
+                if usage < watermark:
+                    logger.debug(
+                        "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
+                        usage,
+                        watermark,
+                    )
+                    self._publish_skipped(usage, watermark)
+                    continue
+
+                logger.info(
+                    "L1 memory usage %.2f above watermark %.2f; triggering eviction.",
                     usage,
                     watermark,
                 )
-                self._publish_skipped(usage, watermark)
-                continue
-
-            logger.info(
-                "L1 memory usage %.2f above watermark %.2f; triggering eviction.",
-                usage,
-                watermark,
-            )
-            actions = self._eviction_policy.get_eviction_actions(
-                eviction_ratio,
-                key_eligible_filter=self._l1_manager.is_key_evictable,
-            )
-            for action in actions:
-                self._execute_eviction_action(action)
-            self._publish_triggered(usage, watermark)
+                actions = self._eviction_policy.get_eviction_actions(
+                    eviction_ratio,
+                    key_eligible_filter=self._l1_manager.is_key_evictable,
+                )
+                for action in actions:
+                    self._execute_eviction_action(action)
+                self._publish_triggered(usage, watermark)
+            except Exception:
+                logger.exception("Unexpected error during L1 eviction cycle.")
 
     def _execute_eviction_action(self, action: EvictionAction) -> None:
         if action.destination == EvictionDestination.DISCARD:
@@ -309,7 +312,13 @@ class L2EvictionController(StorageControllerInterface):
             # calling into it.
             with self._states_lock:
                 for state in self._adapter_states:
-                    self._check_and_evict(state)
+                    try:
+                        self._check_and_evict(state)
+                    except Exception:
+                        logger.exception(
+                            "Unexpected error during L2 eviction for adapter %d.",
+                            state.adapter_id,
+                        )
 
     def _check_and_evict(self, state: L2AdapterEvictionState):
         if state.eviction_policy.support_isolation and self._quota_manager is not None:
