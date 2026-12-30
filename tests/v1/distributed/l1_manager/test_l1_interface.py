@@ -29,6 +29,7 @@ def key(index: int) -> ObjectKey:
 
 class RecordingListener(L1ManagerListener):
     def __init__(self) -> None:
+        self.deleted: list[ObjectKey] = []
         self.written: list[ObjectKey] = []
         self.read_reserved: list[ObjectKey] = []
         self.read_finished: list[ObjectKey] = []
@@ -49,7 +50,7 @@ class RecordingListener(L1ManagerListener):
         pass
 
     def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) -> None:
-        pass
+        self.deleted.extend(keys)
 
     def on_l1_keys_accessed(self, keys: list[ObjectKey]) -> None:
         pass
@@ -103,6 +104,23 @@ def test_write_commit_read_release(l1: L1ManagerInterface) -> None:
     assert l1.unsafe_read([key(1)])[key(1)][0] is not L1Error.SUCCESS
     assert listener.read_reserved == [key(1)]
     assert listener.read_finished == [key(1)]
+
+
+def test_finish_read_defers_deletion_for_staged_key(l1: L1ManagerInterface) -> None:
+    listener = RecordingListener()
+    l1.register_listener(listener)
+    staged, other = key(1), key(2)
+    keys = [staged, other]
+    l1.reserve_write([staged], [False], LAYOUT, tag="idle")
+    l1.reserve_write(keys, [True, True], LAYOUT, tag="temp")
+    l1.finish_write_and_reserve_read(keys, tag="temp")
+
+    assert l1.finish_read(keys) == dict.fromkeys(keys, L1Error.SUCCESS)
+    assert listener.read_finished == keys
+    assert listener.deleted == [other]
+
+    l1.finish_write_and_delete([staged], tag="idle")
+    assert listener.deleted == [other, staged]
 
 
 def test_unregister_waits_for_active_read_callback(l1: L1ManagerInterface) -> None:
