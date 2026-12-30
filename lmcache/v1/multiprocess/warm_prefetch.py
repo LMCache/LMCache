@@ -9,13 +9,15 @@ downstream reader to pin for.
 The table tracks in-flight warm prefetches: ``submit`` starts one and returns an
 opaque request id; ``poll`` reports its status (pending, then completed) and
 drops it once the load finishes. Status is observed reactively by the caller --
-there is no background polling -- and these calls do not block. A job whose
-status is never polled to completion simply lingers until a later cleanup drops
-it; since nothing is pinned, no L1 is held.
+there is no background polling -- and these calls do not block. Submits and polls
+sweep a bounded batch of jobs idle for more than ten minutes, including
+their unclaimed controller results. This does not interrupt loads or evict warmed keys.
 """
 
 # Standard
+from collections import OrderedDict
 from dataclasses import dataclass
+from time import monotonic
 import threading
 import uuid
 
@@ -36,6 +38,12 @@ PENDING = "pending"
 COMPLETED = "completed"
 UNKNOWN = "unknown"
 
+# Match the coordinator's default abandonment interval, but keep jobs alive
+# while a client is polling them, even if the load takes longer.
+_IDLE_SECONDS = 600.0
+# Reclaim faster than one new job per submit, but bound the work after a burst.
+_SWEEP_BATCH = 8
+
 
 @dataclass(frozen=True)
 class WarmStatus:
@@ -44,7 +52,7 @@ class WarmStatus:
     Attributes:
         state: ``"pending"`` (load still running), ``"completed"`` (loaded), or
             ``"unknown"`` (no such request id -- already completed-and-consumed,
-            or never submitted).
+            expired, or never submitted).
         found_keys: Keys loaded into L1 (only meaningful when ``completed``).
         total_keys: Keys originally requested (only meaningful when
             ``completed``).
@@ -69,7 +77,7 @@ class WarmPrefetchJobs:
     def __init__(self) -> None:
         """Initialize an empty table."""
         self._lock = threading.Lock()
-        self._jobs: dict[str, PrefetchHandle] = {}
+        self._jobs: OrderedDict[str, tuple[float, PrefetchHandle]] = OrderedDict()
 
     def submit(
         self,
@@ -94,8 +102,7 @@ class WarmPrefetchJobs:
             )
         )
         request_id = uuid.uuid4().hex
-        with self._lock:
-            self._jobs[request_id] = handle
+        self._track_job(storage_manager, request_id, handle)
         return request_id
 
     def poll(
@@ -112,10 +119,10 @@ class WarmPrefetchJobs:
         Returns:
             A :class:`WarmStatus`. The first poll that observes completion drops
             the job (and pops the controller's result bookkeeping), so later
-            polls for the same id return ``UNKNOWN``.
+            polls for the same id return ``UNKNOWN``. An id idle for more than
+            ten minutes also returns ``UNKNOWN``.
         """
-        with self._lock:
-            handle = self._jobs.get(request_id)
+        handle = self._track_job(storage_manager, request_id)
         if handle is None:
             return WarmStatus(state=UNKNOWN)
 
@@ -137,3 +144,37 @@ class WarmPrefetchJobs:
             found_keys=found_keys,
             total_keys=handle.total_requested_keys,
         )
+
+    def _track_job(
+        self,
+        storage_manager: StorageManager,
+        request_id: str,
+        submitted: PrefetchHandle | None = None,
+    ) -> PrefetchHandle | None:
+        """Register a submission or refresh a live poll, sweeping idle jobs."""
+        active = submitted
+        expired = []
+        with self._lock:
+            now = monotonic()
+            cutoff = now - _IDLE_SECONDS
+            for _ in range(_SWEEP_BATCH):
+                if not self._jobs or next(iter(self._jobs.values()))[0] >= cutoff:
+                    break
+                _, (_, handle) = self._jobs.popitem(last=False)
+                expired.append(handle)
+
+            # A poll can name an expired job beyond this batch.
+            if submitted is None and request_id in self._jobs:
+                last_seen, handle = self._jobs.pop(request_id)
+                if last_seen < cutoff:
+                    expired.append(handle)
+                else:
+                    active = handle
+            if active is not None:
+                self._jobs[request_id] = (now, active)
+
+        # Do not nest the job lock with the controller's result lock.
+        # NO_LOCK jobs have no reader to release, even after completion.
+        for handle in expired:
+            storage_manager.abandon_prefetch_task(handle)
+        return active

@@ -198,14 +198,13 @@ class PrefetchService:
             "status": "completed", "found_keys", "total_keys"}``.
 
         Raises:
-            NotFound: unknown id (already completed-and-consumed, or never
-                submitted).
+            NotFound: unknown id (already consumed, expired, or never submitted).
         """
         status = self._jobs.poll(self._engine.storage_manager, request_id)
         if status.state == UNKNOWN:
             raise NotFound(
                 f"unknown prefetch request_id={request_id!r} "
-                f"(already completed or never submitted)"
+                "(already consumed, expired, or never submitted)"
             )
         if status.state == COMPLETED:
             return {
