@@ -825,3 +825,41 @@ class TestBigtableL2Adapter:
 
         adapter.pop_completed_store_tasks()
         adapter.close()
+
+    def test_close_waits_for_in_flight_store_work(self):
+        cfg = create_test_config()
+        cfg.layer_group_size = 0
+        adapter = BigtableL2Adapter(cfg)
+        key = create_test_key(1)
+        obj = create_test_memory_obj(0x5A, 4096)
+
+        started = threading.Event()
+        release = threading.Event()
+        snapshot: list[bytes] = []
+
+        def slow_prepare(byte_array):
+            started.set()
+            release.wait(timeout=5.0)
+            snapshot.append(bytes(byte_array))
+            return b"prepared"
+
+        with mock.patch(
+            "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter._prepare_bytes",
+            side_effect=slow_prepare,
+        ):
+            adapter.submit_store_task([key], [obj])
+            assert started.wait(timeout=5.0)
+
+            close_thread = threading.Thread(target=adapter.close)
+            close_thread.start()
+            try:
+                close_thread.join(timeout=0.2)
+                assert (
+                    close_thread.is_alive()
+                ), "close() returned before in-flight executor work finished"
+            finally:
+                release.set()
+            close_thread.join(timeout=5.0)
+            assert not close_thread.is_alive()
+
+        assert snapshot == [b"\x5a" * 4096]
