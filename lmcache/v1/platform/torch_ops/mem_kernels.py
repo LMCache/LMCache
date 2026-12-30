@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from typing import Tuple
+from typing import Any, Tuple
 import ctypes
 
 # Third Party
@@ -11,10 +11,12 @@ from lmcache.lmcache_native import (
     EngineKVFormat,
     TransferDirection,
 )
+from lmcache.v1.platform._device_detect import get_device_spec, get_torch_device
 from lmcache.v1.platform.torch_ops._kv_format import _format_spec
 from lmcache.v1.platform.torch_ops._tensor_from_ptr import (
     _copy_bytes_with_tensor,
     _get_copy_lib,
+    _runtime_entry_point,
     _tensor_from_ptr,
 )
 
@@ -271,6 +273,57 @@ def single_layer_kv_transfer(
                     )
 
 
+def _current_stream_handle() -> int:
+    """Return the raw handle of the caller's current device stream.
+
+    ``0`` is the legacy default stream, which is also what a runtime uses when
+    no stream is recorded, so callers that never entered a stream keep working.
+    """
+    torch_dev, device_type = get_torch_device()
+    if torch_dev is None or not torch_dev.is_available():
+        return 0
+    is_initialized = getattr(torch_dev, "is_initialized", None)
+    if is_initialized is not None and not is_initialized():
+        return 0
+    spec = get_device_spec(device_type)
+    if spec is None:
+        return 0
+    return spec.get_stream_handle(torch_dev.current_stream())
+
+
+def _copy_within_pin_chunks(
+    memcpy_async: Any,
+    dest: int,
+    src: int,
+    nbytes: int,
+    host_buffer_offset: int,
+    host_buffer_alignments: int,
+    stream: int,
+) -> None:
+    """Issue one asynchronous copy per host pin chunk.
+
+    A copy that crosses a registered host-pin boundary fails (#6617); the
+    asynchronous entry point does not split it, so split it here from the host
+    side.
+    """
+    copied = 0
+    while copied < nbytes:
+        to_boundary = host_buffer_alignments - (
+            (host_buffer_offset + copied) % host_buffer_alignments
+        )
+        chunk = min(nbytes - copied, to_boundary)
+        ret = memcpy_async(
+            ctypes.c_void_p(dest + copied),
+            ctypes.c_void_p(src + copied),
+            ctypes.c_size_t(chunk),
+            ctypes.c_int(4),  # default copy kind
+            ctypes.c_void_p(stream),
+        )
+        if ret != 0:
+            raise RuntimeError(f"Asynchronous copy failed with error code {ret}")
+        copied += chunk
+
+
 def lmcache_memcpy_async(
     dest: int | torch.Tensor,
     src: int | torch.Tensor,
@@ -279,32 +332,22 @@ def lmcache_memcpy_async(
     host_buffer_offset: int,
     host_buffer_alignments: int,
 ):
-    """
-    Python fallback for lmcache_memcpy_async.
+    """Python fallback for lmcache_memcpy_async.
 
-    - Tensor mode (non-CUDA devices like HPU): uses .to(device) + copy_()
-    - Pointer mode with libcudart: uses synchronous cudaMemcpy (cudaMemcpyDefault)
-    - Pointer mode without libcudart: uses CPU tensor copy
+    In pointer mode with a GPU runtime it issues the asynchronous copy on the
+    caller's current stream, so work queued there first (the gather kernel that
+    fills the staging buffer) completes; it never synchronises the device. The
+    host side is split at pin-registration boundaries (#6617). Without such a
+    runtime, and in tensor mode, it copies through tensors.
 
-    Unlike the C++ version (which uses cudaMemcpyAsync and must split copies
-    at cudaHostRegister boundaries), this Python fallback does NOT need
-    alignment-based chunking because:
-    - cudaMemcpy (synchronous) handles cross-cudaHostRegister boundaries
-      internally via staging buffers
-    - CPU tensor copy has no alignment constraints
-    - Tensor mode bypasses raw pointers entirely
-
-    dest:
-        - If int: raw memory pointer (used for CUDA/CPU devices where we
-          work with pointers).
-        - If torch.Tensor: tensor object (used for non-CUDA/CPU devices
-          where we operate on tensor objects directly).
-
-    src:
-        - If int: raw memory pointer (used for CUDA/CPU devices where we
-          work with pointers).
-        - If torch.Tensor: tensor object (used for non-CUDA/CPU devices
-          where we operate on tensor objects directly).
+    Args:
+        dest: Destination raw pointer or tensor.
+        src: Source raw pointer or tensor.
+        nbytes: Number of bytes to copy.
+        direction: ``H2D`` or ``D2H``.
+        host_buffer_offset: Byte offset of the host pointer inside the pinned
+            arena.
+        host_buffer_alignments: Pin registration alignment, a power of two.
     """
     # 1. Power of two check (kept for API compatibility)
     if host_buffer_alignments <= 0 or (
@@ -344,20 +387,25 @@ def lmcache_memcpy_async(
         )
 
     libcudart = _get_copy_lib()
-    if libcudart is not None and hasattr(libcudart, "cudaMemcpy"):
-        try:
-            # Synchronous cudaMemcpy handles cross-cudaHostRegister boundaries
-            # internally — no manual alignment splitting needed.
-            ret = libcudart.cudaMemcpy(
-                ctypes.c_void_p(dest),
-                ctypes.c_void_p(src),
-                ctypes.c_size_t(nbytes),
-                ctypes.c_int(4),  # cudaMemcpyDefault
-            )
-            if ret != 0:
-                raise RuntimeError(f"cudaMemcpy failed with error code {ret}")
-        except AttributeError:
-            raise
-    else:
-        # Pure CPU copy — no alignment constraints.
+    memcpy_async = _runtime_entry_point(libcudart, "memcpy_async")
+    if memcpy_async is None:
+        # No runtime exposes the async entry point, or there is no GPU runtime
+        # at all: copy through tensors, which is ordered by the tensor library's
+        # own stream handling.
         _copy_bytes_with_tensor(dest, src, nbytes)
+        return
+    # The copy belongs to the caller's current stream, exactly as the compiled
+    # path issues it. Anything queued there before this call -- the gather
+    # kernel that fills a staging buffer -- therefore completes first, and no
+    # explicit synchronization is needed. The gate is the asynchronous entry
+    # point, not the synchronous one: a runtime that spells only the
+    # asynchronous form must still take this path rather than the tensor copy.
+    _copy_within_pin_chunks(
+        memcpy_async,
+        dest,
+        src,
+        nbytes,
+        host_buffer_offset,
+        host_buffer_alignments,
+        _current_stream_handle(),
+    )
