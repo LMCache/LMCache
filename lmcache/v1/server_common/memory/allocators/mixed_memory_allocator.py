@@ -35,11 +35,19 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
     """
 
     def __init__(
-        self, size: int, use_paging: bool = False, use_hugepages: bool = False, **kwargs
+        self,
+        size: int,
+        use_paging: bool = False,
+        use_hugepages: bool = False,
+        rdma_segment_bytes: int = 0,
+        **kwargs,
     ) -> None:
         """
         :param int size: The size of the pinned memory in bytes.
         :param bool use_hugepages: Whether to use hugepages.
+        :param int rdma_segment_bytes: When > 0, imposes an RDMA-shard
+            segment boundary so no allocation crosses a card shard and
+            enables best-of-two spread allocation across segments.
         """
 
         self.numa_mapping = kwargs.get("numa_mapping", None)
@@ -60,6 +68,15 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         self.size = size
 
         segment_bytes = memory_management.pinned_pool_segment_bytes(size)
+        # RDMA sharding may require a coarser segment boundary (one per
+        # EFA card shard).  Use the smaller of the two when both apply so
+        # both the device registration constraint and the RDMA shard
+        # constraint are satisfied.
+        if rdma_segment_bytes > 0:
+            if segment_bytes is not None:
+                segment_bytes = min(segment_bytes, rdma_segment_bytes)
+            else:
+                segment_bytes = rdma_segment_bytes
         if use_paging and segment_bytes is not None:
             # Pages are laid out back to back, so one could lie across a
             # boundary between two host registrations.
@@ -94,6 +111,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 self.buffer,
                 align_bytes=self.align_bytes,
                 segment_bytes=segment_bytes,
+                spread_across_segments=rdma_segment_bytes > 0,
             )
 
         self.host_mem_lock = threading.Lock() if not use_paging else nullcontext()

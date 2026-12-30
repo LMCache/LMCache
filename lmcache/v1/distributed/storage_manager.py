@@ -54,6 +54,10 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import (
     L2ReconfigureError,
 )
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
+from lmcache.v1.distributed.l2_adapters.valkey.sharded_rdma_worker_pool import (
+    DEFAULT_MAX_MR_SIZE_BYTES,
+    compute_layout,
+)
 from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.distributed.serde import create_serde_processor
 from lmcache.v1.distributed.storage_controllers import (
@@ -137,6 +141,37 @@ class StorageManager:
         """
         with ExitStack() as cleanup:
             self._event_bus = get_event_bus()
+
+            # Inject RDMA shard-segment config into L1 when a sharded RDMA
+            # adapter is configured.  This must happen before the L1 managers
+            # are built so the allocator's segment boundaries match the EFA
+            # card shards.
+            for ac in config.l2_adapter_config.adapters:
+                if (
+                    getattr(ac, "transport", None) == "rdma"
+                    and len(getattr(ac, "rdma_interfaces", ())) > 1
+                ):
+                    num_cards = len(ac.rdma_interfaces)
+                    max_mr = getattr(ac, "max_mr_size", DEFAULT_MAX_MR_SIZE_BYTES)
+                    for l1_cfg in config.l1_manager_configs:
+                        mem_cfg = l1_cfg.memory_config
+                        align = mem_cfg.align_bytes or 4096
+                        shard_size, _, _, _ = compute_layout(
+                            mem_cfg.size_in_bytes,
+                            num_cards,
+                            max_mr,
+                            align_bytes=align,
+                        )
+                        if shard_size > 0 and mem_cfg.rdma_segment_bytes == 0:
+                            mem_cfg.rdma_segment_bytes = shard_size
+                            logger.info(
+                                "RDMA sharding: %d cards, segment_bytes=%d "
+                                "injected into L1 config %s",
+                                num_cards,
+                                shard_size,
+                                l1_cfg.tag,
+                            )
+                    break  # only one RDMA adapter expected
 
             # L1 Managers:
             self._l1_managers: list[L1ManagerInterface] = create_l1_managers(

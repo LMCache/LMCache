@@ -361,6 +361,13 @@ class L1MemoryManagerConfig:
     mlock: bool = False
     """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
+    rdma_segment_bytes: int = 0
+    """ Internal — do not set manually.  Computed by the storage manager from
+    ``l1_size // num_efa_cards`` when a sharded RDMA adapter is configured.
+    When > 0, the allocator divides the arena into segments of this size so
+    no object crosses a shard boundary, and enables best-of-two spread
+    allocation so batches fan out across all EFA cards. """
+
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
 
