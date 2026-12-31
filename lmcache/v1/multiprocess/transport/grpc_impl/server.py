@@ -38,14 +38,12 @@ class _GeneratedServicer:
         handlers: dict[str, GrpcRequestHandler],
         normal_slots: threading.BoundedSemaphore,
         affinity_pool: AffinityThreadPool,
-        affinity_submit_lock: threading.Lock,
         serialized_handler_lock: threading.Lock,
     ) -> None:
         self._binding = binding
         self._handlers = handlers
         self._normal_slots = normal_slots
         self._affinity_pool = affinity_pool
-        self._affinity_submit_lock = affinity_submit_lock
         self._serialized_handler_lock = serialized_handler_lock
 
     def __getattr__(self, method_name: str) -> Callable[..., Any]:
@@ -116,12 +114,11 @@ class _GeneratedServicer:
                 registered.requires_client_affinity
             ):
                 affinity_key = client_affinity_key(context)
-                with self._affinity_submit_lock:
-                    future = self._affinity_pool.submit(
-                        registered.handler,
-                        *payloads,
-                        affinity_key=affinity_key,
-                    )
+                future = self._affinity_pool.submit(
+                    registered.handler,
+                    *payloads,
+                    affinity_key=affinity_key,
+                )
                 result = future.result()
             elif registered.handler_type is HandlerType.BLOCKING:
                 # gRPC already runs this call on a worker. Bound handler
@@ -169,7 +166,6 @@ class GrpcMultiprocessServer(GrpcMultiprocessServerBase):
             rpc_client,
         )
         self._normal_slots = threading.BoundedSemaphore(max_cpu_workers)
-        self._affinity_submit_lock = threading.Lock()
         # HandlerType.SERIALIZED is a transport-neutral single-main-loop contract.
         self._serialized_handler_lock = threading.Lock()
         try:
@@ -201,7 +197,6 @@ class GrpcMultiprocessServer(GrpcMultiprocessServerBase):
             handlers,
             self._normal_slots,
             self._affinity_pool,
-            self._affinity_submit_lock,
             self._serialized_handler_lock,
         )
 

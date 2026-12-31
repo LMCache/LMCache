@@ -258,7 +258,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if launcher is not None:
         launcher.stop_plugins()
     get_event_bus().stop()
-    request_server.close()
+    request_server.close(wait=True)
     engine.close()
     shutdown_grpc_otel_metrics()
     logger.info("LMCache HTTP server stopped")

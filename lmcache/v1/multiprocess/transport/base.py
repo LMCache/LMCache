@@ -12,6 +12,6 @@ class RequestServer(Protocol):
         """Start accepting request transport traffic."""
         ...
 
-    def close(self) -> None:
-        """Close the server and release its transport resources."""
+    def close(self, *, wait: bool = False) -> None:
+        """Stop request admission and optionally wait for handlers to finish."""
         ...
