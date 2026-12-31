@@ -179,6 +179,70 @@ A full docstring must include:
   backend-specific regression coverage with the adapter and exercise any
   changed shared behavior through the common contract.
 
+### 4.7 Stable Interfaces and General Workflows
+
+In this section, the **public interface** is every public function (method or
+property without a leading `_`) of every public class (class without a leading
+`_`). A **general workflow** is code that serves every implementation of a
+contract: the storage manager, the store, prefetch and eviction controllers and
+their main loops, and the server's request path.
+
+- **Interface semantics are general and self-contained.** A class or function
+  must make sense without knowing how any other module is implemented. Test: you
+  can write its docstring without naming another module. Do not add a parameter,
+  flag, field, or return value that exists only for one caller's special case,
+  and do not bend an interface to work around a bug in another module; fix the
+  bug where it is.
+- **The public interface is frozen by default.** Do not add a public function
+  to a public class, add a public class, or change the arguments of an existing
+  public function (add, remove, rename, retype, or change a default) unless the
+  PR links an issue or design doc in which a CODEOWNER of the affected path
+  approved that interface. A large new feature gets this approval through its
+  design doc (Section 5.1), which must list the interface changes. A bug fix or
+  a small feature works within the existing interface.
+- **General workflows do not know the concrete type of their inputs.** Do not
+  add an `if` branch for one kind of input: no `isinstance` against a concrete
+  L1 manager, L2 adapter, module, or config subclass, no comparison of type
+  names, and no `getattr` probing for an attribute only some implementations
+  have. Two things are not such branches: selecting and constructing an
+  implementation at the registration or config-parsing boundary (Section 4.5),
+  and dispatching over the workflow's own closed set of commands (for example
+  `AddAdapterOp` / `RemoveAdapterOp`).
+- **Specialized logic belongs in policy classes.** A policy class implements a
+  general contract that the core module calls without knowing which policy it
+  holds, for example
+  [`StorePolicy`](../lmcache/v1/distributed/storage_controllers/store_policy.py),
+  [`PrefetchPolicy`](../lmcache/v1/distributed/storage_controllers/prefetch_policy.py),
+  and the eviction policies. Put behavior for one deployment mode, backend, or
+  input type in a policy implementation, not in the controller.
+- **A data class serves one contract.** Do not build a catch-all context or
+  info object that gathers fields for several unrelated modules and is passed
+  through the code. Pass each module only what it uses, and do not add a field
+  to a shared data class because a single consumer needs it.
+- **When the rules conflict, stop.** If the change seems to need both a new
+  interface and a type branch, or no existing policy contract fits, do not pick
+  the smaller violation. Open an issue (agents: ask the user) and get the
+  interface approved first.
+
+Existing code that breaks these rules is not a precedent; do not copy it.
+
+Bad -- the general workflow asks what kind of L1 manager it holds:
+
+```python
+region_count = (
+    manager.memory_region_count()
+    if isinstance(manager, DevDaxL1Manager)
+    else 1
+)
+```
+
+Good -- the controller calls the policy contract and never learns which policy
+or which adapters it is working with:
+
+```python
+plan = self._policy.select_store_targets(keys, routing_descriptors)
+```
+
 ---
 
 ## 5. New Functionality
@@ -436,8 +500,8 @@ Reviews should **not** focus on:
 
 | Severity | Meaning | Examples |
 |----------|---------|----------|
-| **error** | Must fix before merge | Missing SPDX header, missing type hints on public function, missing docstring on public function, new feature with zero tests, cross-class private member access, poor architectural decision, ambiguous return values, `assert` used for runtime validation, **breaking change that leaves unchanged callers broken** |
-| **warning** | Should fix | Docstring could be more detailed, tests that test implementation details, user-facing feature with no end-to-end test (Section 5.2), naming could be clearer, code could be more modular, missing `strict=True` on `zip` of parallel lists, **caller assumptions weakened without audit** |
+| **error** | Must fix before merge | Missing SPDX header, missing type hints on public function, missing docstring on public function, new feature with zero tests, cross-class private member access, public interface added or its arguments changed without a linked CODEOWNER-approved issue or design doc (Section 4.7), new branch on a concrete input type in a general workflow (Section 4.7), poor architectural decision, ambiguous return values, `assert` used for runtime validation, **breaking change that leaves unchanged callers broken** |
+| **warning** | Should fix | Docstring could be more detailed, tests that test implementation details, user-facing feature with no end-to-end test (Section 5.2), naming could be clearer, code could be more modular, catch-all data class that carries fields for unrelated modules (Section 4.7), missing `strict=True` on `zip` of parallel lists, **caller assumptions weakened without audit** |
 | **info** | Suggestion only, non-blocking | Optional naming improvement, minor refactor for readability, style preference, **backwards-compatible extension where a cleaner API break might be justified** |
 
 ### 9.3 Reviewer Guidelines
@@ -496,3 +560,12 @@ Hard requirements targeting the common failure modes of AI-generated code.
 - No speculative config options, hooks, or abstractions for problems the
   codebase does not have. New code should read as if the module's original
   author wrote it.
+
+### 10.4 Do Not Reshape Interfaces for the Task at Hand
+
+- Solve the task inside the existing public interface (Section 4.7). Do not add
+  a public function, add an argument, or widen a data class because it is the
+  shortest path to the current fix.
+- Do not add a branch for one input type to a general workflow. Put the
+  specialized behavior in a policy class.
+- If neither is possible, stop and ask the user before writing the code.

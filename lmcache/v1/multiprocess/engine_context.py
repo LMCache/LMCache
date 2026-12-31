@@ -8,12 +8,15 @@ import threading
 
 # First Party
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
+from lmcache.v1.common.cache_kind import LMCacheSDKCacheKind
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
+    REPLACES_UNFULL_CHUNK_ATTRIBUTE,
     UNFULL_CHUNK_ATTRIBUTE,
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -23,7 +26,7 @@ from lmcache.v1.distributed.config import UNFULL_CHUNK_L1_TAG, StorageManagerCon
 from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.mp_observability.event_bus import EventBus, get_event_bus
-from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.multiprocess.session import Session, SessionManager
 from lmcache.v1.transport.errors import InvalidRequestError
 
 logger = init_logger(__name__)
@@ -97,7 +100,7 @@ def finish_lookup_read(
     ctx: "MPCacheServerContext",
     key: IPCCacheServerKey,
     obj_keys: list[ObjectKey],
-    l1_owners: dict[ObjectKey, int] | None = None,
+    l1_owners: dict[ObjectKey, L1ManagerId] | None = None,
     desc: ShardReplicationDesc | None = None,
 ) -> None:
     """Release a lookup's read locks on ``obj_keys``, each object group the
@@ -119,7 +122,7 @@ def finish_lookup_read(
             desc.num_kv_readers(obj_key.object_group_id), []
         ).append(obj_key)
     for read_locks, group_keys in by_read_locks.items():
-        ctx.storage_manager.finish_read_prefetched(
+        ctx.storage_manager.finish_read(
             group_keys, read_locks=read_locks, l1_owners=l1_owners
         )
 
@@ -148,6 +151,17 @@ def _shard_geometry(desc: ShardReplicationDesc) -> tuple[tuple[int, int], ...]:
     return groups if any(group != (1, 1) for group in groups) else ()
 
 
+_LayoutKey = str | tuple[str, int] | tuple[str, LMCacheSDKCacheKind]
+
+
+def _layout_key(model: str, size: int, engine_id: str | None) -> _LayoutKey:
+    """A worker can register both KV and query tensors under one engine ID."""
+    if engine_id is None:
+        return model, size
+    query = LMCacheSDKCacheKind.QUERY
+    return (engine_id, query) if query.base_model_name(model) != model else engine_id
+
+
 class LayoutDescRegistry:
     """Layouts keyed by engine ID or a legacy (model, world size) pair.
 
@@ -162,7 +176,7 @@ class LayoutDescRegistry:
     """
 
     def __init__(self) -> None:
-        self._registry: dict[str | tuple[str, int], LayoutDescEntry] = {}
+        self._registry: dict[_LayoutKey, LayoutDescEntry] = {}
         self._lock = threading.Lock()
 
     def register(
@@ -209,7 +223,7 @@ class LayoutDescRegistry:
                 is invalid for the world size and object groups.
         """
         model_key = (model_name, world_size)
-        key = engine_id if engine_id is not None else model_key
+        key = _layout_key(model_name, world_size, engine_id)
         attn_desc = replace(attn_desc, world_size=world_size)
         if (
             shard_replication_desc.num_object_groups
@@ -297,7 +311,7 @@ class LayoutDescRegistry:
             engine_id: The ID used at registration, if supplied.
         """
         model_key = (model_name, world_size)
-        key = engine_id if engine_id is not None else model_key
+        key = _layout_key(model_name, world_size, engine_id)
         with self._lock:
             entry = self._registry.get(key)
             if entry is None or entry.model_key != model_key:
@@ -310,7 +324,7 @@ class LayoutDescRegistry:
             entry.ref_count -= 1
 
     def get_by_engine_id(self, engine_id: str) -> LayoutDescEntry | None:
-        """Return only the active registration for this engine."""
+        """Return the active KV registration for this engine."""
         with self._lock:
             return self._registry.get(engine_id)
 
@@ -479,7 +493,7 @@ class LayoutDescRegistry:
         self, model: str, size: int, engine_id: str | None
     ) -> LayoutDescEntry | None:
         if engine_id is not None:
-            entry = self._registry.get(engine_id)
+            entry = self._registry.get(_layout_key(model, size, engine_id))
             return (
                 entry
                 if entry is not None and entry.model_key == (model, size)
@@ -540,9 +554,10 @@ class MPCacheServerContext:
         )
         self._storage_manager = StorageManager(storage_manager_config)
         self._stores_unfull_chunks = any(
-            m.config.tag == UNFULL_CHUNK_L1_TAG
-            for m in self._storage_manager.l1_managers()
+            c.tag == UNFULL_CHUNK_L1_TAG
+            for c in storage_manager_config.l1_manager_configs
         )
+        self._is_multi_l1 = len(storage_manager_config.l1_manager_configs) > 1
         if not self._stores_unfull_chunks:
             logger.info(
                 "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
@@ -628,16 +643,20 @@ class MPCacheServerContext:
         """The storage manager instance."""
         return self._storage_manager
 
-    def get_read_owners(self, request_id: str) -> dict[ObjectKey, int] | None:
-        """Get the exact prefetch owners for a request, or None for legacy single L1.
+    def get_read_owners(self, request_id: str) -> dict[ObjectKey, L1ManagerId] | None:
+        """Get the L1 owner of each key a request's lookup read-locked.
 
         Args:
             request_id: Request whose lookup acquired the read locks.
 
+        Returns:
+            The lookup's map from key to the id of the L1 that holds it, or
+            ``None`` when a single L1 holds every key.
+
         Raises:
             ValueError: A multi-L1 retrieve has no live lookup session.
         """
-        if not self._storage_manager.is_multi_l1:
+        if not self._is_multi_l1:
             return None
         session = self._session_manager.get(request_id)
         if session is None:
@@ -741,6 +760,9 @@ class MPCacheServerContext:
             key is tagged with the registration's effective full chunk size
             and marked ``UNFULL_CHUNK_ATTRIBUTE``: the write policy places it in
             the unfull-chunk L1, and it is never stored to L2.
+            When this unfull chunk replaces an older one that the request's
+            own lookup locked, each key also carries that one's hash in
+            ``REPLACES_UNFULL_CHUNK_ATTRIBUTE``.
 
         Raises:
             ValueError: If ``key.worker_id`` is ``None`` or ``key.end`` is
@@ -763,10 +785,72 @@ class MPCacheServerContext:
                 token_hasher.chunk_size,
             )
         ]
+        replaced_hash = self._replaced_unfull_chunk_hash(
+            key, session, unfull_hash, token_hasher.chunk_size
+        )
         # Each key owns its extra_attributes copy.
         for unfull_key in unfull_keys:
             unfull_key.extra_attributes[UNFULL_CHUNK_ATTRIBUTE] = True
+            if replaced_hash is not None:
+                unfull_key.extra_attributes[REPLACES_UNFULL_CHUNK_ATTRIBUTE] = (
+                    replaced_hash
+                )
         return unfull_keys
+
+    @staticmethod
+    def _replaced_unfull_chunk_hash(
+        key: IPCCacheServerKey,
+        session: Session,
+        unfull_hash: bytes,
+        chunk_size: int,
+    ) -> bytes | None:
+        """Find the older unfull chunk saved by the request from the earlier
+        rounds that will be invalidated and replaced by this request.
+
+        Args:
+            key: The key whose unfull chunk is being resolved.
+            session: The request's session, as its lookup left it, with its
+                tokens set from ``key``.
+            unfull_hash: The hash of the unfull chunk ending ``key``.
+            chunk_size: Effective full chunk size of the registered context.
+
+        Returns:
+            The old unfull chunk's hash, or None when ``key.end`` is off the
+            grid (a longer prompt's lookup never probes it), the request's
+            lookup locked no unfull chunk below ``key.end``, or the unfull
+            chunk ending ``key`` is the one it locked (a retrieve, or a
+            store of the same tokens).
+        """
+        lookup_key = session.lookup_ipc_key
+        if lookup_key is None or session.prefetch_hit_chunks < 0:
+            return None
+        grid = int(
+            (lookup_key.request_configs or {}).get("lmcache.hint.unfull_chunk_grid", 0)
+        )
+        if not grid or key.end % grid:
+            return None
+        locked = {obj_key.chunk_hash for obj_key in session.get_prefetch_owners()}
+        if unfull_hash in locked:
+            return None
+        hit_tokens = session.prefetch_hit_chunks * chunk_size
+        last_boundary = min(lookup_key.end, hit_tokens + chunk_size - 1, key.end - 1)
+        # The lookup's candidates, as it ordered them: its exact end, then
+        # its grid points, longest first.
+        candidates = (
+            [lookup_key.end] if hit_tokens < lookup_key.end <= last_boundary else []
+        )
+        candidates.extend(
+            boundary
+            for boundary in range(last_boundary // grid * grid, hit_tokens, -grid)
+            if boundary != lookup_key.end
+        )
+        for boundary in candidates:
+            candidate = TokenHasher.hash_to_bytes(
+                session.get_unfull_chunk_hash(boundary)
+            )
+            if candidate in locked:
+                return candidate
+        return None
 
     @staticmethod
     def _compute_shm_pool_info(

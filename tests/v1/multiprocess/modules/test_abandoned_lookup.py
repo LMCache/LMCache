@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Tests for a lookup whose request ends before the engine asks for its
-result: its read locks are released when the session is destroyed."""
+result: its prefetch task is abandoned when the session is destroyed."""
 
 # Standard
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +15,7 @@ from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     PrefetchHandle,
@@ -30,7 +31,9 @@ REQUEST_ID = "req-abandoned"
 CHUNK_SIZE = 256
 NUM_CHUNKS = 3
 OWNERS = {
-    ObjectKey(chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0): 11
+    ObjectKey(
+        chunk_hash=ObjectKey.IntHash2Bytes(i), model_name="m", kv_rank=0
+    ): L1ManagerId(11)
     for i in range(2)
 }
 
@@ -87,36 +90,21 @@ def _expire_session(module: LookupModule, ctx: MagicMock) -> None:
     [(_end_session, 600.0), (_expire_session, -1.0)],
     ids=["end_session", "session_ttl"],
 )
-def test_ended_request_releases_the_locks_of_its_unconsumed_lookup(
+def test_ended_request_abandons_its_unconsumed_lookup(
     destroy_session: Callable[[LookupModule, MagicMock], None], session_ttl: float
 ) -> None:
-    """The locks the storage manager hands over are released on the L1 that
-    holds them, and the lookup no longer counts as active."""
+    """The lookup's prefetch task is handed back to the storage manager,
+    which owns every release, and the lookup no longer counts as active."""
     module, ctx = _module_with_unconsumed_lookup(session_ttl)
-    ctx.storage_manager.abandon_prefetch_task.return_value = OWNERS
     active_before = module.report_status()["active_prefetch_jobs"]
 
     destroy_session(module, ctx)
 
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
-        list(OWNERS), read_locks=1, l1_owners=OWNERS
-    )
-    assert active_before == 1
-    assert module.report_status()["active_prefetch_jobs"] == 0
-
-
-def test_ended_request_releases_nothing_the_storage_manager_keeps() -> None:
-    """A lookup still in progress, or one whose locks are past their TTL, is
-    abandoned but not released here: the storage manager hands over no lock."""
-    module, ctx = _module_with_unconsumed_lookup()
-    ctx.storage_manager.abandon_prefetch_task.return_value = {}
-
-    module.end_session(REQUEST_ID)
-
     ctx.storage_manager.abandon_prefetch_task.assert_called_once_with(
         ctx.storage_manager.submit_prefetch_task.return_value
     )
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
+    assert active_before == 1
     assert module.report_status()["active_prefetch_jobs"] == 0
 
 
@@ -130,15 +118,19 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
         l2_hit_cells=[Bitmap(NUM_CHUNKS)],
         l1_owners=OWNERS,
     )
-    assert module.query_prefetch_status(REQUEST_ID) == 2 * CHUNK_SIZE
+    assert (
+        module.query_prefetch_status(REQUEST_ID).restorable_hit_tokens == 2 * CHUNK_SIZE
+    )
 
     module.end_session(REQUEST_ID)
 
     ctx.storage_manager.abandon_prefetch_task.assert_not_called()
-    ctx.storage_manager.finish_read_prefetched.assert_not_called()
+    ctx.storage_manager.finish_read.assert_not_called()
 
 
 def test_unregister_during_lookup_keeps_original_readers() -> None:
+    """The prefetch declares the reader count of the engine that looked up,
+    so abandoning it after that engine unregistered releases that many."""
     ctx = MagicMock()
     registry = ctx.layout_desc_registry = LayoutDescRegistry()
     model = ("m", 2, MemoryLayoutDesc([], []))
@@ -165,10 +157,10 @@ def test_unregister_during_lookup_keeps_original_readers() -> None:
     ctx.event_bus.has_subscribers.side_effect = retire_a
     module.lookup(key, 2, engine_id="a")
     (row,) = ctx.storage_manager.submit_prefetch_task.call_args.args[0].key_groups
-    owners = dict.fromkeys(row.keys, 11)
-    ctx.storage_manager.abandon_prefetch_task.return_value = owners
     module.end_session(REQUEST_ID)
     assert registry.get_chunk_size("m", 2) == 512
-    ctx.storage_manager.finish_read_prefetched.assert_called_once_with(
-        list(owners), read_locks=2, l1_owners=owners
+    assert row.num_kv_readers == 2
+    ctx.storage_manager.abandon_prefetch_task.assert_called_once_with(
+        ctx.storage_manager.submit_prefetch_task.return_value
     )
+    ctx.storage_manager.finish_read.assert_not_called()

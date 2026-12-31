@@ -76,21 +76,22 @@ def _run_scope(tmp_path: Path, pr_body: str) -> dict[str, object]:
 def test_empty_body_falls_back_to_full_matrix(tmp_path: Path) -> None:
     assert _run_scope(tmp_path, "") == {
         "python_versions": ["3.11", "3.12", "3.13", "3.14"],
-        "cpu_os": ["ubuntu-22.04", "macos-latest"],
+        "cpu_os": ["ubuntu-24.04", "macos-latest"],
         "rust": False,
     }
 
 
-def test_checked_subsets_and_rust(tmp_path: Path) -> None:
-    body = """
+@pytest.mark.parametrize("ubuntu", ["ubuntu-22.04", "ubuntu-24.04"])
+def test_checked_subsets_and_rust(tmp_path: Path, ubuntu: str) -> None:
+    body = f"""
 - [x] `py3.12`
 - [X] `py3.13`
-* [x] `ubuntu-22.04`
+* [x] `{ubuntu}`
 - [x] `rust`
 """
     assert _run_scope(tmp_path, body) == {
         "python_versions": ["3.12", "3.13"],
-        "cpu_os": ["ubuntu-22.04"],
+        "cpu_os": ["ubuntu-24.04"],
         "rust": True,
     }
 
@@ -104,6 +105,6 @@ def test_crlf_and_unrelated_text_ignored(tmp_path: Path) -> None:
     )
     assert _run_scope(tmp_path, body) == {
         "python_versions": ["3.14"],
-        "cpu_os": ["ubuntu-22.04", "macos-latest"],
+        "cpu_os": ["ubuntu-24.04", "macos-latest"],
         "rust": False,
     }

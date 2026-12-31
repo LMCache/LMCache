@@ -1,0 +1,69 @@
+# cibuildwheel configuration of the Intel XPU/SYCL wheels: one wheel per CPython
+# ABI, all built against the torch XPU release of the target vLLM XPU runtime.
+#
+# build_xpu_artifacts.yml passes it with `cibuildwheel --config-file`, which
+# replaces the CUDA [tool.cibuildwheel] table in pyproject.toml, and supplies
+# the values it derives from the runtime image's torch:
+#   CIBW_MANYLINUX_X86_64_IMAGE  docker.io/pytorch/manylinux2_28-builder@sha256:...,
+#                                the xpu-<torch.version.git_version> builder that
+#                                built that torch (glibc 2.28, matching DPC++)
+#   CIBW_PROJECT_REQUIRES_PYTHON LMCache's requires-python plus torch's
+#   TORCH_XPU_VERSION            torch.__version__, e.g. 2.15.0+xpu
+#   XPU_SYCL_RUNTIME_VERSION     the intel-sycl-rt that torch pins, e.g. 2026.1.2
+#   SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE  wheel version, e.g. 0.5.10+xpu
+#
+# Local run (Docker): export the variables above, then
+#   python -m cibuildwheel --platform linux --config-file .github/cibuildwheel/xpu.toml
+
+[tool.cibuildwheel]
+# torch's Linux XPU wheels and PyTorch's XPU builder image are x86_64 only.
+build = "cp3*-manylinux_x86_64"
+# No free-threaded CPythons (identifiers such as cp314t-manylinux_x86_64): the
+# extensions do not declare free-threading support, so importing LMCache
+# re-enables the GIL, and those builds compile grpcio and other dependencies
+# from source.
+skip = "*t-*"
+environment-pass = [
+    "TORCH_XPU_VERSION",
+    "XPU_SYCL_RUNTIME_VERSION",
+    "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE",
+]
+# Retargets the copied torch build pin and writes PIP_CONSTRAINT's file.
+before-all = "bash {project}/.github/scripts/cibw_xpu_before_all.sh {project}"
+# The builder image keeps DPC++ off PATH. Append it: cibuildwheel's build
+# Python must stay first. PIP_CONSTRAINT is the file before-all writes into
+# cibuildwheel's /project copy; it also pins torch in each test venv.
+environment = { BUILD_WITH_SYCL = "1", MAX_JOBS = "$(nproc)", PATH = "$PATH:/opt/intel/oneapi/compiler/latest/bin", PIP_EXTRA_INDEX_URL = "https://download.pytorch.org/whl/xpu", PIP_CONSTRAINT = "/project/cibw-xpu-constraints.txt" }
+# dlopen each extension of every wheel against the torch it was built for; no
+# GPU needed. The smoke job in build_xpu_artifacts.yml repeats these checks only
+# for the runtime image's Python, against that image's own torch.
+test-command = [
+    "python {project}/.github/scripts/assert_native_ops.py lmcache.xpu_ops",
+    "python {project}/.github/scripts/assert_native_ops.py lmcache.lmcache_native",
+    "python {project}/.github/scripts/assert_native_ops.py lmcache.lmcache_fs",
+    "python {project}/.github/scripts/assert_native_ops.py lmcache.lmcache_redis",
+]
+
+[tool.cibuildwheel.linux]
+# torch and the oneAPI/SYCL runtime libraries come from the runtime environment.
+repair-wheel-command = """
+auditwheel repair \
+  --plat manylinux_2_28_x86_64 \
+  --exclude 'libtorch*.so*' \
+  --exclude 'libc10*.so*' \
+  --exclude 'libsycl.so*' \
+  --exclude 'libze_loader.so*' \
+  --exclude 'libur_loader.so*' \
+  --exclude 'libOpenCL.so*' \
+  --exclude 'libiomp5.so*' \
+  --exclude 'libtbb.so*' \
+  --exclude 'libmkl_sycl*.so*' \
+  --exclude 'libmkl_intel_ilp64.so*' \
+  --exclude 'libmkl_intel_lp64.so*' \
+  --exclude 'libmkl_core.so*' \
+  --exclude 'libsvml.so*' \
+  --exclude 'libimf.so*' \
+  --exclude 'libirng.so*' \
+  --exclude 'libintlc.so*' \
+  -w {dest_dir} {wheel}
+"""

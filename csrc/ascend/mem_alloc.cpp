@@ -3,6 +3,7 @@
 #include "mem_alloc.h"
 #include "managed_mem.h"
 #include <acl/acl.h>
+#include <cstdint>
 #include <cstdlib>  // for std::getenv
 #include <cstring>  // for strerror
 #include <errno.h>
@@ -10,8 +11,28 @@
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <torch_npu/csrc/core/npu/NPUFunctions.h>
+
+namespace {
+
+// aclrtMallocHost and aclrtHostRegister fail with 107002 on a thread before
+// torch_npu has bound a context (e.g. MP server L1 allocation before init()).
+void ensure_acl_context() {
+  aclrtContext ctx = nullptr;
+  if (aclrtGetCurrentContext(&ctx) == ACL_SUCCESS && ctx != nullptr) {
+    return;
+  }
+  int32_t dev = 0;
+  if (c10_npu::GetDevice(&dev) != ACL_SUCCESS) {
+    dev = 0;
+  }
+  c10_npu::SetDevice(static_cast<c10::DeviceIndex>(dev));
+}
+
+}  // namespace
 
 uintptr_t alloc_pinned_ptr(std::size_t size, unsigned int flags) {
+  ensure_acl_context();
   void* ptr = nullptr;
   // no flags
   aclError err = aclrtMallocHost(&ptr, size);
@@ -49,6 +70,7 @@ void free_pinned_ptr(uintptr_t ptr) {
  * This function is potentially slow for the mbind
  */
 uintptr_t alloc_pinned_numa_ptr(std::size_t size, int node) {
+  ensure_acl_context();
   void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (ptr == MAP_FAILED) {
