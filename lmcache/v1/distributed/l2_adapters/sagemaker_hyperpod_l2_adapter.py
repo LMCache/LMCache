@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 # Standard
+from collections.abc import Coroutine
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 import asyncio
@@ -219,6 +220,12 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
         self._lock = threading.Lock()
         self._closed = False
         self._inflight: set[Future[Any]] = set()
+        # Submissions that passed the closed check but have not scheduled
+        # their coroutine yet. close() waits for them before stopping the
+        # event loop so a racing submit cannot hit a closed loop.
+        self._submitting = 0
+        self._submits_idle = threading.Event()
+        self._submits_idle.set()
         self._releasing_leases: set[SageMakerHyperPodLease] = set()
 
         self._loop = asyncio.new_event_loop()
@@ -295,17 +302,20 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
         if len(keys) != len(objects):
             raise ValueError("keys and objects must have equal lengths")
         task_id = self._allocate_task_id()
-        if self._closed:
+        if not self._begin_submit():
             self._complete_closed_store(task_id)
             return task_id
 
         keys_snapshot = list(keys)
         objects_snapshot = list(objects)
         sizes = [obj.get_size() for obj in objects_snapshot]
-        future = asyncio.run_coroutine_threadsafe(
-            self._store(keys_snapshot, objects_snapshot),
-            self._loop,
-        )
+        try:
+            future = self._schedule(self._store(keys_snapshot, objects_snapshot))
+        finally:
+            self._end_submit()
+        if future is None:
+            self._complete_closed_store(task_id)
+            return task_id
         self._track_future(
             future,
             lambda done: self._finish_store(
@@ -346,16 +356,18 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
             fires. Retained leases are held until :meth:`submit_unlock`.
         """
         task_id = self._allocate_task_id()
-        if self._closed:
+        future: Future[Any] | None = None
+        if self._begin_submit():
+            keys_snapshot = list(keys)
+            try:
+                future = self._schedule(self._lookup(keys_snapshot))
+            finally:
+                self._end_submit()
+        if future is None:
             with self._lock:
                 self._completed_lookups[task_id] = Bitmap(len(keys))
-            self._lookup_efd.notify()
+            self._signal(self._lookup_efd)
             return task_id
-        keys_snapshot = list(keys)
-        future = asyncio.run_coroutine_threadsafe(
-            self._lookup(keys_snapshot),
-            self._loop,
-        )
         self._track_future(
             future,
             lambda done: self._finish_lookup(task_id, keys_snapshot, done),
@@ -417,17 +429,19 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
         if len(keys) != len(objects):
             raise ValueError("keys and objects must have equal lengths")
         task_id = self._allocate_task_id()
-        if self._closed:
+        future: Future[Any] | None = None
+        if self._begin_submit():
+            keys_snapshot = list(keys)
+            objects_snapshot = list(objects)
+            try:
+                future = self._schedule(self._load(keys_snapshot, objects_snapshot))
+            finally:
+                self._end_submit()
+        if future is None:
             with self._lock:
                 self._completed_loads[task_id] = Bitmap(len(keys))
-            self._load_efd.notify()
+            self._signal(self._load_efd)
             return task_id
-        keys_snapshot = list(keys)
-        objects_snapshot = list(objects)
-        future = asyncio.run_coroutine_threadsafe(
-            self._load(keys_snapshot, objects_snapshot),
-            self._loop,
-        )
         self._track_future(
             future,
             lambda done: self._finish_load(task_id, keys_snapshot, done),
@@ -486,6 +500,12 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
             if self._closed:
                 return
             self._closed = True
+            inflight = list(self._inflight)
+
+        # Let submissions that already passed the closed check schedule
+        # their coroutine, then cancel it together with the other work.
+        self._submits_idle.wait()
+        with self._lock:
             inflight = list(self._inflight)
 
         for task in inflight:
@@ -712,7 +732,7 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
             )
         if stored_keys:
             self._notify_keys_stored(stored_keys, stored_sizes)
-        self._store_efd.notify()
+        self._signal(self._store_efd)
 
     def _finish_lookup(
         self,
@@ -737,7 +757,7 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
             self._completed_lookups[task_id] = bitmap
         if accessed:
             self._notify_keys_accessed(accessed)
-        self._lookup_efd.notify()
+        self._signal(self._lookup_efd)
 
     def _finish_load(
         self,
@@ -761,7 +781,7 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
             self._completed_loads[task_id] = bitmap
         if accessed:
             self._notify_keys_accessed(accessed)
-        self._load_efd.notify()
+        self._signal(self._load_efd)
         self._schedule_release(transient_leases)
 
     def _track_future(
@@ -785,7 +805,42 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
     def _complete_closed_store(self, task_id: L2TaskId) -> None:
         with self._lock:
             self._completed_stores[task_id] = L2StoreResult(False, 0)
-        self._store_efd.notify()
+        self._signal(self._store_efd)
+
+    def _begin_submit(self) -> bool:
+        # Register a submission unless the adapter is closed. Returns True
+        # when the caller may schedule work (it must then call
+        # _end_submit), False when the adapter is closed.
+        with self._lock:
+            if self._closed:
+                return False
+            self._submitting += 1
+            self._submits_idle.clear()
+            return True
+
+    def _end_submit(self) -> None:
+        with self._lock:
+            self._submitting -= 1
+            if self._submitting == 0:
+                self._submits_idle.set()
+
+    def _schedule(self, coro: Coroutine[Any, Any, Any]) -> Future[Any] | None:
+        # Schedule coro on the adapter loop, or return None if the loop is
+        # already stopped or closed. The coroutine is closed in that case so
+        # it is not reported as never awaited.
+        try:
+            return asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except RuntimeError:
+            coro.close()
+            logger.warning("SageMaker HyperPod L2 event loop is not running")
+            return None
+
+    def _signal(self, notifier: Any) -> None:
+        # Notify unless close() already closed the notifier.
+        try:
+            notifier.notify()
+        except (OSError, ValueError):
+            logger.debug("SageMaker HyperPod L2 notifier already closed")
 
     def _allocate_task_id(self) -> L2TaskId:
         with self._lock:

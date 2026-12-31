@@ -8,10 +8,11 @@ from __future__ import annotations
 
 # Standard
 from collections import defaultdict
+from collections.abc import Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 import asyncio
 import os
 import shutil
@@ -285,6 +286,12 @@ class HFBucketL2Adapter(L2AdapterInterface):
 
         self._lock = threading.Lock()
         self._closed = False
+        # Submissions that passed the closed check but have not scheduled
+        # their coroutine yet. close() waits for them before stopping the
+        # event loop so a racing submit cannot hit a closed loop.
+        self._submitting = 0
+        self._submits_idle = threading.Event()
+        self._submits_idle.set()
 
         self._download_tmp_root = config.download_tmp_dir.expanduser()
         self._download_tmp_root.mkdir(parents=True, exist_ok=True)
@@ -337,15 +344,23 @@ class HFBucketL2Adapter(L2AdapterInterface):
                 closed = True
             else:
                 closed = False
+                self._submitting += 1
+                self._submits_idle.clear()
 
         if closed:
-            self._store_efd.notify()
+            self._signal(self._store_efd)
             return task_id
 
-        asyncio.run_coroutine_threadsafe(
-            self._execute_store(list(keys), list(objects), task_id),
-            self._loop,
-        )
+        try:
+            scheduled = self._schedule(
+                self._execute_store(list(keys), list(objects), task_id)
+            )
+        finally:
+            self._end_submit()
+        if not scheduled:
+            with self._lock:
+                self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
+            self._signal(self._store_efd)
         return task_id
 
     def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
@@ -364,15 +379,21 @@ class HFBucketL2Adapter(L2AdapterInterface):
                 closed = True
             else:
                 closed = False
+                self._submitting += 1
+                self._submits_idle.clear()
 
         if closed:
-            self._lookup_efd.notify()
+            self._signal(self._lookup_efd)
             return task_id
 
-        asyncio.run_coroutine_threadsafe(
-            self._execute_lookup(list(keys), task_id),
-            self._loop,
-        )
+        try:
+            scheduled = self._schedule(self._execute_lookup(list(keys), task_id))
+        finally:
+            self._end_submit()
+        if not scheduled:
+            with self._lock:
+                self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
+            self._signal(self._lookup_efd)
         return task_id
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Optional[Bitmap]:
@@ -401,15 +422,23 @@ class HFBucketL2Adapter(L2AdapterInterface):
                 closed = True
             else:
                 closed = False
+                self._submitting += 1
+                self._submits_idle.clear()
 
         if closed:
-            self._load_efd.notify()
+            self._signal(self._load_efd)
             return task_id
 
-        asyncio.run_coroutine_threadsafe(
-            self._execute_load(list(keys), list(objects), task_id),
-            self._loop,
-        )
+        try:
+            scheduled = self._schedule(
+                self._execute_load(list(keys), list(objects), task_id)
+            )
+        finally:
+            self._end_submit()
+        if not scheduled:
+            with self._lock:
+                self._completed_load_tasks[task_id] = Bitmap(len(keys))
+            self._signal(self._load_efd)
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Optional[Bitmap]:
@@ -463,9 +492,14 @@ class HFBucketL2Adapter(L2AdapterInterface):
         return MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+
+        # Let submissions that already passed the closed check schedule
+        # their coroutine, so it is cancelled with the other loop tasks.
+        self._submits_idle.wait()
 
         async def _stop_tasks() -> None:
             tasks = [
@@ -511,6 +545,31 @@ class HFBucketL2Adapter(L2AdapterInterface):
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
+    def _end_submit(self) -> None:
+        with self._lock:
+            self._submitting -= 1
+            if self._submitting == 0:
+                self._submits_idle.set()
+
+    def _schedule(self, coro: Coroutine[Any, Any, Any]) -> bool:
+        # Schedule coro on the adapter loop. Returns False if the loop is
+        # already stopped or closed; the coroutine is closed in that case so
+        # it is not reported as never awaited.
+        try:
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except RuntimeError:
+            coro.close()
+            logger.warning("HFBucketL2Adapter event loop is not running")
+            return False
+        return True
+
+    def _signal(self, notifier: Any) -> None:
+        # Notify unless close() already closed the notifier.
+        try:
+            notifier.notify()
+        except (OSError, ValueError):
+            logger.debug("HFBucketL2Adapter notifier already closed")
+
     def _get_next_task_id_locked(self) -> L2TaskId:
         task_id = self._next_task_id
         self._next_task_id += 1
@@ -550,7 +609,7 @@ class HFBucketL2Adapter(L2AdapterInterface):
 
         if stored_keys:
             self._notify_keys_stored(stored_keys, stored_sizes)
-        self._store_efd.notify()
+        self._signal(self._store_efd)
 
     async def _execute_lookup(
         self,
@@ -578,7 +637,7 @@ class HFBucketL2Adapter(L2AdapterInterface):
                 accessed.append(key)
             self._completed_lookup_tasks[task_id] = bitmap
 
-        self._lookup_efd.notify()
+        self._signal(self._lookup_efd)
         if accessed:
             self._notify_keys_accessed(accessed)
 
@@ -601,7 +660,7 @@ class HFBucketL2Adapter(L2AdapterInterface):
 
         with self._lock:
             self._completed_load_tasks[task_id] = bitmap
-        self._load_efd.notify()
+        self._signal(self._load_efd)
 
     async def _execute_delete(
         self,

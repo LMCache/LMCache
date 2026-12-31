@@ -830,3 +830,84 @@ def test_client_arena_mapping_is_read_only_on_linux() -> None:
     finally:
         shm.close()
         shm.unlink()
+
+
+def _make_adapter() -> SageMakerHyperPodL2Adapter:
+    return SageMakerHyperPodL2Adapter(
+        SageMakerHyperPodL2AdapterConfig(url="sagemaker-hyperpod://127.0.0.1:9200")
+    )
+
+
+def test_submit_after_close_completes_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Submits after close() record a failed/miss result instead of raising
+    ValueError from notifying an event notifier that close() already closed."""
+    # First Party
+    import lmcache.v1.distributed.l2_adapters.sagemaker_hyperpod_l2_adapter as mod
+
+    monkeypatch.setattr(mod, "SageMakerHyperPodClient", _FakeHyperPodClient)
+    adapter = _make_adapter()
+    adapter.close()
+    keys = [_key(1)]
+    objs: list[MemoryObj] = [_memory_obj()]
+
+    store_id = adapter.submit_store_task(keys, objs)
+    store = adapter.pop_completed_store_tasks()[store_id]
+    assert not store.is_successful()
+
+    lookup_id = adapter.submit_lookup_and_lock_task(keys, {})
+    lookup = adapter.query_lookup_and_lock_result(lookup_id)
+    assert lookup is not None and not lookup.test(0)
+
+    load_id = adapter.submit_load_task(keys, objs)
+    load = adapter.query_load_result(load_id)
+    assert load is not None and not load.test(0)
+
+
+def test_store_submit_racing_close_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store that passed the closed check before close() began must not
+    raise RuntimeError('Event loop is closed') and must still complete."""
+    # Standard
+    import asyncio
+
+    # First Party
+    import lmcache.v1.distributed.l2_adapters.sagemaker_hyperpod_l2_adapter as mod
+
+    monkeypatch.setattr(mod, "SageMakerHyperPodClient", _FakeHyperPodClient)
+    adapter = _make_adapter()
+    entered = threading.Event()
+    release = threading.Event()
+    real_schedule = asyncio.run_coroutine_threadsafe
+
+    def gated(coro, loop):
+        if coro.cr_code.co_name == "_store":
+            entered.set()
+            assert release.wait(10)
+        return real_schedule(coro, loop)
+
+    monkeypatch.setattr(mod.asyncio, "run_coroutine_threadsafe", gated)
+    outcome: dict[str, object] = {}
+
+    def submit() -> None:
+        try:
+            outcome["id"] = adapter.submit_store_task([_key(1)], [_memory_obj()])
+        except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+            outcome["err"] = exc
+
+    submitter = threading.Thread(target=submit)
+    submitter.start()
+    assert entered.wait(5)
+    closer = threading.Thread(target=adapter.close)
+    closer.start()
+    # Give close() time to reach the loop shutdown while the submit is paused.
+    time.sleep(0.3)
+    release.set()
+    submitter.join(10)
+    closer.join(10)
+
+    assert "err" not in outcome, outcome.get("err")
+    task_id = outcome["id"]
+    assert task_id in adapter.pop_completed_store_tasks()

@@ -582,3 +582,79 @@ class TestCleanup:
         adapter.close()
 
         assert list(tmp_path.iterdir()) == []
+
+
+def _lifecycle_adapter(tmp_path: Path) -> HFBucketL2Adapter:
+    cfg = HFBucketL2AdapterConfig(
+        bucket_handle=_TEST_BUCKET_HANDLE,
+        download_tmp_dir=str(tmp_path),
+        metadata_cache_ttl_secs=30,
+        num_workers=2,
+        max_capacity_gb=0.001,
+    )
+    return HFBucketL2Adapter(cfg, bucket_client=_FakeBucketClient())
+
+
+def test_submit_after_close_completes_without_error(tmp_path: Path) -> None:
+    """Submits after close() record a failed/miss result instead of raising
+    ValueError from notifying an event notifier that close() already closed."""
+    adapter = _lifecycle_adapter(tmp_path)
+    adapter.close()
+    keys = [create_object_key(1)]
+    objs = [create_memory_obj()]
+
+    store_id = adapter.submit_store_task(keys, objs)
+    store = adapter.pop_completed_store_tasks()[store_id]
+    assert not store.is_successful()
+
+    lookup_id = adapter.submit_lookup_and_lock_task(keys, {})
+    lookup = adapter.query_lookup_and_lock_result(lookup_id)
+    assert lookup is not None and not lookup.test(0)
+
+    load_id = adapter.submit_load_task(keys, objs)
+    load = adapter.query_load_result(load_id)
+    assert load is not None and not load.test(0)
+    adapter.close()  # idempotent
+
+
+def test_store_submit_racing_close_does_not_raise(tmp_path: Path) -> None:
+    """A store that passed the closed check before close() began must not
+    raise RuntimeError('Event loop is closed')."""
+    # Standard
+    import asyncio
+
+    adapter = _lifecycle_adapter(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    real_schedule = asyncio.run_coroutine_threadsafe
+
+    def gated(coro, loop):
+        if coro.cr_code.co_name == "_execute_store":
+            entered.set()
+            assert release.wait(10)
+        return real_schedule(coro, loop)
+
+    outcome: dict[str, object] = {}
+
+    def submit() -> None:
+        try:
+            outcome["id"] = adapter.submit_store_task(
+                [create_object_key(1)], [create_memory_obj()]
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+            outcome["err"] = exc
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(hfmod.asyncio, "run_coroutine_threadsafe", gated)
+        submitter = threading.Thread(target=submit)
+        submitter.start()
+        assert entered.wait(5)
+        closer = threading.Thread(target=adapter.close)
+        closer.start()
+        # Give close() time to reach the loop shutdown while the submit pauses.
+        time.sleep(0.3)
+        release.set()
+        submitter.join(10)
+        closer.join(10)
+
+    assert "err" not in outcome, outcome.get("err")
