@@ -15,9 +15,9 @@ PYBIND11_MODULE(lmcache_fs, m) {
                        size_t read_max_bytes_in_flight,
                        py::object per_op_workers) {
              return new lmcache::connector::FSConnector(
-                 std::move(base_path), num_workers,
-                 std::move(relative_tmp_dir), use_odirect, read_ahead_size,
-                 num_read_workers, read_max_bytes_in_flight,
+                 std::move(base_path), num_workers, std::move(relative_tmp_dir),
+                 use_odirect, read_ahead_size, num_read_workers,
+                 read_max_bytes_in_flight,
                  lmcache::connector::pybind_utils::parse_per_op_workers(
                      per_op_workers));
            }),
