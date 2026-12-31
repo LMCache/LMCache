@@ -19,7 +19,13 @@ import pytest
 from lmcache.v1.common.attn_window import AttnWindowDesc
 from lmcache.v1.common.custom_types import TRANSFER_QUERY
 from lmcache.v1.common.token_hasher import TokenHasher
-from lmcache.v1.distributed.api import MemoryLayoutDesc
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
 from lmcache.v1.multiprocess import server as server_mod
 from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
@@ -31,8 +37,16 @@ from lmcache.v1.multiprocess.ext_server_module import (
 from lmcache.v1.multiprocess.modules.kv_events import KVEventModule
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import ContextEntry
 from lmcache.v1.multiprocess.modules.management import ManagementModule
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    TransferEngine,
+    get_dma_context,
+    select_engine,
+)
 from lmcache.v1.multiprocess.plugin_modules import qstore as qstore_mod
 from lmcache.v1.multiprocess.plugin_modules.qstore import QStoreModule
+from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
+    FakeCacheContext,
+)
 
 REGISTER_ARGS = ("model##query", 2)
 QSTORE_SPEC = ExtServerModuleSpec("lmcache.v1.multiprocess.plugin_modules.qstore")
@@ -100,6 +114,38 @@ def test_register_inserts_effective_chunk_size(monkeypatch) -> None:
     entry = module.get_and_touch_context_entry(1)
     assert entry is not None and entry.chunk_size == 512
     assert module.report_status()["q_context_meta"]["1"]["chunk_size"] == 512
+
+
+def test_q_registration_skips_borrowed_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A storage shadow must not require a file backend for Q ring stores."""
+    ctx = _ctx()
+    local = L1ManagerId(1)
+    ctx.storage_manager.describe_l1_memory.return_value = {
+        local: SimpleNamespace(
+            memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
+        ),
+        L1ManagerId(2): SimpleNamespace(
+            memory_tags=MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW)
+        ),
+    }
+    create = _stub_registration(monkeypatch)
+    with contextlib.closing(FakeCacheContext()) as cache:
+        monkeypatch.setattr(cache, "num_layers", 1, raising=False)
+        monkeypatch.setattr(
+            cache.kv_layer_groups_manager,
+            "get_attn_desc",
+            create.return_value.kv_layer_groups_manager.get_attn_desc,
+            raising=False,
+        )
+        create.return_value = cache
+        module = _module(ctx)
+        _register(module)
+        obj = MagicMock()
+        obj.get_l1_manager.return_value = local
+        assert select_engine(create.return_value, obj) is TransferEngine.GPU_DMA
+        assert get_dma_context(create.return_value, TransferEngine.GPU_DMA) is not None
+        with pytest.raises(LookupError):
+            get_dma_context(create.return_value, TransferEngine.FILE_DMA)
 
 
 def test_duplicate_register_refreshes_without_rebuilding(monkeypatch) -> None:

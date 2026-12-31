@@ -50,6 +50,10 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     downsample_and_stage_block_ids,
     transfer_kv_per_object_group,
 )
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    ENGINE_BY_MEMORY_TAGS,
+    TransferEngine,
+)
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
 from lmcache.v1.platform.base.ipc_wrapper import KVCache
@@ -541,7 +545,12 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         )
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
-            build_dma_contexts(cache_context, self._l1_memory_tags)
+            store_tags = {
+                owner: tags
+                for owner, tags in self._l1_memory_tags.items()
+                if ENGINE_BY_MEMORY_TAGS.get(tags) is not TransferEngine.FILE_DMA
+            }
+            build_dma_contexts(cache_context, store_tags)
             rollback.pop_all()
         layout_desc = get_layout_desc(cache_context, chunk_size, object_group_id=0)
         event_backend = get_event_ipc_backend(cache_context.device)
