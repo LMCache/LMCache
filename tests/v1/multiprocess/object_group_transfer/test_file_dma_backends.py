@@ -9,6 +9,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock, Mock, patch
 from weakref import WeakSet
 import argparse
+import gc
 import threading
 
 # Third Party
@@ -19,6 +20,7 @@ import torch
 from lmcache import torch_dev
 from lmcache.v1.common.custom_types import EngineType
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.gpu_connector.gds_backends import nds, phx
 from lmcache.v1.gpu_connector.gds_backends._file import FileGDSBackend
 from lmcache.v1.gpu_connector.gds_backends.base import GDSBackend, GDSHandle, Submission
 from lmcache.v1.multiprocess import config
@@ -111,13 +113,23 @@ def _file_dma(cache: fake.FakeCacheContext) -> DMAContext:
     return get_dma_context(context, TransferEngine.FILE_DMA)
 
 
-@pytest.mark.parametrize("residue", [PAGE, 8 * PAGE])
+@pytest.mark.parametrize(
+    ("backend_type", "alignment", "residue"),
+    [
+        (phx.Backend, 64 * 1024, PAGE),
+        (phx.Backend, 64 * 1024, 8 * PAGE),
+        (nds.Backend, 2 * 1024 * 1024, PAGE),
+    ],
+)
 def test_backend_buffer_alignment(
-    backend: Mock, monkeypatch: pytest.MonkeyPatch, residue: int
+    backend: Mock,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_type: type[FileGDSBackend],
+    alignment: int,
+    residue: int,
 ) -> None:
-    """Align the whole buffer to the backend while keeping slots page-sized."""
-    alignment = 64 * 1024
-    backend.buffer_alignment = alignment
+    """Align each registration to the device page while keeping slots at 4 KiB."""
+    backend.buffer_alignment = backend_type.buffer_alignment
     empty = torch.empty
 
     def split_storage(size: int, **kwargs: Any) -> torch.Tensor:
@@ -126,7 +138,9 @@ def test_backend_buffer_alignment(
         return raw[start : start + size]
 
     monkeypatch.setattr(file_dma, "_REGISTRATION_BYTES", alignment)
-    with closing(fake.FakeCacheContext(max_batch_size=9)) as cache:
+    with closing(
+        fake.FakeCacheContext(max_batch_size=alignment // (2 * PAGE) + 1)
+    ) as cache:
         monkeypatch.setattr(torch, "empty", split_storage)
         _file_dma(cache)
         parts = [call.args[0] for call in backend.register_buffer.call_args_list]
@@ -268,6 +282,55 @@ def test_unconfirmed_dma_keeps_its_resources(
     assert not fake.kernels(log)
     handle.read_async.assert_called_once()
     handle.__exit__.assert_not_called()
+    backend.deregister_buffer.assert_not_called()
+    backend.deregister_stream.assert_not_called()
+    backend.close_driver.assert_not_called()
+
+
+def test_retired_wave_keeps_unconfirmed_file_read(
+    backend: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed kernel event must not drop another wave's unfenced DMA arguments."""
+    monkeypatch.setattr(file_dma, "_abandoned_reads", SimpleQueue())
+    monkeypatch.setattr(nic_dma, "_UNRELEASED_STAGING", [])
+    # Captured tracebacks would keep the reader alive independently of close.
+    monkeypatch.setattr(nic_dma.logger, "exception", lambda *args: None)
+    monkeypatch.setattr(file_dma.logger, "exception", lambda *args: None)
+    pending: WeakSet[Submission] = WeakSet()
+    log: list[Any] = []
+
+    def submit(base: int, size: int, pos: int, offset: int, raw: int) -> Submission:
+        sub = Submission(size, pos, offset)
+        sub.result.value = size
+        if fake.kernels(log):
+            pending.add(sub)
+        return sub
+
+    def synchronize(device: object, stream: object) -> None:
+        if fake.kernels(log):
+            raise RuntimeError("I/O stream lost")
+
+    def no_event(device: object, stream: object) -> None:
+        raise RuntimeError("cannot record kernel completion")
+
+    backend.open_handle.return_value.read_async.side_effect = submit
+    monkeypatch.setattr(platform_stream, "synchronize_stream", synchronize)
+    monkeypatch.setattr(nic_dma, "record_completion_event", no_event)
+    obj = fake.FakeTransport(log).borrowed(source="file:///kv")
+    with closing(fake.FakeCacheContext()) as cache:
+        dma = _file_dma(cache)
+        for _ in range(2):
+            with (
+                retrieve_dma_contexts(),
+                pytest.raises(RuntimeError, match="Cannot read"),
+            ):
+                dma.run_step(fake.chunk_step([obj], log))
+                dma.settle()
+        assert len(fake.kernels(log)) == 1
+        assert pending
+    del dma, cache
+    gc.collect()
+    assert pending
     backend.deregister_buffer.assert_not_called()
     backend.deregister_stream.assert_not_called()
     backend.close_driver.assert_not_called()

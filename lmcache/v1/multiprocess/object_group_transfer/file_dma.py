@@ -237,6 +237,13 @@ class FileDmaContext(NicDmaContext):
             self._resources = resources.pop_all()
         return staging
 
+    def _retain_retired_staging(self) -> None:
+        """Keep both halves' resources even if only one wave retired."""
+        super()._retain_retired_staging()
+        # A read in the other half may fail to drain even after close returns.
+        if self._stream_reader is not None:
+            _abandoned_reads.put((self._stream_reader, self._resources))
+
     def _deregister_staging(self) -> None:
         if self._stream_reader is not None and self._stream_reader.abandoned:
             logger.error(
