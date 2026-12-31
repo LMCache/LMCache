@@ -45,6 +45,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.transport.errors import MPRequestError
+from lmcache.v1.transport.futures import MessagingFuture
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -683,6 +684,7 @@ def _new_connector() -> UnifiedLMCacheMPConnector:
     connector._active_sessions = set()
     connector._pending_end_sessions = set()
     connector._control_futures = []
+    connector._unlock_futures = {}
     connector.tp_size = 1
     connector.pp_size = 1
     connector.kv_world_size = 1
@@ -1913,6 +1915,59 @@ class TestUnifiedLMCacheMPConnector(unittest.TestCase):
         future.result.assert_called_once_with(timeout=10)
         self.assertFalse(lookup.locks_held)
         self.assertFalse(operation.result)
+
+    def test_end_session_defers_close_until_all_unlocks_complete(self):
+        connector = _new_connector()
+        connector._lookup_leader = True
+        connector.kv_world_size = 1
+        connector.chunk_size = 4
+        connector._mq_timeout = 0.01
+        connector._req_client = Mock()
+        connector._create_key = Mock()
+        connector._active_sessions.update({"request", "other"})
+        connector._lookups = {
+            "request": LMCacheLookupOperation(
+                request_id="request",
+                token_ids=list(range(8)),
+                local_hit_tokens=8,
+                cache_salt="",
+                total_hit_tokens=8,
+                locks_held=True,
+            )
+        }
+        first, second = MessagingFuture[None](), MessagingFuture[None]()
+        client = connector._req_client
+        client.free_lookup_locks.side_effect = [first, second]
+        client.end_session.side_effect = lambda _: MessagingFuture[None]()
+        connector.free_lookup_locks("request", 0, 4)
+        connector.free_lookup_locks("request", 4, 8)
+        connector.end_session("request")
+        client.end_session.assert_not_called()
+
+        connector.end_session("other")
+        second.set_result(None)
+        client.end_session.assert_called_once_with("other")
+        first.set_result(None)
+        self.assertEqual(client.end_session.call_count, 2)
+        client.end_session.assert_called_with("request")
+
+    def test_failed_unlock_does_not_discard_the_session(self):
+        for already_done in (True, False):
+            with self.subTest(already_done=already_done):
+                connector = _new_connector()
+                connector._lookup_leader = True
+                connector._req_client = Mock()
+                connector._active_sessions.add("request")
+                connector._lookups = {}
+                unlock = MessagingFuture[None]()
+                connector._unlock_futures["request"] = [unlock]
+                if already_done:
+                    unlock.set_exception(RuntimeError("unlock failed"))
+                connector.end_session("request")
+                if not already_done:
+                    unlock.set_exception(RuntimeError("unlock failed"))
+                connector.end_all_sessions()
+                connector._req_client.end_session.assert_not_called()
 
     def test_free_lookup_locks_sends_one_leader_prefix_range(self):
         connector = _new_connector()

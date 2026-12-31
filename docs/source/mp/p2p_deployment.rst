@@ -187,7 +187,7 @@ Failure behavior
 ~~~~~~~~~~~~~~~~
 
 Writing to a peer never puts a request at risk: an object leaves the main
-server's memory only after the peer confirmed that it holds it.
+server's memory only after the peer confirmed that it committed it.
 
 .. list-table::
    :header-rows: 1
@@ -211,6 +211,11 @@ server's memory only after the peer confirmed that it holds it.
    * - Main server dies while writing
      - The peer reclaims the half-written buffers after its
        ``--l1-write-ttl-seconds``.
+   * - The peer drops a buffer before the batch is committed
+     - This happens only when ``--p2p-store-timeout`` is not below the peer's
+       ``--l1-write-ttl-seconds``, or when the peer's cache is force-cleared
+       during the write. The peer still confirms the batch, so the main
+       server deletes its copy and the object is a cache miss on both nodes.
 
 Checking that it works
 ~~~~~~~~~~~~~~~~~~~~~~

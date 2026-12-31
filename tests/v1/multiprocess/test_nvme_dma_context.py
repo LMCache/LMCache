@@ -92,6 +92,10 @@ class FakeEvent:
     def query(self) -> bool:
         return self.stream not in self.log.unfinished
 
+    def synchronize(self) -> None:
+        self.log.events.append(("host_wait", self.stream))
+        self.log.unfinished.discard(self.stream)
+
 
 class Log:
     """What the streams did; unrecordable streams cannot record an event,
@@ -1058,6 +1062,23 @@ def test_a_slot_waits_only_for_what_was_queued_before_its_run(setup):
     waits = [e for e in setup.log.events if e[0] == "wait" and e[1] != MAIN]
     assert {event[2] for event in waits} == {MAIN}
     assert {event[3] for event in waits} == {threading.current_thread()}
+    # Only a store waits on the host: this would hold back the next request.
+    assert ("host_wait", MAIN) not in setup.log.events
+
+
+def test_a_store_queues_its_kernels_once_the_blocks_are_ready(setup):
+    """Kernels queued behind the engine's forward pass slow that pass down,
+    so the store waits for it on the host first."""
+    _start_slab()
+    context = setup.cache_context()
+    setup.log.unfinished = {MAIN}
+    _transfer(context, _objects(2), D2H)
+    order = [e for e in setup.log.events if e[0] in ("host_wait", "kernel")]
+    assert [e[:2] for e in order] == [
+        ("host_wait", MAIN),
+        ("kernel", 0),
+        ("kernel", 1),
+    ]
 
 
 def test_a_run_whose_blocks_another_chunk_writes_is_not_left_queued(setup):

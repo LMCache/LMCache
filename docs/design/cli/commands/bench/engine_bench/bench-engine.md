@@ -107,6 +107,11 @@ All concrete workloads depend on `BaseWorkload`, `RequestSender`,
   decode speed / latency, input & output throughput, token totals.
 - `FinalStats` — extends it with p50/p90/p99 for TTFT, decode speed, latency.
 
+`decode_speed` is `(num_output_tokens - 1) / (finish_time - first_token_time)`,
+because the first token comes from prefill. It is 0.0 when there is no decode
+phase, such as a single output token; those requests are left out of the decode
+speed mean and percentiles.
+
 `StatsCollector` is **thread-safe** (`threading.Lock`):
 
 | Method | Called by |

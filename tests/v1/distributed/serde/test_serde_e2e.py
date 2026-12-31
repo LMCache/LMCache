@@ -253,9 +253,8 @@ class TestSerdeRoundTrip:
         assert hits == 5, f"Expected 5 L2 hits, got {hits}"
 
         # Read the data back
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == 5
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == 5
 
         sm.finish_read(keys)
         sm.close()
@@ -314,9 +313,8 @@ class TestSerdeDisabled:
         hits = wait_for_prefetch_status(sm, handle)
         assert hits == 5
 
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == 5
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == 5
 
         sm.finish_read(keys)
         sm.close()
@@ -489,9 +487,8 @@ class TestSerdeBufferBounds:
         hits = wait_for_prefetch_status(sm, handle)
         assert hits == num_keys, f"Expected {num_keys} hits, got {hits}"
 
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == num_keys
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == num_keys
 
         sm.finish_read(keys)
 

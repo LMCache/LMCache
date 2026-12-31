@@ -497,6 +497,10 @@ class InFlightPrefetchRequest:
     inflight_lookup_tasks: dict[int, L2TaskId] = field(default_factory=dict)
     inflight_load_tasks: dict[int, L2TaskId] = field(default_factory=dict)
 
+    # Set when an error ended the request while loads were still in flight; it
+    # is released once they have reported.
+    aborting: bool = False
+
     # L2 adapter idx -> L1 bytes reserved for that adapter's in-flight load.
     # Entries are removed as load results arrive.
     load_bytes_by_adapter: dict[int, int] = field(default_factory=dict)
@@ -1116,6 +1120,9 @@ class PrefetchController(StorageControllerInterface):
         phase_adapters = signaled_adapters[request.phase]
         if not phase_adapters:
             return
+        if request.aborting:
+            self._abort_request(request)
+            return
         if request.phase == PrefetchPhase.LOOKUP:
             self._poll_lookup_results(request, phase_adapters)
             if request.all_lookups_done():
@@ -1278,7 +1285,7 @@ class PrefetchController(StorageControllerInterface):
         """
         request_bytes = _get_max_load_bytes(spec.key_groups)
         target_l1_indices = {
-            self._l2_affinity[adapter_idx]
+            self._get_load_l1(adapter_idx, spec.lock_mode)
             for adapter_idx in self._l2_adapters
             if adapter_idx not in self._draining
         }
@@ -1545,7 +1552,7 @@ class PrefetchController(StorageControllerInterface):
             # Step 4: drop the L2 locks whose L1 reservation failed.
             l2_locked_keys_new = MapState()
             for l2_idx, bitmap2d in states.l2_locked_keys.items():
-                l1_idx = self._get_l2_affinity_manager(l2_idx)
+                l1_idx = self._get_load_l1(l2_idx, request.lock_mode)
                 l2_locked_keys_new[l2_idx] = bitmap2d & l1_reserved_keys[l1_idx]
 
             l2_keys_to_unlock = states.l2_locked_keys - l2_locked_keys_new
@@ -1563,7 +1570,7 @@ class PrefetchController(StorageControllerInterface):
                 keys = _gather_keys(request.key_groups, bitmaps)
                 if not keys:
                     continue
-                l1_idx = self._get_l2_affinity_manager(l2_idx)
+                l1_idx = self._get_load_l1(l2_idx, request.lock_mode)
                 self._l1_managers[l1_idx].finish_write_and_delete(keys, tag=tag)
                 for key in keys:
                     reserved_objs.pop(key, None)
@@ -1655,7 +1662,7 @@ class PrefetchController(StorageControllerInterface):
         cells_by_l1: dict[int, Bitmap2D] = {}
         retain: dict[ObjectKey, bool] = {}
         for l2_idx, planned in request.key_states.l2_locked_keys.items():
-            l1_idx = self._get_l2_affinity_manager(l2_idx)
+            l1_idx = self._get_load_l1(l2_idx, request.lock_mode)
             keys = _gather_keys(request.key_groups, planned)
             if request.lock_mode == PrefetchLockMode.NO_LOCK:
                 retention = [True] * len(keys)
@@ -1707,6 +1714,25 @@ class PrefetchController(StorageControllerInterface):
         """
         return self._l2_affinity[l2_adapter_idx]
 
+    def _get_load_l1(self, l2_adapter_idx: int, lock_mode: PrefetchLockMode) -> int:
+        """Get the L1 manager index a request loads into from an L2 adapter.
+
+        Args:
+            l2_adapter_idx: The index of the L2 adapter.
+            lock_mode: The request's lock mode.
+
+        Returns:
+            Under ``LOCK``, a configured shadow L1 the adapter can borrow into;
+            else the L1 manager that has affinity with the adapter.
+        """
+        if lock_mode == PrefetchLockMode.LOCK:
+            config = self._adapter_descriptors[l2_adapter_idx].config
+            borrowed = config.get_borrowed_l1_memory_tags()
+            for l1_idx, manager in self._l1_managers.items():
+                if manager.get_memory_tags() in borrowed:
+                    return l1_idx
+        return self._get_l2_affinity_manager(l2_adapter_idx)
+
     def _poll_load_results(
         self,
         request: InFlightPrefetchRequest,
@@ -1730,7 +1756,7 @@ class PrefetchController(StorageControllerInterface):
             if adapter_idx not in signaled_adapters:
                 continue
             task_id = request.inflight_load_tasks[adapter_idx]
-            result = self._l2_adapters[adapter_idx].query_load_result(task_id)
+            result = self._take_load_result(request, adapter_idx)
             if result is None:
                 continue
 
@@ -1739,7 +1765,7 @@ class PrefetchController(StorageControllerInterface):
             planned = states.l2_locked_keys[adapter_idx]
             loaded = _scatter_bitmaps(planned, result)
             failed = planned - loaded
-            l1_idx = self._get_l2_affinity_manager(adapter_idx)
+            l1_idx = self._get_load_l1(adapter_idx, request.lock_mode)
             l1_manager = self._l1_managers[l1_idx]
 
             loaded_keys = _gather_keys(request.key_groups, loaded)
@@ -1773,8 +1799,6 @@ class PrefetchController(StorageControllerInterface):
                 request.l2_loaded_cells += loaded
             states.l1_reserved_keys[l1_idx] -= planned
             del states.l2_locked_keys[adapter_idx]
-            del request.inflight_load_tasks[adapter_idx]
-            request.load_bytes_by_adapter.pop(adapter_idx, None)
 
             self._event_bus.publish(
                 Event(
@@ -1910,12 +1934,65 @@ class PrefetchController(StorageControllerInterface):
         if abandoned and request.lock_mode == PrefetchLockMode.LOCK:
             self._release_all_locks(request)
 
+    def _take_load_result(
+        self, request: InFlightPrefetchRequest, adapter_idx: int
+    ) -> Bitmap | None:
+        """Query one load in flight and drop it from the request once it ended.
+
+        An adapter reports a load once, so the task is dropped before the
+        caller uses the result, and also if the query raises.
+
+        Args:
+            request: The request the load belongs to.
+            adapter_idx: The L2 adapter the load was submitted to.
+
+        Returns:
+            The load's result, or None while it is still running.
+        """
+        task_id = request.inflight_load_tasks[adapter_idx]
+        ended = True
+        try:
+            result = self._l2_adapters[adapter_idx].query_load_result(task_id)
+            ended = result is not None
+            return result
+        finally:
+            if ended:
+                del request.inflight_load_tasks[adapter_idx]
+                request.load_bytes_by_adapter.pop(adapter_idx, None)
+
+    def _discard_ended_loads(self, request: InFlightPrefetchRequest) -> None:
+        """Drop the loads of an aborting request that have ended.
+
+        Queries every load rather than the signaled ones: the error may have
+        cut short the pass that consumed a load's only signal.
+
+        Args:
+            request: The aborting request.
+        """
+        for adapter_idx in list(request.inflight_load_tasks):
+            try:
+                self._take_load_result(request, adapter_idx)
+            except Exception:
+                logger.exception(
+                    "Load of aborted prefetch request %d on adapter %d failed",
+                    request.request_id,
+                    adapter_idx,
+                )
+
     def _abort_request(self, request: InFlightPrefetchRequest) -> None:
         """Give up on a request after an error: return everything it holds,
         report a miss for every cell, and drop it from the in-flight table.
 
+        A load still in flight can write its staging buffers until it
+        reports or its query fails, so with any left the request only starts
+        aborting, and ``_advance_request`` calls this again as they end.
+
         A lookup not reported yet is reported as having found nothing, so
         each completion callback is still called once."""
+        self._discard_ended_loads(request)
+        if request.inflight_load_tasks:
+            request.aborting = True
+            return
         self._release_all_locks(request)
         empty = Bitmap2D.zeros(len(request.key_groups), len(request.key_groups[0].keys))
         if request.on_lookup_finished is not None:
@@ -1979,8 +2056,8 @@ class PrefetchController(StorageControllerInterface):
         """Return every lock and buffer the request's key states record.
 
         L2 read locks are returned, reserved L1 staging buffers are deleted,
-        and L1 read locks are released. Outstanding adapter tasks are left
-        to complete on their own.
+        and L1 read locks are released. Outstanding lookup tasks are left to
+        complete on their own; so are loads, but only at shutdown.
         """
         states = request.key_states
         tag = _get_prefetch_write_tag(request.request_id)
