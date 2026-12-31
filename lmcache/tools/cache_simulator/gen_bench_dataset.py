@@ -36,6 +36,7 @@ Usage (CLI)::
 """
 
 # Standard
+from collections import Counter
 from pathlib import Path
 from typing import Any
 import argparse
@@ -159,7 +160,8 @@ def gen_bench_dataset(
         flush=True,
     )
 
-    # Cache: chunk_hash -> token_id list (memoized across requests)
+    # Retain generated tokens only while a later occurrence can reuse them.
+    remaining = Counter(h for event in events for h in event.get("chunk_hashes", []))
     hash_cache: dict[str, list[int]] = {}
     n_written = 0
 
@@ -176,6 +178,10 @@ def gen_bench_dataset(
                 if h not in hash_cache:
                     hash_cache[h] = hash_to_tokens(h, chunk_size, vocab_ids)
                 all_token_ids.extend(hash_cache[h])
+                remaining[h] -= 1
+                if not remaining[h]:
+                    del hash_cache[h]
+                    del remaining[h]
 
             # --- Tail tokens ----------------------------------------------
             # Sample any tokens not covered by the logged hashes.
