@@ -47,6 +47,7 @@ from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
 from lmcache.v1.mp_observability.trace.decorator import set_tracing_enabled
 from lmcache.v1.mp_observability.trace.format import (
     TRACE_SCHEMA_VERSION,
+    Record,
     encode_header,
     encode_record,
 )
@@ -69,15 +70,22 @@ def _key(chunk: str) -> ObjectKey:
     )
 
 
-def _batch(instance_id: str, incarnation: int, seq: int, chunk: str = "aa") -> dict:
+def _batch(
+    instance_id: str,
+    incarnation: int,
+    seq: int,
+    chunk: str = "aa",
+    tier: Tier = Tier.L2,
+    backend: str = "fs",
+) -> dict:
     """One STORE batch in wire form, as the recorder holds it."""
     batch = CacheEventBatch(
         instance_id=instance_id,
         incarnation=incarnation,
         seq=seq,
         event_type=CacheEventType.STORE,
-        tier=Tier.L2,
-        backend="fs",
+        tier=tier,
+        backend=backend,
         entries=[
             CacheEventEntry(key=_key(chunk).to_encoded_object_key(), size_bytes=10)
         ],
@@ -242,6 +250,50 @@ def test_load_keeps_a_servers_order_across_a_clock_step(tmp_path):
     ]
 
 
+def test_load_ends_a_run_before_the_servers_next_one(tmp_path):
+    """The clock was set back before each restart, so every run seems to end
+    after the next one started. The runs stay apart and keep their gaps; the
+    other server's records stay where they are."""
+    runs = [
+        _write(
+            str(tmp_path / f"{start}.lct"),
+            [
+                (start, EVENTS_TRACE_LIFECYCLE, _start("node-a", start)),
+                (start + 6, EVENTS_TRACE_BATCH, _batch("node-a", start, 1)),
+                (start + 10, EVENTS_TRACE_LIFECYCLE, _stop("node-a")),
+            ],
+            t_wall_start=start,
+        )
+        for start in (100, 107, 114)
+    ]
+    other = _write(
+        str(tmp_path / "other.lct"),
+        [(112.5, EVENTS_TRACE_BATCH, _batch("node-b", 1, 1))],
+        t_wall_start=100.0,
+    )
+
+    trace = EventsTrace.load([runs[1], other, runs[2], runs[0]])
+
+    node_a = [
+        (time, record.args.get("phase", "batch"))
+        for time, record in zip(trace.times, trace.records, strict=True)
+        if record.args["instance_id"] == "node-a"
+    ]
+    assert node_a == [
+        (94.0, "start"),
+        (100.0, "batch"),
+        (104.0, "stop"),
+        (104.0, "start"),
+        (110.0, "batch"),
+        (114.0, "stop"),
+        (114.0, "start"),
+        (120.0, "batch"),
+        (124.0, "stop"),
+    ]
+    assert trace.times == sorted(trace.times)
+    assert trace.times[5] == 112.5
+
+
 def test_load_refuses_a_storage_level_file(tmp_path):
     path = str(tmp_path / "storage.lct")
     StorageTraceRecorder(path).close()
@@ -377,6 +429,25 @@ def test_replay_paces_by_the_recorded_clock_when_asked(tmp_path, second_t_wall):
     assert unpaced < 0.1
 
 
+def test_replay_paces_records_without_times_by_their_wall_clock():
+    records = [
+        Record(
+            t_mono=0.0,
+            t_wall=t_wall,
+            qualname=EVENTS_TRACE_BATCH,
+            args=_batch("node-a", 1, seq),
+        )
+        for seq, t_wall in enumerate([10.0, 10.3], start=1)
+    ]
+    target = _RecordingTarget()
+
+    t0 = time.monotonic()
+    result = asyncio.run(replay(EventsTrace(records=records), target, speed=3.0))
+
+    assert time.monotonic() - t0 >= 0.1
+    assert result.batches == 2
+
+
 def test_replay_rejects_a_negative_speed():
     with pytest.raises(ValueError, match="speed"):
         asyncio.run(replay(EventsTrace(), _RecordingTarget(), speed=-1.0))
@@ -450,6 +521,49 @@ def test_coordinator_target_registers_reports_and_deregisters(
     ]
     assert placements == 1
     assert after_stop == []
+
+
+def test_coordinator_target_keeps_a_server_that_restarted_after_a_clock_step(tmp_path):
+    """The clock stepped back 4 s before the first run stopped, so its
+    ``stop`` at 110 falls between the second run's batches."""
+
+    def store(incarnation: int, seq: int, chunk: str) -> dict:
+        return _batch("node-a", incarnation, seq, chunk, Tier.L1, "dram")
+
+    old = _write(
+        str(tmp_path / "old.lct"),
+        [
+            (100.0, EVENTS_TRACE_LIFECYCLE, _start("node-a", 100)),
+            (105.0, EVENTS_TRACE_BATCH, store(100, 1, "aa")),
+            (106.0, EVENTS_TRACE_LIFECYCLE, _stop("node-a")),
+        ],
+        t_wall_start=100.0,
+        t_mono=[0.0, 5.0, 10.0],
+    )
+    new = _write(
+        str(tmp_path / "new.lct"),
+        [
+            (107.0, EVENTS_TRACE_LIFECYCLE, _start("node-a", 107)),
+            (108.0, EVENTS_TRACE_BATCH, store(107, 1, "bb")),
+            (112.0, EVENTS_TRACE_BATCH, store(107, 2, "cc")),
+        ],
+        t_wall_start=107.0,
+    )
+
+    async def scenario() -> tuple:
+        async with (
+            _client(_app()) as client,
+            CoordinatorTarget(client, "http://coordinator") as target,
+        ):
+            result = await replay(EventsTrace.load([old, new]), target)
+            placements = [await _placements(client, c) for c in ("aa", "bb", "cc")]
+            return result.ingested, len(await _instances(client)), placements
+
+    ingested, num_instances, placements = asyncio.run(scenario())
+
+    assert ingested == Ingested(applied=3)
+    assert num_instances == 1
+    assert placements == [0, 1, 1]
 
 
 def test_coordinator_target_registers_at_the_recorded_address(tmp_path):
