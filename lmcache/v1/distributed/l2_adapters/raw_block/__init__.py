@@ -4,6 +4,7 @@
 from lmcache.v1.distributed.l2_adapters.raw_block.core import (
     RawBlockCore,
     RawBlockCoreConfig,
+    RawBlockDeleteManyResult,
     RawBlockPutManyResult,
     normalize_raw_block_placement_ids,
     round_up,
@@ -32,6 +33,7 @@ __all__ = [
     "DEFAULT_IOURING_QUEUE_DEPTH",
     "RawBlockKeySpec",
     "RawBlockPutManyResult",
+    "RawBlockDeleteManyResult",
     "normalize_raw_block_placement_ids",
     "decode_object_key",
     "encode_object_key",

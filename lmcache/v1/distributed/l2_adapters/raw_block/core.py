@@ -160,6 +160,21 @@ class RawBlockPutManyResult:
     stored_keys: list[str]
 
 
+@dataclass(frozen=True)
+class RawBlockDeleteManyResult:
+    """Per-key outcome of a RawBlockCore batched delete.
+
+    ``deleted[i]`` keeps the historical ``delete_many`` meaning: true when the
+    key was removed from the index or an in-flight first store was canceled.
+    ``removed_from_index[i]`` is true only when a committed index entry left
+    the index under the core lock. An in-flight first store has never been
+    charged, so adapters must subtract slot bytes only for the latter.
+    """
+
+    deleted: list[bool]
+    removed_from_index: list[bool]
+
+
 class RawBlockCore:
     """
     Raw-block storage engine for the distributed L2 path.
@@ -928,13 +943,43 @@ class RawBlockCore:
 
         Returns:
             A list of per-key deletion booleans aligned with ``encoded_keys``.
+            True means the key left the index or an in-flight first store was
+            canceled. Callers that charge bytes must use
+            ``delete_many_result`` so they can tell those cases apart.
+        """
+        return list(self.delete_many_result(encoded_keys, force=force).deleted)
+
+    def delete_many_result(
+        self,
+        encoded_keys: Sequence[str],
+        *,
+        force: bool = False,
+    ) -> RawBlockDeleteManyResult:
+        """Delete keys and report which committed index entries were removed.
+
+        The index membership check runs under the core lock together with the
+        delete, so a store that commits between a metadata read and the delete
+        cannot be missed, and an in-flight first store is not treated as a
+        charged removal.
+
+        Args:
+            encoded_keys: Ordered encoded raw-block keys to delete.
+            force: If true, delete locked keys as well. Normal MP eviction uses
+                false so locked entries are preserved.
+
+        Returns:
+            Per-key ``deleted`` flags with the same meaning as ``delete_many``,
+            plus ``removed_from_index`` flags that are true only when a
+            committed entry was removed from the index.
         """
         deleted: list[bool] = []
+        removed_from_index: list[bool] = []
         with self._lock:
             for encoded_key in encoded_keys:
                 locked = self._lock_refcnt.get(encoded_key, 0) > 0
                 if locked and not force:
                     deleted.append(False)
+                    removed_from_index.append(False)
                     continue
 
                 removed_entry = self._index.pop(encoded_key, None)
@@ -942,13 +987,18 @@ class RawBlockCore:
                 if inflight is not None:
                     inflight.canceled = True
                 self._lock_refcnt.pop(encoded_key, None)
+                left_index = removed_entry is not None
                 if removed_entry is not None:
                     self._append_free_slot_locked(
                         self._offset_to_slot(int(removed_entry.offset))
                     )
                     self._meta_dirty_total += 1
-                deleted.append(removed_entry is not None or inflight is not None)
-        return deleted
+                deleted.append(left_index or inflight is not None)
+                removed_from_index.append(left_index)
+        return RawBlockDeleteManyResult(
+            deleted=deleted,
+            removed_from_index=removed_from_index,
+        )
 
     def usage(self) -> tuple[float, float]:
         """Return current raw-block slot usage fractions.

@@ -753,9 +753,14 @@ class _FakeRawBlockCore:
         self.slot_bytes = slot_bytes
         self._usable_capacity_bytes = usable_capacity_bytes
         self._index: dict[str, object] = {}
+        self._inflight: set[str] = set()
         self.fail_error: RuntimeError | None = None
         self.simulate_missing_meta_on_delete = False
         self.closed = False
+
+    def mark_inflight(self, encoded_key: str) -> None:
+        """Record a first store that has reserved a slot but is not indexed yet."""
+        self._inflight.add(encoded_key)
 
     def report_status(self) -> dict[str, object]:
         return {
@@ -800,14 +805,24 @@ class _FakeRawBlockCore:
         return [self._index.get(k) for k in encoded_keys]
 
     def delete_many(self, encoded_keys, force: bool = False) -> list[bool]:
+        return list(self.delete_many_result(encoded_keys, force=force).deleted)
+
+    def delete_many_result(self, encoded_keys, force: bool = False):
         deleted: list[bool] = []
+        removed_from_index: list[bool] = []
         for k in encoded_keys:
-            if k in self._index:
+            removed = k in self._index
+            if removed:
                 del self._index[k]
-                deleted.append(True)
-            else:
-                deleted.append(False)
-        return deleted
+            inflight = k in self._inflight
+            if inflight:
+                self._inflight.discard(k)
+            deleted.append(removed or inflight)
+            removed_from_index.append(removed)
+        return raw_block_core.RawBlockDeleteManyResult(
+            deleted=deleted,
+            removed_from_index=removed_from_index,
+        )
 
     def close(self) -> None:
         self.closed = True
@@ -848,6 +863,38 @@ def test_raw_block_l2_adapter_duplicate_keys_in_store_batch_charged_once() -> No
         assert dict(usage.bytes_by_cache_salt) == {"dup-salt": slot_bytes}
 
         adapter.delete([key])
+        usage_after = adapter.get_usage()
+        assert usage_after.total_bytes_used == 0
+        assert dict(usage_after.bytes_by_cache_salt) == {}
+    finally:
+        adapter.close()
+
+
+def test_raw_block_l2_adapter_delete_inflight_first_store_keeps_charged_usage() -> None:
+    """Deleting an in-flight first store must not uncharge another stored slot."""
+    slot_bytes = 64 * 1024
+    fake_core = _FakeRawBlockCore(slot_bytes=slot_bytes)
+    adapter = _make_adapter_with_fake_core(fake_core)
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+    try:
+        stored = _create_object_key(201, cache_salt="shared-salt")
+        inflight = _create_object_key(202, cache_salt="shared-salt")
+        obj = _create_memory_obj(fill_value=6.0)
+        assert _run_store(adapter, [stored], [obj]) is True
+        assert adapter.get_usage().total_bytes_used == slot_bytes
+        assert dict(adapter.get_usage().bytes_by_cache_salt) == {
+            "shared-salt": slot_bytes
+        }
+
+        fake_core.mark_inflight(encode_object_key(inflight).encoded)
+        adapter.delete([inflight])
+
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == slot_bytes
+        assert dict(usage.bytes_by_cache_salt) == {"shared-salt": slot_bytes}
+
+        adapter.delete([stored])
         usage_after = adapter.get_usage()
         assert usage_after.total_bytes_used == 0
         assert dict(usage_after.bytes_by_cache_salt) == {}
@@ -919,7 +966,7 @@ def test_raw_block_l2_adapter_submit_holds_lock_and_handles_failed_core() -> Non
             lock_states.append(adapter._lock.locked())
             return orig_submit(executor, fn, *args, **kwargs)
 
-        adapter._submit_task = _spy_submit  # type: ignore[method-assign]
+        adapter._submit_task = _spy_submit  # type: ignore[assignment]
 
         store_id = adapter.submit_store_task([key], [obj])
         assert _wait_event_fd(adapter.get_store_event_fd())

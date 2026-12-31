@@ -915,15 +915,23 @@ class RawBlockL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete keys from raw-block L2 and notify listeners for removals."""
         encoded_keys = [encode_object_key(key).encoded for key in keys]
-        deleted_bitmap = self._core.delete_many(encoded_keys, force=False)
+        delete_result = self._core.delete_many_result(encoded_keys, force=False)
         slot_bytes = int(self._core.slot_bytes)
         deleted_keys: list[ObjectKey] = []
         deleted_sizes: list[int] = []
-        for key, deleted in zip(keys, deleted_bitmap, strict=False):
+        for key, deleted, removed_from_index in zip(
+            keys,
+            delete_result.deleted,
+            delete_result.removed_from_index,
+            strict=False,
+        ):
             if not deleted:
                 continue
             deleted_keys.append(key)
-            deleted_sizes.append(slot_bytes)
+            # In-flight first stores were never charged; only committed index
+            # removals release slot_bytes. The distinction is made under the
+            # core lock so a store that commits during delete is still charged.
+            deleted_sizes.append(slot_bytes if removed_from_index else 0)
         if deleted_keys:
             try:
                 self._notify_keys_deleted(deleted_keys, deleted_sizes)
