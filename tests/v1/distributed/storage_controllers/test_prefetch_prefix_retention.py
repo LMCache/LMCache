@@ -6,12 +6,17 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from time import monotonic, sleep
+from unittest.mock import patch
+import os
+import select
+import sys
 
 # Third Party
 import pytest
 import torch
 
 # First Party
+from lmcache.lmcache_native import Bitmap
 from lmcache.v1.distributed.api import (
     FetchingPolicy,
     GroupedObjectKeys,
@@ -41,6 +46,7 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L2AdapterDescriptor,
 )
 from lmcache.v1.memory_management import MemoryObj, MemoryObjMetadata, TensorMemoryObj
+from tests.v1.distributed.utils import wait_until
 
 LAYOUT = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
 
@@ -316,3 +322,92 @@ def test_empty_hits_leave_eviction_state_empty() -> None:
         assert [row.get_indices_list() for row in result.hit_cells] == [[], []]
         assert cache.policies[0].get_num_tracked_keys() == 0
         assert cache.managers[0].get_staging_memory_usage() == 0
+
+
+@pytest.mark.parametrize("defer_healthy_once", [False, True], ids=["ready", "deferred"])
+@pytest.mark.parametrize("failure", ["raise", "wrong_width"])
+@pytest.mark.parametrize("lock_mode", [PrefetchLockMode.NO_LOCK, PrefetchLockMode.LOCK])
+def test_failed_lookup_query_keeps_healthy_adapter_hits(
+    lock_mode: PrefetchLockMode,
+    failure: str,
+    defer_healthy_once: bool,
+) -> None:
+    """A healthy one-shot result survives a failed sibling, even if deferred."""
+    if defer_healthy_once and sys.platform != "linux":
+        pytest.skip("The controlled second completion uses a Linux eventfd")
+    groups = make_groups((0,))
+    keys = groups[0].keys
+    with ExitStack() as stack, cache_context() as cache:
+        controller, manager = cache.controller, cache.managers[0]
+        bad = cache.adapter
+        config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+        good = MockL2Adapter(config)
+        stack.callback(good.close)
+        controller.add_adapter(1, good, L2AdapterDescriptor(1, config))
+        seed_l1(manager, keys[:1])
+        seed_l2(good, keys[1:])
+        submit = good.submit_lookup_and_lock_2d_task
+        query = good.query_lookup_and_lock_2d_result
+        completed: list[bool] = []
+        deferred = False
+
+        def submit_and_wait_for_both(rows: list[GroupedObjectKeys]) -> int:
+            # Make both results ready before the next poll. The controller
+            # visits signaled adapters in submission order.
+            task_id = submit(rows)
+            for adapter in (bad, good):
+                fd = adapter.get_lookup_and_lock_event_fd()
+                completed.append(bool(select.select([fd], [], [], 5)[0]))
+            return task_id
+
+        def query_after_one_deferred_poll(
+            task_id: int, rows: list[GroupedObjectKeys]
+        ) -> list[Bitmap] | None:
+            nonlocal deferred
+            if defer_healthy_once and not deferred:
+                deferred = True
+                # Rearm the real completion fd without consuming the one-shot result.
+                os.eventfd_write(good.get_lookup_and_lock_event_fd(), 1)
+                return None
+            return query(task_id, rows)
+
+        with (
+            patch.object(
+                good,
+                "submit_lookup_and_lock_2d_task",
+                side_effect=submit_and_wait_for_both,
+            ),
+            patch.object(
+                good,
+                "query_lookup_and_lock_2d_result",
+                side_effect=query_after_one_deferred_poll,
+            ),
+            patch.object(
+                bad,
+                "query_lookup_and_lock_2d_result",
+                side_effect=RuntimeError("query failed")
+                if failure == "raise"
+                else None,
+                return_value=[Bitmap(len(keys) - 1)],
+            ) as failed_query,
+        ):
+            result = prefetch(controller, PrefetchTaskSpec(groups, lock_mode=lock_mode))
+
+        # Check setup on the test thread, outside the controller's error handler.
+        assert completed == [True, True]
+        failed_query.assert_called_once()
+
+        assert wait_until(
+            lambda: controller.report_status()["in_flight_request_count"] == 0
+        )
+        assert wait_until(lambda: good.debug_get_locked_key_count() == 0, timeout=2.0)
+        assert (result.l1_hit_count, result.l2_hit_count) == (1, 3)
+        if lock_mode == PrefetchLockMode.LOCK:
+            assert set(result.l1_owners) == set(keys)
+            assert not any(manager.is_key_evictable(key) for key in keys)
+            released = manager.finish_read(keys)
+            assert all(released[key] == L1Error.SUCCESS for key in keys)
+        else:
+            assert not result.l1_owners
+        assert all(manager.is_key_evictable(key) for key in keys)
+        assert deferred == defer_healthy_once
