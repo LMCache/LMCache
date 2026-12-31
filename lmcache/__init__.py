@@ -27,6 +27,8 @@ try:
     device_ops = resolve_device_ops(torch_device_type)
     __all__.append("device_ops")
 except Exception as exc:
+    if torch_dev is not None:
+        raise
     logger.warning(
         "No compute backend loaded; CLI-only mode (torch/numba not installed). "
         "Reason: %s",
