@@ -7,8 +7,8 @@
 # so it defaults to --supported-transfer-mode auto, and the worker's
 # mp_transfer_mode=auto must then resolve to engine_driven.
 # The KV must still round-trip: a cold request stores it, the vLLM prefix
-# cache is reset, and the same request must be served by LMCache with
-# identical output.
+# cache is reset, and the same request must load chunks from LMCache and give
+# identical output. The server's metrics count only transfers that succeeded.
 set -e
 set -o pipefail
 
@@ -16,9 +16,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../helpers.sh"
 source "${SCRIPT_DIR}/../verification/l1-round-trip-verification.sh"
 
-LMCACHE_LOG="/tmp/build_${BUILD_ID}_lmcache.log"
+LMCACHE_HTTP_PORT="${LMCACHE_HTTP_PORT:-8080}"
 MAX_TOKENS="${MAX_TOKENS:-64}"
-STORE_DRAIN_SECONDS="${STORE_DRAIN_SECONDS:-20}"
 TEST_DIR="$RESULTS_DIR/cpu_server_auto"
 mkdir -p "$TEST_DIR"
 PROMPT_FILE="$TEST_DIR/prompt.txt"
@@ -41,4 +40,4 @@ echo ""
 
 l1_round_trip_build_prompt "$PROMPT_FILE" \
     " Summarize the text above in one sentence."
-l1_round_trip_run cpu_server_auto
+l1_round_trip_verify_cache_service cpu_server_auto

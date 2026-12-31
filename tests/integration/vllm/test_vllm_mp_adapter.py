@@ -2052,6 +2052,48 @@ def test_recover_after_shutdown_discards_registered_ctx(
     contexts[1].close.assert_called_once()
 
 
+@pytest.mark.parametrize("registered", [True, False])
+def test_worker_recovery_refreshes_the_server_features(
+    fake_adapter, monkeypatch, registered: bool
+) -> None:
+    """A restarted server may have loaded other transfer paths."""
+    adapter, req_client, _ = fake_adapter
+    create_context = MagicMock(name="create_transfer_context")
+    monkeypatch.setattr(adapter_mod, "create_transfer_context", create_context)
+    if registered:
+        adapter.register_kv_caches(_cuda_kv_caches())
+    adapter._ensure_heartbeat_started()
+    heartbeat = FakeHeartbeatThread.instances[0]
+
+    features = ["lmcache_driven:cpu", "engine_driven"]
+    req_client.get_experimental.return_value.result.return_value = features
+    heartbeat.health_event.clear()
+    heartbeat.simulate_successful_ping()
+    if not registered:
+        adapter.register_kv_caches(_cuda_kv_caches())
+
+    assert adapter.is_healthy
+    assert create_context.call_args.kwargs["server_features"] == set(features)
+
+
+def test_worker_recovery_waits_for_the_server_features(
+    fake_adapter, monkeypatch
+) -> None:
+    """Without them ``auto`` could pick a path that the server did not load."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    _, req_client, _ = fake_adapter
+    adapter._ensure_heartbeat_started()
+    heartbeat = FakeHeartbeatThread.instances[0]
+
+    answer = req_client.get_experimental.return_value.result
+    answer.side_effect = TimeoutError("server busy")
+    heartbeat.health_event.clear()
+    heartbeat.simulate_successful_ping()
+
+    assert not adapter.is_healthy
+    assert len(contexts) == 1
+
+
 def test_worker_recovery_rejects_changed_chunk_size(fake_adapter, monkeypatch) -> None:
     adapter, _send_mock, _ = fake_adapter
     contexts = _patch_transfer_context_factory(monkeypatch)

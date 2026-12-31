@@ -1912,6 +1912,19 @@ class LMCacheMPWorkerAdapter:
         ):
             return False
 
+        # The server may have restarted with other transfer paths loaded.
+        try:
+            features = self.req_client.get_experimental().result(
+                timeout=self._mq_timeout
+            )
+        except REQUEST_FAILURES:
+            logger.exception(
+                "Failed to read the capabilities of %s; will retry on next heartbeat",
+                self._server_url,
+            )
+            return False
+        self.experimental = set(features)
+
         if not self.kv_caches:
             # Nothing was registered yet (server flapped before the
             # very first register_kv_caches). Treat as success so the
