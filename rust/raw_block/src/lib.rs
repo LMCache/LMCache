@@ -685,7 +685,7 @@ fn enqueue_if_running(
     in_flight: &AtomicU64,
     submission: IoSubmission,
 ) -> Result<(), DeviceError> {
-    let mut queue = queue.lock().unwrap();
+    let mut queue = uring::lock_unpoisoned(queue);
     if shutdown.load(Ordering::Relaxed) {
         return Err(DeviceError::runtime("io_uring worker stopped"));
     }
@@ -695,7 +695,7 @@ fn enqueue_if_running(
 }
 
 fn stop_submissions(queue: &Mutex<Vec<IoSubmission>>, shutdown: &AtomicBool) {
-    let _queue = queue.lock().unwrap();
+    let _queue = uring::lock_unpoisoned(queue);
     shutdown.store(true, Ordering::Relaxed);
 }
 
@@ -705,8 +705,9 @@ fn fail_submissions(
     worker_error: &Mutex<Option<String>>,
     error: io::Error,
 ) {
-    let _queue = queue.lock().unwrap();
-    *worker_error.lock().unwrap() = Some(format!("io_uring worker submission failed: {error}"));
+    let _queue = uring::lock_unpoisoned(queue);
+    *uring::lock_unpoisoned(worker_error) =
+        Some(format!("io_uring worker submission failed: {error}"));
     shutdown.store(true, Ordering::Relaxed);
 }
 
@@ -1222,7 +1223,7 @@ impl RawBlockDevice {
     fn worker_error(&self) -> Option<String> {
         self.uring
             .as_ref()
-            .and_then(|engine| engine.worker_error.lock().unwrap().clone())
+            .and_then(|engine| uring::lock_unpoisoned(&engine.worker_error).clone())
     }
 
     /// Get NVMe namespace ID (only available when use_uring_cmd=true)
@@ -1334,11 +1335,11 @@ impl RawBlockDevice {
         let result = unsafe {
             match ring {
                 IoUringWrapper::Standard(ring) => {
-                    let ring = ring.lock().unwrap();
+                    let ring = uring::lock_unpoisoned(ring);
                     ring.submitter().register_buffers(&iovecs)
                 }
                 IoUringWrapper::Big(ring) => {
-                    let ring = ring.lock().unwrap();
+                    let ring = uring::lock_unpoisoned(ring);
                     ring.submitter().register_buffers(&iovecs)
                 }
             }
@@ -1679,24 +1680,13 @@ impl RawBlockDevice {
         if !self.use_iouring {
             return false;
         }
-        let known = self
-            .uring()
-            .batch_in_flight
-            .lock()
-            .unwrap()
-            .contains_key(&batch_id)
-            || self
-                .uring()
-                .batched_completions
-                .lock()
-                .unwrap()
-                .contains_key(&batch_id);
+        let batch_map = uring::lock_unpoisoned(&self.uring().batch_in_flight);
+        let known = batch_map.contains_key(&batch_id);
         if known {
-            self.uring()
-                .batch_cancelled
-                .lock()
-                .unwrap()
-                .insert(batch_id);
+            uring::lock_unpoisoned(&self.uring().batch_cancelled).insert(batch_id);
+        }
+        drop(batch_map);
+        if known {
             if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
             }
@@ -1782,15 +1772,11 @@ impl RawBlockDevice {
         // Release the GIL while waiting for I/O to complete. A timeout leaves the
         // batch intact so the caller can wait again (or close) with buffers alive.
         let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-        let worker_error = Arc::clone(&self.uring().worker_error);
         let batch_count_for_wait = Arc::clone(&batch_count);
         let timed_out = py.allow_threads(move || {
             let mutex = Mutex::new(());
             let mut guard = mutex.lock().unwrap();
             while batch_count_for_wait.load(Ordering::Relaxed) > 0 {
-                if worker_error.lock().unwrap().is_some() {
-                    return false;
-                }
                 if let Some(deadline) = deadline {
                     let now = Instant::now();
                     if now >= deadline {
@@ -1809,11 +1795,6 @@ impl RawBlockDevice {
             }
             false
         });
-        if let Some(error) = self.uring().worker_error.lock().unwrap().clone() {
-            if batch_count.load(Ordering::Relaxed) > 0 {
-                return Err(PyRuntimeError::new_err(error));
-            }
-        }
         if timed_out {
             return Err(PyTimeoutError::new_err(format!(
                 "io_uring batch {batch_id} wait timed out"
@@ -1842,6 +1823,11 @@ impl RawBlockDevice {
         // Clean up per-batch tracking
         let mut batch_map = self.uring().batch_in_flight.lock().unwrap();
         batch_map.remove(&batch_id);
+        self.uring()
+            .batch_cancelled
+            .lock()
+            .unwrap()
+            .remove(&batch_id);
 
         Ok(results)
     }
@@ -2733,11 +2719,11 @@ impl RawBlockDevice {
                 if let Some(ring) = &self.uring().ring {
                     let _ = match ring {
                         IoUringWrapper::Standard(ring) => {
-                            let ring = ring.lock().unwrap();
+                            let ring = uring::lock_unpoisoned(ring);
                             ring.submitter().unregister_buffers()
                         }
                         IoUringWrapper::Big(ring) => {
-                            let ring = ring.lock().unwrap();
+                            let ring = uring::lock_unpoisoned(ring);
                             ring.submitter().unregister_buffers()
                         }
                     };

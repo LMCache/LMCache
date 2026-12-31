@@ -16,6 +16,12 @@ const CANCEL_USER_DATA_TAG: u64 = 1 << 63;
 #[cfg(test)]
 pub(crate) static PANIC_WORKER_PATH: Mutex<Option<String>> = Mutex::new(None);
 
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 // Wrapper enum to support both standard and big io_uring entries
 // This allows fallback to standard entries on kernels < 5.19
 #[derive(Clone)]
@@ -27,16 +33,8 @@ pub(crate) enum IoUringWrapper {
 impl IoUringWrapper {
     pub(crate) fn submit(&self) -> io::Result<usize> {
         match self {
-            Self::Standard(ring) => ring
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .submitter()
-                .submit(),
-            Self::Big(ring) => ring
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .submitter()
-                .submit(),
+            Self::Standard(ring) => lock_unpoisoned(ring).submitter().submit(),
+            Self::Big(ring) => lock_unpoisoned(ring).submitter().submit(),
         }
     }
 
@@ -44,12 +42,12 @@ impl IoUringWrapper {
     pub(crate) fn submission_len(&self) -> usize {
         match self {
             IoUringWrapper::Standard(ring) => {
-                let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut ring = lock_unpoisoned(ring);
                 let len = ring.submission().len();
                 len
             }
             IoUringWrapper::Big(ring) => {
-                let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut ring = lock_unpoisoned(ring);
                 let len = ring.submission().len();
                 len
             }
@@ -60,11 +58,11 @@ impl IoUringWrapper {
     pub(crate) fn submission_sync(&self) {
         match self {
             IoUringWrapper::Standard(ring) => {
-                let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut ring = lock_unpoisoned(ring);
                 ring.submission().sync();
             }
             IoUringWrapper::Big(ring) => {
-                let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut ring = lock_unpoisoned(ring);
                 ring.submission().sync();
             }
         }
@@ -74,14 +72,10 @@ impl IoUringWrapper {
         let timeout = Some(io_uring::types::Timespec::new().sec(1));
         let cancel = io_uring::types::CancelBuilder::any();
         match self {
-            Self::Standard(ring) => ring
-                .lock()
-                .unwrap()
+            Self::Standard(ring) => lock_unpoisoned(ring)
                 .submitter()
                 .register_sync_cancel(timeout, cancel),
-            Self::Big(ring) => ring
-                .lock()
-                .unwrap()
+            Self::Big(ring) => lock_unpoisoned(ring)
                 .submitter()
                 .register_sync_cancel(timeout, cancel),
         }
@@ -91,14 +85,12 @@ impl IoUringWrapper {
         let flags = io_uring::EnterFlags::GETEVENTS.bits();
         match self {
             Self::Standard(ring) => unsafe {
-                ring.lock()
-                    .unwrap()
+                lock_unpoisoned(ring)
                     .submitter()
                     .enter::<libc::sigset_t>(0, 0, flags, None)
             },
             Self::Big(ring) => unsafe {
-                ring.lock()
-                    .unwrap()
+                lock_unpoisoned(ring)
                     .submitter()
                     .enter::<libc::sigset_t>(0, 0, flags, None)
             },
@@ -131,7 +123,7 @@ impl IoCompletion {
         let mut guard = self
             .result
             .lock()
-            .expect("IoCompletion: mutex poisoned in set()");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(r);
         self.cvar.notify_one();
     }
@@ -139,12 +131,12 @@ impl IoCompletion {
         let mut guard = self
             .result
             .lock()
-            .expect("IoCompletion: mutex poisoned in wait()");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while guard.is_none() {
             guard = self
                 .cvar
                 .wait(guard)
-                .expect("IoCompletion: condition variable wait failed");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         guard.take().unwrap()
     }
@@ -316,6 +308,116 @@ impl Drop for UringNotify {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct WorkerTestHooks {
+    submit_pause: TestPause,
+    panic_after_cqe_remove: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestPause {
+    state: Mutex<TestPauseState>,
+    cvar: Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestPauseState {
+    armed: bool,
+    paused: bool,
+    released: bool,
+}
+
+#[cfg(test)]
+pub(crate) struct WorkerPauseGuard {
+    hooks: Arc<WorkerTestHooks>,
+}
+
+#[cfg(test)]
+impl WorkerTestHooks {
+    pub(crate) fn pause_after_next_submit(self: &Arc<Self>) -> WorkerPauseGuard {
+        let mut state = self.submit_pause.state.lock().unwrap();
+        assert!(!state.armed && !state.paused);
+        state.armed = true;
+        state.released = false;
+        WorkerPauseGuard {
+            hooks: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn panic_after_next_cqe_remove(&self) {
+        self.panic_after_cqe_remove
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn pause_after_submit_if_armed(&self) {
+        let mut state = self.submit_pause.state.lock().unwrap();
+        if !state.armed {
+            return;
+        }
+        state.armed = false;
+        state.paused = true;
+        self.submit_pause.cvar.notify_all();
+        while !state.released {
+            state = self.submit_pause.cvar.wait(state).unwrap();
+        }
+        state.paused = false;
+        state.released = false;
+    }
+
+    fn panic_after_cqe_remove_if_armed(&self) {
+        if self
+            .panic_after_cqe_remove
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            panic!("test-injected panic after removing an in-flight request");
+        }
+    }
+
+    fn wait_until_submit_paused(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.submit_pause.state.lock().unwrap();
+        while !state.paused {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_state, result) = self
+                .submit_pause
+                .cvar
+                .wait_timeout(state, remaining)
+                .unwrap();
+            state = next_state;
+            if result.timed_out() && !state.paused {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn resume_submit(&self) {
+        let mut state = self.submit_pause.state.lock().unwrap();
+        state.released = true;
+        self.submit_pause.cvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl WorkerPauseGuard {
+    pub(crate) fn wait_until_paused(&self, timeout: Duration) -> bool {
+        self.hooks.wait_until_submit_paused(timeout)
+    }
+}
+
+#[cfg(test)]
+impl Drop for WorkerPauseGuard {
+    fn drop(&mut self) {
+        self.hooks.resume_submit();
+    }
+}
+
 pub(crate) struct UringEngine {
     pub(crate) ring: Option<IoUringWrapper>,
     pub(crate) queue: Arc<Mutex<Vec<IoSubmission>>>,
@@ -332,6 +434,8 @@ pub(crate) struct UringEngine {
     pub(crate) next_batch_id: Arc<AtomicU64>,
     pub(crate) fixed_buffer_regions: Arc<Mutex<Vec<FixedBufferRegion>>>,
     pub(crate) fixed_buffers_registered: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) test_hooks: Arc<WorkerTestHooks>,
 }
 
 impl UringEngine {
@@ -405,6 +509,8 @@ impl UringEngine {
         let next_batch_id = Arc::new(AtomicU64::new(1));
         let batch_in_flight = Arc::new(Mutex::new(HashMap::<u64, BatchTracking>::new()));
         let batch_cancelled = Arc::new(Mutex::new(HashSet::<u64>::new()));
+        #[cfg(test)]
+        let test_hooks = Arc::new(WorkerTestHooks::default());
 
         let ring_clone = ring.clone();
         let queue_clone = Arc::clone(&queue);
@@ -414,8 +520,11 @@ impl UringEngine {
         let in_flight_count_clone = Arc::clone(&in_flight_count);
         let in_flight_cvar_clone = Arc::clone(&in_flight_cvar);
         let batch_in_flight_clone = Arc::clone(&batch_in_flight);
-        let panic_path = path.to_owned();
         let batch_cancelled_clone = Arc::clone(&batch_cancelled);
+        #[cfg(test)]
+        let worker_test_hooks_clone = Arc::clone(&test_hooks);
+        #[cfg(test)]
+        let panic_path = path.to_owned();
         let ring_size = iouring_queue_depth;
 
         // Helper function to copy data from bounce buffer to original buffer
@@ -511,9 +620,7 @@ impl UringEngine {
             }
             // Decrement per-batch in-flight count and notify if batch is complete
             if batch_id != 0 {
-                let batch_map = batch_in_flight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let batch_map = lock_unpoisoned(batch_in_flight);
                 if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
                     let prev_batch = batch_count.fetch_sub(1, Ordering::Relaxed);
                     if prev_batch == 1 {
@@ -564,7 +671,7 @@ impl UringEngine {
                 // Push the big SQE entry (128 bytes)
                 match ring {
                     IoUringWrapper::Big(ring) => {
-                        let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut ring = lock_unpoisoned(ring);
                         unsafe {
                             ring.submission()
                                 .push(&sqe128)
@@ -602,7 +709,7 @@ impl UringEngine {
                 // Convert to appropriate entry type based on ring type
                 match ring {
                     IoUringWrapper::Big(ring) => {
-                        let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut ring = lock_unpoisoned(ring);
                         let sqe128: Entry128 = sqe.into();
                         unsafe {
                             ring.submission()
@@ -611,7 +718,7 @@ impl UringEngine {
                         }
                     }
                     IoUringWrapper::Standard(ring) => {
-                        let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut ring = lock_unpoisoned(ring);
                         unsafe {
                             ring.submission()
                                 .push(&sqe)
@@ -650,15 +757,22 @@ impl UringEngine {
                 let mut cancel_requests: HashMap<u64, u64> = HashMap::new();
                 let mut cancel_sent: HashSet<u64> = HashSet::new();
                 let mut next_cancel_user_data = CANCEL_USER_DATA_TAG | 1;
+                // Keep terminal accounting reachable if handling a CQE unwinds.
+                let mut current_completion: Option<(u64, u64, Arc<IoCompletion>)> = None;
 
                 let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     #[cfg(test)]
                     {
-                        let mut hook = PANIC_WORKER_PATH
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if hook.as_deref() == Some(panic_path.as_str()) {
-                            *hook = None;
+                        let should_panic = {
+                            let mut hook = lock_unpoisoned(&PANIC_WORKER_PATH);
+                            if hook.as_deref() == Some(panic_path.as_str()) {
+                                *hook = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_panic {
                             panic!("injected worker panic");
                         }
                     }
@@ -672,27 +786,35 @@ impl UringEngine {
                         {
                             // Process completions for standard ring
                             if let IoUringWrapper::Standard(ring) = &ring_clone {
-                                let completions: Vec<_> = {
-                                    let mut ring = ring
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                    ring.completion().collect()
-                                };
-                                for cqe in completions {
+                                loop {
+                                    let completions: Vec<_> = {
+                                        let mut ring = lock_unpoisoned(ring);
+                                        ring.completion().take(1).collect()
+                                    };
+                                    let Some(cqe) = completions.into_iter().next() else {
+                                        break;
+                                    };
                                     let user_data = cqe.user_data();
                                     if user_data & CANCEL_USER_DATA_TAG != 0 {
                                         cancel_requests.remove(&user_data);
                                         continue;
                                     }
                                     if let Some(mut sub) = in_flight.remove(&user_data) {
+                                        current_completion = Some((
+                                            user_data,
+                                            sub.batch_id,
+                                            Arc::clone(&sub.completion),
+                                        ));
+                                        #[cfg(test)]
+                                        worker_test_hooks_clone.panic_after_cqe_remove_if_armed();
                                         cancel_sent.remove(&user_data);
                                         cancel_requests.retain(|_, target| *target != user_data);
                                         submission_retry.reset();
                                         let batch_id = sub.batch_id;
-                                        if batch_cancelled_clone
-                                            .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                            .contains(&batch_id)
+                                        let cqe_result = cqe.result();
+                                        if cqe_result == -libc::ECANCELED
+                                            && lock_unpoisoned(&batch_cancelled_clone)
+                                                .contains(&batch_id)
                                         {
                                             sub.completion.set(Err(DeviceError::runtime(
                                                 "io_uring batch cancelled",
@@ -703,9 +825,9 @@ impl UringEngine {
                                                 &batch_in_flight_clone,
                                                 batch_id,
                                             );
+                                            current_completion = None;
                                             continue;
                                         }
-                                        let cqe_result = cqe.result();
 
                                         // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
                                         if cqe_result > 0
@@ -768,12 +890,10 @@ impl UringEngine {
                                                 }
                                             } else {
                                                 in_flight.remove(&user_data);
-                                                let mut queue =
-                                                    queue_clone.lock().unwrap_or_else(|poisoned| {
-                                                        poisoned.into_inner()
-                                                    });
+                                                let mut queue = lock_unpoisoned(&queue_clone);
                                                 queue.push(sub);
                                             }
+                                            current_completion = None;
                                             continue;
                                         }
 
@@ -789,30 +909,39 @@ impl UringEngine {
                                             &batch_in_flight_clone,
                                             batch_id,
                                         );
+                                        current_completion = None;
                                     }
                                 }
                             } else if let IoUringWrapper::Big(ring) = &ring_clone {
-                                let completions: Vec<_> = {
-                                    let mut ring = ring
-                                        .lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                    ring.completion().collect()
-                                };
-                                for cqe in completions {
+                                loop {
+                                    let completions: Vec<_> = {
+                                        let mut ring = lock_unpoisoned(ring);
+                                        ring.completion().take(1).collect()
+                                    };
+                                    let Some(cqe) = completions.into_iter().next() else {
+                                        break;
+                                    };
                                     let user_data = cqe.user_data();
                                     if user_data & CANCEL_USER_DATA_TAG != 0 {
                                         cancel_requests.remove(&user_data);
                                         continue;
                                     }
                                     if let Some(mut sub) = in_flight.remove(&user_data) {
+                                        current_completion = Some((
+                                            user_data,
+                                            sub.batch_id,
+                                            Arc::clone(&sub.completion),
+                                        ));
+                                        #[cfg(test)]
+                                        worker_test_hooks_clone.panic_after_cqe_remove_if_armed();
                                         cancel_sent.remove(&user_data);
                                         cancel_requests.retain(|_, target| *target != user_data);
                                         submission_retry.reset();
                                         let batch_id = sub.batch_id;
-                                        if batch_cancelled_clone
-                                            .lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                            .contains(&batch_id)
+                                        let cqe_result = cqe.result();
+                                        if cqe_result == -libc::ECANCELED
+                                            && lock_unpoisoned(&batch_cancelled_clone)
+                                                .contains(&batch_id)
                                         {
                                             sub.completion.set(Err(DeviceError::runtime(
                                                 "io_uring batch cancelled",
@@ -823,9 +952,9 @@ impl UringEngine {
                                                 &batch_in_flight_clone,
                                                 batch_id,
                                             );
+                                            current_completion = None;
                                             continue;
                                         }
-                                        let cqe_result = cqe.result();
 
                                         // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
                                         if cqe_result > 0
@@ -888,12 +1017,10 @@ impl UringEngine {
                                                 }
                                             } else {
                                                 in_flight.remove(&user_data);
-                                                let mut queue =
-                                                    queue_clone.lock().unwrap_or_else(|poisoned| {
-                                                        poisoned.into_inner()
-                                                    });
+                                                let mut queue = lock_unpoisoned(&queue_clone);
                                                 queue.push(sub);
                                             }
+                                            current_completion = None;
                                             continue;
                                         }
 
@@ -909,6 +1036,7 @@ impl UringEngine {
                                             &batch_in_flight_clone,
                                             batch_id,
                                         );
+                                        current_completion = None;
                                     }
                                 }
                             }
@@ -935,20 +1063,12 @@ impl UringEngine {
                                 .user_data(cqe_ud);
                             let pushed = match &ring_clone {
                                 IoUringWrapper::Standard(ring) => unsafe {
-                                    ring.lock()
-                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                        .submission()
-                                        .push(&sqe)
-                                        .is_ok()
+                                    lock_unpoisoned(ring).submission().push(&sqe).is_ok()
                                 },
                                 IoUringWrapper::Big(ring) => {
                                     let sqe128: io_uring::squeue::Entry128 = sqe.into();
                                     unsafe {
-                                        ring.lock()
-                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                            .submission()
-                                            .push(&sqe128)
-                                            .is_ok()
+                                        lock_unpoisoned(ring).submission().push(&sqe128).is_ok()
                                     }
                                 }
                             };
@@ -976,17 +1096,12 @@ impl UringEngine {
                         }
                         if !shutdown_clone.load(Ordering::Relaxed)
                             && pending.is_empty()
-                            && queue_clone
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .is_empty()
+                            && lock_unpoisoned(&queue_clone).is_empty()
                         {
                             batch_ready_clone.wait(None);
                         }
 
-                        let mut q = queue_clone
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let mut q = lock_unpoisoned(&queue_clone);
                         if !q.is_empty() {
                             // Take all pending requests from our queue and submit them to io_uring.
                             //
@@ -1074,12 +1189,27 @@ impl UringEngine {
                                 );
                             }
                         }
+                        #[cfg(test)]
+                        if pending.is_empty() && !in_flight.is_empty() {
+                            worker_test_hooks_clone.pause_after_submit_if_armed();
+                        }
                     }
                 }));
                 if worker_result.is_err() {
-                    *worker_error_clone
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    if let Some((user_data, batch_id, completion)) = current_completion.take() {
+                        in_flight.remove(&user_data);
+                        pending.retain(|pending_user_data| *pending_user_data != user_data);
+                        cancel_sent.remove(&user_data);
+                        cancel_requests.retain(|_, target| *target != user_data);
+                        completion.set(Err(DeviceError::runtime("io_uring worker panicked")));
+                        decrement_in_flight(
+                            &in_flight_count_clone,
+                            &in_flight_cvar_clone,
+                            &batch_in_flight_clone,
+                            batch_id,
+                        );
+                    }
+                    *lock_unpoisoned(&worker_error_clone) =
                         Some("io_uring worker panicked".to_string());
                     shutdown_clone.store(true, Ordering::Relaxed);
                 }
@@ -1087,9 +1217,7 @@ impl UringEngine {
                 // SHUTDOWN: Wake up all waiting Python threads
                 // Drain the queue and wake up all waiting threads with error
                 {
-                    let mut q = queue_clone
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut q = lock_unpoisoned(&queue_clone);
                     while let Some(mut sub) = q.pop() {
                         let batch_id = sub.batch_id;
                         let _ = sub.bounce.take();
@@ -1128,12 +1256,14 @@ impl UringEngine {
                     let _ = ring_clone.reap_without_submitting();
                     // Process completions for standard ring
                     if let IoUringWrapper::Standard(ring) = &ring_clone {
-                        let completions: Vec<_> = {
-                            let mut ring =
-                                ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                            ring.completion().collect()
-                        };
-                        for cqe in completions {
+                        loop {
+                            let completions: Vec<_> = {
+                                let mut ring = lock_unpoisoned(ring);
+                                ring.completion().take(1).collect()
+                            };
+                            let Some(cqe) = completions.into_iter().next() else {
+                                break;
+                            };
                             let user_data = cqe.user_data();
                             if user_data & CANCEL_USER_DATA_TAG != 0 {
                                 cancel_requests.remove(&user_data);
@@ -1143,11 +1273,7 @@ impl UringEngine {
                                 cancel_sent.remove(&user_data);
                                 cancel_requests.retain(|_, target| *target != user_data);
                                 let batch_id = sub.batch_id;
-                                if batch_cancelled_clone
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .contains(&batch_id)
-                                {
+                                if lock_unpoisoned(&batch_cancelled_clone).contains(&batch_id) {
                                     sub.completion
                                         .set(Err(DeviceError::runtime("io_uring batch cancelled")));
                                     decrement_in_flight(
@@ -1169,12 +1295,14 @@ impl UringEngine {
                             }
                         }
                     } else if let IoUringWrapper::Big(ring) = &ring_clone {
-                        let completions: Vec<_> = {
-                            let mut ring =
-                                ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                            ring.completion().collect()
-                        };
-                        for cqe in completions {
+                        loop {
+                            let completions: Vec<_> = {
+                                let mut ring = lock_unpoisoned(ring);
+                                ring.completion().take(1).collect()
+                            };
+                            let Some(cqe) = completions.into_iter().next() else {
+                                break;
+                            };
                             let user_data = cqe.user_data();
                             if user_data & CANCEL_USER_DATA_TAG != 0 {
                                 cancel_requests.remove(&user_data);
@@ -1184,11 +1312,7 @@ impl UringEngine {
                                 cancel_sent.remove(&user_data);
                                 cancel_requests.retain(|_, target| *target != user_data);
                                 let batch_id = sub.batch_id;
-                                if batch_cancelled_clone
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                    .contains(&batch_id)
-                                {
+                                if lock_unpoisoned(&batch_cancelled_clone).contains(&batch_id) {
                                     sub.completion
                                         .set(Err(DeviceError::runtime("io_uring batch cancelled")));
                                     decrement_in_flight(
@@ -1235,6 +1359,8 @@ impl UringEngine {
             next_batch_id,
             fixed_buffer_regions: Arc::new(Mutex::new(Vec::new())),
             fixed_buffers_registered: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            test_hooks,
         })
     }
 }
@@ -1258,6 +1384,7 @@ impl UringEngine {
             next_batch_id: Arc::new(AtomicU64::new(1)),
             fixed_buffer_regions: Arc::new(Mutex::new(Vec::new())),
             fixed_buffers_registered: Arc::new(AtomicBool::new(false)),
+            test_hooks: Arc::new(WorkerTestHooks::default()),
         }
     }
 }
