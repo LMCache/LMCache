@@ -584,7 +584,8 @@ def _order_stored_keys(entries: list[CacheEventEntry]) -> list[ObjectKey]:
 
     - Nothing precedes offset 0.
     - A parent hash that is not the chunk before names the chunk it
-      continues, if the batch holds that one.
+      continues, if the batch holds that one. The parent has the rank, model
+      and salt of the chunk itself.
     - Without a parent hash, an offset that does not rise starts a prompt.
       Chunks without an offset just before it go with that prompt: a last
       chunk filed there is only evicted late, but a first chunk filed with
@@ -610,10 +611,11 @@ def _order_stored_keys(entries: list[CacheEventEntry]) -> list[ObjectKey]:
                 first_unplaced = i
         else:
             parent_hash = bytes.fromhex(entry.parent_hash_hex)
+            parent_id = replace(key.identity, chunk_hash=parent_hash)
             if offset == 0:
                 parent = None
-            elif parent_hash and keys and keys[-1].chunk_hash != parent_hash:
-                parent = index_of.get(replace(key.identity, chunk_hash=parent_hash))
+            elif parent_hash and keys and keys[-1].identity != parent_id:
+                parent = index_of.get(parent_id)
             elif offset <= last_offset and first_unplaced is not None:
                 parents[first_unplaced] = None
             elif offset <= last_offset and not parent_hash:

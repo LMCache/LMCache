@@ -843,6 +843,25 @@ def test_consume_links_a_continuation_stored_after_another_prompt():
     assert ctrl.compute_eviction_plan()["a"] == [*second[::-1], *first[::-1]]
 
 
+def test_consume_links_a_continuation_to_the_parent_on_its_own_rank():
+    """Each rank stores its own copy of a chunk under the same hash. The copy
+    of another rank just before a continuation is not its parent."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    rank0, rank1 = (
+        [_make_key("a", rank=rank, h=f"0{i}") for i in range(3)] for rank in range(2)
+    )
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        [key for copies in zip(rank0, rank1, strict=True) for key in copies],
+        100,
+        offsets=[0, 0, 256, 256, 512, 512],
+        parents=[None, None, rank0[0], rank1[0], rank0[1], rank1[1]],
+    )
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == [*rank0[::-1], *rank1[::-1]]
+
+
 def test_consume_evicts_two_branches_before_their_shared_prefix():
     """Two prompts can continue the same chunk. It is evicted after both."""
     ctrl, qs, kd = _setup(eviction_ratio=1.0)

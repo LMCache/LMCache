@@ -203,8 +203,8 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
   `ACCESS` touches, `DELETE` drops). A `STORE` batch's
   keys are ordered for the policy: every chunk before the chunks that continue
   it, and the prompt stored last first (a chunk continues the one that its
-  parent hash names, wherever that is in the batch, and without a parent hash
-  the one before it while the token offsets rise; a chunk without an offset goes
+  parent hash names on its own rank, wherever that is in the batch, and without
+  a parent hash the one before it while the token offsets rise; a chunk without an offset goes
   with the next prompt unless that one starts at offset 0). `ACCESS` keys keep
   their order. So a prompt's last chunk is
   evicted first (evicting a chunk strands the chunks after it), and of two
