@@ -59,6 +59,26 @@ Arena containment is the connector's only buffer validation. The filesystem dire
 the FILE strategy (see "Direct-I/O eligibility and buffered fallback" below).
 Arbitrary process memory is never registered on demand.
 
+Registering the arena assumes that registration leaves its pages in place.
+HF3FS zero-copy registration (`mem_config: dram_zc`, or `auto` when zero-copy
+succeeds) does not: it copies the range into a new shared-memory file and maps
+that file over the range with `MAP_FIXED`. Whatever already holds the old pages
+keeps using them:
+
+- CUDA's registration of the L1 arena, on hosts where the GPU does not
+  translate host addresses through the CPU page tables (x86 servers with PCIe
+  GPUs) and for `cudaHostAlloc` L1 everywhere;
+- a second process that maps a shared-memory L1 (engine-driven mode);
+- earlier workers: each worker registers the whole arena, and the next
+  worker's registration replaces its mapping.
+
+Loads and stores then go to pages the engine never reads, while every transfer
+reports success. `nixl_backend_params` therefore registers HF3FS L1 with
+`mem_config: dram` (an unset or `auto` value becomes `dram`) and rejects
+`dram_zc`. The configs of `nixl_native`, `nixl_store`, and `nixl_store_dynamic`
+all apply it when constructed, so configs built in code follow the same rule
+as configs parsed from JSON.
+
 When direct I/O is in effect (FILE storage with `use_direct_io: "true"`, as
 reported by the connector's `supports_direct_io` capability), the Python
 adapter automatically submits each object's full physical L1 slot — logical

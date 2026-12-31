@@ -54,6 +54,54 @@ def nixl_backend_memory_tags(backend: str, shared: bool) -> MemoryTags:
     return MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)
 
 
+def nixl_backend_params(backend: str, backend_params: dict[str, str]) -> dict[str, str]:
+    """Return the parameters a NIXL adapter creates its backend with.
+
+    HF3FS zero-copy registration (``mem_config`` ``dram_zc``, or ``auto``
+    when zero-copy succeeds) copies the registered range into a new
+    shared-memory file and maps that file over the range with ``MAP_FIXED``.
+    The L1 arena is already in use when an adapter registers it, and whatever
+    holds its old pages keeps using them: the GPU on hosts where it does not
+    translate host addresses through the CPU page tables (x86 servers with
+    PCIe GPUs) and for ``cudaHostAlloc`` L1, another process that maps a
+    shared-memory L1 in engine-driven mode, and an earlier NIXL registration
+    of the same arena (one per ``nixl_native`` worker). Their data and the
+    data 3FS stores then diverge while every transfer reports success. HF3FS
+    therefore always registers L1 with ``mem_config`` ``dram``, which copies
+    through the plugin's own buffer.
+
+    Args:
+        backend: NIXL backend plugin name.
+        backend_params: Parameters forwarded to the NIXL backend.
+
+    Returns:
+        A copy of ``backend_params``. For ``HF3FS``, an unset or ``auto``
+        ``mem_config`` becomes ``dram``.
+
+    Raises:
+        ValueError: If ``backend`` is ``HF3FS`` and ``mem_config`` is
+            ``dram_zc``.
+    """
+    params = dict(backend_params)
+    if backend != "HF3FS":
+        return params
+    mem_config = params.get("mem_config")
+    if mem_config == "dram_zc":
+        raise ValueError(
+            "HF3FS mem_config 'dram_zc' is not supported: zero-copy "
+            "registration maps a new shared-memory file over the L1 arena, "
+            "which CUDA or another process already uses"
+        )
+    if mem_config == "auto":
+        logger.warning(
+            "Using HF3FS mem_config 'dram' instead of 'auto': zero-copy "
+            "registration would map a new shared-memory file over the L1 arena"
+        )
+    if mem_config in (None, "auto"):
+        params["mem_config"] = "dram"
+    return params
+
+
 def load_nixl_client_class() -> type:
     """Import ``LMCacheNixlClient`` from the native NIXL connector.
 
@@ -113,10 +161,15 @@ class NixlNativeL2AdapterConfig(L2AdapterConfigBase):
 
     Args:
         backend: NIXL backend plugin name, such as ``POSIX`` or ``OBJ``.
-        backend_params: String-to-string parameters forwarded to NIXL.
+        backend_params: String-to-string parameters forwarded to NIXL. For
+            ``HF3FS``, see :func:`nixl_backend_params`.
         num_workers: Number of native connector workers and NIXL agents.
         max_capacity_gb: Capacity used for L2 accounting. Zero disables the
             capacity limit.
+
+    Raises:
+        ValueError: If ``backend`` is ``HF3FS`` and ``mem_config`` is
+            ``dram_zc``.
     """
 
     def __init__(
@@ -127,7 +180,7 @@ class NixlNativeL2AdapterConfig(L2AdapterConfigBase):
         max_capacity_gb: float = 0,
     ) -> None:
         self.backend = backend
-        self.backend_params = dict(backend_params)
+        self.backend_params = nixl_backend_params(backend, backend_params)
         self.num_workers = num_workers
         self.max_capacity_gb = max_capacity_gb
 
@@ -142,7 +195,8 @@ class NixlNativeL2AdapterConfig(L2AdapterConfigBase):
             A validated native NIXL configuration.
 
         Raises:
-            ValueError: If a generic or storage-specific field is invalid.
+            ValueError: If a generic or storage-specific field is invalid, or
+                if ``backend`` is ``HF3FS`` and ``mem_config`` is ``dram_zc``.
         """
         backend = d.get("backend")
         if not isinstance(backend, str) or not _BACKEND_PATTERN.fullmatch(backend):

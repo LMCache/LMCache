@@ -75,6 +75,16 @@ The ``OBJ`` and ``AZURE_BLOB`` backends (object stores) do not require ``file_pa
    therefore operate on host buffers, not on GPU memory. GPU-direct I/O is
    provided by the GDS L1 tier (:ref:`mp/configuration:GDS L1 Tier`).
 
+.. note::
+
+   With ``HF3FS``, ``nixl_store`` and ``nixl_store_dynamic`` register the L1
+   pool with the ``mem_config`` backend parameter set to ``"dram"``: an unset
+   or ``"auto"`` value becomes ``"dram"``, and ``"dram_zc"`` is rejected during
+   startup. HF3FS zero-copy registration maps a new shared-memory file over the
+   L1 pool. The GPU on x86 servers with PCIe GPUs, and another process in
+   engine-driven mode, keep using the old pages, so their data and the stored
+   data would silently diverge.
+
 **Configuration examples:**
 
 .. code-block:: bash
@@ -121,6 +131,8 @@ per-operation instead of pre-allocating them at init. This enables:
 
 - ``file_path``: Directory path for storing L2 data files.
 - ``use_direct_io``: ``"true"`` or ``"false"``.
+- ``mem_config``: with ``HF3FS``, always ``"dram"``; ``"dram_zc"`` is
+  rejected, as for ``nixl_store``.
 - ``max_capacity_gb``: Maximum storage capacity in GB. The adapter
   rejects stores when this limit is reached. Required for the eviction
   controller to compute usage.

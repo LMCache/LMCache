@@ -78,6 +78,49 @@ def test_storage_type_setting_is_rejected() -> None:
         )
 
 
+@pytest.mark.parametrize("num_workers", [1, 4])
+@pytest.mark.parametrize("mem_config", [None, "auto", "dram"])
+def test_hf3fs_registers_l1_through_copy(
+    mem_config: str | None, num_workers: int
+) -> None:
+    """HF3FS registers L1 with mem_config dram, however the config is built."""
+    backend_params = {"file_path": "/tmp/nixl"}
+    if mem_config is not None:
+        backend_params["mem_config"] = mem_config
+    parsed = NixlNativeL2AdapterConfig.from_dict(
+        {
+            "backend": "HF3FS",
+            "backend_params": backend_params,
+            "num_workers": num_workers,
+        }
+    )
+    direct = NixlNativeL2AdapterConfig(
+        backend="HF3FS", backend_params=backend_params, num_workers=num_workers
+    )
+    assert parsed.backend_params["mem_config"] == "dram"
+    assert direct.backend_params["mem_config"] == "dram"
+
+
+def test_hf3fs_rejects_zero_copy_registration() -> None:
+    """A single worker cannot opt into HF3FS zero-copy registration either."""
+    backend_params = {"file_path": "/tmp/nixl", "mem_config": "dram_zc"}
+    with pytest.raises(ValueError, match="dram_zc"):
+        NixlNativeL2AdapterConfig(
+            backend="HF3FS", backend_params=backend_params, num_workers=1
+        )
+    with pytest.raises(ValueError, match="dram_zc"):
+        NixlNativeL2AdapterConfig.from_dict(
+            {"backend": "HF3FS", "backend_params": backend_params, "num_workers": 1}
+        )
+
+
+def test_other_backends_keep_backend_params() -> None:
+    """Backends other than HF3FS receive their parameters unchanged."""
+    backend_params = {"file_path": "/tmp/nixl", "mem_config": "dram_zc"}
+    config = NixlNativeL2AdapterConfig(backend="POSIX", backend_params=backend_params)
+    assert config.backend_params == backend_params
+
+
 @pytest.mark.parametrize("value", ["yes", 1, 0])
 def test_pad_buffers_to_alignment_field_is_gone(value: object) -> None:
     """pad_buffers_to_alignment is not a config field; it is derived from
