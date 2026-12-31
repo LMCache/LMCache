@@ -1081,9 +1081,14 @@ config). The server makes ``lmcache.tag.*`` part of each object key, so KV
 written under one adapter is never loaded for another adapter or for the base
 model. The tag is
 ``hashlib.blake2b(f"{lora_name}\0{lora_path}".encode(), digest_size=16).hexdigest()``
-(``lora_cache_tag`` in ``lmcache/integration/vllm/utils.py``), so replicas and
-P/D peers share an adapter's KV only when they load it under the same name
-and path. The connector ignores a ``lmcache.tag.lora`` value sent by the
+(``lora_cache_tag`` in ``lmcache/integration/vllm/utils.py``). When vLLM's
+``LoRARequest.lora_version`` is set, ``f"\0{lora_version}"`` is appended to the
+digested payload, as in vLLM's own prefix cache. Set a new ``lora_version``
+whenever new weights are loaded under the same name and path (for example with
+``load_inplace``), so KV computed with the old weights is not reused. Replicas
+and P/D peers therefore share an adapter's KV only when they load it under the
+same name, path and version. An adapter without a version keeps the name and
+path tag. The connector ignores a ``lmcache.tag.lora`` value sent by the
 client.
 
 Base-model keys do not change, and adapter requests keep their

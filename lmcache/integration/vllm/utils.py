@@ -174,11 +174,15 @@ LORA_TAG_KEY = "lmcache.tag.lora"
 def lora_cache_tag(lora_request: "LoRARequest") -> str:
     """Return the cache key tag value for a vLLM LoRA adapter.
 
-    The tag is a 128-bit BLAKE2b digest of the adapter name and path. Hashing
-    the path with the name follows vLLM's prefix cache
-    (vllm-project/vllm#59335): a name re-pointed at different weights misses
-    instead of hitting stale KV. A short hex digest also keeps adapter names
-    out of key strings and keeps tagged storage file names short.
+    The tag is a 128-bit BLAKE2b digest of the adapter name, path and, when
+    set, ``lora_version``. This follows vLLM's prefix cache: the path
+    (vllm-project/vllm#59335) makes a name re-pointed at different weights
+    miss instead of hitting stale KV, and the version (vllm-project/vllm#77789)
+    does the same for new weights loaded under the same name and path, for
+    example with ``load_inplace`` or in-memory adapters in RL. Without a
+    version, the digest covers the name and path only. A short hex digest also
+    keeps adapter names out of key strings and keeps tagged storage file names
+    short.
 
     Args:
         lora_request: The adapter the request runs with.
@@ -187,6 +191,10 @@ def lora_cache_tag(lora_request: "LoRARequest") -> str:
         A 32-character lowercase hex digest.
     """
     payload = f"{lora_request.lora_name}\0{lora_request.lora_path}"
+    # Older vLLM releases have no lora_version.
+    lora_version = getattr(lora_request, "lora_version", None)
+    if lora_version is not None:
+        payload += f"\0{lora_version}"
     return hashlib.blake2b(payload.encode(), digest_size=16).hexdigest()
 
 
