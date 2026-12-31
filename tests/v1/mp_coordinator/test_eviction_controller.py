@@ -824,6 +824,44 @@ def test_consume_keeps_a_continuation_with_the_prompt_it_extends():
     assert ctrl.compute_eviction_plan()["a"] == chunks[::-1]
 
 
+def test_consume_links_a_continuation_stored_after_another_prompt():
+    """A prompt that goes on after another one was stored is the later one of
+    the two. Its first chunks move along, or evicting them would strand the
+    continuation."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    first = [_make_key("a", h=f"1{i}") for i in range(4)]
+    second = [_make_key("a", h=f"2{i}") for i in range(2)]
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        first[:2] + second + first[2:],
+        100,
+        offsets=[0, 256, 0, 256, 512, 768],
+        parents=[None, first[0], None, second[0], first[1], first[2]],
+    )
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == [*second[::-1], *first[::-1]]
+
+
+def test_consume_evicts_two_branches_before_their_shared_prefix():
+    """Two prompts can continue the same chunk. It is evicted after both."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    shared = _make_key("a", h="00")
+    first = [_make_key("a", h=f"1{i}") for i in range(2)]
+    second = [_make_key("a", h=f"2{i}") for i in range(2)]
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        [shared, *first, *second],
+        100,
+        offsets=[0, 256, 512, 256, 512],
+        parents=[None, shared, first[0], shared, second[0]],
+    )
+    _broadcast(ctrl, kd, batch)
+    plan = ctrl.compute_eviction_plan()["a"]
+    assert plan == [*first[::-1], *second[::-1], shared]
+
+
 @pytest.mark.parametrize(
     "write",
     [lambda h: h.hex().upper(), lambda h: h.hex(" ")],

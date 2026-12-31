@@ -21,7 +21,12 @@ import msgspec
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import EncodedObjectKey, ObjectKey, Tier
+from lmcache.v1.distributed.api import (
+    EncodedObjectKey,
+    ObjectKey,
+    ObjectKeyIdentity,
+    Tier,
+)
 from lmcache.v1.distributed.eviction import EvictionPolicy
 from lmcache.v1.distributed.eviction_policy.isolated_lru import (
     IsolatedLRUEvictionPolicy,
@@ -141,13 +146,12 @@ class FleetEvictionController(
     def consume(self, batch: CacheEventBatch) -> None:
         """Apply one gate-admitted batch to the LRU.
 
-        Stores reach the policy one request at a time (see
-        :func:`_split_by_request`), accesses as the batch's whole key list
-        (their entries carry no token offsets), both in emission order. The
-        policy can then put a request's later chunks nearest the LRU head:
-        evicting a chunk strands every chunk after it, since chunk hashes
-        are prefix-chained. Of two requests stored in one batch, the
-        earlier one stays nearer the head.
+        Stores reach the policy ordered by prompt (see
+        :func:`_order_stored_keys`), accesses in emission order (their
+        entries carry no token offsets). The policy can then put a prompt's
+        later chunks nearest the LRU head: evicting a chunk strands every
+        chunk after it, since chunk hashes are prefix-chained. Of two
+        prompts stored in one batch, the earlier one stays nearer the head.
 
         A delete drops the key from the LRU only once its **last** L2
         placement is gone: usage is per placement, so while another copy
@@ -162,11 +166,10 @@ class FleetEvictionController(
         """
         if batch.tier != Tier.L2:
             return
-        # The policy walks each call's keys in reverse, so a request's last
+        # The policy walks each call's keys in reverse, so a prompt's last
         # chunk is the first of its chunks to be evicted.
         if batch.event_type == CacheEventType.STORE:
-            for keys in _split_by_request(batch.entries):
-                self.on_store(keys)
+            self.on_store(_order_stored_keys(batch.entries))
             return
         keys = [entry.key.to_object_key() for entry in batch.entries]
         if batch.event_type == CacheEventType.ACCESS:
@@ -188,8 +191,8 @@ class FleetEvictionController(
         """Register stored keys in the LRU (bytes go to the usage view).
 
         Args:
-            keys: One request's keys in chunk order; the policy puts the
-                last chunk nearest the LRU head.
+            keys: Keys in chunk order, the most recent prompt first; the
+                policy puts the last one nearest the LRU head.
         """
         self._policy.on_keys_created(keys)
 
@@ -566,55 +569,69 @@ class FleetEvictionController(
         )
 
 
-def _split_by_request(entries: list[CacheEventEntry]) -> list[list[ObjectKey]]:
-    """Split a store batch's keys into the requests it holds.
+def _order_stored_keys(entries: list[CacheEventEntry]) -> list[ObjectKey]:
+    """Order a store batch's keys the way the policy takes one prompt's.
 
-    The batch carries no request boundary of its own: the store loop
-    batches keys written by any request. An entry stamped with its parent
-    hash starts a new list unless the parent is the chunk before it: a
-    prompt that extends an earlier one stays with it, and an unrelated
-    prompt gets its own list even when its offsets keep rising. Otherwise
-    offsets decide: a request's chunks come in chunk order, so their token
-    offsets rise, and a new list starts where a reported offset does not.
+    The policy evicts a list from its end. Every chunk therefore comes
+    before the chunks that continue it, and of two prompts the one stored
+    last comes first. A chunk counts as stored when the last chunk behind
+    it was: a prompt that goes on after another one was stored takes its
+    first chunks along.
 
-    An entry without an offset sits between two reported ones. When the
-    next reported offset starts a new request, the entry goes with that
-    request, unless that offset is 0 or its parent is another chunk: then
-    nothing before it is part of its request. A tail filed with the next
-    request is only evicted late; a head filed with the earlier request
-    would be evicted before the rest of its own request and strand it.
+    The batch does not say which chunks form a prompt: the store loop
+    batches keys written by any request. A chunk continues the one before
+    it, unless its offset or its parent hash says otherwise:
+
+    - Nothing precedes offset 0.
+    - A parent hash that is not the chunk before names the chunk it
+      continues, if the batch holds that one.
+    - Without a parent hash, an offset that does not rise starts a prompt.
+      Chunks without an offset just before it go with that prompt: a last
+      chunk filed there is only evicted late, but a first chunk filed with
+      the earlier prompt would be evicted before the rest of its own.
 
     Args:
         entries: The batch's entries, in emission order.
 
     Returns:
-        The keys, in emission order, split where a parent hash or a
-        reported offset shows a new request.
+        The batch's keys, for one :meth:`FleetEvictionController.on_store`.
     """
-    requests: list[list[ObjectKey]] = [[]]
-    unplaced: list[ObjectKey] = []
+    keys: list[ObjectKey] = []
+    parents: list[int | None] = []
+    index_of: dict[ObjectKeyIdentity, int] = {}
+    first_unplaced: int | None = None
     last_offset = UNKNOWN_TOKEN_OFFSET
-    for entry in entries:
+    for i, entry in enumerate(entries):
         key = entry.key.to_object_key()
+        parent = i - 1 if i else None
         offset = entry.token_offset
         if offset == UNKNOWN_TOKEN_OFFSET:
-            unplaced.append(key)
-            continue
-        before = unplaced or requests[-1]
-        parent = bytes.fromhex(entry.parent_hash_hex) if before else b""
-        extends_before = bool(parent) and parent == before[-1].chunk_hash
-        if offset == 0 or (parent and not extends_before):
-            requests[-1].extend(unplaced)
-            requests.append([])
-        elif offset > last_offset or (extends_before and not unplaced):
-            requests[-1].extend(unplaced)
+            if first_unplaced is None:
+                first_unplaced = i
         else:
-            requests.append(unplaced)
-        unplaced = []
-        requests[-1].append(key)
-        last_offset = offset
-    requests[-1].extend(unplaced)
-    return [request for request in requests if request]
+            parent_hash = bytes.fromhex(entry.parent_hash_hex)
+            if offset == 0:
+                parent = None
+            elif parent_hash and keys and keys[-1].chunk_hash != parent_hash:
+                parent = index_of.get(replace(key.identity, chunk_hash=parent_hash))
+            elif offset <= last_offset and first_unplaced is not None:
+                parents[first_unplaced] = None
+            elif offset <= last_offset and not parent_hash:
+                parent = None
+            first_unplaced = None
+            last_offset = offset
+        keys.append(key)
+        parents.append(parent)
+        index_of[key.identity] = i
+
+    indexes = range(len(keys))
+    # For each chunk, the index of the last one stored behind it.
+    last_stored = list(indexes)
+    for i in reversed(indexes):
+        parent = parents[i]
+        if parent is not None:
+            last_stored[parent] = max(last_stored[parent], last_stored[i])
+    return [keys[i] for i in sorted(indexes, key=lambda i: (-last_stored[i], i))]
 
 
 def _decode_pin(entry: Mapping[str, object]) -> tuple[ObjectKey, int]:

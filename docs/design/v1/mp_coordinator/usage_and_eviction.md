@@ -200,13 +200,15 @@ accounting lives in ``CacheUsageManager``; the LRU only tracks order.
 
 - ``consume(batch)`` — the `CacheEventConsumer` hook. Feeds the usage
   view **first**, then maps L2 entries onto the LRU (`STORE` registers,
-  `ACCESS` touches, `DELETE` drops). `STORE` keys reach the policy one
-  request at a time (a batch splits where an entry's parent hash is not the
-  chunk before it, and otherwise where the token offsets stop rising;
-  a chunk without an offset goes with the next request unless that one
-  starts at offset 0), `ACCESS` keys as one list per batch. So a request's last chunk is
+  `ACCESS` touches, `DELETE` drops). A `STORE` batch's
+  keys are ordered for the policy: every chunk before the chunks that continue
+  it, and the prompt stored last first (a chunk continues the one that its
+  parent hash names, wherever that is in the batch, and without a parent hash
+  the one before it while the token offsets rise; a chunk without an offset goes
+  with the next prompt unless that one starts at offset 0). `ACCESS` keys keep
+  their order. So a prompt's last chunk is
   evicted first (evicting a chunk strands the chunks after it), and of two
-  requests stored in one batch the earlier one goes first. A delete drops the key
+  prompts stored in one batch the earlier one goes first. A delete drops the key
   from the LRU only once its **last** L2 placement is gone: usage is per placement,
   so while another copy still holds bytes the key must stay evictable —
   otherwise those bytes could exceed quota with nothing for the planner
