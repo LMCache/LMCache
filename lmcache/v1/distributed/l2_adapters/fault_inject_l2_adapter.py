@@ -35,11 +35,13 @@ if TYPE_CHECKING:
     )
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
     from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
+    from lmcache.v1.distributed.pending_fill import FillTracker
     from lmcache.v1.memory_management import MemoryObj
 
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryTags
+from lmcache.v1.distributed.pending_fill import take_load_fill
 from lmcache.v1.distributed.l2_adapters.base import (
     AdapterUsage,
     L2AdapterInterface,
@@ -370,6 +372,10 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         with self._keys_lock:
             self._load_keys[task_id] = keys
         return task_id
+
+    def take_load_fill(self, task_id: L2TaskId) -> FillTracker | None:
+        """Delegate to the inner adapter."""
+        return take_load_fill(self._inner, task_id)
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         """Query the load result, clearing the dropped keys' bits.
