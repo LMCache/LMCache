@@ -233,6 +233,18 @@ bytes containing one big-endian unsigned 32-bit word per token. The connector
 can pass prepacked tokens directly to the RPC key. Lookup, retrieve, store,
 and lock release express their ranges in tokens in both cases.
 
+SGLang fills the span of an image, video or audio item with four repeating
+62-bit values derived from the item's content. The connector sends a token ID
+that does not fit in 32 bits as its low 31 bits with the top bit set, so token
+IDs on the wire cover the full unsigned 32-bit range. SGLang's media values start
+at 1,000,000, above every text token ID, so media cannot collide with text, and
+text-only prompts keep their cache keys.
+
+A chunk identifies a media item by the media tokens it contains: 124 bits for
+four or more of them, but only 31 bits when a chunk boundary leaves a single
+one. The vLLM integration also carries 31 bits per media token, but its values
+do not repeat, so its identity keeps growing beyond four tokens.
+
 ### Components and LMCache groups
 
 Each `UnifiedRadixCache` component maps to a separate LMCache engine group:

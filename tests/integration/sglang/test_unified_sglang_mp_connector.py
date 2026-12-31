@@ -3,7 +3,7 @@
 
 # Standard
 from array import array
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from multiprocessing.synchronize import Event
@@ -355,6 +355,71 @@ def test_prefix_input_formats_keep_token_ranges_across_rpcs(use_packed: bool) ->
         assert all(
             key.request_configs["lmcache.tag.revision"] == "revision" for key in keys
         )
+
+
+@pytest.mark.parametrize("use_packed", [False, True], ids=["unpacked", "packed"])
+def test_multimodal_prompts_reach_the_server_with_distinct_keys(
+    use_packed: bool,
+) -> None:
+    """SGLang's 62-bit media tokens are cached, and different media differ."""
+    client = Mock()
+    text = list(range(8))
+
+    def cache_keys(request_id: str, media: list[int]) -> tuple[bytes, bytes]:
+        """Return the token bytes sent by one request's lookup and store."""
+        prompt = array("q", [*text, *media, *media])
+        tokens = pack_token_prefix(prompt, len(prompt)) if use_packed else prompt
+        connector.submit_lookup(
+            request_id, tokens, local_hit_tokens=0, cache_salt="tenant"
+        )
+        assert connector.submit_store(
+            request_id,
+            tokens,
+            torch.arange(4, 20),
+            device_indices_start=0,
+            cache_salt="tenant",
+        )
+        return (
+            client.lookup.call_args.args[0].token_bytes,
+            transfer.submit_store.call_args.args[1].token_bytes,
+        )
+
+    cat = [2**61 + 11, 2**61 + 22, 2**61 + 33, 2**61 + 44]
+    dog = [2**61 + 55, 2**61 + 66, 2**61 + 77, 2**61 + 88]
+    with _store_connector(client=client) as (connector, transfer, _):
+        first, second, other = (
+            cache_keys("first", cat),
+            cache_keys("second", cat),
+            cache_keys("other", dog),
+        )
+
+    assert client.lookup.call_count == transfer.submit_store.call_count == 3
+    assert first == second
+    assert first[0] == first[1]
+    text_bytes = pack_token_ids(text)
+    assert first[0].startswith(text_bytes) and other[0].startswith(text_bytes)
+    first_media = unpack_token_ids(first[0])[len(text) :]
+    other_media = unpack_token_ids(other[0])[len(text) :]
+    assert set(first_media).isdisjoint(other_media)
+
+
+@pytest.mark.parametrize("sequence", [list, lambda ids: array("q", ids)])
+def test_oversized_tokens_fold_the_same_way_in_every_prefix(
+    sequence: Callable[[list[int]], Sequence[int]],
+) -> None:
+    """Folding depends on the token alone, so a longer prefix extends a shorter."""
+    tokens = [42, 2**32 - 1, 2**32, 2**61 + 42, 7]
+    on_wire = [42, 2**32 - 1, 2**31, 2**31 + 42, 7]
+    for end in range(len(tokens) + 1):
+        packed = pack_token_prefix(sequence(tokens), end)
+        assert unpack_token_ids(packed) == on_wire[:end]
+
+
+@pytest.mark.parametrize("tokens", [[-1, 2**61], [2**61, -1], [2**61, 2**63]])
+def test_tokens_outside_the_media_range_are_rejected(tokens: list[int]) -> None:
+    """Negative and larger-than-int64 tokens are errors, not media."""
+    with pytest.raises(OverflowError):
+        pack_token_prefix(tokens, len(tokens))
 
 
 def test_incomplete_packed_token_is_rejected_before_rpc() -> None:

@@ -20,6 +20,7 @@ import threading
 import uuid
 
 # Third Party
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -53,6 +54,10 @@ _DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 10.0
 def pack_token_prefix(token_ids: Sequence[int], end: int) -> bytes:
     """Encode a token prefix for the SGLang connector's lookup and store APIs.
 
+    SGLang fills the span of an image, video or audio item with four repeating
+    62-bit values derived from the item's content. A token ID that does not fit
+    the uint32 wire format is replaced by its low 31 bits with the top bit set.
+
     Args:
         token_ids: The token IDs backing the prefix.
         end: Exclusive token index, using Python slice semantics.
@@ -61,9 +66,25 @@ def pack_token_prefix(token_ids: Sequence[int], end: int) -> bytes:
         The packed token prefix accepted by the SGLang connector.
 
     Raises:
-        OverflowError: If a selected token ID does not fit in the wire format.
+        OverflowError: If a selected token ID is negative or exceeds int64.
+
+    Notes:
+        Media cannot collide with text: SGLang's media values start at
+        1,000,000, above every text token ID, and replaced ones have the top
+        bit set.
+        A chunk that overlaps ``k`` tokens of a media item carries
+        ``31 * min(k, 4)`` bits of the item's identity.
     """
-    return pack_token_ids(token_ids, end=end)
+    try:
+        return pack_token_ids(token_ids, end=end)
+    except OverflowError:
+        tokens = np.asarray(token_ids[:end], dtype=np.int64)
+        if (tokens < 0).any():
+            raise
+        folded = np.where(
+            tokens > 0xFFFFFFFF, (tokens & 0x7FFFFFFF) | 0x80000000, tokens
+        )
+        return folded.astype(">u4").tobytes()
 
 
 def _token_count(token_ids: Sequence[int] | bytes) -> int:
@@ -817,7 +838,9 @@ class UnifiedLMCacheMPConnector:
             world_size=self.kv_world_size,
             worker_id=worker_id,
             token_bytes=(
-                token_ids if isinstance(token_ids, bytes) else pack_token_ids(token_ids)
+                token_ids
+                if isinstance(token_ids, bytes)
+                else pack_token_prefix(token_ids, len(token_ids))
             ),
             start=start,
             end=end,
