@@ -333,6 +333,37 @@ def _build_server_components(
     return ServerBuildComponents(modules=modules)
 
 
+def close_cache_server(
+    server: RequestServer,
+    engine: MPCacheServer,
+    event_bus: EventBus,
+) -> None:
+    """Close the request server and engine before stopping the event bus.
+
+    The engine publishes its final transfer-end events during teardown, so
+    the bus must stay alive until after both closes so those events are
+    queued and drained. ``engine.close()`` still runs when
+    ``server.close()`` raises, and the bus is always stopped last.
+
+    Args:
+        server: Request server accepting new work.
+        engine: Cache engine that may publish teardown events.
+        event_bus: Bus that must outlive the engine's final events.
+
+    Note:
+        Exceptions from ``server.close()`` or ``engine.close()`` are not
+        caught; they propagate as-is after the remaining close and the
+        event bus stop have run.
+    """
+    try:
+        try:
+            server.close()
+        finally:
+            engine.close()
+    finally:
+        event_bus.stop()
+
+
 def run_cache_server(
     mp_config: MPServerConfig,
     storage_manager_config: StorageManagerConfig,
@@ -382,9 +413,7 @@ def run_cache_server(
             time.sleep(1)
     except KeyboardInterrupt:
         logger.info("Shutting down server...")
-        event_bus.stop()
-        server.close()
-        engine.close()
+        close_cache_server(server, engine, event_bus)
     finally:
         shutdown_gc_monitor()
         shutdown_grpc_otel_metrics()
