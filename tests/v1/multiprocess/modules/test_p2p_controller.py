@@ -53,7 +53,7 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
     PeerInstance,
     _P2PState,
 )
-from lmcache.v1.multiprocess.plugin_modules.cxl_p2p import CxlP2PController
+from lmcache.v1.multiprocess.plugin_modules.cxl_p2p_controller import CxlP2PController
 import lmcache.v1.memory_management as memory_management
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)

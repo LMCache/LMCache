@@ -54,7 +54,7 @@ from lmcache.v1.multiprocess.config import (
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules import p2p_controller
 from lmcache.v1.multiprocess.modules.p2p_controller import P2PController
-from lmcache.v1.multiprocess.plugin_modules.cxl_p2p import CxlP2PController
+from lmcache.v1.multiprocess.plugin_modules.cxl_p2p_controller import CxlP2PController
 from lmcache.v1.platform import current_device_spec
 from tests.v1.distributed.utils import (
     l1_managers_of,

@@ -44,7 +44,7 @@ New public classes, in `l2_adapters/cxl_peer_l2_adapter.py`:
 | `CxlPeerL2AdapterConfig` | `PeerL2AdapterConfigBase` subclass registered as `cxl_peer`: the peer's RPC URL, this host's path of the pool device, the peer's `DevDaxSlab`, and the lookup timeout. |
 | `CxlPeerL2Adapter` | `BorrowingPeerL2AdapterBase` subclass. It adds no public method. |
 
-New public class in `multiprocess/plugin_modules/cxl_p2p.py`: `CxlP2PController`,
+New public class in `multiprocess/plugin_modules/cxl_p2p_controller.py`: `CxlP2PController`,
 a `P2PController` subclass that adds no public method. `PeerInstance` in
 `modules/p2p_controller.py` becomes public for it.
 
@@ -94,7 +94,7 @@ copy from it may still be queued.
 `--p2p-load-mode cxl` turns it on. The server adds a CXL shadow L1 and
 registers its `DevDaxSlab` (pool, range, read TTL, a session id per process)
 as coordinator metadata. `CxlP2PController`
-(`multiprocess/plugin_modules/cxl_p2p.py`) replaces the P2P controller, which it
+(`multiprocess/plugin_modules/cxl_p2p_controller.py`) replaces the P2P controller, which it
 subclasses: it serves `(CXL, LOCAL)` instead of the DRAM L1, starts no transfer
 channel, and connects each server of the same pool.
 
