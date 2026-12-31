@@ -4,7 +4,8 @@
 vLLM-Ascend registers its KV cache as a per-layer list where each layer carries
 its own ``(K, V)`` pair of paged ``[num_blocks, block_size, num_heads,
 head_size]`` tensors, rather than the cross-layer K/V-major ``[2, NL, ...]``
-layout. Discovery keeps that native nested structure intact and classifies it as
+layout. With an explicit NHD hint, discovery keeps that native nested structure
+intact and classifies it as
 ``NL_X_TWO_X_NB_BS_NH_HS``.
 
 These tests pin discovery, the format-aware accessors, the interleaved kernel
@@ -22,12 +23,13 @@ import torch
 from lmcache.v1.client.transfer_context.base import compute_kv_layout
 from lmcache.v1.common import utils as U
 from lmcache.v1.common.custom_types import EngineType
-from lmcache.v1.common.kv_format.types import DiscoverableKVCache
+from lmcache.v1.common.kv_format.types import DiscoverableKVCache, LayoutHints
 from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
 import lmcache.lmcache_native as lmc_ops
 
 NB, NL, BS, NH, HS = 8, 3, 4, 2, 8
 F = lmc_ops.EngineKVFormat
+NHD_HINTS: LayoutHints = {"kv_layout": "NHD"}
 
 
 def _per_layer_kv_tuple_caches() -> list[tuple[torch.Tensor, torch.Tensor]]:
@@ -58,7 +60,7 @@ def _padded_per_layer_kv_tuple_caches() -> list[tuple[torch.Tensor, torch.Tensor
 def test_discovery_preserves_per_layer_kv_tuple_structure() -> None:
     kv = _per_layer_kv_tuple_caches()
     fmt, normalized = U.normalize_kv_and_discover_format(
-        cast(DiscoverableKVCache, kv), EngineType.VLLM
+        cast(DiscoverableKVCache, kv), EngineType.VLLM, layout_hints=NHD_HINTS
     )
     assert fmt == F.NL_X_TWO_X_NB_BS_NH_HS
     # Native structure preserved: layers outermost, each a 2-element (K, V) pair
@@ -69,7 +71,9 @@ def test_discovery_preserves_per_layer_kv_tuple_structure() -> None:
 
 def test_accessors() -> None:
     fmt, norm = U.normalize_kv_and_discover_format(
-        cast(DiscoverableKVCache, _per_layer_kv_tuple_caches()), EngineType.VLLM
+        cast(DiscoverableKVCache, _per_layer_kv_tuple_caches()),
+        EngineType.VLLM,
+        layout_hints=NHD_HINTS,
     )
     assert fmt == F.NL_X_TWO_X_NB_BS_NH_HS
     assert U.get_num_layers(norm, fmt) == NL
@@ -88,7 +92,7 @@ def test_accessors() -> None:
 def test_group_data_ptrs_interleaved_kv_order() -> None:
     kv = _per_layer_kv_tuple_caches()
     fmt, normalized = U.normalize_kv_and_discover_format(
-        cast(DiscoverableKVCache, kv), EngineType.VLLM
+        cast(DiscoverableKVCache, kv), EngineType.VLLM, layout_hints=NHD_HINTS
     )
     # Interleaved [k_i, v_i, ...] pointer order the transfer kernel expects.
     ptrs = U.get_group_data_ptrs(normalized, fmt, [0, 2])
@@ -103,7 +107,7 @@ def test_group_data_ptrs_interleaved_kv_order() -> None:
 def test_layer_grouping_shape_desc() -> None:
     kv = _per_layer_kv_tuple_caches()
     fmt, normalized = U.normalize_kv_and_discover_format(
-        cast(DiscoverableKVCache, kv), EngineType.VLLM
+        cast(DiscoverableKVCache, kv), EngineType.VLLM, layout_hints=NHD_HINTS
     )
     mgr = KVLayerGroupsManager(normalized, engine_kv_formats=[fmt] * NL)
     groups = mgr.kernel_groups
@@ -126,7 +130,7 @@ def test_padded_layer_grouping_keeps_block_stride() -> None:
     row = BS * NH * HS
     kv = _padded_per_layer_kv_tuple_caches()
     fmt, normalized = U.normalize_kv_and_discover_format(
-        cast(DiscoverableKVCache, kv), EngineType.VLLM
+        cast(DiscoverableKVCache, kv), EngineType.VLLM, layout_hints=NHD_HINTS
     )
     assert fmt == F.NL_X_TWO_X_NB_BS_NH_HS
     mgr = KVLayerGroupsManager(normalized, engine_kv_formats=[fmt] * NL)
@@ -154,7 +158,7 @@ def test_compute_kv_layout_detects_per_layer_tuple() -> None:
         dtype_str,
         detected_kv_format,
         kv_size,
-    ) = compute_kv_layout(cast("dict[str, torch.Tensor]", src), layout_hints=None)
+    ) = compute_kv_layout(cast("dict[str, torch.Tensor]", src), layout_hints=NHD_HINTS)
     assert block_size == BS
     assert num_layers == NL
     assert hidden_dim == NH * HS

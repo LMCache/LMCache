@@ -28,6 +28,8 @@
 
 namespace lmcache_mp {
 
+constexpr auto kSplitHndFormat = EngineKVFormat::NL_X_TWO_X_NB_NH_BS_HS;
+
 // Up to four LMCache objects passed to the kernel by value (no device
 // allocation).
 template <typename ScalarType>
@@ -77,6 +79,8 @@ __device__ inline size_t calculate_engine_global_offset(
     // Normal HND: L tensors [2, NB, NH, BS, HS]
     return engine_block_idx * scalars_per_block +
            k_or_v * shape_desc.nb * scalars_per_block;
+  } else if constexpr (format == kSplitHndFormat) {
+    return engine_block_idx * scalars_per_block;
   } else if constexpr (format == EngineKVFormat::NL_X_NB_TWO_BS_NH_HS) {
     // Flash Infer: L tensors [NB, 2, BS, NH, HS]
     return engine_block_idx * shape_desc.kv_size * scalars_per_block +
@@ -134,6 +138,7 @@ __device__ inline size_t calculate_engine_local_offset(
   if constexpr (format == EngineKVFormat::NB_NL_TWO_NH_BS_HS ||
                 format == EngineKVFormat::NL_X_TWO_NB_NH_BS_HS ||
                 format == EngineKVFormat::NL_X_NB_TWO_NH_BS_HS ||
+                format == kSplitHndFormat ||
                 format == EngineKVFormat::NL_X_NB_NH_BS_TWO_HS ||
                 format == EngineKVFormat::NL_X_NB_NH_BS_CS) {
     // HND: [NH, BS, HS] — heads are outermost within a block
@@ -273,6 +278,8 @@ __device__ void multi_layer_block_transfer_single_block(
   if constexpr (format == EngineKVFormat::NB_NL_TWO_BS_NH_HS ||
                 format == EngineKVFormat::NB_NL_TWO_NH_BS_HS) {
     paged_buffer_layer_ptr = (ScalarType*)paged_buffer_ptrs[0];
+  } else if constexpr (format == kSplitHndFormat) {
+    paged_buffer_layer_ptr = paged_buffer_ptrs[2 * layer_idx + k_or_v];
   } else {
     paged_buffer_layer_ptr = (ScalarType*)paged_buffer_ptrs[layer_idx];
   }
@@ -386,6 +393,9 @@ __global__ void multi_layer_block_transfer_kernel(
       break;                                                          \
     case EngineKVFormat::NL_X_TWO_NB_NH_BS_HS:                        \
       LAUNCH_KERNEL(DIRECTION, EngineKVFormat::NL_X_TWO_NB_NH_BS_HS); \
+      break;                                                          \
+    case kSplitHndFormat:                                             \
+      LAUNCH_KERNEL(DIRECTION, kSplitHndFormat);                      \
       break;                                                          \
     case EngineKVFormat::NL_X_NB_TWO_BS_NH_HS:                        \
       LAUNCH_KERNEL(DIRECTION, EngineKVFormat::NL_X_NB_TWO_BS_NH_HS); \

@@ -161,6 +161,9 @@ enum class EngineKVFormat : int {
   strides are those of NL_X_NB_TWO_NH_BS_HS one axis short.
   */
   NL_X_NB_TWO_NH_ONE_BS_HS = 19,
+
+  // Separate (K, V) tensors per layer, each [NB, NH, BS, HS].
+  NL_X_TWO_X_NB_NH_BS_HS = 20,
 };
 
 // __host__ __device__ under CUDA/HIP so the kernels can call these; the guard
@@ -262,6 +265,9 @@ LMC_KV_FORMAT_HD constexpr FormatFacts format_facts(EngineKVFormat f) {
       facts.is_hnd = true;
       facts.is_two_major = true;
       break;
+    case EngineKVFormat::NL_X_TWO_X_NB_NH_BS_HS:
+      facts.is_hnd = true;
+      [[fallthrough]];
     case EngineKVFormat::NL_X_TWO_X_NB_BS_NH_HS:
       facts.is_layer_list = true;
       facts.is_kv_second_tuple = true;
