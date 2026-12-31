@@ -109,7 +109,7 @@ PYBIND11_MODULE(cuda_ops, m) {
             host_buffer_offset, host_buffer_alignment, managed);
       },
       py::arg("dest"), py::arg("src"), py::arg("nbytes"), py::arg("direction"),
-      py::arg("host_buffer_offset"), py::arg("host_buffer_alignment"),
+      py::arg("host_buffer_offset"), py::arg("host_buffer_alignments"),
       py::arg("managed") = false, py::call_guard<py::gil_scoped_release>());
   m.def("encode_fast_new", &encode_cuda_new);
   m.def("decode_fast_new", &decode_cuda_new);

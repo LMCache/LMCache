@@ -16,6 +16,7 @@ from contextlib import ExitStack
 from typing import ClassVar
 import ctypes
 import math
+import weakref
 
 # Third Party
 import torch
@@ -196,8 +197,11 @@ class CudaDeviceOps(DeviceOps):
                 )
             view = (ctypes.c_uint8 * size).from_address(ptr)
             buffer = torch.frombuffer(view, dtype=torch.uint8)
+            # The tensor retains view. Free once on close or if its owner
+            # fails to finish constructing the allocator.
+            cleanup = weakref.finalize(view, release)
             rollback.pop_all()
-        return buffer, release
+        return buffer, cleanup
 
     def tensor_from_ptr(
         self,

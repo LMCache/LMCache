@@ -151,13 +151,20 @@ def build_staging_copies(
         host_ptr = memory_obj.data_ptr
         gpu_ptr = gpu_buffer.data_ptr()
         host_offset = memory_obj.meta.address
-        dest, src = (gpu_ptr, host_ptr) if is_h2d else (host_ptr, gpu_ptr)
         if memory_obj.is_managed:
+            dest, src = (gpu_ptr, host_ptr) if is_h2d else (host_ptr, gpu_ptr)
             copies.append(
                 device_ops.StagingCopy(
                     dest, src, mem_obj_size, host_offset, managed=True
                 )
             )
+            continue
+        if is_h2d:
+            copies.append(
+                device_ops.StagingCopy(gpu_ptr, host_ptr, mem_obj_size, host_offset)
+            )
         else:
-            copies.append(device_ops.StagingCopy(dest, src, mem_obj_size, host_offset))
+            copies.append(
+                device_ops.StagingCopy(host_ptr, gpu_ptr, mem_obj_size, host_offset)
+            )
     return copies

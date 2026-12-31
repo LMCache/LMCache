@@ -2,7 +2,7 @@
 
 # Standard
 from collections.abc import Callable
-from contextlib import ExitStack, nullcontext
+from contextlib import nullcontext
 from typing import List, Optional, Union
 import threading
 
@@ -31,7 +31,8 @@ import lmcache.v1.memory_management as memory_management
 
 class MixedMemoryAllocator(MemoryAllocatorInterface):
     """
-    Allocate KV tensors from a host arena and byte arrays separately.
+    Allocates (1) memory in the pre-allocated pinned or managed memory.
+              (2) byte_array buffer memory.
     """
 
     def __init__(
@@ -43,20 +44,12 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         use_uvm: bool = False,
         **kwargs,
     ) -> None:
-        """Create a host arena for KV tensors and a separate byte-buffer allocator.
-
-        Args:
-            size: Usable capacity in bytes, excluding internal alignment padding.
-            use_paging: Divide the arena into fixed-layout tensor pages.
-            use_hugepages: Allocate pinned memory from Linux HugeTLB.
-            use_uvm: Request CPU-preferred managed memory with 2 MiB aligned
-                backing. CUDA chooses the actual GPU mapping size.
-            **kwargs: Alignment, NUMA or shared-memory options and page layout.
-
-        Raises:
-            ValueError: Invalid alignment or conflicting backing options.
-            RuntimeError: The device cannot provide the requested pool.
         """
+        :param int size: The size of the pinned or managed memory in bytes.
+        :param bool use_hugepages: Whether to use hugepages.
+        :param bool use_uvm: Use CPU-preferred CUDA managed memory.
+        """
+
         self.numa_mapping = kwargs.get("numa_mapping", None)
         self.use_hugepages = use_hugepages
         self.use_uvm = use_uvm
@@ -100,36 +93,32 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
             )
         self._unregistered = False
-        with ExitStack() as rollback:
-            rollback.callback(self.close)
-            self.pin_allocator: MemoryAllocatorInterface
-            if use_paging:
-                assert "shapes" in kwargs, (
-                    "shapes must be specified for paged memory allocator"
-                )
-                assert "dtypes" in kwargs, (
-                    "dtypes must be specified for paged memory allocator"
-                )
-                assert "fmt" in kwargs, (
-                    "fmt must be specified for paged memory allocator"
-                )
-                self.pin_allocator = PagedTensorMemoryAllocator(
-                    tensor=self.buffer,
-                    shapes=kwargs["shapes"],
-                    dtypes=kwargs["dtypes"],
-                    fmt=kwargs["fmt"],
-                )
-            else:
-                self.pin_allocator = TensorMemoryAllocator(
-                    self.buffer,
-                    align_bytes=self.align_bytes,
-                    segment_bytes=segment_bytes,
-                )
 
-            self.host_mem_lock = threading.Lock() if not use_paging else nullcontext()
+        self.pin_allocator: MemoryAllocatorInterface
+        if use_paging:
+            assert "shapes" in kwargs, (
+                "shapes must be specified for paged memory allocator"
+            )
+            assert "dtypes" in kwargs, (
+                "dtypes must be specified for paged memory allocator"
+            )
+            assert "fmt" in kwargs, "fmt must be specified for paged memory allocator"
+            self.pin_allocator = PagedTensorMemoryAllocator(
+                tensor=self.buffer,
+                shapes=kwargs["shapes"],
+                dtypes=kwargs["dtypes"],
+                fmt=kwargs["fmt"],
+            )
+        else:
+            self.pin_allocator = TensorMemoryAllocator(
+                self.buffer,
+                align_bytes=self.align_bytes,
+                segment_bytes=segment_bytes,
+            )
 
-            self.buffer_allocator = BufferAllocator("cpu")
-            rollback.pop_all()
+        self.host_mem_lock = threading.Lock() if not use_paging else nullcontext()
+
+        self.buffer_allocator = BufferAllocator("cpu")
 
     @_lmcache_nvtx_annotate
     def allocate(
@@ -291,7 +280,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             return self.pin_allocator.memcheck()
 
     def close(self) -> None:
-        """Release the host arena once all users have finished."""
+        """Release the owned pinned or managed CPU arena."""
         if not self._unregistered:
             if torch_dev.is_available():
                 torch_dev.synchronize()

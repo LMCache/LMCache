@@ -195,8 +195,10 @@ Source: ``lmcache/v1/multiprocess/config.py``
        pool named ``lmcache_l1_pool_<name>`` and use it for KV transfers.
        **Requires** ``--no-l1-use-lazy``; with the default lazy allocation
        the name is ignored (the server logs a warning) and SHM stays
-       disabled.  A non-empty name conflicts with ``--l1-devdax-path``,
-       ``--l1-use-hugepages``, and ``--l1-use-uvm``. See :ref:`mp-transfer-mode`.
+       disabled.  Mutually exclusive with ``--l1-devdax-path`` and
+       ``--l1-use-hugepages``: either combination is rejected with a
+       ``ValueError`` at config validation.  UVM also requires an empty SHM
+       name.  See :ref:`mp-transfer-mode`.
    * - ``--kv-event-log-size``
      - ``32768``
      - CPU store-completion and eviction records retained for subscriptions
@@ -491,7 +493,7 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        no pool, and the server stores no unfull chunks. An unfull chunk that
        its own request has stored over (with a longer one on the hit grid)
        is evicted first, so the pool keeps the unfull chunks still waiting
-       to be read.
+       to be read. The pool inherits the first L1's ``use_uvm`` setting.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.

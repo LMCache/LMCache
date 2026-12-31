@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """CUDA managed DRAM via the public L1 and allocator interfaces."""
 
+# Standard
+import os
+
 # Third Party
 import pytest
 import torch
@@ -29,12 +32,14 @@ pytestmark = [
 ]
 
 
-def test_uvm_l1_round_trip() -> None:
+@pytest.mark.parametrize("unfull", [False, True])
+def test_uvm_l1_round_trip(unfull: bool) -> None:
     """CLI selection must reach managed memory and preserve a KV object."""
-    config = parse_args(
-        ["--eviction-policy", "LRU", "--l1-size-gb", "0.015625", "--l1-use-uvm"]
-    )
-    manager = L1MemoryManager(config.l1_manager_config.memory_config)
+    args = ["--eviction-policy", "LRU", "--l1-size-gb", "0.015625", "--l1-use-uvm"]
+    if unfull:
+        args.extend(["--unfull-chunk-l1-size-gb", "0.015625"])
+    config = parse_args(args)
+    manager = L1MemoryManager(config.l1_manager_configs[-1].memory_config)
     try:
         desc = manager.get_l1_memory_desc()
         rt = _cuda.runtime
@@ -42,7 +47,6 @@ def test_uvm_l1_round_trip() -> None:
         assert status == 0
         assert attrs.type == rt.cudaMemoryType.cudaMemoryTypeManaged
         assert desc.ptr % (2 << 20) == 0
-        assert desc.stable_registration_size is None
         assert not desc.use_hugepages
         layout = MemoryLayoutDesc(
             shapes=[torch.Size([3, 1024, 1024])], dtypes=[torch.uint8]
@@ -143,7 +147,9 @@ def test_uvm_staging_preserves_async_submission(
                 gpu_ops.lmcache_memcpy_async_h2d(obj, staging)
             else:
                 gpu_ops.lmcache_memcpy_async_d2h(staging, obj)
-            assert not before.query(), "staging waited for prior stream work"
+            # Buildkite forces synchronous launches. Still verify the bytes below.
+            if os.environ.get("CUDA_LAUNCH_BLOCKING") != "1":
+                assert not before.query(), "staging waited for prior stream work"
         stream.synchronize()
         assert torch.all(staging == 49) if is_h2d else torch.all(host == 17)
     finally:

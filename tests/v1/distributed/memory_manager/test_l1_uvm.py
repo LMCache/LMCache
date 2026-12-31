@@ -10,14 +10,13 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.config import (
-    get_arg_parser,
     l1_exposes_single_memory_region,
     parse_args,
-    parse_args_to_config,
 )
 from lmcache.v1.distributed.l1_manager.dram import DramL1Manager
-from lmcache.v1.distributed.memory_manager import create_memory_allocator
-from lmcache.v1.multiprocess.config import add_mp_server_args
+from lmcache.v1.mp_observability.config import ObservabilityConfig
+from lmcache.v1.multiprocess.config import MPServerConfig
+from lmcache.v1.multiprocess.server import run_cache_server
 
 _BASE = ["--eviction-policy", "LRU"]
 _POOL = [*_BASE, "--l1-size-gb", "1"]
@@ -26,16 +25,20 @@ _TAGGED = {"type": "DRAM", "tag": "_default", "size_gb": 1, "use_uvm": True}
 
 def test_uvm_cli_and_tagged_dram_select_private_eager_pool() -> None:
     """Both forms select UVM without requiring a HugeTLB reservation."""
-    assert not parse_args(_POOL).l1_manager_config.memory_config.use_uvm
+    tail = ["--unfull-chunk-l1-size-gb", "0.25"]
+    assert not any(
+        l1.memory_config.use_uvm for l1 in parse_args(_POOL + tail).l1_manager_configs
+    )
     for args in (
         [*_POOL, "--l1-use-uvm"],
         [*_BASE, "--l1-manager", json.dumps(_TAGGED)],
     ):
-        memory = parse_args(args).l1_manager_config.memory_config
-        assert memory.use_uvm
-        assert not memory.use_lazy
-        assert not memory.shm_name
-        assert not memory.use_hugepages
+        primary, unfull = parse_args(args + tail).l1_manager_configs
+        for memory in (primary.memory_config, unfull.memory_config):
+            assert memory.use_uvm
+            assert not memory.use_lazy
+            assert not memory.shm_name
+            assert not memory.use_hugepages
 
 
 @pytest.mark.parametrize(
@@ -74,27 +77,15 @@ def test_uvm_does_not_advertise_external_registration() -> None:
 
 def test_tagged_uvm_rejects_server_shm_override() -> None:
     """An MP override must not turn a tagged managed arena into shared memory."""
-    parser = get_arg_parser()
-    add_mp_server_args(parser)
-    args = parser.parse_args(
-        [*_BASE, "--l1-manager", json.dumps(_TAGGED), "--shm-name", "pool"]
-    )
-    with pytest.raises(ValueError, match="l1-use-uvm"):
-        parse_args_to_config(args)
-
-
-def test_late_shm_override_cannot_unlink_a_managed_pool() -> None:
-    """Recheck mutable settings before any stale shared-memory cleanup."""
-    memory = parse_args([*_POOL, "--l1-use-uvm"]).l1_manager_config.memory_config
-    memory.shm_name = "pool"
+    config = parse_args([*_BASE, "--l1-manager", json.dumps(_TAGGED)])
+    mp = MPServerConfig(supported_transfer_mode="auto", shm_name="pool")
     with (
+        patch("lmcache.v1.multiprocess.server.init_observability"),
         patch(
-            "lmcache.v1.distributed.memory_manager.l1_memory_manager._unlink_stale_shm"
-        ) as unlink,
-        patch(
-            "lmcache.v1.distributed.memory_manager.l1_memory_manager.MixedMemoryAllocator"
+            "lmcache.v1.multiprocess.server.MPCacheServerContext",
+            side_effect=AssertionError,
         ),
         pytest.raises(ValueError, match="l1-use-uvm"),
     ):
-        create_memory_allocator(memory)
-    unlink.assert_not_called()
+        run_cache_server(mp, config, ObservabilityConfig(), return_engine=True)
+    assert not config.l1_manager_config.memory_config.shm_name

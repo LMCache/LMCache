@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""DRAM L1 manager."""
+"""Pinned-DRAM L1 manager."""
 
 # First Party
 from lmcache.v1.distributed.api import (
@@ -15,7 +15,11 @@ from lmcache.v1.distributed.memory_manager import L1MemoryManager
 
 
 class DramL1Manager(BaseL1Manager):
-    """L1 manager backed by pinned DRAM or CPU-preferred managed memory."""
+    """L1 manager backed by a pinned host-DRAM pool.
+
+    The default medium: a single registerable buffer, so every L2 adapter
+    and transfer channel can register it. A UVM pool cannot be registered.
+    """
 
     def __init__(self, config: L1ManagerConfig) -> None:
         """Create the DRAM pool described by ``config.memory_config``.
@@ -36,11 +40,7 @@ class DramL1Manager(BaseL1Manager):
         return MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
 
     def get_l1_memory_desc(self) -> L1MemoryDesc | None:
-        """Return the pool for external registration, or None for managed memory.
-
-        L2 adapters and transfer channels may register the full address range
-        for DMA. Managed memory can migrate and cannot guarantee that contract.
-        """
+        """Managed memory can migrate, so exclude it from external registration."""
         if self.config.memory_config.use_uvm:
             return None
         return super().get_l1_memory_desc()

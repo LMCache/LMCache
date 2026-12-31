@@ -12,8 +12,8 @@ the actual page sizes and can migrate pages under pressure.
   explicit HugeTLB pages, shared memory and explicit NUMA mappings.
 * `lmcache server --eviction-policy LRU --l1-size-gb 16 --l1-use-uvm` selects eager DRAM in the MP
   server. A tagged DRAM L1 can set `"use_uvm": true`. A configuration
-  requiring a different backing store fails at startup. The normal server
-  output and success behavior are unchanged.
+  requiring a different backing store fails at startup. The optional
+  `--unfull-chunk-l1-size-gb` pool inherits the first L1’s UVM setting.
 * The device backend provides an owned host tensor and release operation.
   Unsupported devices fail before allocating the pool. CUDA requires
   concurrent managed access on every visible GPU. Limit visible devices
@@ -46,5 +46,4 @@ the CUDA extension alongside the Python package.
 With CUDA 12.8 or later and batch-copy support, a stream-ordered batch
 requests overlap with compute, even for a single staging copy. Older
 runtimes use the GPU mapping with a device-to-device copy. This fallback
-can compete for compute resources. The direct planner supplies the host
-location hint for the DRAM operand to avoid unnecessary location discovery.
+can compete for compute resources.

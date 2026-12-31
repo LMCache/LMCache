@@ -182,7 +182,7 @@ def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig"
     """Build the configuration of the unfull-chunk L1.
 
     A DRAM pool of its own with the first L1's lock TTLs and allocation
-    settings (lazy allocation, initial size, alignment), no shared memory, no
+    settings (lazy allocation, initial size, alignment, UVM), no shared memory, no
     hugepages and no Device-DAX. Its eviction
     is fixed: FIFO (a read does not refresh a tail; the request reading one
     replaces it with a newer tail soon after) with a high watermark and a
@@ -202,6 +202,7 @@ def _unfull_chunk_l1_config(config: "StorageManagerConfig") -> "L1ManagerConfig"
         memory_config=L1MemoryManagerConfig(
             size_in_bytes=config.unfull_chunk_l1_size_in_bytes,
             use_lazy=memory.use_lazy,
+            use_uvm=memory.use_uvm,
             init_size_in_bytes=memory.init_size_in_bytes,
             align_bytes=memory.align_bytes,
             shm_name="",
@@ -1453,13 +1454,6 @@ def parse_args_to_config(
                     args.l1_write_ttl_seconds,
                 )
             )
-        # A single tagged L1 can receive a server-level SHM override at startup.
-        if (
-            len(l1_configs) == 1
-            and l1_configs[0].memory_config.use_uvm
-            and getattr(args, "shm_name", None)
-        ):
-            raise ValueError("l1-use-uvm is incompatible with --shm-name")
         eviction = l1_configs[0].eviction
         if eviction is None:
             raise ValueError("Each L1 requires eviction settings")

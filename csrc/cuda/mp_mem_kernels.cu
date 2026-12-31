@@ -425,7 +425,6 @@ void append_2d_split(std::vector<cudaMemcpy3DBatchOp>& ops, uintptr_t host,
     cudaMemcpy3DOperand host_op{};
     host_op.type = cudaMemcpyOperandTypePointer;
     host_op.op.ptr.ptr = reinterpret_cast<void*>(h);
-    host_op.op.ptr.locHint.type = cudaMemLocationTypeHost;
     host_op.op.ptr.rowLength = host_pitch;
     host_op.op.ptr.layerHeight = rows;
     cudaMemcpy3DOperand dev_op{};
@@ -609,11 +608,6 @@ size_t execute_direct_copy_transfer(
 
   cudaMemcpyAttributes attrs{};
   attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-  #if !defined(USE_ROCM)
-  // Managed L1 pools prefer CPU residency. CUDA ignores this hint for
-  // registered host allocations.
-  (is_h2d ? attrs.srcLocHint : attrs.dstLocHint).type = cudaMemLocationTypeHost;
-  #endif
   size_t attrs_idx = 0;
 
   // Entry tables are rebuilt per object and reused across objects: the CUDA
