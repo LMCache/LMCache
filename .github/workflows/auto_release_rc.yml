@@ -1,0 +1,187 @@
+name: Auto Release RC
+
+on:
+  schedule:
+    - cron: '0 2 */5 * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Run read-only planning without creating tags or releases'
+        type: boolean
+        default: true
+      base_version:
+        description: 'Optional target base version (X.Y.Z); leave empty to auto-increment'
+        type: string
+        default: ''
+      target_sha:
+        description: 'Optional commit SHA on dev; leave empty for newest eligible commit'
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: >-
+    ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+      && format('auto-release-rc-dry-run-{0}', github.run_id)
+      || 'lmcache-release-automation-live' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  authorize:
+    name: Authorize actor
+    if: >-
+      github.repository == 'LMCache/LMCache' &&
+      github.ref == 'refs/heads/dev' &&
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # GitHub REST API GET /collaborators/{actor}/permission requires push access.
+      # Isolated job: 0 secrets, persist-credentials: false, HTTP GET only.
+      contents: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Verify maintainer or admin role
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/auto_release.py authorize-actor \
+            --repo "$TARGET_REPO" \
+            --actor "$TRIGGERING_ACTOR"
+
+  plan:
+    name: Plan RC release
+    needs: [authorize]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.repository == 'LMCache/LMCache' &&
+      github.ref == 'refs/heads/dev' &&
+      (
+        github.event_name == 'schedule' ||
+        (github.event_name == 'workflow_dispatch' && needs.authorize.result == 'success')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      should_release: ${{ steps.plan.outputs.should_release }}
+      rc_tag: ${{ steps.plan.outputs.rc_tag }}
+      base_version: ${{ steps.plan.outputs.base_version }}
+      target_sha: ${{ steps.plan.outputs.target_sha }}
+      dev_head: ${{ steps.plan.outputs.dev_head }}
+      head_skipped_reason: ${{ steps.plan.outputs.head_skipped_reason }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository (full history)
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Compute RC plan
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          INPUT_BASE_VERSION: ${{ inputs.base_version }}
+          INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/auto_release.py plan-rc \
+            --repo "$TARGET_REPO" \
+            --dev-ref HEAD \
+            --base-version "$INPUT_BASE_VERSION" \
+            --target-sha "$INPUT_TARGET_SHA"
+
+  publish-rc:
+    name: Cut RC release
+    needs: [plan]
+    if: >-
+      github.repository == 'LMCache/LMCache' &&
+      github.ref == 'refs/heads/dev' &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.should_release == 'true' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    environment: release-rc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Push tag and create Pre-release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_AUTOMATION_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+          RC_TAG: ${{ needs.plan.outputs.rc_tag }}
+          BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+          TARGET_SHA: ${{ needs.plan.outputs.target_sha }}
+          DEV_HEAD: ${{ needs.plan.outputs.dev_head }}
+          HEAD_SKIPPED_REASON: ${{ needs.plan.outputs.head_skipped_reason }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/auto_release.py publish-rc \
+            --repo "$TARGET_REPO" \
+            --rc-tag "$RC_TAG" \
+            --base-version "$BASE_VERSION" \
+            --target-sha "$TARGET_SHA" \
+            --dev-head "$DEV_HEAD" \
+            --head-skipped-reason "$HEAD_SKIPPED_REASON"
+

@@ -232,7 +232,7 @@ manylinux-x86_64-image = "docker.io/pytorch/manylinux2_28-builder:cuda13.0"
 manylinux-aarch64-image = "docker.io/pytorch/manylinuxaarch64-builder:cuda13.0"
 
 [tool.cibuildwheel.linux]
-environment-pass = ["LMCACHE_BUILD_RUST_CORE"]
+environment-pass = ["LMCACHE_BUILD_RUST_CORE", "SETUPTOOLS_SCM_PRETEND_VERSION"]
 repair-wheel-command = """
 auditwheel repair \
   --plat manylinux_2_28_$(uname -m) \

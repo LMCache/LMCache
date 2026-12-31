@@ -1,0 +1,169 @@
+name: Promote Stable Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: 'Specific RC tag to promote (e.g. v0.5.10rc1)'
+        type: string
+        required: true
+      dry_run:
+        description: 'Validate promotion eligibility without creating tags or releases'
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: >-
+    ${{ inputs.dry_run
+      && format('promote-stable-dry-run-{0}', github.run_id)
+      || 'lmcache-release-automation-live' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  authorize:
+    name: Authorize actor
+    if: >-
+      github.repository == 'LMCache/LMCache' &&
+      github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # GitHub REST API GET /collaborators/{actor}/permission requires push access.
+      # Isolated job: 0 secrets, persist-credentials: false, HTTP GET only.
+      contents: write
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: dev
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Verify maintainer or admin role
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/auto_release.py authorize-actor \
+            --repo "$TARGET_REPO" \
+            --actor "$TRIGGERING_ACTOR"
+
+  validate:
+    name: Validate promotion candidate
+    needs: [authorize]
+    if: >-
+      github.repository == 'LMCache/LMCache' &&
+      github.ref == 'refs/heads/dev' &&
+      needs.authorize.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      rc_tag: ${{ steps.validate.outputs.rc_tag }}
+      stable_tag: ${{ steps.validate.outputs.stable_tag }}
+      target_sha: ${{ steps.validate.outputs.target_sha }}
+      prerelease_url: ${{ steps.validate.outputs.prerelease_url }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository (full history)
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Validate RC tag and core RC artifacts
+        id: validate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          INPUT_RC_TAG: ${{ inputs.rc_tag }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/auto_release.py validate-promote \
+            --repo "$TARGET_REPO" \
+            --rc-tag "$INPUT_RC_TAG" \
+            --dev-ref HEAD
+
+  approve-and-create-stable:
+    name: Approve and create Stable Release
+    needs: [validate]
+    if: >-
+      github.repository == 'LMCache/LMCache' &&
+      github.ref == 'refs/heads/dev' &&
+      needs.validate.result == 'success' &&
+      !inputs.dry_run
+    environment: release-stable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      stable_created: ${{ steps.promote.outputs.stable_created }}
+      stable_release_url: ${{ steps.promote.outputs.stable_release_url }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@20cf305ff2072d973412fa9b1e3a4f227bda3c76 # v2.14.0
+        with:
+          disable-sudo-and-containers: true
+          egress-policy: audit
+
+      - name: Checkout repository (full history)
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: dev
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+
+      - name: Re-verify TOCTOU and publish Stable Release
+        id: promote
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_AUTOMATION_TOKEN: ${{ secrets.RELEASE_AUTOMATION_TOKEN }}
+          TARGET_REPO: ${{ github.repository }}
+          RC_TAG: ${{ needs.validate.outputs.rc_tag }}
+          STABLE_TAG: ${{ needs.validate.outputs.stable_tag }}
+          TARGET_SHA: ${{ needs.validate.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/auto_release.py promote-stable \
+            --repo "$TARGET_REPO" \
+            --rc-tag "$RC_TAG" \
+            --stable-tag "$STABLE_TAG" \
+            --target-sha "$TARGET_SHA" \
+            --dev-ref HEAD
