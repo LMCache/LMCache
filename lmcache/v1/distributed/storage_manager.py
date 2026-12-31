@@ -16,6 +16,7 @@ from lmcache.lmcache_native import PeriodicEventNotifier
 from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_interface
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed import pending_fill
 from lmcache.v1.distributed.api import (
     CapacitySnapshot,
     L1BackendType,
@@ -711,7 +712,9 @@ class StorageManager:
             with reason ``not_found`` (not in L1) or ``write_locked``
             (in L1 but not read-locked).
         """
-        read_results = self._read_objects(keys, l1_owners)
+        read_results = self._read_objects(
+            keys, l1_owners, wait_for_fills=not pending_fill.fill_waits_deferred()
+        )
         good_keys: list[ObjectKey] = []
         good_objs: list[MemoryObj] = []
         failed_keys: dict[str, list[ObjectKey]] = {}
@@ -1453,6 +1456,27 @@ class StorageManager:
         return groups
 
     def _read_objects(
+        self,
+        keys: list[ObjectKey],
+        owners: dict[ObjectKey, L1ManagerId] | None,
+        wait_for_fills: bool = True,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Read already read-locked objects, see :meth:`_probe_objects`.
+
+        With ``wait_for_fills``, wait until pending fills of the objects
+        finish; an object whose fill failed is ``KEY_NOT_READABLE``.
+        """
+        results = self._probe_objects(keys, owners)
+        if not wait_for_fills:
+            return results
+        read = [(key, obj) for key, (_, obj) in results.items() if obj is not None]
+        filled = pending_fill.wait_filled([obj for _, obj in read])
+        for (key, _), ok in zip(read, filled, strict=True):
+            if not ok:
+                results[key] = (L1Error.KEY_NOT_READABLE, None)
+        return results
+
+    def _probe_objects(
         self, keys: list[ObjectKey], owners: dict[ObjectKey, L1ManagerId] | None
     ) -> dict[ObjectKey, L1OperationResult]:
         """Read already read-locked objects, by owner or by probing the L1s.
