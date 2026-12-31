@@ -59,7 +59,8 @@ Requirements
 * **A single, contiguous L1 region.** The transfer channel registers the whole
   L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
   (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
-  server refuses to start in those configurations.
+  server refuses to start in those configurations. This also applies to
+  managed DRAM (``--l1-use-uvm``).
 * **The same model name on every vLLM instance.** The model name is part of
   every cache key, so vLLM instances share KV only when they report the same
   model name.
@@ -98,8 +99,9 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-lookup-timeout SECONDS``
      - Deadline for a peer lookup before it counts as a miss (default ``30``).
    * - ``--p2p-load-timeout SECONDS``
-     - Deadline for a peer KV read before it counts as a failure
-       (default ``30``).
+     - Deadline for an unfinished peer KV read (default ``30``). A read
+       already complete when polled returns its per-key result, even after
+       the deadline.
    * - ``--p2p-transfer-engine ENGINE``
      - Transfer-channel implementation (default ``nixl``).
    * - ``--p2p-load-mode MODE``

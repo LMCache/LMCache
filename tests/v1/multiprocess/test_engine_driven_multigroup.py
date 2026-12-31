@@ -109,7 +109,9 @@ def _group_metadata(chunk_tokens: int = 8) -> EngineDrivenContextMetadata:
 
 
 @pytest.mark.cuda
-def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
+def test_shm_strategy_multigroup_store_and_retrieve_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Per-group reserve on store; retrieve misses until every group commits."""
     # Marked cuda so suites that deselect with -m "not cuda" (the XPU unit
     # lane) never collect this at all. The runtime check below still covers
@@ -129,7 +131,9 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         InlineTransferStrategy,
         ShmTransferStrategy,
     )
+    from tests.v1.distributed.utils import l1_managers_of, record_l1_managers
 
+    record_l1_managers(monkeypatch)
     config = StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
@@ -195,7 +199,7 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         # production the connector's lookup reserve-reads the matching keys
         # first. Simulate that prefetch per group before retrieving.
         for g_keys in group_keys:
-            sm.l1_managers()[0].reserve_read(g_keys)
+            l1_managers_of(sm)[0].reserve_read(g_keys)
 
         ret = strategy.prepare_retrieve(
             key=key,

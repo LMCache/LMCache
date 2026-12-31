@@ -144,6 +144,27 @@ def test_adapter_identity_is_name_and_path_not_int_id():
     )
 
 
+@pytest.mark.skipif(
+    "lora_version" not in LoRARequest.__struct_fields__,
+    reason="this vLLM has no LoRARequest.lora_version",
+)
+def test_lora_version_is_part_of_the_adapter_identity():
+    # vLLM keys its prefix cache on lora_version (vllm-project/vllm#77789):
+    # new weights loaded under the same name and path get a new version, and
+    # KV computed with the old weights must not be served for it.
+    step_100 = LoRARequest("adapter-a", 2, "/adapters/a", lora_version="step-100")
+    step_200 = LoRARequest("adapter-a", 3, "/adapters/a", lora_version="step-200")
+    step_100_again = LoRARequest("adapter-a", 4, "/adapters/a", lora_version="step-100")
+    unversioned, v100, v200, v100_again = (
+        _configs(_FakeRequest([1, 2, 3], lora_request=lora))
+        for lora in (ADAPTER_A, step_100, step_200, step_100_again)
+    )
+    assert v100 == {LORA_TAG_KEY: "aad0a1771a19661841b8ad34c7015d37"}
+    assert v100 != v200
+    assert v100 != unversioned
+    assert v100_again == v100
+
+
 def test_lora_request_keeps_its_cache_salt():
     tracker = LMCacheMPRequestTracker(
         _FakeRequest([1, 2, 3], cache_salt="user-a", lora_request=ADAPTER_A)

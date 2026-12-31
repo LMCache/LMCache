@@ -50,7 +50,11 @@ from lmcache.v1.mp_observability.trace.reader import TraceReader
 from lmcache.v1.mp_observability.trace.recorder import StorageTraceRecorder
 
 # Test helpers
-from tests.v1.distributed.utils import delete_l1_keys, single_row_spec
+from tests.v1.distributed.utils import (
+    delete_l1_keys,
+    record_l1_managers,
+    single_row_spec,
+)
 import lmcache.v1.mp_observability.event_bus as _bus_module
 
 # ---------------------------------------------------------------------------
@@ -96,6 +100,11 @@ def _make_layout() -> MemoryLayoutDesc:
         shapes=[torch.Size([16, 16])],
         dtypes=[torch.float16],
     )
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture(autouse=True)

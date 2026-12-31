@@ -39,7 +39,12 @@ from lmcache.v1.distributed.eviction_policy.factory import CreateEvictionPolicy
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
 from lmcache.v1.distributed.storage_manager import StorageManager
-from tests.v1.distributed.utils import delete_l1_keys, single_row_spec
+from tests.v1.distributed.utils import (
+    delete_l1_keys,
+    l1_managers_of,
+    record_l1_managers,
+    single_row_spec,
+)
 import lmcache.v1.distributed.config as config_module
 
 MiB = 1024 * 1024
@@ -70,6 +75,11 @@ def _config(unfull_chunk_l1_size_in_bytes: int = 16 * MiB) -> StorageManagerConf
     )
 
 
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
+
 @pytest.fixture
 def manager():
     manager = StorageManager(_config())
@@ -79,7 +89,7 @@ def manager():
 
 def _l1s(manager: StorageManager) -> tuple[L1ManagerInterface, L1ManagerInterface]:
     """Return the first L1 and the unfull-chunk L1, created after it."""
-    peer, tail_l1 = manager.l1_managers()
+    peer, tail_l1 = l1_managers_of(manager)
     assert tail_l1.config.tag == UNFULL_CHUNK_L1_TAG
     return peer, tail_l1
 
@@ -324,7 +334,7 @@ def test_unfull_chunk_l1_is_reported_under_its_tag(manager: StorageManager):
 def test_without_an_unfull_chunk_l1_unfull_chunk_keys_go_to_the_first_l1():
     manager = StorageManager(_config(unfull_chunk_l1_size_in_bytes=0))
     try:
-        (l1_manager,) = manager.l1_managers()
+        (l1_manager,) = l1_managers_of(manager)
         keys = [_key(0), _key(1, tail=True)]
         _, owners = manager.reserve_write(keys, LAYOUT)
         assert owners == {k: l1_manager.l1_manager_id for k in keys}

@@ -109,7 +109,7 @@ resolve_vllm_cpu_nightly_spec() {
   local platform_label=""
   case "$(uname -s)" in
     Darwin) platform_label="macos-latest" ;;
-    Linux) platform_label="ubuntu-22.04" ;;
+    Linux) platform_label="ubuntu-24.04" ;;
   esac
 
   if [ -n "${platform_label}" ] && [ -z "${LMCACHE_VLLM_PIN_URL:-}" ]; then

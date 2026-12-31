@@ -3,9 +3,13 @@
 """Shared helpers for distributed tests."""
 
 # Standard
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 import time
+import weakref
+
+# Third Party
+import pytest
 
 # First Party
 from lmcache.v1.distributed.api import (
@@ -17,6 +21,7 @@ from lmcache.v1.distributed.api import (
     PrefetchResult,
     PrefetchTaskSpec,
 )
+from lmcache.v1.distributed.config import L1ManagerConfig
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.storage_controllers.write_policy import (
     WritePolicy,
@@ -168,6 +173,46 @@ def ranked_spec(
     )
 
 
+# The L1 managers created while ``record_l1_managers`` is active, by owner id.
+# Weak, so a closed storage manager's L1 memory is not kept alive.
+_RECORDED_L1_MANAGERS: "weakref.WeakValueDictionary[L1ManagerId, L1ManagerInterface]"
+_RECORDED_L1_MANAGERS = weakref.WeakValueDictionary()
+
+
+def record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record the L1 managers of every storage manager built after this call.
+
+    The storage manager creates its L1 managers itself and does not hand them
+    out. The conftest of each test package that inspects L1 state calls this
+    for every test, so ``l1_managers_of`` can find them.
+
+    Args:
+        monkeypatch: The test's monkeypatch fixture. Recording ends with
+            the test.
+    """
+    # First Party
+    import lmcache.v1.distributed.storage_manager as storage_manager_module
+
+    create = storage_manager_module.create_l1_managers
+
+    def record(configs: Sequence[L1ManagerConfig]) -> list[L1ManagerInterface]:
+        managers = create(configs)
+        for manager in managers:
+            _RECORDED_L1_MANAGERS[manager.l1_manager_id] = manager
+        return managers
+
+    monkeypatch.setattr(storage_manager_module, "create_l1_managers", record)
+
+
+def l1_managers_of(sm: "StorageManager") -> list[L1ManagerInterface]:
+    """Return the L1 managers of ``sm``, in write-placement order.
+
+    ``sm`` must have been built while ``record_l1_managers`` was active. The
+    managers are matched through the owner ids of ``describe_l1_memory``.
+    """
+    return [_RECORDED_L1_MANAGERS[owner] for owner in sm.describe_l1_memory()]
+
+
 def delete_l1_keys(
     sm: "StorageManager", keys: list[ObjectKey], force: bool = False
 ) -> tuple[int, int]:
@@ -187,14 +232,16 @@ def delete_l1_keys(
             for key in keys
             if any(
                 manager.get_object_state(key) is not None  # type: ignore[attr-defined]
-                for manager in sm.l1_managers()
+                for manager in l1_managers_of(sm)
             )
         }
 
     before = resident()
     sm.delete_keys(
         keys,
-        l1_memory_tags=frozenset(m.get_memory_tags() for m in sm.l1_managers()),
+        l1_memory_tags=frozenset(
+            info.memory_tags for info in sm.describe_l1_memory().values()
+        ),
         l2_memory_tags=None,
         force=force,
     )
