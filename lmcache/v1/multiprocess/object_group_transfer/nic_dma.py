@@ -37,9 +37,7 @@ from lmcache.v1.distributed.transfer_channel import (
     get_transfer_channel_context,
     initialize_transfer_channel_context,
 )
-from lmcache.v1.distributed.transfer_channel.pending_transfer import (
-    PendingChannelTransfer,
-)
+from lmcache.v1.distributed.transfer_channel.abstract import TransferChannelClient
 from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj, PendingRead
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -703,8 +701,44 @@ def open_local_l1_channel(
     raise ValueError("NIC DMA needs a local DRAM L1 with a registerable buffer")
 
 
-def _nothing() -> None:
-    return None
+class _LocalTransfer:
+    """One submitted read or write of the local L1.
+
+    Past its deadline it is cancelled, and it is finished only once the
+    transport confirms it stopped: one still running could land in staging
+    that is reused.
+    """
+
+    def __init__(self, client: TransferChannelClient, task_id: int) -> None:
+        self._client = client
+        self._task_id = task_id
+        self._deadline = time.monotonic() + LOCAL_TRANSFER_TIMEOUT_S
+        self._succeeded: bool | None = None
+        # A finished task can be queried only once: one poller at a time.
+        self._lock = threading.Lock()
+
+    def is_finished(self) -> bool:
+        """Return whether the transfer stopped; any thread may call it."""
+        with self._lock:
+            if self._succeeded is not None:
+                return True
+            try:
+                result = self._client.query_status(self._task_id)
+            except KeyError:
+                # The client was closed, which released the transfer.
+                self._succeeded = False
+                return True
+            if result.is_finished():
+                late = time.monotonic() > self._deadline
+                self._succeeded = not late and all(result.succeeded_mask)
+            elif time.monotonic() > self._deadline:
+                if self._client.cancel(self._task_id):
+                    self._succeeded = False
+            return self._succeeded is not None
+
+    def succeeded(self) -> bool:
+        """Return whether every byte arrived; only meaningful once finished."""
+        return self._succeeded is True
 
 
 class LocalNicDmaContext(NicDmaContext):
@@ -815,7 +849,7 @@ class LocalNicDmaContext(NicDmaContext):
         task_id = self._client.submit_read(
             staging, objects, local_region=self._region_id
         )
-        return self._pending(task_id)
+        return _LocalTransfer(self._client, task_id)
 
     def _start_write(self, targets: Sequence[tuple[MemoryObj, int]]) -> PendingRead:
         """Start writing staging offsets to their objects."""
@@ -823,11 +857,7 @@ class LocalNicDmaContext(NicDmaContext):
         task_id = self._client.submit_write(
             staging, objects, local_region=self._region_id
         )
-        return self._pending(task_id)
-
-    def _pending(self, task_id: int) -> PendingRead:
-        deadline = time.monotonic() + LOCAL_TRANSFER_TIMEOUT_S
-        return PendingChannelTransfer(self._client, task_id, deadline, _nothing)
+        return _LocalTransfer(self._client, task_id)
 
     @staticmethod
     def _addresses(

@@ -7,7 +7,7 @@ shadow L1 indexes the borrowed objects and no local L1 capacity is used.
 """
 
 # Standard
-from typing import Any, Sequence, cast
+from typing import Any, Callable, Sequence, cast
 import threading
 import time
 
@@ -30,13 +30,16 @@ from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import (
     BorrowingPeerL2AdapterBase,
     P2PL2AdapterConfig,
 )
-from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
-from lmcache.v1.distributed.transfer_channel.pending_transfer import (
-    PendingChannelTransfer,
+from lmcache.v1.distributed.transfer_channel import (
+    TransferChannelClient,
+    get_transfer_channel_context,
 )
 from lmcache.v1.memory_management import BorrowedMemoryObj, Lease, PendingRead
 
 logger = init_logger(__name__)
+
+# Pause between attempts to cancel a read that is past its deadline.
+_CANCEL_RETRY_S = 0.01
 
 
 def _create_gdr_peer_adapter(
@@ -44,6 +47,75 @@ def _create_gdr_peer_adapter(
     l1_memory_desc: L1MemoryDesc | None = None,
 ) -> L2AdapterInterface:
     return GdrPeerL2Adapter(cast(GdrPeerL2AdapterConfig, config))
+
+
+class _TransferChannelRead(PendingRead):
+    """One submitted transfer-channel read.
+
+    Past its deadline it is cancelled, and it is reported finished only once
+    the transport confirms the transfer stopped: a read still running could
+    land in a staging slot a later batch reuses.
+    """
+
+    def __init__(
+        self,
+        client: TransferChannelClient,
+        task_id: int,
+        deadline: float,
+        on_finished: Callable[[], None],
+    ):
+        self._client = client
+        self._task_id = task_id
+        self._deadline = deadline
+        self._on_finished = on_finished
+        self._succeeded: bool | None = None
+        self._timed_out = False
+
+    def is_finished(self) -> bool:
+        """Return whether the transport stopped the read; latches the result."""
+        if self._succeeded is not None:
+            return True
+        try:
+            result = self._client.query_status(self._task_id)
+            if result.is_finished():
+                # Finishing after the deadline is too late: the owner's lock
+                # may lapse before the bytes are used.
+                self._succeeded = not self._timed_out and all(result.succeeded_mask)
+            elif time.monotonic() > self._deadline:
+                self._timed_out = True
+                if self._client.cancel(self._task_id):
+                    logger.warning("GDR read task %d timed out", self._task_id)
+                    self._succeeded = False
+                else:
+                    # Still running; ask again shortly.
+                    self._deadline = time.monotonic() + _CANCEL_RETRY_S
+        except KeyError:
+            # The client was closed, which released the transfer.
+            logger.debug("GDR read task %d is gone", self._task_id)
+            self._succeeded = False
+        except Exception:
+            # A transport error: the read failed once it is confirmed stopped.
+            if self._stopped_after_error():
+                logger.exception("GDR read task %d failed", self._task_id)
+                self._succeeded = False
+        if self._succeeded is None:
+            return False
+        self._on_finished()
+        return True
+
+    def succeeded(self) -> bool:
+        return self._succeeded is True
+
+    def _stopped_after_error(self) -> bool:
+        """Cancel the read after a transport error; whether it is stopped.
+
+        An error from the cancel itself counts as stopped: nothing more can
+        stop the transfer, and waiting would never end.
+        """
+        try:
+            return self._client.cancel(self._task_id)
+        except Exception:
+            return True
 
 
 class _FailedRead(PendingRead):
@@ -184,7 +256,7 @@ class GdrPeerL2Adapter(BorrowingPeerL2AdapterBase):
                 self._read_finished()
         if task_id is None:
             return _FailedRead()
-        return PendingChannelTransfer(
+        return _TransferChannelRead(
             self._tc_client,
             task_id,
             time.monotonic() + self._config.load_timeout_s,
