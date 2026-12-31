@@ -11,6 +11,9 @@ at the owner and to a read of the bytes into a device region at retrieve time.
 from lmcache.v1.distributed.api import MemoryLayoutDesc
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1MemoryDesc
+from lmcache.v1.distributed.memory_manager.l1_manager_protocol import (
+    L1MemoryManagerProtocol,
+)
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
     MemoryObj,
@@ -18,7 +21,7 @@ from lmcache.v1.memory_management import (
 )
 
 
-class ShadowL1MemoryManager:
+class ShadowL1MemoryManager(L1MemoryManagerProtocol):
     """Memory manager behind :class:`ShadowL1Manager`: hands out
     :class:`BorrowedMemoryObj` placeholders with no capacity check, since the
     bytes are someone else's, and frees an object by ending its lease.

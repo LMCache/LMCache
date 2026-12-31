@@ -97,7 +97,7 @@ def missing_grpc_bindings_hint(error: ImportError) -> str | None:
     else:
         # "cannot import name <binding> from <package>": the name is the package.
         package = name
-    if not package.endswith("._proto_gen"):
+    if "_proto_gen" not in package.split("."):
         return None
     return (
         "This installation is missing LMCache's generated gRPC bindings. "

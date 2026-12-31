@@ -24,6 +24,20 @@ from lmcache.cli.commands.bench.engine_bench.interactive.schema import (
 # config item registry (operational flags, handled separately).
 _OUTPUT_KEYS = ("output_dir", "seed", "no_csv", "export_csv", "json", "quiet")
 
+# Namespace attributes that ``to_namespace()`` does not produce, so the config
+# replay and interactive paths copy them from the command line. The API key
+# file stays a command-line flag so an exported config never names a secret.
+CLI_CARRYOVER_ATTRS = (
+    "output_dir",
+    "seed",
+    "no_csv",
+    "json",
+    "quiet",
+    "format",
+    "output",
+    "api_key_file",
+)
+
 # Keys used only during the interactive flow, never serialized or
 # passed to the orchestrator.
 _INTERACTIVE_ONLY_KEYS = {"has_lmcache"}

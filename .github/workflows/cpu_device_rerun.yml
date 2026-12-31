@@ -8,6 +8,18 @@ name: CPU Device Tests rerun
 # It never checks out or executes code from the pull request: the decision is
 # made from read-only API payloads, and the rerun call reuses the original
 # run's context, so no untrusted commit is built here.
+#
+# Recovery is not immediate; it waits twice:
+# 1. workflow_run fires only when the whole parent run completes. For PRs the
+#    CPU legs run inside Code Quality, so a lost CPU leg waits for the slowest
+#    Code Quality job.
+# 2. This job then queues for its own hosted runner like any other job.
+# Moving the CPU legs into their own top-level PR workflow would shorten wait
+# 1 to the slowest CPU leg, at the cost of the in-run cancel in
+# code_quality_checks.yml and a change to the required check names. Nothing
+# here shortens wait 2. If a maintainer reruns the run in the meantime, this
+# workflow still classifies the attempt that failed and reports itself as
+# superseded instead of rerunning again.
 
 on:
   workflow_run:
@@ -54,15 +66,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           workdir="$RUNNER_TEMP/rerun"
           mkdir -p "$workdir"
 
-          gh api "repos/$REPO/actions/runs/$RUN_ID" > "$workdir/run.json"
-          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+          # The run endpoints follow the latest attempt, which may be a manual
+          # rerun still queued; classify the attempt that triggered us instead.
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT" \
+            > "$workdir/run.json"
+          gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
             > "$workdir/jobs_raw.json"
+          current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .run_attempt)
 
           python - "$workdir" <<'PY'
           import json, pathlib, subprocess, sys
@@ -98,6 +115,7 @@ jobs:
             --run "$workdir/run.json" \
             --jobs "$workdir/jobs.json" \
             --annotations "$workdir/annotations.json" \
+            --current-attempt "$current_attempt" \
             --decision-out "$workdir/decision.json" \
             --summary-out "$workdir/summary.md"
 
@@ -111,9 +129,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WORKDIR: ${{ runner.temp }}/rerun
         run: |
           set -euo pipefail
+          # A maintainer may have rerun the run since it was classified.
+          current_attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .run_attempt)
+          if [ "$current_attempt" != "$ATTEMPT" ]; then
+            echo "Attempt $current_attempt started after attempt $ATTEMPT was classified, so no rerun is requested."
+            echo "Superseded before rerun: attempt $current_attempt started after classification, no rerun requested." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           mapfile -t job_ids < <(python -c \
             "import json,os;print('\n'.join(map(str,json.load(open(os.path.join(os.environ['WORKDIR'],'decision.json')))['rerun_job_ids'])))")
           for job_id in "${job_ids[@]}"; do

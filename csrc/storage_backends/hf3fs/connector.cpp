@@ -243,10 +243,14 @@ void Hf3fsConnector::open_file(WorkerHf3fsConn& conn,
                                const std::string& file_path, bool for_write) {
   std::string opened_path = file_path;
   if (for_write) {
+    // The final basename can already use all NAME_MAX bytes.
+    const auto parent = std::filesystem::path(file_path).parent_path();
     std::random_device random;
     do {
       // O_EXCL prevents collisions across workers, processes, and hosts.
-      opened_path = file_path + "." + std::to_string(random());
+      const auto name =
+          ".tmp." + std::to_string(random()) + "." + std::to_string(random());
+      opened_path = (parent / name).string();
       conn.fd = ::open(opened_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
     } while (conn.fd < 0 && errno == EEXIST);
   } else {

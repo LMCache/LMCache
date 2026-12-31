@@ -174,11 +174,15 @@ LORA_TAG_KEY = "lmcache.tag.lora"
 def lora_cache_tag(lora_request: "LoRARequest") -> str:
     """Return the cache key tag value for a vLLM LoRA adapter.
 
-    The tag is a 128-bit BLAKE2b digest of the adapter name and path. Hashing
-    the path with the name follows vLLM's prefix cache
-    (vllm-project/vllm#59335): a name re-pointed at different weights misses
-    instead of hitting stale KV. A short hex digest also keeps adapter names
-    out of key strings and keeps tagged storage file names short.
+    The tag is a 128-bit BLAKE2b digest of the adapter name, path and, when
+    set, ``lora_version``. This follows vLLM's prefix cache: the path
+    (vllm-project/vllm#59335) makes a name re-pointed at different weights
+    miss instead of hitting stale KV, and the version (vllm-project/vllm#77789)
+    does the same for new weights loaded under the same name and path, for
+    example with ``load_inplace`` or in-memory adapters in RL. Without a
+    version, the digest covers the name and path only. A short hex digest also
+    keeps adapter names out of key strings and keeps tagged storage file names
+    short.
 
     Args:
         lora_request: The adapter the request runs with.
@@ -187,6 +191,10 @@ def lora_cache_tag(lora_request: "LoRARequest") -> str:
         A 32-character lowercase hex digest.
     """
     payload = f"{lora_request.lora_name}\0{lora_request.lora_path}"
+    # Older vLLM releases have no lora_version.
+    lora_version = getattr(lora_request, "lora_version", None)
+    if lora_version is not None:
+        payload += f"\0{lora_version}"
     return hashlib.blake2b(payload.encode(), digest_size=16).hexdigest()
 
 
@@ -318,6 +326,65 @@ def apply_mm_hashes_to_token_ids(
     return token_ids
 
 
+# Rows digested together; vLLM hashes prompt embeds per 16-token block too.
+_EMBEDS_GROUP_ROWS = 16
+
+
+def apply_prompt_embeds_to_token_ids(
+    token_ids: torch.Tensor,
+    prompt_embeds: torch.Tensor,
+    prompt_is_token_ids: list[bool] | None,
+) -> torch.Tensor:
+    """
+    Overwrite the positions of ``token_ids`` fed by ``prompt_embeds`` in-place
+    with values derived from the embeddings.
+
+    vLLM puts token ID 0 at every such position, so without this two prompts
+    with different embeddings would hash to the same chunks and share KV.
+    Rows are digested in groups of 16 positions, with the dtype, and each
+    digest is spread over its group with :func:`mm_hash_to_token_values`.
+    One changed row changes every substituted value in its group, and
+    prompts sharing an embeddings prefix keep the same values for the
+    groups they share. In mixed mode a group holding any embeddings
+    position is substituted whole, its real token IDs digested with the
+    rows, so a lone embedding still gets the full digest rather than one
+    31-bit value. Groups of real token IDs only are left alone.
+
+    Args:
+        token_ids: 1-D tensor of prompt token IDs to modify in-place, one per
+            row of ``prompt_embeds``.
+        prompt_embeds: The request's prompt embeddings,
+            ``[num_prompt_tokens, hidden_size]``.
+        prompt_is_token_ids: vLLM's mixed-mode mask, ``True`` where the
+            position holds a real token ID. ``None`` when every position
+            comes from ``prompt_embeds``.
+
+    Returns:
+        The same ``token_ids`` tensor, modified in-place.
+    """
+    rows = prompt_embeds.cpu().contiguous().view(torch.uint8).numpy()
+    dtype_tag = str(prompt_embeds.dtype).encode()
+    values = token_ids.tolist()
+    for start in range(0, len(rows), _EMBEDS_GROUP_ROWS):
+        end = min(start + _EMBEDS_GROUP_ROWS, len(rows))
+        is_token = (
+            [False] * (end - start)
+            if prompt_is_token_ids is None
+            else prompt_is_token_ids[start:end]
+        )
+        if all(is_token):
+            continue
+        digest = hashlib.sha256(dtype_tag + bytes(is_token))
+        for i in range(start, end):
+            if is_token[i - start]:
+                digest.update(values[i].to_bytes(8, byteorder="big"))
+            else:
+                digest.update(rows[i])
+        values[start:end] = mm_hash_to_token_values(digest.hexdigest(), end - start)
+    token_ids.copy_(torch.tensor(values, dtype=token_ids.dtype))
+    return token_ids
+
+
 def mla_enabled(model_config: "ModelConfig") -> bool:
     return (
         hasattr(model_config, "use_mla")
@@ -392,7 +459,7 @@ def calculate_draft_layers(vllm_config: "VllmConfig") -> int:
                 logger.info("EAGLE detected %d extra layer(s)", num_draft_layers)
             except Exception:
                 logger.info(
-                    "EAGLE detected, but failed to get the number of extra layers"
+                    "EAGLE detected, but failed to get the number of extra layers, "
                     "falling back to 1"
                 )
                 num_draft_layers = 1

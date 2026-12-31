@@ -67,7 +67,7 @@ the EventBus stop path — no ``--stop-tracing`` command needed.
 - **KV tensor bytes.** Replay exercises bookkeeping and controller
   logic; payloads at replay time are zeros. The trace file stays
   bounded even for long runs.
-- Calls inside ``MPCacheServer``, the message queue, or GPU-copy code.
+- Calls inside ``MPCacheServer``, the request transport, or GPU-copy code.
   Those layers are out of scope for the ``storage`` trace level.
 
 **Overhead:**
@@ -94,12 +94,10 @@ Before replaying, ``lmcache trace info`` prints a one-screen summary:
       trace_schema_version: 2
       duration:             226.691s
       sm_config_digest:     0f685d8a...
-      total_records:        1318
+      total_records:        1126
       ops:
-        lmcache.v1.distributed.storage_manager.StorageManager.finish_read_prefetched: 133
+        lmcache.v1.distributed.storage_manager.StorageManager.finish_read: 133
         lmcache.v1.distributed.storage_manager.StorageManager.finish_write: 349
-        lmcache.v1.distributed.storage_manager.StorageManager.read_prefetched_results.__enter__: 96
-        lmcache.v1.distributed.storage_manager.StorageManager.read_prefetched_results.__exit__: 96
         lmcache.v1.distributed.storage_manager.StorageManager.reserve_write: 349
         lmcache.v1.distributed.storage_manager.StorageManager.submit_prefetch_task: 295
 

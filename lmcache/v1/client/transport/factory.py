@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request client factory selected by endpoint URL scheme."""
 
-# Standard
-from typing import Any
-
 # First Party
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -33,7 +30,6 @@ class RequestClientFactory:
     def create(
         server_url: str,
         *,
-        context: Any | None = None,
         api_key: str | None = None,
     ) -> RequestClient:
         """Create a request client selected by ``server_url`` scheme.
@@ -44,8 +40,6 @@ class RequestClientFactory:
         Args:
             server_url: Multiprocess server endpoint, optionally without a
                 scheme for the default transport.
-            context: Optional transport context; transports that do not need a
-                context ignore it.
             api_key: Optional request-transport API key. If omitted, falls back
                 to the shared key environment variables.
 
@@ -63,7 +57,6 @@ class RequestClientFactory:
 
             return grpc_impl.create_request_client(
                 normalized_url,
-                context=context,
                 api_key=api_key,
             )
 

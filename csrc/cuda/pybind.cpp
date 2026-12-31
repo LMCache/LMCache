@@ -16,11 +16,49 @@
 #include <torch/torch.h>
 #include <torch/extension.h>
 #include <iostream>
+#include <memory>
+
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  #include <c10/cuda/CUDACachingAllocator.h>
+  #include <c10/cuda/CUDAGuard.h>
+#endif
 
 namespace py = pybind11;
 
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+namespace {
+
+struct CudaIpcMapping {
+  std::shared_ptr<void> mapping;
+};
+
+CudaIpcMapping preopen_cuda_ipc_mapping(c10::DeviceIndex device_index,
+                                        const std::string& handle) {
+  namespace allocator = c10::cuda::CUDACachingAllocator;
+  if (allocator::name() != "native") {
+    return {};
+  }
+  const c10::cuda::CUDAGuard device_guard(device_index);
+  // The allocator caches a weak reference. Keep it alive until Torch's
+  // storage takes its own reference to the same mapping.
+  return {allocator::getIpcDevPtr(handle)};
+}
+
+}  // namespace
+#endif
+
 PYBIND11_MODULE(cuda_ops, m) {
   py::module_::import("lmcache.lmcache_native");
+
+#ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
+  py::class_<CudaIpcMapping>(m, "_CudaIpcMapping")
+      .def(
+          "close", [](CudaIpcMapping& mapping) { mapping.mapping.reset(); },
+          py::call_guard<py::gil_scoped_release>());
+  m.def("preopen_ipc_mapping", &preopen_cuda_ipc_mapping,
+        py::arg("device_index"), py::arg("handle"),
+        py::call_guard<py::gil_scoped_release>());
+#endif
 
   // NOTE: ``TransferDirection`` / ``EngineKVFormat`` plus the portable
   // descriptors (``PageBufferShapeDesc``, ``KernelGroupSpec``) live in
@@ -64,12 +102,15 @@ PYBIND11_MODULE(cuda_ops, m) {
   m.def(
       "lmcache_memcpy_async",
       [](uintptr_t dest, uintptr_t src, size_t nbytes, int direction,
-         size_t host_buffer_offset, size_t host_buffer_alignment) {
-        return lmcache_memcpy_async(dest, src, nbytes,
-                                    static_cast<TransferDirection>(direction),
-                                    host_buffer_offset, host_buffer_alignment);
+         size_t host_buffer_offset, size_t host_buffer_alignment,
+         bool managed) {
+        return lmcache_memcpy_async(
+            dest, src, nbytes, static_cast<TransferDirection>(direction),
+            host_buffer_offset, host_buffer_alignment, managed);
       },
-      py::call_guard<py::gil_scoped_release>());
+      py::arg("dest"), py::arg("src"), py::arg("nbytes"), py::arg("direction"),
+      py::arg("host_buffer_offset"), py::arg("host_buffer_alignments"),
+      py::arg("managed") = false, py::call_guard<py::gil_scoped_release>());
   m.def("encode_fast_new", &encode_cuda_new);
   m.def("decode_fast_new", &decode_cuda_new);
   m.def("decode_fast_prefsum", &decode_cuda_prefsum);
@@ -127,11 +168,11 @@ PYBIND11_MODULE(cuda_ops, m) {
   // Python side and consumed by execute_object_group_transfer.
   py::class_<StagingCopy>(m, "StagingCopy")
       .def(py::init([](uintptr_t dest, uintptr_t src, size_t nbytes,
-                       size_t host_offset) {
-             return StagingCopy{dest, src, nbytes, host_offset};
+                       size_t host_offset, bool managed) {
+             return StagingCopy{dest, src, nbytes, host_offset, managed};
            }),
            py::arg("dest"), py::arg("src"), py::arg("nbytes"),
-           py::arg("host_offset"));
+           py::arg("host_offset"), py::arg("managed") = false);
   py::class_<LaunchVar>(m, "LaunchVar")
       .def(
           py::init([](int group_idx, int64_t block_ids_offset, int total_blocks,

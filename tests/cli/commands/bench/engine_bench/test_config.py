@@ -191,6 +191,7 @@ class TestParseArgsToConfig:
         mock_resolve.assert_called_once_with(
             "http://localhost:8080",
             "test-model",
+            {},
         )
 
     def test_export_flags(self, base_namespace) -> None:

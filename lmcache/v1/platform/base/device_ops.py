@@ -11,8 +11,8 @@ kernels via :meth:`DeviceOps.bind_native`.
 from __future__ import annotations
 
 # Standard
-from collections.abc import Collection
-from typing import Any, ClassVar
+from collections.abc import Callable, Collection
+from typing import TYPE_CHECKING, Any, ClassVar
 
 # Third Party
 import torch
@@ -23,6 +23,10 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform import torch_ops
 import lmcache.lmcache_native as lmcache_native
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.platform.torch_ops.ipc import IPCMapping
 
 logger = init_logger(__name__)
 
@@ -124,6 +128,23 @@ class DeviceOps:
         )
 
     # ── Ops: memory alloc / free ─────────────────────────────────────
+
+    def alloc_managed_host_buffer(
+        self, size: int
+    ) -> tuple[torch.Tensor, Callable[[], None]]:
+        """Allocate a CPU-preferred managed arena for all visible devices.
+
+        Args:
+            size: Positive number of usable bytes.
+
+        Returns:
+            A CPU byte tensor and a callback to release its backing allocation
+            once all users have finished.
+
+        Raises:
+            RuntimeError: The backend or a visible device lacks managed memory.
+        """
+        raise RuntimeError(f"use_uvm is unsupported on {self.device_type}")
 
     def alloc_hugepage_pinned_numa_ptr(self, size, numa_id=0):
         return torch_ops.alloc_hugepage_pinned_numa_ptr(size, numa_id)
@@ -271,3 +292,24 @@ class DeviceOps:
 
     def rotary_embedding_k_fused_strided(self, *args, **kwargs):
         return torch_ops.rotary_embedding_k_fused_strided(*args, **kwargs)
+
+    # ── Ops: IPC mappings ────────────────────────────────────────────
+
+    def preopen_ipc_mapping(
+        self, device_index: int, handle: bytes
+    ) -> IPCMapping | None:
+        """Optionally open a temporary mapping for PyTorch storage import.
+
+        Args:
+            device_index: Receiver-local device ordinal.
+            handle: Opaque byte handle for the backend's allocation.
+
+        Returns:
+            A mapping the caller closes after storage reconstruction, or
+            ``None`` to let PyTorch open the mapping during reconstruction.
+            The default returns ``None``.
+
+        Raises:
+            RuntimeError: If a backend's implementation cannot open the mapping.
+        """
+        return None

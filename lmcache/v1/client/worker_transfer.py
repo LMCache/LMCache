@@ -291,7 +291,7 @@ class TransferContext(ABC):
 
     Concrete implementations encapsulate how worker-side store/retrieve
     operations are transmitted to the multiprocess server. Device-handle paths
-    return event-aware futures backed by MQ requests, while CPU paths may perform
+    return event-aware futures backed by server requests, while CPU paths may perform
     gather/scatter synchronously and return already-resolved futures.
     """
 
@@ -367,6 +367,7 @@ class TransferContext(ABC):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register KV caches with the server and wait for ACK.
 
@@ -419,6 +420,7 @@ class TransferContext(ABC):
         mq_timeout: float,
         layout_hints: LayoutHints | None = None,
         engine_group_infos: Sequence[EngineGroupInfo] = (),
+        engine_id: str | None = None,
     ) -> None:
         """Register the paged Q ring with the server under the same worker
         instance ID but different model_name (model_name##query).
@@ -431,6 +433,7 @@ class TransferContext(ABC):
             mq_timeout: Timeout in seconds for synchronous request wait.
             layout_hints: Optional inference-engine-provided layout hints.
             engine_group_infos: LMCache-owned engine KV cache group metadata.
+            engine_id: Registration ID shared with this worker's KV cache.
 
         Raises:
             NotImplementedError: If the concrete transport does not support the
@@ -564,7 +567,7 @@ class TransferContext(ABC):
 
 
 class LMCacheDrivenTransferContext(TransferContext):
-    """LMCache-driven IPC + MQ future transport context.
+    """LMCache-driven IPC + request future transport context.
 
     In this mode the serving engine provides device handles (accelerator IPC,
     or SHM wrappers for CPU with IPC-like semantics) and the LMCache server
@@ -629,6 +632,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register the worker KV cache with the LMCache server.
 
@@ -672,6 +676,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                     None,
                     lmcache_chunk_tokens,
                     self._worker_set_id,
+                    engine_id,
                 )
             )
             future.result(timeout=mq_timeout)
@@ -720,6 +725,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         mq_timeout: float,
         layout_hints: LayoutHints | None = None,
         engine_group_infos: Sequence[EngineGroupInfo] = (),
+        engine_id: str | None = None,
     ) -> None:
         wrappers = wrap_kv_caches(q_caches)
         with kv_wrapper_fds_delivered(wrappers, self._fd_channel_path, mq_timeout):
@@ -732,6 +738,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                 layout_hints or {},
                 list(engine_group_infos),
                 self._chunk_size,
+                engine_id,
             )
             future.result(timeout=mq_timeout)
 
@@ -854,7 +861,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         )
 
     def close(self) -> None:
-        """Release the message queue and cached event-backend state."""
+        """Mark the context closed and drop cached device and event-backend state."""
         self._mark_closed()
         self._device = None
         self._event_backend = None
@@ -972,6 +979,7 @@ class EngineDrivenTransferContext(TransferContext):
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         engine_type: EngineType = EngineType.VLLM,
         lmcache_chunk_tokens: int | None = None,
+        engine_id: str | None = None,
     ) -> None:
         """Register KV caches with the engine-driven context server.
 
@@ -1150,6 +1158,7 @@ class EngineDrivenTransferContext(TransferContext):
                     num_physical_slots=num_physical_slots,
                     group_layouts=group_layouts,
                     worker_set_id=self._worker_set_id,
+                    engine_id=engine_id,
                 )
             )
         )
