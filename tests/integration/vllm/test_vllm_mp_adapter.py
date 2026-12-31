@@ -2629,6 +2629,24 @@ def test_cpu_events_carry_the_server_log_position(
         adapter.shutdown()
 
 
+def test_an_eviction_is_relayed_without_an_earlier_store(fake_adapter: tuple) -> None:
+    """An engine that joined after the store still passes the eviction on."""
+    adapter, _, senders = _event_adapter(fake_adapter)
+    evicted = replace(_event_record("removed", b"evicted"), seq=30)
+    # The first batch of a late joiner: the log no longer starts at seq 1.
+    batch = KVEventBatch(True, 7, 30, True, [evicted], "node-a")
+    try:
+        senders[-1](batch)
+        assert adapter.get_kv_events() == [
+            CacheRemoveEvent([b"evicted"], "CPU", CacheEventOrigin("node-a", 7, seq=30))
+        ]
+        # Without the server's ID nobody could order it.
+        senders[-1](replace(batch, lost=False, instance_id=""))
+        assert adapter.get_kv_events() == []
+    finally:
+        adapter.shutdown()
+
+
 @pytest.mark.parametrize("failure", ["ended", "read_error", "subscribe_error"])
 def test_kv_event_reconnect_is_delayed_and_shutdown_stops_receiver(
     fake_adapter: tuple,

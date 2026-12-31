@@ -70,6 +70,16 @@ batch therefore names the server (`instance_id`), and the vLLM connector puts a
 | `seq` | the record's `seq`; unset on a withdrawal |
 | `withdrawn` | set when the engine takes back its announcements after a restart, a loss or a closed stream; unset on an eviction |
 
+Every engine relays an eviction, also of a chunk that it never announced: it
+may have joined after the store left the replay window, while an idle engine
+still holds that store back. A withdrawal names only what its engine announced
+and says nothing about the server.
+
+A consumer can keep the last `seq` of a chunk, also after an eviction, and
+ignore a store with a lower one. Each engine relays the log in order, so the
+eviction can be forgotten once every engine on the server has relayed a later
+`seq`.
+
 Set `--instance-id` to a value that survives a restart, for example the node
 name. The default is a new UUID for every start. vLLM versions without
 `KVEventOrigin` get the same events without it.

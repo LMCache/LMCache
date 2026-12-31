@@ -1252,7 +1252,7 @@ class LMCacheMPSchedulerAdapter:
             self._apply_kv_event_record(server_url, record)
 
     def _apply_kv_event_record(self, server_url: str, record: KVEventRecord) -> None:
-        """Publish CPU changes once, removing only previously announced hashes."""
+        """Publish CPU changes once, and every eviction that has an origin."""
         if record.medium != "CPU":
             return
         announced = self._announced_kv_hashes[server_url]
@@ -1260,7 +1260,12 @@ class LMCacheMPSchedulerAdapter:
         if origin is not None:
             origin = replace(origin, seq=record.seq)
         if record.kind == KV_EVENT_KIND_REMOVED:
-            hashes = [h for h in record.block_hashes if h in announced]
+            # An idle engine may still hold back the store of a chunk that this
+            # one never announced. With its place in the server's log, the
+            # eviction lets a consumer ignore that store when it arrives.
+            hashes = [
+                h for h in record.block_hashes if origin is not None or h in announced
+            ]
             if not hashes:
                 return
             announced.difference_update(hashes)
