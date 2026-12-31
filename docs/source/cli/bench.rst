@@ -167,8 +167,8 @@ General Options
        See :ref:`bench-tokens-per-gb` for how to find this value.
    * - ``--lmcache-url URL``
      - No
-     - LMCache HTTP server URL. When provided, ``--tokens-per-gb-kvcache``
-       is auto-detected from the server.
+     - LMCache HTTP server URL. The server supplies the tokens per GB
+       only when neither the CLI nor the saved configuration provides them.
    * - ``--api-key-file PATH``
      - No
      - API key for an LMCache server that requires one, sent to
@@ -183,7 +183,8 @@ General Options
      - Target active KV cache volume in GB (default: 100).
    * - ``--seed N``
      - No
-     - Random seed (default: 42).
+     - Random seed (default: 42). Exported configurations omit this
+       setting. Pass the same ``--seed`` on each replay.
    * - ``--output-dir DIR``
      - No
      - Directory for CSV and JSON output files (default: current directory).
@@ -462,9 +463,9 @@ against a cache of ``V`` GB with a factor of ``F``:
    pool_size = ceil(F * V * tokens_per_gb_kvcache / context_length)
 
 ``tokens_per_gb_kvcache`` comes from the engine's KV layout and is resolved
-automatically from ``--lmcache-url`` (see :ref:`bench-tokens-per-gb`). An
-``F`` of 2 means half the working set cannot be resident, so roughly half of
-all cache reads must come from L2.
+automatically from ``--lmcache-url`` if no value is supplied (see
+:ref:`bench-tokens-per-gb`). With ``F = 2``, L1 can hold roughly half
+the working set. The share of reads served by L2 depends on access patterns.
 
 Treat that only as a dial. The idealised share ``1 - 1 / F`` assumes pure LRU
 over uniformly-drawn whole documents and ignores prefetch re-admission and
@@ -472,9 +473,9 @@ chunk-level sharing: 45% was measured at ``F = 1`` on one stack and 36% at
 ``F = 2`` on another. Size the pool with it, then read the share that actually
 occurred from the cache's tier counters.
 
-Warmup is a deterministic sweep: the pool is partitioned into
-``ceil(pool_size / docs_per_request)`` non-overlapping groups and each is sent
-once, so every document is cached exactly once before measurement. This matters
+Warmup sends ``ceil(pool_size / docs_per_request)`` requests covering the
+whole pool. A partial final group is filled from the start of the pool
+to keep the request shape fixed. This matters
 because until L1 fills there is no eviction and therefore no L2 read -- a share
 measured across a cold start describes run length, not the system.
 
@@ -497,8 +498,8 @@ measured across a cold start describes run length, not the system.
        storage.
    * - ``--ktp-docs-per-request``
      - 16
-     - Documents sampled into each request. Bounded by the engine's context
-       limit, not by the pool size.
+     - Documents per request. This must fit within the pool and the
+       engine's context limit.
    * - ``--ktp-context-length``
      - 2560
      - Token length of each document (10 whole 256-token chunks).
@@ -527,7 +528,7 @@ The run reports a **Document pool** section alongside the standard metrics,
 giving the resolved pool size, working set, access skew and sweep size. These are inputs: the share of reads actually served by L2 comes
 from the cache's own tier counters, not from this workload.
 
-**Example** -- target ~50% of cache reads from L2 against a 100 GB L1:
+**Example** -- size the document pool at twice the reported L1 capacity.
 
 .. code-block:: bash
 
@@ -535,13 +536,13 @@ from the cache's own tier counters, not from this workload.
        --engine-url http://localhost:8000 \
        --workload kv-tier-pressure \
        --lmcache-url http://localhost:8080 \
-       --ktp-pool-size 910 \
+       --ktp-overflow-factor 2 \
        --ktp-docs-per-request 16 \
        --ktp-context-length 2560 \
        --ktp-num-requests 200
 
-Raise ``--ktp-pool-size`` for a larger share of reads from storage, and keep
-it pinned when reproducing an earlier run so the corpus is identical.
+Raise ``--ktp-overflow-factor`` to increase the working set. To repeat a
+run with the same corpus, pin the resolved ``--ktp-pool-size`` and seed.
 
 
 prefix-suffix-tuner
@@ -617,7 +618,8 @@ fall through to the next one.
 
 The number of pass-2 (measured) requests equals the prefix pool size,
 computed as
-``floor(psf_thrash * 1.05 * tokens_per_gb / prefix_tokens)``.
+``max(1, floor(psf_thrash * 1.05 * tokens_per_gb / context_length))``.
+Each entry includes the prefix, breaker and suffix.
 ``--kv-cache-volume`` is unused by this workload — sizing is driven solely
 by ``--psf-thrash``.
 
@@ -802,9 +804,11 @@ Interactive Mode
    :alt: Interactive mode demo
    :width: 100%
 
-When ``--engine-url`` or ``--workload`` is not provided (and
-``--no-interactive`` is not set), the tool enters interactive mode. It guides
-you through four phases:
+In a direct run the tool prompts for missing required settings. These
+include the engine URL, workload, either tokens per GB or an LMCache
+URL, and the dataset for ``rag-qa-quality``. The ``--config``,
+``--no-interactive`` and ``--export-config`` paths skip these prompts.
+The four phases are listed below.
 
 1. **Required settings** -- engine URL, workload type, LMCache server
    (or tokens per GB).
@@ -897,14 +901,19 @@ Load it with ``--config`` (engine URL must be provided separately):
    lmcache bench engine --engine-url http://localhost:8000 \
        --config my_bench.json
 
-CLI arguments override config file values, so you can use a base config and
-tweak individual settings:
+You can override saved settings on the command line. For example,
+increase the KV cache volume to 200 GB as follows.
 
 .. code-block:: bash
 
    # Use saved config but override KV cache volume
    lmcache bench engine --engine-url http://localhost:8000 \
        --config my_bench.json --kv-cache-volume 200
+
+When resetting a value to its default, edit the JSON file or remove
+the saved key. For example, if ``ldqa_num_inflight_requests`` is 8,
+passing the default ``--ldqa-num-inflight-requests 3`` leaves it at 8.
+The config loader treats this value as an omitted option.
 
 
 Output
@@ -988,10 +997,13 @@ A workload may append sections of its own after the shared ones.
 CSV and JSON
 ^^^^^^^^^^^^
 
-- ``bench_results.csv`` -- per-request metrics (TTFT, latency, decode speed,
-  token counts). Written by default; skip with ``--no-csv``.
+- ``bench_results.csv`` -- per-request metrics. Both ``ttft`` and
+  ``request_latency`` are in seconds. The CSV also includes decode
+  speed and token counts. It is written by default unless
+  ``--no-csv`` is set.
 - ``bench_summary.json`` -- aggregate statistics with percentiles and config
-  metadata. Opt-in with ``--json``.
+  metadata. Latency fields ending in ``_ms`` use milliseconds.
+  Opt in with ``--json``.
 
 Both files are written to ``--output-dir`` (default: current directory).
 
@@ -1156,9 +1168,21 @@ Options
        host IPC namespace or ``/dev/shm`` (CUDA timeline-semaphore events
        instead of interprocess event handles). Must match the server's
        ``--isolated-ipc`` setting.
+   * - ``--tp-size N``
+     - ``1``
+     - Simulated tensor-parallel ranks per client. Values below one
+       are clamped to one by the CLI configuration adapter.
+   * - ``--use-mla``
+     - ``False``
+     - Use rank 0 as the KV writer and all ranks as readers. A uniform
+       ``kv_size=1`` shape selects this automatically. Use a single-plane
+       shape when setting the flag explicitly.
    * - ``--num-tokens N``
      - ``512``
-     - Tokens per synthetic request.
+     - Number of fill tokens. A leading sequence ID adds one token.
+       With chunk size C, each pass uses ``floor((N + 1) / C)`` full
+       chunks. For C = 256, N = 255 yields one chunk. N = 254 skips
+       the pass.
    * - ``--block-allocation {sequential,random}``
      - ``sequential``
      - Allocate the lowest free block IDs or sample from all free IDs.
@@ -1186,10 +1210,12 @@ Options
        loop runs forever.
    * - ``--interval SECS``
      - ``0.5``
-     - Delay between successive sub-passes.
+     - Sleep after the cold pass and after the warm pass, including the
+       final warm pass. Both delays count toward elapsed time.
    * - ``--concurrency N``
      - ``1``
-     - Number of clients sending requests at the same time (see below).
+     - Number of clients created. The clients divide one sequence range
+       among them (see below).
    * - ``--kvcache-shape-spec SPEC``
      - ``(2,1024,16,8,128):float16:32``
      - KV cache shape spec (see below).
@@ -1226,8 +1252,9 @@ Pool size and tokens per block come from ``NB`` and ``BS`` in
 ``--kvcache-shape-spec``, overriding ``--num-blocks`` and ``--block-size``.
 With the defaults (``NB=1024``, ``BS=16``), ``--num-tokens 16384``
 needs all ``NB`` blocks (``NB * BS`` tokens) and now fails with
-``only 1023 free`` because block 0 is reserved. Increase ``NB`` in the
-shape spec (or the fallback ``--num-blocks``) by one, or pass
+``only 1023 free`` because block 0 is reserved. Set
+``--kvcache-shape-spec '(2,1025,16,8,128):float16:32'`` to add one
+block. The default shape overrides ``--num-blocks``. Use
 ``--null-block-id -1`` only if the server also uses ``-1``.
 
 If transfer completion is uncertain, the client rejects further operations
@@ -1388,16 +1415,21 @@ connection and KV tensors, and its Workers registered under their own
 ``start + k``, ``start + k + N``, ...), so no two clients touch the same
 keys and the cold/warm checks stay valid.
 
+For a finite range, ``--end`` applies across all clients. With
+``--start 2 --end 5 --concurrency 4``, the first three clients each run
+one sequence (2, 3 and 4). The fourth client starts and stays idle.
+
 .. code-block:: bash
 
    lmcache bench server \
        --rpc-url grpc://localhost:5555 --mode cpu \
        --start 0 --end 400 --interval 0 --concurrency 8
 
-The summary adds ``Concurrency``, ``Elapsed (s)``, and ``Requests / s``.
-Use ``--interval 0`` when comparing throughput, otherwise the delay
-dominates. ``Requests / s`` counts cold/warm sequence pairs, matching
-``Total requests``.
+The summary counts cold/warm sequence pairs in ``Total requests`` and
+``Requests / s``. Timing starts after client registration and ends before
+teardown. A single client completing three pairs at the default interval
+spends three seconds in scheduled sleeps alone. Use ``--interval 0`` for
+throughput comparisons.
 
 In ``lmcache_driven`` mode a STORE reply can arrive before the stored objects
 are visible to lookups. The bench retries a warm LOOKUP that fully misses, or
@@ -1405,6 +1437,9 @@ hits only a prefix, right after a successful cold STORE for up to 0.5 s, and
 logs ``LOOKUP retried N time(s)``. A miss or partial hit that outlasts the
 retries is a real one (for example a dropped store) and lowers the checksum
 pass rate.
+
+``Warm Lookup (ms)`` records the last LOOKUP attempt if it succeeds.
+``Elapsed (s)`` includes earlier attempts and the waits between them.
 
 Size the server's L1 to hold the whole run. If stores arrive faster than
 the eviction controller frees memory, the server drops them, and the
@@ -1479,28 +1514,28 @@ to save the summary to a file.
    Checksum pass rate (%):           100.0
    -------------------- Cold Lookup (ms) ---------------
    count:                            3
-   mean:                             1.647
+   mean:                             1.594
    min:                              1.312
    max:                              1.823
    p50:                              1.647
    p99:                              1.823
    --------------------- Cold Store (ms) ---------------
    count:                            3
-   mean:                             1.740
+   mean:                             1.748
    min:                              1.521
    max:                              1.982
    p50:                              1.740
    p99:                              1.982
    -------------------- Warm Lookup (ms) ---------------
    count:                            3
-   mean:                             1.310
+   mean:                             1.308
    min:                              1.102
    max:                              1.512
    p50:                              1.310
    p99:                              1.512
    ------------------- Warm Retrieve (ms) --------------
    count:                            3
-   mean:                             1.480
+   mean:                             1.471
    min:                              1.321
    max:                              1.612
    p50:                              1.480
@@ -1745,12 +1780,10 @@ Options
        discarded.
    * - ``--lookup-max-hit-rate F``
      - ``0.0``
-     - Upper bound on the lookup hit rate, in ``[0, 1]``. The benchmark
-       requests ``floor(N * rate)`` keys from the
-       potentially-existing range and ``N - hit`` keys from a
-       guaranteed-non-existent range, where ``N`` is the total number
-       of lookup keys. The actual hit rate may be lower if those keys
-       were never stored in this run.
+     - Fraction of lookup keys to draw from this run's store range,
+       in ``[0, 1]``. Each round draws ``floor(in_flight * num_keys * F)``
+       such keys. The rest come from outside that range. Actual hits
+       depend on which keys the adapter holds.
    * - ``--skip-verify`` / ``--no-skip-verify``
      - ``--skip-verify``
      - Skip the store -> load round-trip data integrity check (the
@@ -1815,7 +1848,9 @@ full list of adapter types and their accepted fields.
 Example output
 ~~~~~~~~~~~~~~
 
-Per-round progress (suppressed by ``-q``):
+This example uses ``--lookup-max-hit-rate 1`` on a fresh adapter. Both
+stores succeed, so each lookup finds all 96 keys. Use ``-q`` to hide
+per-round progress.
 
 .. code-block:: text
 
@@ -1830,7 +1865,7 @@ Per-round progress (suppressed by ``-q``):
      Data size / key        : 256 KB
      Data / round           : 24.00 MB
      Rounds                 : 1 (+ 1 warmup)
-     Lookup max hit rate    : 0.00%
+     Lookup max hit rate    : 100.00%
    ============================================================
 
    [Init] Creating adapter...
@@ -1860,7 +1895,7 @@ Final summary (one section per exercised operation):
    Data size / key (KB):             256
    Measurement rounds:               1
    Warmup rounds:                    1
-   Lookup max hit rate:              0.0
+   Lookup max hit rate:              1.0
    --------------------------- Store -----------------------
    Operation:                        Store
    Rounds:                           1
@@ -1893,13 +1928,15 @@ count toward ``Total success``. When ``Rounds timed out`` is non-zero,
 read the duration and throughput figures as describing the rounds that
 completed.
 
-For ``Lookup``, three additional fields are reported when
-``--lookup-max-hit-rate`` is non-zero or some keys were found:
+The ``Lookup`` section uses these definitions when it reports
+hit rates.
 
-* ``Expected max hit rate`` -- the configured upper bound.
-* ``Expected hit keys`` -- ``floor(total_keys * rate)``, scaled for
-  the measured rounds only.
-* ``Actual hit rate`` -- the measured hit rate over the kept rounds.
+* ``Expected max hit rate`` -- the requested fraction before rounding.
+* ``Expected hit keys`` -- ``rounds * floor(keys_per_round * F)``,
+  excluding warmup.
+* ``Actual hit rate`` -- found keys divided by all issued lookup keys
+  after warmup. Timed-out rounds contribute both their issued keys and
+  any hits reported before the timeout.
 
 
 Round-trip verification
