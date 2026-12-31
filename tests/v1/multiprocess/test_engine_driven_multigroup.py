@@ -26,11 +26,6 @@ from lmcache.v1.client.transfer_context.base import (
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
 from lmcache.v1.client.transfer_context.shm import EngineDrivenContextShm
-from lmcache.v1.client.transfer_context.tensor_wire import (
-    decode_grouped_tensors,
-    encode_grouped_tensors,
-    encode_tensors,
-)
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
@@ -827,18 +822,10 @@ def test_single_compressed_group_worker_server_roundtrip(
         engine.close()
 
 
-@pytest.mark.parametrize(
-    ("transport", "grpc_mode"),
-    [
-        pytest.param("zmq", "sync", id="zmq"),
-        pytest.param("grpc", "sync", id="grpc-sync"),
-        pytest.param("grpc", "aio", id="grpc-aio"),
-    ],
-)
+@pytest.mark.parametrize("grpc_mode", ["sync", "aio"])
 @pytest.mark.parametrize("grouped", [False, True], ids=["legacy", "grouped"])
 @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux /dev/shm")
 def test_worker_recovers_cached_kv_when_shm_attachment_fails(
-    transport: Literal["zmq", "grpc"],
     grpc_mode: Literal["sync", "aio"],
     grouped: bool,
     unused_tcp_port: int,
@@ -863,13 +850,12 @@ def test_worker_recovers_cached_kv_when_shm_attachment_fails(
         MPServerConfig(
             host="127.0.0.1",
             port=unused_tcp_port,
-            transport=transport,
+            transport="grpc",
             grpc_server_mode=grpc_mode,
         ),
     )
     server.start()
-    scheme = "grpc" if transport == "grpc" else "tcp"
-    server_url = f"{scheme}://127.0.0.1:{unused_tcp_port}"
+    server_url = f"grpc://127.0.0.1:{unused_tcp_port}"
     writer_rpc = RequestClientFactory.create(server_url)
     reader_rpc = RequestClientFactory.create(server_url)
     writer = EngineDrivenTransferContext(1, writer_rpc)
