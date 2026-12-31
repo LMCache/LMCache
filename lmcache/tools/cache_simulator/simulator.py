@@ -112,6 +112,8 @@ def load_lookup_events(
     """
     Load and return lookup events from one or more JSONL files or directories.
 
+    Timestamps are checked after model filtering. Missing ones sort as 0.0.
+
     Parameters
     ----------
     paths:
@@ -127,6 +129,11 @@ def load_lookup_events(
     -------
     list[dict]
         Events sorted by ``timestamp`` ascending.
+
+    Raises
+    ------
+    ValueError
+        If a matching event has a timestamp that is not a finite number.
     """
     all_events: list[dict[str, Any]] = []
 
@@ -161,6 +168,14 @@ def load_lookup_events(
                             continue
                         if model is not None and event.get("model_name") != model:
                             continue
+                        timestamp = event.get("timestamp", 0.0)
+                        # JSON booleans are int subclasses. Keep large ints exact.
+                        if type(timestamp) is not int and not (
+                            isinstance(timestamp, float) and math.isfinite(timestamp)
+                        ):
+                            raise ValueError(
+                                f"{f}:{lineno}: expected a finite numeric timestamp"
+                            )
                         all_events.append(event)
             except OSError as exc:
                 warnings.warn(
@@ -823,13 +838,20 @@ def run_simulate(args: argparse.Namespace) -> None:
     a text report, and saves a statistics PNG.  Called by both the module
     ``main()`` and by :class:`~lmcache.cli.commands.tool.ToolCommand`.
 
+    Invalid timestamps stop the command before simulating the trace.
+
     Args:
         args: Parsed CLI arguments.  Must have the attributes registered by
             :func:`add_simulate_arguments`.
     """
     paths = [Path(p) for p in args.input]
     print(f"Loading lookup events from {[str(p) for p in paths]} …")
-    events = load_lookup_events(paths, model=args.model, max_samples=args.max_samples)
+    try:
+        events = load_lookup_events(
+            paths, model=args.model, max_samples=args.max_samples
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     print(f"Loaded {len(events):,} event(s)")
 
     if not events:
