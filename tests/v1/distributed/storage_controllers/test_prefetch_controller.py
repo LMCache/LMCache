@@ -2156,6 +2156,37 @@ class TestReservationFailures:
             adapter.close()
             l1_manager.close()
 
+    def test_row_that_does_not_fit_leaves_the_free_slot_to_the_next_row(self):
+        """One slot is free, row 0 needs two and row 1 needs one. Row 0 must
+        not take the slot for chunk 1: row 1 needs it to complete chunk 0,
+        without which nothing is a prefix hit."""
+        layout = make_layout()
+        object_bytes = 100 * 2 * 512 * 2
+        l1_manager = DramL1Manager(
+            make_l1_config(size_in_bytes=object_bytes * 4 + 65536, use_lazy=False)
+        )
+        adapter = make_adapter()
+        rows = [
+            make_group([make_object_key(i, gid=0) for i in range(3)], gid=0),
+            make_group([make_object_key(i, gid=1) for i in range(3)], gid=1),
+        ]
+        write_keys_to_l1(l1_manager, rows[0].keys[:1] + rows[1].keys[1:], layout)
+        store_keys_in_l2(adapter, rows[0].keys[1:] + rows[1].keys[:1], layout)
+        ctrl = make_controller(l1_manager, [adapter])
+        ctrl.start()
+        try:
+            req_id = ctrl.submit_prefetch_request(make_spec(rows))
+            result = wait_for_result(ctrl, req_id, timeout=10.0)
+
+            assert [row_bits(result, 0), row_bits(result, 1)] == [[0], [0]]
+            assert l1_manager.get_staging_memory_usage() == 0
+            assert_l2_unlocked(adapter)
+            l1_manager.finish_read([rows[0].keys[0], rows[1].keys[0]])
+        finally:
+            ctrl.stop()
+            adapter.close()
+            l1_manager.close()
+
     def test_out_of_memory_trims_to_whole_columns(self):
         """Under ``"whole_chunk"`` the shortfall keeps only columns
         complete in every row. Batched reservation is all-or-nothing per
