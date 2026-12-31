@@ -423,6 +423,9 @@ print(json.dumps({
   fi
   echo "vLLM model: ${VLLM_MODEL_ID}"
   echo "vLLM extra args: ${extra_serve_args[*]:-<none>}"
+  # No kernel warmup: it compiles every sampling kernel, also those that no
+  # request here uses. Without AVX-512 the bfloat16 kernels take minutes, and
+  # vLLM isn't ready within VLLM_READY_TIMEOUT.
   PYTHONFAULTHANDLER=1 vllm serve "${VLLM_MODEL_ID}" \
     --port "${VLLM_PORT}" \
     --dtype bfloat16 \
@@ -434,6 +437,7 @@ print(json.dumps({
     --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
     --kv-transfer-config "${kv_transfer_config}" \
     --enforce-eager \
+    --kernel-config.enable_jit_warmup=False \
     ${extra_serve_args[@]+"${extra_serve_args[@]}"} \
     >"${VLLM_LOG}" 2>&1 &
   VLLM_PID=$!
