@@ -153,6 +153,8 @@ class _FakeGitHubClient:
         self._runs_by_sha = runs_by_sha or {}
         self._jobs_by_run = jobs_by_run or {}
         self._role_by_actor = role_by_actor or {}
+        self.generated_notes_calls: list[dict[str, str | None]] = []
+        self.created_releases: list[dict[str, object]] = []
 
     def get_collaborator_role(self, actor: str) -> str:
         if actor not in self._role_by_actor:
@@ -197,6 +199,22 @@ class _FakeGitHubClient:
     def verify_push_access(self) -> None:
         return None
 
+    def generate_release_notes(
+        self,
+        *,
+        tag_name: str,
+        target_commitish: str,
+        previous_tag_name: str | None = None,
+    ) -> str:
+        self.generated_notes_calls.append(
+            {
+                "tag_name": tag_name,
+                "target_commitish": target_commitish,
+                "previous_tag_name": previous_tag_name,
+            }
+        )
+        return f"## What's Changed\n* Example PR since {previous_tag_name or 'init'}"
+
     def create_release(
         self,
         *,
@@ -206,14 +224,19 @@ class _FakeGitHubClient:
         body: str,
         prerelease: bool,
         make_latest: str,
+        generate_release_notes: bool = False,
     ) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "html_url": f"https://github.com/LMCache/LMCache/releases/tag/{tag}",
             "tag_name": tag,
             "target_commitish": target_sha,
+            "body": body,
             "prerelease": prerelease,
             "make_latest": make_latest,
+            "generate_release_notes": generate_release_notes,
         }
+        self.created_releases.append(payload)
+        return payload
 
 
 def test_parse_version_and_pep440_ordering() -> None:
@@ -683,6 +706,7 @@ def test_validate_promote_older_rc_and_no_github_token_sent_to_pypi() -> None:
     assert plan.rc_tag == "v0.5.10rc1"
     assert plan.stable_tag == "v0.5.10"
     assert plan.target_sha == SHA_B
+    assert plan.previous_stable_tag == "v0.5.9"
     assert len(seen_tokens) == 5
     assert all(tok is None for tok in seen_tokens)
 
@@ -972,6 +996,7 @@ def test_authorize_publish_rc_and_promote_stable_commands() -> None:
         stable_tag="v0.5.10",
         target_sha=SHA_B,
         prerelease_url="https://example.invalid/rc1",
+        previous_stable_tag="v0.5.9",
     )
     with (
         mock.patch.dict(
@@ -985,6 +1010,43 @@ def test_authorize_publish_rc_and_promote_stable_commands() -> None:
         assert ar.cmd_promote_stable(pro_args) == 0
 
     assert any("tag" in call and "-a" in call for call in git_calls)
+    assert bot_client.generated_notes_calls[-1] == {
+        "tag_name": "v0.5.10",
+        "target_commitish": SHA_B,
+        "previous_tag_name": "v0.5.9",
+    }
+    assert bot_client.created_releases[-1]["generate_release_notes"] is False
+    assert "Example PR since v0.5.9" in str(bot_client.created_releases[-1]["body"])
+
+    # 4. cmd_publish_rc generates notes against previous stable v0.5.9 (not rc1).
+    rc_client = _FakeGitHubClient(
+        releases=[
+            {"tag_name": "v0.5.9", "draft": False, "prerelease": False},
+            {"tag_name": "v0.5.10rc1", "draft": False, "prerelease": True},
+        ]
+    )
+    with (
+        mock.patch.dict(
+            "os.environ",
+            {"GITHUB_TOKEN": "gh", "RELEASE_AUTOMATION_TOKEN": "pat"},
+        ),
+        mock.patch.object(ar, "GitHubClient", return_value=rc_client),
+        mock.patch.object(
+            ar,
+            "git_tag_to_commit_map",
+            return_value={"v0.5.9": SHA_A, "v0.5.10rc1": SHA_B},
+        ),
+        mock.patch.object(ar, "run_git", return_value=""),
+    ):
+        assert ar.cmd_publish_rc(pub_args) == 0
+
+    assert rc_client.generated_notes_calls[-1] == {
+        "tag_name": "v0.5.10rc2",
+        "target_commitish": SHA_C,
+        "previous_tag_name": "v0.5.9",
+    }
+    assert rc_client.created_releases[-1]["generate_release_notes"] is False
+    assert "Example PR since v0.5.9" in str(rc_client.created_releases[-1]["body"])
 
 
 def test_git_tag_to_commit_map_dereferences_annotated_and_lightweight() -> None:

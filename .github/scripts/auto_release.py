@@ -146,6 +146,7 @@ class PromotePlan:
     stable_tag: str
     target_sha: str
     prerelease_url: str
+    previous_stable_tag: str | None = None
 
 
 JsonObject = dict[str, object]
@@ -411,6 +412,23 @@ class GitHubClient:
             page += 1
         return jobs
 
+    def generate_release_notes(
+        self,
+        *,
+        tag_name: str,
+        target_commitish: str,
+        previous_tag_name: str | None = None,
+    ) -> str:
+        """Generate native GitHub release notes compared against previous_tag_name."""
+        payload: JsonObject = {
+            "tag_name": tag_name,
+            "target_commitish": target_commitish,
+        }
+        if previous_tag_name:
+            payload["previous_tag_name"] = previous_tag_name
+        obj = self.post_json(f"/repos/{self.repo}/releases/generate-notes", payload)
+        return _req_str(obj, "body", "generate-notes")
+
     def create_release(
         self,
         *,
@@ -420,6 +438,7 @@ class GitHubClient:
         body: str,
         prerelease: bool,
         make_latest: str,
+        generate_release_notes: bool = False,
     ) -> JsonObject:
         return self.post_json(
             f"/repos/{self.repo}/releases",
@@ -430,7 +449,7 @@ class GitHubClient:
                 "body": body,
                 "draft": False,
                 "prerelease": prerelease,
-                "generate_release_notes": True,
+                "generate_release_notes": generate_release_notes,
                 "make_latest": make_latest,
             },
         )
@@ -1189,11 +1208,17 @@ def validate_promote(
 
     verify_rc_artifacts(client, prerelease, rc_ver)
 
+    prev_stable_tag = (
+        latest_stable.tag
+        if latest_stable is not None and latest_stable.tag in git_tags
+        else None
+    )
     return PromotePlan(
         rc_tag=cleaned_rc,
         stable_tag=stable_tag,
         target_sha=target_sha,
         prerelease_url=prerelease_url,
+        previous_stable_tag=prev_stable_tag,
     )
 
 
@@ -1314,6 +1339,19 @@ def cmd_publish_rc(args: argparse.Namespace) -> int:
             f"Target commit '{args.target_sha}' already has a release tag",
         )
 
+    previous_stable_tag = (
+        latest_stable.tag
+        if latest_stable is not None and latest_stable.tag in git_tags
+        else None
+    )
+    # Generate native GitHub release notes against previous_stable BEFORE
+    # pushing the tag so any API error fails closed without an orphan tag.
+    generated_notes = release_client.generate_release_notes(
+        tag_name=args.rc_tag,
+        target_commitish=args.target_sha,
+        previous_tag_name=previous_stable_tag,
+    )
+
     # Push tag via GITHUB_TOKEN so GitHub does NOT trigger on: push: tags.
     run_git(["tag", args.rc_tag, args.target_sha])
     run_git(["push", "origin", f"refs/tags/{args.rc_tag}"])
@@ -1326,6 +1364,8 @@ def cmd_publish_rc(args: argparse.Namespace) -> int:
             f"> **Warning:** Selected commit differs from `dev` HEAD "
             f"(`{args.dev_head}`): {args.head_skipped_reason}"
         )
+    if generated_notes.strip():
+        notes_parts.append(generated_notes.strip())
     release_obj = release_client.create_release(
         tag=args.rc_tag,
         target_sha=args.target_sha,
@@ -1333,6 +1373,7 @@ def cmd_publish_rc(args: argparse.Namespace) -> int:
         body="\n\n".join(notes_parts),
         prerelease=True,
         make_latest="false",
+        generate_release_notes=False,
     )
     prerelease_url = _req_str(release_obj, "html_url", "create_release")
 
@@ -1401,6 +1442,14 @@ def cmd_promote_stable(args: argparse.Namespace) -> int:
             f"({args.target_sha}) and approval ({plan.target_sha})",
         )
 
+    # Generate native GitHub release notes against previous_stable BEFORE
+    # pushing the tag so any API error fails closed without an orphan tag.
+    generated_notes = release_client.generate_release_notes(
+        tag_name=plan.stable_tag,
+        target_commitish=plan.target_sha,
+        previous_tag_name=plan.previous_stable_tag,
+    )
+
     # Push annotated stable tag via GITHUB_TOKEN so on: push: tags is skipped
     # and git describe --tags prefers vX.Y.Z over any lightweight/older RC tag.
     run_git(
@@ -1419,17 +1468,20 @@ def cmd_promote_stable(args: argparse.Namespace) -> int:
     )
     run_git(["push", "origin", f"refs/tags/{plan.stable_tag}"])
 
-    body = (
+    body_parts = [
         f"Stable release `{plan.stable_tag}` promoted from RC `{plan.rc_tag}` "
         f"at commit `{plan.target_sha}`."
-    )
+    ]
+    if generated_notes.strip():
+        body_parts.append(generated_notes.strip())
     rel = release_client.create_release(
         tag=plan.stable_tag,
         target_sha=plan.target_sha,
         name=plan.stable_tag,
-        body=body,
+        body="\n\n".join(body_parts),
         prerelease=False,
         make_latest="true",
+        generate_release_notes=False,
     )
     release_url = _req_str(rel, "html_url", "create_release")
     _write_github_output(
