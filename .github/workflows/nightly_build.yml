@@ -687,5 +687,5 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PIN_SCRIPT: ${{ github.workspace }}/.github/scripts/pin-tested-vllm.sh
-          EXPECTED_OSS: 'ubuntu-22.04 macos-latest'
+          EXPECTED_OSS: 'ubuntu-24.04 macos-latest'
         run: bash .github/scripts/nightly-aggregate-vllm-verify.sh

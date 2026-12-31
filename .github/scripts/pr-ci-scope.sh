@@ -16,10 +16,12 @@
 set -euo pipefail
 
 ALL_PYTHON='["3.11","3.12","3.13","3.14"]'
-ALL_CPU_OS='["ubuntu-22.04","macos-latest"]'
+ALL_CPU_OS='["ubuntu-24.04","macos-latest"]'
 
+# Map the old checkbox on open PRs before deduplicating selections.
 checked=$(printf '%s\n' "${PR_BODY}" | tr -d '\r' \
-  | sed -nE 's/^[[:space:]]*[-*] \[[xX]\] `(py3\.1[1-4]|ubuntu-22\.04|macos-latest|rust)`.*/\1/p' \
+  | sed -nE 's/^[[:space:]]*[-*] \[[xX]\] `(py3\.1[1-4]|ubuntu-2[24]\.04|macos-latest|rust)`.*/\1/p' \
+  | sed 's/^ubuntu-22\.04$/ubuntu-24.04/' \
   | sort -u)
 
 python_versions=$(printf '%s\n' "${checked}" | sed -n 's/^py//p' | jq -Rnc '[inputs]')
