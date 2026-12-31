@@ -11,9 +11,15 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping
+import asyncio
+import functools
 import threading
 
 if TYPE_CHECKING:
+    # Standard
+    from collections.abc import Callable, Coroutine
+    from concurrent.futures import Future
+
     # First Party
     from lmcache.v1.distributed.api import (
         GroupedObjectKeys,
@@ -154,6 +160,13 @@ class L2AdapterInterface(ABC):
         self._total_bytes_used: int = 0
         self._bytes_by_cache_salt: dict[str, int] = {}
         self._usage_lock = threading.Lock()
+
+        # Submitted deletions that are still running (``_submit_delete``), and
+        # the one that each key belongs to. A key that is stored again belongs
+        # to none, so its next deletion counts as a new one.
+        self._running_deletes: set[object] = set()
+        self._delete_of: dict[ObjectKey, object] = {}
+        self._deletes_changed = threading.Condition()
 
     #####################
     # Event Fd Interface
@@ -529,6 +542,9 @@ class L2AdapterInterface(ABC):
         outside the lock so a slow listener cannot stall further notifies.
         """
         self._record_stored_bytes(keys, sizes)
+        with self._deletes_changed:
+            for key in keys:
+                self._delete_of.pop(key, None)
         self._publish_keys_stored(keys, sizes)
 
     def _record_stored_bytes(self, keys: list[ObjectKey], sizes: list[int]) -> None:
@@ -596,7 +612,12 @@ class L2AdapterInterface(ABC):
         sentinel ``usage_fraction == -1`` would silently disable eviction
         forever; with it we log a warning and recover.
         """
-        # Same batching rationale as ``_notify_keys_stored`` — aggregate
+        self._record_deleted_bytes(keys, sizes)
+        self._publish_keys_deleted(keys)
+
+    def _record_deleted_bytes(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        """Take bytes off the total usage and off each cache salt."""
+        # Same batching rationale as ``_record_stored_bytes`` — aggregate
         # per-salt deltas first so the hot path does one dict read/write
         # per unique salt, not per key.
         delta: dict[str, int] = {}
@@ -625,6 +646,9 @@ class L2AdapterInterface(ABC):
                     self._bytes_by_cache_salt.pop(salt, None)
                 else:
                     self._bytes_by_cache_salt[salt] = new_total
+
+    def _publish_keys_deleted(self, keys: list[ObjectKey]) -> None:
+        """Publish delete notifications after byte accounting has been updated."""
         for listener in self._listeners:
             listener.on_l2_keys_deleted(keys)
         self._event_bus.publish(
@@ -637,6 +661,132 @@ class L2AdapterInterface(ABC):
                 },
             )
         )
+
+    def _submit_delete(
+        self,
+        execute: Callable[
+            [list[ObjectKey]],
+            Coroutine[object, object, tuple[list[ObjectKey], list[int]]],
+        ],
+        keys: list[ObjectKey],
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """Start ``execute(keys)`` on the adapter's event loop and return.
+
+        Keys whose deletion is still running are left out, unless they have
+        been stored again since it was submitted. The eviction policy offers a
+        key until it hears that the key is gone, and a late duplicate could
+        remove a key that has been stored anew.
+
+        Args:
+            execute: The adapter's delete coroutine. It returns the removed
+                keys and their sizes.
+            keys: The keys to delete.
+            loop: The adapter's event loop.
+        """
+        delete = object()
+        with self._deletes_changed:
+            keys = [key for key in keys if key not in self._delete_of]
+            if not keys:
+                return
+            self._running_deletes.add(delete)
+            self._delete_of.update(dict.fromkeys(keys, delete))
+
+        try:
+            fut = asyncio.run_coroutine_threadsafe(execute(keys), loop)
+        except Exception as e:
+            logger.warning("%s delete failed: %s", type(self).__name__, e)
+            self._forget_delete(delete, keys)
+            return
+        fut.add_done_callback(functools.partial(self._on_delete_done, delete, keys))
+
+    def _on_delete_done(
+        self,
+        delete: object,
+        keys: list[ObjectKey],
+        fut: Future[tuple[list[ObjectKey], list[int]]],
+    ) -> None:
+        """Done callback for a delete submitted to the adapter's event loop.
+
+        Reports the keys the deletion removed, so ``delete()`` can return as
+        soon as the deletion is submitted. The bytes of a key that was stored
+        again meanwhile are taken off, but the key is not reported as deleted,
+        because it is there. The keys can be submitted again after that, also
+        when the deletion failed.
+
+        Args:
+            delete: The deletion, as registered by ``_submit_delete``.
+            keys: The keys that were submitted.
+            fut: Future of the adapter's delete coroutine, resolving to the
+                removed keys and their sizes.
+        """
+        try:
+            if fut.cancelled():
+                return
+            try:
+                deleted_keys, deleted_sizes = fut.result()
+            except Exception as e:
+                logger.warning("%s delete failed: %s", type(self).__name__, e)
+                return
+            with self._deletes_changed:
+                gone = [k for k in deleted_keys if self._delete_of.get(k) is delete]
+            if deleted_keys:
+                self._record_deleted_bytes(deleted_keys, deleted_sizes)
+            if gone:
+                self._publish_keys_deleted(gone)
+        finally:
+            self._forget_delete(delete, keys)
+
+    def _forget_delete(self, delete: object, keys: list[ObjectKey]) -> None:
+        """Drop a deletion that has ended, and wake ``_wait_for_deletes``."""
+        with self._deletes_changed:
+            self._running_deletes.discard(delete)
+            for key in keys:
+                if self._delete_of.get(key) is delete:
+                    del self._delete_of[key]
+            self._deletes_changed.notify_all()
+
+    def _restore_sizes(
+        self, key_sizes: dict[ObjectKey, int], sizes: dict[ObjectKey, int]
+    ) -> None:
+        """Put back the size entries of keys whose deletion failed.
+
+        An adapter that tells new keys by its size entries takes the entries
+        out before it deletes, so that a store that ends meanwhile counts as
+        new. If such a key was stored again and its deletion failed, its bytes
+        are charged twice, and the old ones come off here.
+
+        Args:
+            key_sizes: The adapter's size entries; the caller holds their lock.
+            sizes: The entries taken out for keys that were not deleted.
+        """
+        stored_again = [key for key in sizes if key in key_sizes]
+        if stored_again:
+            self._record_deleted_bytes(stored_again, [sizes[k] for k in stored_again])
+        for key, size in sizes.items():
+            key_sizes.setdefault(key, size)
+
+    def _has_running_deletes(self) -> bool:
+        """Whether a deletion submitted by ``delete()`` is still running.
+
+        Until it ends, ``get_usage()`` includes the bytes it is about to free.
+        """
+        with self._deletes_changed:
+            return bool(self._running_deletes)
+
+    def _wait_for_deletes(self, timeout: float) -> bool:
+        """Wait until the submitted deletions have ended and are reported.
+
+        Args:
+            timeout: Maximum seconds to wait.
+
+        Returns:
+            ``False`` if one is still running after ``timeout``.
+        """
+        with self._deletes_changed:
+            return self._deletes_changed.wait_for(
+                lambda: not self._running_deletes, timeout
+            )
 
     #####################
     # Eviction Interface

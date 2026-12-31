@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from unittest import mock
 import asyncio
 import threading
+import time
 
 # Third Party
 from google.api_core.exceptions import DeadlineExceeded
@@ -369,11 +370,12 @@ class TestBigtableL2Adapter:
         listener = TestListener()
         adapter.register_listener(listener)
 
-        # delete() blocks until the delete and its listener callback finish
+        # delete() returns once the delete is submitted; the listener hears
+        # of the removed key when it finishes
         adapter.delete([key1, key2])
 
         # key2 is deleted, key1 is not
-        assert key2 in listener.deleted
+        assert wait_until(lambda: key2 in listener.deleted)
         assert key1 not in listener.deleted
 
         # Verify Bigtable backing store contents
@@ -382,6 +384,96 @@ class TestBigtableL2Adapter:
             assert adapter._key_encoder.encode_row_key(key2) not in _BACKEND_DATA
 
         adapter.close()
+
+    def test_delete_returns_before_the_backend_finishes(self):
+        """delete() only submits: it returns while the backend delete is
+        still blocked, and listeners hear of the key once it finishes."""
+        adapter = BigtableL2Adapter(create_test_config())
+        deleted: list[ObjectKey] = []
+
+        class TestListener(L2AdapterListener):
+            def on_l2_keys_stored(self, keys, sizes):
+                pass
+
+            def on_l2_keys_accessed(self, keys):
+                pass
+
+            def on_l2_keys_deleted(self, keys):
+                deleted.extend(keys)
+
+        adapter.register_listener(TestListener())
+        key = create_test_key(7)
+        release = threading.Event()
+
+        async def blocked_execute_delete(keys):
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)
+            return list(keys), [0] * len(keys)
+
+        adapter._execute_delete = blocked_execute_delete
+        timer = threading.Timer(2.0, release.set)
+        timer.start()
+        try:
+            start = time.monotonic()
+            adapter.delete([key])
+            assert time.monotonic() - start < 1.0
+            assert deleted == []
+            assert wait_until(lambda: deleted == [key])
+        finally:
+            release.set()
+            timer.cancel()
+            adapter.close()
+
+    def test_key_stored_again_while_the_batch_runs(self):
+        """The batch has deleted its first row and is still running. A store
+        of that key makes it a new key, and it stays when the batch ends."""
+        adapter = BigtableL2Adapter(create_test_config())
+        stored: list[ObjectKey] = []
+        deleted: list[ObjectKey] = []
+
+        class TestListener(L2AdapterListener):
+            def on_l2_keys_stored(self, keys, sizes):
+                stored.extend(keys)
+
+            def on_l2_keys_accessed(self, keys):
+                pass
+
+            def on_l2_keys_deleted(self, keys):
+                deleted.extend(keys)
+
+        def store(keys):
+            count = len(stored) + len(keys)
+            objects = [create_test_memory_obj(1, 256) for _ in keys]
+            adapter.submit_store_task(keys, objects)
+            assert wait_until(lambda: len(stored) == count)
+
+        first_deleted, release = threading.Event(), threading.Event()
+        bulk_mutate_rows = FakeTable.bulk_mutate_rows
+
+        async def delete_one_and_wait(table, entries, **kwargs):
+            if len(entries) == 1:
+                return await bulk_mutate_rows(table, entries, **kwargs)
+            results = await bulk_mutate_rows(table, entries[:1], **kwargs)
+            first_deleted.set()
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)
+            return results + await bulk_mutate_rows(table, entries[1:], **kwargs)
+
+        adapter.register_listener(TestListener())
+        first, second = create_test_key(1), create_test_key(2)
+        try:
+            store([first, second])
+            usage = adapter.get_usage().total_bytes_used
+            with mock.patch.object(FakeTable, "bulk_mutate_rows", delete_one_and_wait):
+                adapter.delete([first, second])
+                assert first_deleted.wait(5.0)
+                store([first])
+                release.set()
+                assert adapter._wait_for_deletes(5.0)
+            assert stored == [first, second, first]
+            assert deleted == [second]
+            assert adapter.get_usage().total_bytes_used == usage // 2
+        finally:
+            release.set()
+            adapter.close()
 
     def test_circuit_breaker_consecutive_connection_failures_disables_adapter(self):
         cfg = create_test_config()

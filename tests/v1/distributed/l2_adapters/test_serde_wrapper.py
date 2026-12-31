@@ -647,6 +647,20 @@ def test_non_serde_operations_pass_through_to_inner(
     }
 
 
+def test_running_deletes_are_those_of_the_inner_adapter(
+    inner: FakeInnerAdapter, wrapper: SerdeL2AdapterWrapper
+) -> None:
+    """Eviction and adapter removal ask the wrapper, which never deletes."""
+    running = object()
+    inner._running_deletes.add(running)
+    assert wrapper._has_running_deletes()
+    assert not wrapper._wait_for_deletes(0.01)
+
+    inner._forget_delete(running, [])
+    assert not wrapper._has_running_deletes()
+    assert wrapper._wait_for_deletes(0.01)
+
+
 class Inner2DAdapter(FakeInnerAdapter):
     """Inner adapter with its own 2D lookup-and-lock pair."""
 

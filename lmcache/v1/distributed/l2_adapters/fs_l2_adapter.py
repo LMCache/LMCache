@@ -452,7 +452,10 @@ class FSL2Adapter(L2AdapterInterface):
     # ------------------------------------------------------------------
 
     def delete(self, keys: list[ObjectKey]) -> None:
-        """Delete each key's backing file and notify listeners.
+        """Submit the removal of each key's backing file and return.
+
+        The files are unlinked on the adapter's event loop; listeners are
+        notified of the removed keys when that finishes.
 
         Args:
             keys: The object keys to delete.
@@ -464,17 +467,7 @@ class FSL2Adapter(L2AdapterInterface):
         """
         if not keys:
             return
-        try:
-            fut = asyncio.run_coroutine_threadsafe(
-                self._execute_delete(keys),
-                self._loop,
-            )
-            deleted_keys, deleted_sizes = fut.result(timeout=30.0)
-        except Exception as e:
-            logger.warning("FSL2Adapter delete failed: %s", e)
-            return
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        self._submit_delete(self._execute_delete, keys, self._loop)
 
     # ``get_usage()`` is inherited from ``L2AdapterInterface``. The base
     # class maintains byte totals via ``_notify_keys_stored`` /

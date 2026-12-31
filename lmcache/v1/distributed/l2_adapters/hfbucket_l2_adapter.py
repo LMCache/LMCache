@@ -428,18 +428,7 @@ class HFBucketL2Adapter(L2AdapterInterface):
         if not deletable:
             return
 
-        future = asyncio.run_coroutine_threadsafe(
-            self._execute_delete(deletable),
-            self._loop,
-        )
-        try:
-            deleted_keys, deleted_sizes = future.result(timeout=30.0)
-        except Exception as exc:
-            logger.warning("HFBucketL2Adapter delete failed: %s", exc)
-            return
-
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        self._submit_delete(self._execute_delete, deletable, self._loop)
 
     def report_status(self) -> dict:
         usage = self.get_usage()
@@ -792,23 +781,25 @@ class HFBucketL2Adapter(L2AdapterInterface):
         object_paths = [
             _object_key_to_bucket_path(key, self._bucket_location) for key in keys
         ]
+        # The entries go before the files do: a key that is stored again while
+        # the batch is running then counts as new.
+        with self._lock:
+            sizes = {k: self._key_sizes.pop(k) for k in keys if k in self._key_sizes}
 
         try:
             self._bucket_client.delete_files(self._bucket_id, object_paths)
         except Exception as exc:
             if not _is_not_found_error(exc):
+                with self._lock:
+                    self._restore_sizes(self._key_sizes, sizes)
                 raise
 
-        deleted_keys: list[ObjectKey] = []
-        deleted_sizes: list[int] = []
         with self._lock:
             for key, object_path in zip(keys, object_paths, strict=True):
-                size = self._key_sizes.pop(key, None)
-                self._set_cached_object_size_locked(object_path, 0)
-                deleted_keys.append(key)
-                deleted_sizes.append(size if size is not None else 0)
+                if key not in self._key_sizes:
+                    self._set_cached_object_size_locked(object_path, 0)
 
-        return deleted_keys, deleted_sizes
+        return list(keys), [sizes.get(key, 0) for key in keys]
 
     def _ensure_bucket_for_writes(self) -> None:
         if not self._create_bucket_if_missing or self._bucket_create_checked:

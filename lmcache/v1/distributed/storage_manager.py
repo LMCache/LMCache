@@ -1258,6 +1258,10 @@ class StorageManager:
                         "controller"
                     )
                 self._l2_eviction_controller.remove_adapter_state(adapter_id)
+                if not adapter._wait_for_deletes(max(0.0, deadline - time.monotonic())):
+                    raise LMCacheTimeoutError(
+                        f"Timed out waiting for the deletions of adapter {adapter_id}"
+                    )
                 # From here the adapter is detached: not active, but kept in
                 # the registry until its close succeeds.
                 with self._adapters_lock:

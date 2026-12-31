@@ -318,6 +318,14 @@ class L2EvictionController(StorageControllerInterface):
                     self._check_and_evict(state)
 
     def _check_and_evict(self, state: L2AdapterEvictionState):
+        if state.adapter._has_running_deletes():
+            # The usage still includes what they free, so another pass would
+            # evict more than it takes to get below the watermark.
+            logger.debug(
+                "L2 adapter %d is still deleting; skipping eviction.",
+                state.adapter_id,
+            )
+            return
         if state.eviction_policy.support_isolation and self._quota_manager is not None:
             self._check_and_evict_by_cache_salt(state)
         else:

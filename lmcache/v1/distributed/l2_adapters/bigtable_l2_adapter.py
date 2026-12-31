@@ -548,18 +548,7 @@ class BigtableL2Adapter(L2AdapterInterface):
         if not deletable:
             return
 
-        fut = asyncio.run_coroutine_threadsafe(
-            self._execute_delete(deletable),
-            self._loop,
-        )
-        try:
-            deleted_keys, deleted_sizes = fut.result(timeout=30.0)
-        except Exception as e:
-            logger.warning("BigtableL2Adapter delete failed: %s", e)
-            return
-
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        self._submit_delete(self._execute_delete, deletable, self._loop)
 
     # ------------------------------------------------------------------
     # Cleanup & Status
@@ -1169,6 +1158,10 @@ class BigtableL2Adapter(L2AdapterInterface):
         """Run DELETE row mutations for each key."""
         deleted_keys: list[ObjectKey] = []
         deleted_sizes: list[int] = []
+        # Forget the keys before their rows go: a key that is stored again while
+        # the batch is running is then written, and counts as new.
+        with self._lock:
+            sizes = {k: self._key_sizes.pop(k) for k in keys if k in self._key_sizes}
 
         try:
             table = await self._get_table()
@@ -1182,6 +1175,8 @@ class BigtableL2Adapter(L2AdapterInterface):
                 entry = RowMutationEntry(row_key, DeleteAllFromRow())
                 entries.append(entry)
                 indexed.append((key, key_str))
+                with self._lock:
+                    self._exists_cache.invalidate(key_str)
 
             if entries:
                 kwargs = {}
@@ -1207,15 +1202,17 @@ class BigtableL2Adapter(L2AdapterInterface):
                         )
                     else:
                         with self._lock:
-                            sz = self._key_sizes.pop(key, None)
-                            self._object_size_cache.pop(key_str, None)
-                            self._exists_cache.invalidate(key_str)
+                            if key not in self._key_sizes:
+                                self._object_size_cache.pop(key_str, None)
+                                self._exists_cache.invalidate(key_str)
                         deleted_keys.append(key)
-                        deleted_sizes.append(sz if sz is not None else 0)
+                        deleted_sizes.append(sizes.pop(key, 0))
 
         except Exception as e:
             logger.exception("BigtableL2Adapter delete failed: %s", e)
 
+        with self._lock:
+            self._restore_sizes(self._key_sizes, sizes)
         return deleted_keys, deleted_sizes
 
 
