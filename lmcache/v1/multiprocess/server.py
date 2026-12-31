@@ -261,6 +261,7 @@ def _build_server_components(
     modules are built after normal modules because they consume contributions
     collected during normal construction.
     """
+    ctx.engine_type = mp_config.engine_type
     configured_external = load_server_module_classes(mp_config.server_modules)
     module_configs = {
         module_type: config for module_type, config in configured_external

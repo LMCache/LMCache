@@ -113,6 +113,58 @@ def _get_object_identity_tags(
     return freeze_dict({**tags, CHUNK_SIZE_TAG: str(chunk_size)}, sort_keys=True)
 
 
+def _salted_chunk_batches(
+    chunk_hashes: list[bytes],
+    cache_salt: str,
+    chunk_size: int | None,
+    num_public: int,
+) -> tuple[tuple[list[bytes], str], ...]:
+    """Split full hashes by salt before expanding ranks and object groups.
+
+    An unfull batch always retains its salt. Keep a single batch without
+    copying hashes when all keys have the same salt.
+
+    Raises:
+        ValueError: ``num_public`` is not a non-negative integer.
+    """
+    if (
+        not isinstance(num_public, int)
+        or isinstance(num_public, bool)
+        or num_public < 0
+    ):
+        raise ValueError("num_public must be a non-negative integer")
+    if not num_public or not cache_salt or chunk_size is not None:
+        return ((chunk_hashes, cache_salt),)
+    if num_public >= len(chunk_hashes):
+        return ((chunk_hashes, ""),)
+    return ((chunk_hashes[:num_public], ""), (chunk_hashes[num_public:], cache_salt))
+
+
+def _group_object_keys(
+    ipc_key: "IPCCacheServerKey",
+    batches: tuple[tuple[list[bytes], str], ...],
+    kv_ranks: list[int],
+    object_group_id: int,
+    tags: Mapping[str, str],
+) -> list["ObjectKey"]:
+    """Expand one group's salt batches in chunk-major, rank-minor order.
+
+    Each batch validates shared fields once across all ranks. Prefetch
+    takes one strided slice per rank from the resulting keys.
+    """
+    return [
+        ObjectKey(identity=identity, extra_attributes=ipc_key.request_configs)
+        for hashes, salt in batches
+        for identity in ObjectKeyIdentity.for_chunks(
+            ((h, rank) for h in hashes for rank in kv_ranks),
+            ipc_key.model_name,
+            object_group_id,
+            salt,
+            tags,
+        )
+    ]
+
+
 class Tier(str, enum.Enum):
     """A cache tier.
 
@@ -1059,6 +1111,8 @@ def ipc_key_to_object_keys(
     object_group_ids: list[int],
     shard_replication_desc: ShardReplicationDesc,
     chunk_size: int | None = None,
+    *,
+    num_public: int = 0,
 ) -> list[list[ObjectKey]]:
     """
     Convert a single IPCCacheServerKey and its chunk hashes to per-object-group
@@ -1069,11 +1123,8 @@ def ipc_key_to_object_keys(
     per ``tp_replicas`` ranks for a replicated group; see
     :func:`_lookup_kv_ranks`).
 
-    ``cache_salt`` is read directly from ``ipc_key`` so the produced
-    ObjectKeys are per-user isolated whenever the sender set a non-empty
-    salt. There is intentionally no separate ``cache_salt`` parameter —
-    duplicating the source of truth would risk silent isolation bugs
-    where a caller passes ``ipc_key`` but forgets the salt.
+    Only the public prefix uses the empty salt. Every other chunk uses
+    ``ipc_key.cache_salt``, including a chunk straddling the token boundary.
 
     ``request_configs`` is likewise read from ``ipc_key`` and exposed through
     every produced key's ``extra_attributes`` field. Each key receives a
@@ -1089,13 +1140,20 @@ def ipc_key_to_object_keys(
             :data:`DEFAULT_SHARD_REPLICATION_DESC` stores every group per rank).
         chunk_size: Effective full chunk size when ``chunk_hashes``
             identify unfull chunks; adds it as an internal identity tag.
+        num_public: Number of leading full chunks to key with the empty salt
+            across all ranks and groups, capped at the hash count. Ignored
+            for unfull chunks.
 
     Returns:
         list[list[ObjectKey]]: The i-th element is the list of ObjectKeys
         for ``object_group_ids[i]``.
+
+    Raises:
+        ValueError: Invalid identity tags or a non-integer or negative
+            ``num_public``.
     """
-    extra_attributes = (
-        ipc_key.request_configs if ipc_key.request_configs is not None else {}
+    batches = _salted_chunk_batches(
+        chunk_hashes, ipc_key.cache_salt, chunk_size, num_public
     )
     tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
 
@@ -1109,22 +1167,8 @@ def ipc_key_to_object_keys(
             shard_replication_desc.tp_replicas(object_group_id),
             shard_replication_desc.dcp_shards(object_group_id),
         )
-        identities = ObjectKeyIdentity.for_chunks(
-            (
-                (chunk_hash, kv_rank)
-                for chunk_hash in chunk_hashes
-                for kv_rank in kv_ranks
-            ),
-            ipc_key.model_name,
-            object_group_id,
-            ipc_key.cache_salt,
-            tags,
-        )
         keys.append(
-            [
-                ObjectKey(identity=i, extra_attributes=extra_attributes)
-                for i in identities
-            ]
+            _group_object_keys(ipc_key, batches, kv_ranks, object_group_id, tags)
         )
     return keys
 
@@ -1137,6 +1181,8 @@ def ipc_key_to_grouped_object_keys(
     attn_desc: AttnWindowDesc,
     shard_replication_desc: ShardReplicationDesc,
     chunk_size: int | None = None,
+    *,
+    num_public: int = 0,
 ) -> list[GroupedObjectKeys]:
     """Expand an IPC key and its chunk hashes into prefetch key rows.
 
@@ -1160,25 +1206,29 @@ def ipc_key_to_grouped_object_keys(
             that shard.
         chunk_size: Effective full chunk size when ``chunk_hashes``
             identify unfull chunks; adds it as an internal identity tag.
+        num_public: Number of leading full chunks to key with the empty salt
+            across all ranks and groups, capped at the hash count. Ignored
+            for unfull chunks.
 
     Returns:
         ``len(object_group_ids) * num_ranks`` rows, group-major / rank-minor.
 
     Raises:
         ValueError: If an object group id has no layout in
-            ``group_layout_descs`` or no window in ``attn_desc``.
+            ``group_layout_descs`` or no window in ``attn_desc``, identity tags are
+            invalid, or ``num_public`` is not a non-negative integer.
 
     Note:
         A key without ``worker_id`` fans out to every kv rank of its world
         size; a worker-specific key yields that rank only. ``cache_salt`` is
-        taken from ``ipc_key``. Every produced key receives a shallow copy of
+        taken from ``ipc_key`` outside the public prefix. Each key gets a copy of
         ``ipc_key.request_configs`` through ``extra_attributes`` when request
         configs are present.
     """
-    tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
-    extra_attributes = (
-        ipc_key.request_configs if ipc_key.request_configs is not None else {}
+    batches = _salted_chunk_batches(
+        chunk_hashes, ipc_key.cache_salt, chunk_size, num_public
     )
+    tags = _get_object_identity_tags(ipc_key.request_configs, chunk_size)
     rows: list[GroupedObjectKeys] = []
     for object_group_id in object_group_ids:
         layout_desc = group_layout_descs.get(object_group_id)
@@ -1199,27 +1249,13 @@ def ipc_key_to_grouped_object_keys(
             shard_replication_desc.tp_replicas(object_group_id),
             shard_replication_desc.dcp_shards(object_group_id),
         )
-        # One batch for the whole group, rank-major: row r is the r-th slice.
-        identities = ObjectKeyIdentity.for_chunks(
-            (
-                (chunk_hash, kv_rank)
-                for kv_rank in kv_ranks
-                for chunk_hash in chunk_hashes
-            ),
-            ipc_key.model_name,
-            object_group_id,
-            ipc_key.cache_salt,
-            tags,
+        group_keys = _group_object_keys(
+            ipc_key, batches, kv_ranks, object_group_id, tags
         )
-        num_chunks = len(chunk_hashes)
         for row in range(len(kv_ranks)):
-            row_identities = identities[row * num_chunks : (row + 1) * num_chunks]
             rows.append(
                 GroupedObjectKeys(
-                    keys=[
-                        ObjectKey(identity=i, extra_attributes=extra_attributes)
-                        for i in row_identities
-                    ],
+                    keys=group_keys[row :: len(kv_ranks)],
                     object_group_id=object_group_id,
                     layout_desc=layout_desc,
                     sliding_window_size=window,

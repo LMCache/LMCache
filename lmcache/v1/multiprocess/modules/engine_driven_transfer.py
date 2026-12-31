@@ -346,7 +346,14 @@ class EngineDrivenTransferModule(
 
     @staticmethod
     def _make_transfer_key(key: IPCCacheServerKey, instance_id: int) -> TransferKey:
-        return (instance_id, key, tuple(get_request_tags(key.request_configs).items()))
+        """Distinguish pending SHM reservations whose IPC keys compare equal."""
+        tags = tuple(get_request_tags(key.request_configs).items())
+        boundary = (key.request_configs or {}).get("lmcache.cache_salt_start", 0)
+        if boundary:
+            # IPC equality ignores request configs. An empty name cannot be
+            # a matching tag, so this local discriminator cannot collide with one.
+            tags += (("", str(boundary)),)
+        return instance_id, key, tags
 
     def _resolve_single_group_obj_keys(
         self,

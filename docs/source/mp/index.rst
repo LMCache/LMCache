@@ -39,6 +39,39 @@ Key Benefits
 - **Built-in observability** -- Prometheus metrics and a telemetry event system
   out of the box.
 
+Sharing a public prompt prefix
+------------------------------
+
+With the default MP prefix cache, a trusted gateway can share a common
+system prompt across tenants while keeping the rest of each prompt under
+its own ``cache_salt``. Set both fields on each request. For example, a
+vLLM request can include these fields.
+
+.. code-block:: json
+
+   {
+     "cache_salt": "<tenant-secret>",
+     "kv_transfer_params": {"lmcache.cache_salt_start": 500}
+   }
+
+The offset counts tokens from the start of the final tokenized prompt.
+Only full chunks ending at or before that offset use the empty salt.
+With :doc:`256-token chunks <chunk_size_negotiation>`, tokens 0–255 are
+public. The chunk covering tokens 256–511 stays private. Model, rank,
+object group, matching tags and the entire token prefix must still match.
+
+.. warning::
+
+   Strip client-supplied values for both fields. Count only text the gateway
+   controls, including any chat template tokens. An offset that is too large
+   can expose private text to cache-hit timing probes.
+
+Omit the option or use zero to keep the original salt throughout. A negative
+value or anything other than an integer raises ``ValueError``. Unfull chunks
+and CacheBlend always retain the request salt. Public chunks share the
+ordinary empty-salt namespace. With ``IsolatedLRU``, configure a
+:ref:`quota for _default <mp-http-quota-api>` to retain them.
+
 Prerequisites
 -------------
 

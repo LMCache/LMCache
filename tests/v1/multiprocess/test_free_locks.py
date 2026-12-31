@@ -5,6 +5,7 @@ server handler, and client-side adapter API.
 """
 
 # Standard
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 # Third Party
@@ -537,29 +538,41 @@ def test_server_free_lookup_locks_honors_the_session_lock_model():
     module = LookupModule(ctx)
     key = _free_locks_key(768, 0, 768)
 
-    class _Key(str):
-        """A readable stand-in for ObjectKey: the release groups by
-        ``object_group_id``."""
+    ctx.engine_type = "blend"
+    key = replace(
+        key, cache_salt="acme", request_configs={"lmcache.cache_salt_start": 512}
+    )
+    module.free_lookup_locks(key, 1)
 
-        object_group_id: int
+    released = ctx.storage_manager.finish_read.call_args.args[0]
+    # The CB prefix leg locks the recurrent endpoint and all attention
+    # chunks under the tenant salt. It never locks the aux group.
+    assert [(k.object_group_id, k.chunk_hash, k.cache_salt) for k in released] == [
+        (0, b"h2", "acme"),
+        (1, b"h0", "acme"),
+        (1, b"h1", "acme"),
+        (1, b"h2", "acme"),
+    ]
 
-    def _key(gid: int, h: bytes) -> _Key:
-        k = _Key(f"g{gid}-{h.decode()}")
-        k.object_group_id = gid
-        return k
 
-    with patch(
-        "lmcache.v1.multiprocess.modules.lookup.ipc_key_to_object_keys",
-        side_effect=lambda k, hs, gids, shard_replication_desc: [
-            [_key(gids[0], h) for h in hs]
-        ],
-    ):
-        module.free_lookup_locks(key, 1)
+def test_public_prefix_release_respects_each_window_start() -> None:
+    """The first hash in a window can be past the public boundary."""
+    ctx = _make_free_locks_ctx([b"h0", b"h1", b"h2"], windows=[1, -1], hit_chunks=3)
+    ctx.engine_type = "default"
+    key = replace(
+        _free_locks_key(768, 0, 768),
+        cache_salt="acme",
+        request_configs={"lmcache.cache_salt_start": 512},
+    )
+    LookupModule(ctx).free_lookup_locks(key, 1)
 
-    released = ctx.storage_manager.finish_read.call_args[0][0]
-    # Group 0 (recurrent, window 1): only the boundary chunk. Group 1
-    # (attention): the whole hit prefix. Group 2 (standalone aux): NOTHING.
-    assert released == ["g0-h2", "g1-h0", "g1-h1", "g1-h2"]
+    released = ctx.storage_manager.finish_read.call_args.args[0]
+    assert [(k.object_group_id, k.chunk_hash, k.cache_salt) for k in released] == [
+        (0, b"h2", "acme"),
+        (1, b"h0", ""),
+        (1, b"h1", ""),
+        (1, b"h2", "acme"),
+    ]
 
 
 def test_server_free_lookup_locks_releases_replicated_groups_per_reader():
