@@ -176,28 +176,26 @@ It will run automatically when you add a commit. You can also run it manually on
 Unit tests
 ^^^^^^^^^^
 
-When making changes, run the tests before pushing the changes. Running unit tests ensures your contributions do not break existing code. We use the `pytest <https://docs.pytest.org/>`_ framework to run unit tests. The framework is setup to run all files in the `tests <https://github.com/LMCache/LMCache/tree/dev/tests>`_ directory which have a prefix or posfix of "test".
-
-Run the same suite CI runs:
-
-.. code-block:: bash
-
-    pytest -xvs \
-      --ignore=tests/skipped
-
-.. note::
-
-    ``vLLM`` (``pip install vllm``) and the dependencies in ``requirements/test.txt`` need to be installed prior to running unit tests.
-
-By default, all tests found within the tests directory are run. However, specific unit tests can run by passing filenames, classes and/or methods to `pytest`. The following example invokes a single test method "test_lm_connector" that is declared in the "tests/test_connector.py" file:
+Run the relevant tests before pushing changes. To run the CPU unit-test
+selection used by the GitHub Actions ``Test`` workflow, use:
 
 .. code-block:: bash
 
-    pytest tests/test_connector.py::test_lm_connector
+    pytest -m "not (cuda or musa or xpu or npu or neuron or rbln)"
 
-.. note::
+The marker expression selects tests; it does not install their dependencies.
+See the `Test workflow <https://github.com/LMCache/LMCache/blob/dev/.github/workflows/test.yml>`_
+for its dependencies and CPU-build setup.
 
-    Some unit tests require a NVIDIA GPU. This means that on a non Linux NVIDIA GPU system, the full suite of tests will not be run (tests requiring CUDA will be skipped). The Buildkite continuous integration (CI)  system executes a full run of all the tests.
+To run a single test instead, pass its path and test name to pytest. For example,
+this test checks the startup banner without running the whole suite:
+
+.. code-block:: bash
+
+    pytest tests/test_banner.py::test_banner_contains_version_links_and_opt_out_hint
+
+Device and integration jobs also run in CI. The CPU selection above does not
+replace testing on the devices affected by your change.
 
 .. note::
 
