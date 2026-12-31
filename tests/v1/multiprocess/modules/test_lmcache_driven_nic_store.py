@@ -19,10 +19,11 @@ from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.object_group_transfer import nic_dma
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
-    TransferEngine,
     build_dma_contexts,
+    reset_l1_engine_choices,
     run_step,
     select_engine,
+    use_nic_dma_for_dram_l1,
 )
 from tests.v1.multiprocess.modules.event_ipc_test_utils import (
     FakeEventBackend,
@@ -32,6 +33,7 @@ from tests.v1.multiprocess.modules.event_ipc_test_utils import (
 from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
     CHUNK_BYTES,
     LOCAL_L1,
+    LOCAL_L1_MEMORY,
     LOCAL_L1_TAGS,
     FakeCacheContext,
     FakeLocalChannel,
@@ -111,9 +113,8 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
             run_step(engine, cache_context, gather_step([obj], [fill], log))
 
     cache_context.transfer_object_group = transfer_object_group
-    build_dma_contexts(
-        cache_context, LOCAL_L1_TAGS, {LOCAL_L1: TransferEngine.LOCAL_NIC_DMA}
-    )
+    use_nic_dma_for_dram_l1(LOCAL_L1_MEMORY)
+    build_dma_contexts(cache_context, LOCAL_L1_TAGS)
     entry = transfer.ContextEntry(
         cache_context,
         "model",
@@ -143,6 +144,7 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         channel.finish(task_id, False)
     entry.close()
     pool.shutdown()
+    reset_l1_engine_choices()
 
 
 def _names(log: list[Any]) -> list[Any]:

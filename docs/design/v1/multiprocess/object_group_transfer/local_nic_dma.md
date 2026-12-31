@@ -28,7 +28,7 @@ The server talks to itself through its transfer channel:
 - `submit_write` takes `local_region`, like `submit_read`, so the source can be
   the GPU staging.
 - A context created with an empty `listen_url` starts no server. Without P2P the
-  first `register_kv_cache` creates such a context for the L1. With P2P its
+  server creates such a context for the L1 at startup. With P2P its
   context, which registered the same L1, is used.
 
 On one host UCX still picks the NIC: measured on a B300 with a ConnectX-8, with
@@ -38,9 +38,12 @@ the NIC next to the GPU.
 
 ## Engine choice
 
-`ENGINE_BY_MEMORY_TAGS` still maps `(DRAM, LOCAL)` to `GPU_DMA`. The flag makes
-`register_kv_cache` pass `l1_engines` to `build_dma_contexts`, which overrides the
-engine of one L1: the first local DRAM L1 with a registerable buffer. The
+`ENGINE_BY_MEMORY_TAGS` still maps `(DRAM, LOCAL)` to `GPU_DMA`. With the flag, the
+server calls `use_nic_dma_for_dram_l1` once at startup, after P2P has created its
+transfer channel. It records `LOCAL_NIC_DMA` for one L1 id: the first local DRAM
+L1 with a registerable buffer. `build_dma_contexts` and `select_engine` look an
+L1's id up there before its memory tags, so the transfer modules are unchanged.
+The server forgets the choice at close. The
 unfull-chunk L1 has the same tags but is not registered with the channel, so it
 keeps `GPU_DMA`, as does an object no L1 owns.
 

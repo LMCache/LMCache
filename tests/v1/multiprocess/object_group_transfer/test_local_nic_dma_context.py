@@ -32,10 +32,11 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     build_dma_contexts,
-    dram_l1_over_nic,
     get_dma_context,
+    reset_l1_engine_choices,
     run_step,
     select_engine,
+    use_nic_dma_for_dram_l1,
 )
 from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import GpuDmaContext
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
@@ -47,6 +48,7 @@ from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
     D2H,
     H2D,
     LOCAL_L1,
+    LOCAL_L1_MEMORY,
     LOCAL_L1_TAGS,
     SHADOW_L1,
     UNFULL_CHUNK_L1,
@@ -99,7 +101,8 @@ def local(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     monkeypatch.setattr(nic_dma.torch_dev, "device", lambda device: nullcontext())
     monkeypatch.setattr(nic_dma.torch_dev, "stream", lambda stream: nullcontext())
     cache_context: Any = FakeCacheContext(max_batch_size=2)
-    build_dma_contexts(cache_context, LOCAL_L1_TAGS, {LOCAL_L1: _LOCAL_NIC})
+    use_nic_dma_for_dram_l1(LOCAL_L1_MEMORY)
+    build_dma_contexts(cache_context, LOCAL_L1_TAGS)
     pool = AffinityThreadPool(1, thread_name_prefix="local-nic-test")
 
     def on_worker(task: Callable[[], Any]) -> "Future[Any]":
@@ -131,6 +134,7 @@ def local(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         event.complete = True
     pool.shutdown()
     cache_context.close()
+    reset_l1_engine_choices()
 
 
 def test_a_store_writes_after_its_gather_and_returns_after_the_write(local) -> None:
@@ -346,6 +350,17 @@ def test_without_a_choice_a_dram_l1_keeps_host_gpu_copies() -> None:
     assert cache_context.allocated == []
 
 
+def test_a_reset_choice_no_longer_routes_new_cache_contexts(local) -> None:
+    """What a server does at close: the next server starts from the default."""
+    reset_l1_engine_choices()
+    cache_context: Any = FakeCacheContext()
+    build_dma_contexts(cache_context, LOCAL_L1_TAGS)
+    obj = local.channel.local_obj(0)
+    assert select_engine(cache_context, obj) is TransferEngine.GPU_DMA
+    with pytest.raises(LookupError):
+        get_dma_context(cache_context, _LOCAL_NIC)
+
+
 def test_a_context_that_gets_no_local_client_deregisters_its_staging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -387,7 +402,7 @@ def test_the_first_local_dram_l1_is_registered_with_a_new_channel(
         LOCAL_L1: _l1(_LOCAL_DRAM, True),
         UNFULL_CHUNK_L1: _l1(_LOCAL_DRAM, True),
     }
-    assert dram_l1_over_nic(l1_memory) == {LOCAL_L1: _LOCAL_NIC}
+    assert nic_dma.open_local_l1_channel(l1_memory, "nixl") == LOCAL_L1
     assert created == [("nixl", l1_memory[LOCAL_L1].memory_desc, "", "")]
 
 
@@ -397,11 +412,10 @@ def test_an_existing_channel_is_used_as_it_is(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         nic_dma, "initialize_transfer_channel_context", lambda *args, **kwargs: 1 / 0
     )
-    assert dram_l1_over_nic({LOCAL_L1: _l1(_LOCAL_DRAM, True)}) == {
-        LOCAL_L1: _LOCAL_NIC
-    }
+    l1_memory = {LOCAL_L1: _l1(_LOCAL_DRAM, True)}
+    assert nic_dma.open_local_l1_channel(l1_memory, "nixl") == LOCAL_L1
 
 
 def test_a_server_without_a_registerable_dram_l1_is_refused() -> None:
     with pytest.raises(ValueError):
-        dram_l1_over_nic({LOCAL_L1: _l1(_LOCAL_DRAM, False)})
+        use_nic_dma_for_dram_l1({LOCAL_L1: _l1(_LOCAL_DRAM, False)})

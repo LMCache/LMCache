@@ -7,7 +7,6 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from types import MappingProxyType
 from typing import Hashable, Mapping, Sequence, cast
 import enum
 
@@ -81,17 +80,15 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 }
 
 
-class _L1TagLookup(AttachedDMA):
-    """The memory tags of the server's L1s and the engines chosen for some
-    of them, held with the DMA contexts."""
+# The L1s the server gave another engine than that of their memory tags.
+_l1_engine_choices: dict[L1ManagerId, TransferEngine] = {}
 
-    def __init__(
-        self,
-        l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
-        l1_engines: Mapping[L1ManagerId, "TransferEngine"],
-    ) -> None:
+
+class _L1TagLookup(AttachedDMA):
+    """The memory tags of the server's L1s, held with the DMA contexts."""
+
+    def __init__(self, l1_memory_tags: Mapping[L1ManagerId, MemoryTags]) -> None:
         self.l1_memory_tags = l1_memory_tags
-        self.l1_engines = l1_engines
 
     def close(self) -> None:
         """Nothing to release."""
@@ -121,10 +118,10 @@ def select_engine(
     l1_manager_id = memory_obj.get_l1_manager()
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
-    lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
-    chosen = lookup.l1_engines.get(l1_manager_id)
+    chosen = _l1_engine_choices.get(l1_manager_id)
     if chosen is not None:
         return chosen
+    lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
     return ENGINE_BY_MEMORY_TAGS[lookup.l1_memory_tags[l1_manager_id]]
 
 
@@ -176,7 +173,6 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 def build_dma_contexts(
     cache_context: BaseCacheContext,
     l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
-    l1_engines: Mapping[L1ManagerId, TransferEngine] = MappingProxyType({}),
 ) -> None:
     """Build and attach GPU DMA and each engine the server's L1s select.
 
@@ -187,20 +183,18 @@ def build_dma_contexts(
         cache_context: A cache context without DMA contexts.
         l1_memory_tags: The memory tags of the server's L1s by L1 manager
             id; select_engine looks an object's L1 up in it.
-        l1_engines: The engine of each L1 that does not use the engine of
-            its memory tags, by L1 manager id.
 
     Raises:
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
-    engines = {TransferEngine.GPU_DMA, *l1_engines.values()} | {
-        ENGINE_BY_MEMORY_TAGS[tags]
+    engines = {TransferEngine.GPU_DMA} | {
+        _l1_engine_choices.get(owner, ENGINE_BY_MEMORY_TAGS[tags])
         for owner, tags in l1_memory_tags.items()
-        if owner not in l1_engines and tags in ENGINE_BY_MEMORY_TAGS
+        if owner in _l1_engine_choices or tags in ENGINE_BY_MEMORY_TAGS
     }
     contexts: dict[Hashable, AttachedDMA] = {
-        _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags, dict(l1_engines))
+        _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
@@ -213,28 +207,28 @@ def build_dma_contexts(
         rollback.pop_all()
 
 
-def dram_l1_over_nic(
-    l1_memory: Mapping[L1ManagerId, L1MemoryInfo],
-) -> dict[L1ManagerId, TransferEngine]:
-    """Choose local NIC DMA for the server's DRAM L1.
+def use_nic_dma_for_dram_l1(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> None:
+    """Choose local NIC DMA for the server's DRAM L1, for the cache contexts
+    built from now on.
 
     The L1 is registered with a nixl transfer channel, created here unless
-    P2P already created one.
+    P2P already created one. Only the first local DRAM L1 with a registerable
+    buffer is chosen; other L1s keep the engine of their memory tags.
 
     Args:
         l1_memory: The server's L1s, in write-placement order.
-
-    Returns:
-        The l1_engines for build_dma_contexts: local NIC DMA for the first
-        local DRAM L1 with a registerable buffer. Other L1s keep the engine
-        of their memory tags.
 
     Raises:
         ValueError: If no local DRAM L1 has a registerable buffer.
         RuntimeError: If nixl is not available.
     """
     owner = open_local_l1_channel(l1_memory, "nixl")
-    return {owner: TransferEngine.LOCAL_NIC_DMA}
+    _l1_engine_choices[owner] = TransferEngine.LOCAL_NIC_DMA
+
+
+def reset_l1_engine_choices() -> None:
+    """Forget the engines chosen for single L1s; a server calls it at close."""
+    _l1_engine_choices.clear()
 
 
 def get_dma_context(

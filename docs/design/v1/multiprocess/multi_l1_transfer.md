@@ -133,7 +133,7 @@ ENGINE_BY_MEMORY_TAGS = {
     (DRAM, SHADOW): NIC_DMA,    # a peer's DRAM
     (CXL,  SHADOW): GPU_DMA,    # a borrow from shared CXL memory: host pointer
 }
-# build_dma_contexts(..., l1_engines) overrides the engine of single L1s:
+# The server can choose another engine for a single L1 id:
 # --dram-l1-transfer-engine nic_dma gives the DRAM L1 LOCAL_NIC_DMA.
 
 def select_engine(cache_context, memory_obj) -> TransferEngine:

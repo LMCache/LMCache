@@ -75,6 +75,10 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
+from lmcache.v1.multiprocess.object_group_transfer import (
+    reset_l1_engine_choices,
+    use_nic_dma_for_dram_l1,
+)
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -181,6 +185,7 @@ class MPCacheServer:
         self._context.close()
         # Last: the modules' cache contexts and the storage manager's peer
         # adapters hold registrations on the transfer channel.
+        reset_l1_engine_choices()
         delete_transfer_channel_context()
         logger.info("MPCacheServer closed")
 
@@ -497,6 +502,10 @@ def _start_cache_server(
         # releases the modules and the context.
         engine = MPCacheServer(ctx, components.modules)
         startup_resources.callback(engine.close)
+
+        if mp_config.dram_l1_transfer_engine == "nic_dma":
+            # After the modules: P2P has created its transfer channel by now.
+            use_nic_dma_for_dram_l1(ctx.storage_manager.describe_l1_memory())
 
         p2p_server = None
         if mp_config.p2p_config.enabled:

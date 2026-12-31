@@ -25,6 +25,7 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
 )
+from lmcache.v1.distributed.internal_api import L1MemoryDesc, L1MemoryInfo
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
     MemoryObj,
@@ -56,6 +57,14 @@ SHADOW_L1_TAGS = {SHADOW_L1: MemoryTags(MemorySegment.DRAM, MemoryResidency.SHAD
 LOCAL_L1_TAGS = {
     LOCAL_L1: MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
     UNFULL_CHUNK_L1: MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+}
+# What describe_l1_memory reports for LOCAL_L1.
+LOCAL_L1_MEMORY = {
+    LOCAL_L1: L1MemoryInfo(
+        memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+        memory_desc=L1MemoryDesc(ptr=4096, size=8192, align_bytes=64),
+        read_ttl_seconds=1,
+    )
 }
 
 
