@@ -247,6 +247,7 @@ def _lookup(
     )
     storage = _PresenceStorage(present)
     ctx = SimpleNamespace(
+        engine_type="default",
         get_read_owners=lambda request_id: None,
         storage_manager=storage,
         default_token_hasher=hasher,

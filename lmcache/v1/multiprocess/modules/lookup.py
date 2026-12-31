@@ -28,6 +28,7 @@ from lmcache.v1.multiprocess.engine_context import (
     LayoutDescEntry,
     MPCacheServerContext,
     check_chunk_hash_key,
+    count_public_chunks,
     finish_lookup_read,
 )
 from lmcache.v1.multiprocess.engine_module import (
@@ -232,7 +233,17 @@ def resolve_prefetched_obj_keys(
         group_hashes = chunk_hashes[lo - start_chunk : hi - start_chunk]
         obj_keys.extend(
             ipc_key_to_object_keys(
-                key, group_hashes, [group_idx], shard_replication_desc
+                key,
+                group_hashes,
+                [group_idx],
+                shard_replication_desc,
+                num_public=count_public_chunks(
+                    key,
+                    chunk_size,
+                    len(group_hashes),
+                    start_chunk=lo,
+                    engine_type=ctx.engine_type,
+                ),
             )[0]
         )
     return obj_keys
@@ -374,7 +385,8 @@ class LookupModule(DiscoverableModule, EngineModule):
         Raises:
             ValueError: If ``key`` carries chunk hashes while cache events
                 need token ids, or not one per complete chunk of
-                ``[0, end)`` (see ``check_chunk_hash_key``).
+                ``[0, end)`` (see ``check_chunk_hash_key``), or the salt boundary
+                is invalid.
         """
         check_chunk_hash_key(self._ctx, key)
         model_name, world_size = key.model_name, key.world_size
@@ -410,6 +422,9 @@ class LookupModule(DiscoverableModule, EngineModule):
         token_hasher = registration.token_hasher
         chunk_size = token_hasher.chunk_size
         chunk_hashes = _key_chunk_hashes(token_hasher, key, end=key.end)
+        num_public = count_public_chunks(
+            key, chunk_size, len(chunk_hashes), engine_type=self._ctx.engine_type
+        )
         # A prompt shorter than one chunk has no full-chunk hash. A connector
         # that loads unfull chunks still sends its unaligned length, so carry
         # on: the empty job below probes the tail stored inside chunk 0. An
@@ -521,6 +536,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                         chunk_hashes[:start_chunk],
                         list(range(attn_desc.num_object_groups)),
                         shard_replication_desc,
+                        num_public=min(num_public, start_chunk),
                     ),
                     start_chunk,
                 )
@@ -587,6 +603,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 group_layout_descs,
                 attn_desc,
                 shard_replication_desc,
+                num_public=max(0, num_public - start_chunk),
             ),
             on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
         )
@@ -916,6 +933,12 @@ class LookupModule(DiscoverableModule, EngineModule):
             list(range(attn_desc.num_object_groups)),
             shard_replication_desc,
             chunk_size,
+            num_public=count_public_chunks(
+                key,
+                layout.chunk_size,
+                len(chunk_hashes) if chunk_size is None else 0,
+                engine_type=self._ctx.engine_type,
+            ),
         )
         return [obj_key for group_keys in per_group for obj_key in group_keys]
 

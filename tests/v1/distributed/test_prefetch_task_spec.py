@@ -4,6 +4,9 @@
 Pure-Python: no storage manager, GPU or native bitmap is needed.
 """
 
+# Standard
+from dataclasses import replace
+
 # Third Party
 import pytest
 import torch
@@ -131,6 +134,75 @@ class TestPrefetchTaskSpecShape:
 
 
 class TestIpcKeyToGroupedObjectKeys:
+    @pytest.mark.parametrize(
+        ("num_public", "chunk_size", "public"),
+        [(0, None, 0), (2, None, 2), (9, None, 3), (2, 256, 0)],
+    )
+    def test_public_prefix_across_groups_and_ranks(
+        self, num_public: int, chunk_size: int | None, public: int
+    ) -> None:
+        """Both orders select the same public hashes, retaining rank and tags."""
+        hashes = [b"c0", b"c1", b"c2"]
+        attn = AttnWindowDesc(num_chunks_in_sw=[-1, 2], world_size=2)
+        layouts = {0: LAYOUT, 1: LAYOUT}
+        key = _ipc_key(2, request_configs={"lmcache.tag.adapter": "v1"})
+        tenants = []
+        for salt in ("acme", "globex"):
+            ipc = replace(key, cache_salt=salt)
+            flat = ipc_key_to_object_keys(
+                ipc,
+                hashes,
+                [0, 1],
+                DEFAULT_SHARD_REPLICATION_DESC,
+                chunk_size,
+                num_public=num_public,
+            )
+            rows = ipc_key_to_grouped_object_keys(
+                ipc,
+                hashes,
+                [0, 1],
+                layouts,
+                attn,
+                DEFAULT_SHARD_REPLICATION_DESC,
+                chunk_size,
+                num_public=num_public,
+            )
+            assert len(rows) == 4
+            for index, row in enumerate(rows):
+                assert row.keys == flat[index // 2][index % 2 :: 2]
+                assert [k.chunk_hash for k in row.keys] == hashes
+                assert [k.cache_salt for k in row.keys] == (
+                    [""] * public + [salt] * (3 - public)
+                )
+                assert all(k.identity.tags["adapter"] == "v1" for k in row.keys)
+            tenants.append({k for row in rows for k in row.keys})
+        assert len(tenants[0] & tenants[1]) == 4 * public
+        assert len(tenants[0] - tenants[1]) == 4 * (3 - public)
+
+    @pytest.mark.parametrize("invalid", [-1, True, 1.5, "2", None])
+    def test_invalid_public_count(self, invalid: object) -> None:
+        """Even empty input requires a valid count in both expanders."""
+        key = _ipc_key(1)
+        attn = AttnWindowDesc(num_chunks_in_sw=[-1], world_size=1)
+        with pytest.raises(ValueError, match="num_public"):
+            ipc_key_to_object_keys(
+                key,
+                [],
+                [0],
+                DEFAULT_SHARD_REPLICATION_DESC,
+                num_public=invalid,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="num_public"):
+            ipc_key_to_grouped_object_keys(
+                key,
+                [],
+                [0],
+                {0: LAYOUT},
+                attn,
+                DEFAULT_SHARD_REPLICATION_DESC,
+                num_public=invalid,  # type: ignore[arg-type]
+            )
+
     @pytest.mark.parametrize("request_configs", [{}, {"encryption_key": "key-1"}])
     def test_request_configs_reach_flat_and_grouped_keys_as_independent_copies(
         self, request_configs: dict[str, object]

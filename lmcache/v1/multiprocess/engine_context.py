@@ -60,6 +60,38 @@ class LayoutDescEntry:
     every group per rank."""
 
 
+def count_public_chunks(
+    key: IPCCacheServerKey,
+    chunk_size: int,
+    num_chunks: int,
+    *,
+    start_chunk: int = 0,
+    engine_type: str = "default",
+) -> int:
+    """Count leading full chunks shared by tenants in a prompt slice.
+
+    Args:
+        key: IPC key with an optional ``lmcache.cache_salt_start`` token offset.
+        chunk_size: Registered number of tokens per full chunk.
+        num_chunks: Number of full chunks in the slice, zero for an unfull chunk.
+        start_chunk: Absolute chunk index of the first hash in the slice.
+        engine_type: MP engine serving the request. CacheBlend uses one salt.
+
+    Returns:
+        The number of complete chunks ending at or before the boundary.
+        Missing boundaries and already unsalted keys need no salt override.
+
+    Raises:
+        ValueError: The boundary is not a non-negative integer.
+    """
+    boundary = (key.request_configs or {}).get("lmcache.cache_salt_start", 0)
+    if not isinstance(boundary, int) or isinstance(boundary, bool) or boundary < 0:
+        raise ValueError("lmcache.cache_salt_start must be a non-negative integer")
+    if not boundary or not key.cache_salt or engine_type == "blend":
+        return 0
+    return min(num_chunks, max(0, boundary // chunk_size - start_chunk))
+
+
 def check_chunk_hash_key(ctx: "MPCacheServerContext", key: IPCCacheServerKey) -> None:
     """Reject a chunk-hash key the server cannot use.
 
@@ -542,6 +574,8 @@ class MPCacheServerContext:
         session_ttl_seconds: float = SessionManager.DEFAULT_SESSION_TTL,
         requires_global_chunk_size: bool = False,
     ) -> None:
+        # Server composition selects the engine before any requests arrive.
+        self.engine_type = "default"
         self._default_chunk_size = chunk_size
         self._null_block_id = null_block_id
         self._hash_algorithm = hash_algorithm
@@ -696,7 +730,8 @@ class MPCacheServerContext:
         to compute chunk hashes for the requested range; a key carrying
         client-computed chunk hashes supplies them directly. A partial chunk
         past the last chunk boundary is not included; see
-        :meth:`resolve_unfull_chunk_obj_keys`.
+        :meth:`resolve_unfull_chunk_obj_keys`. Public chunks are counted from
+        the start of the prompt, even for a suffix-only transfer.
 
         Args:
             key: IPC cache key describing model/session/token range.
@@ -713,7 +748,7 @@ class MPCacheServerContext:
                 registered for the key's ``(model_name, world_size)``, or
                 the key carries chunk hashes while cache events need token
                 ids or not one per complete chunk of ``[0, end)`` (see
-                :func:`check_chunk_hash_key`).
+                :func:`check_chunk_hash_key`), or the salt boundary is invalid.
         """
         check_chunk_hash_key(self, key)
         registration = self.layout_desc_registry.require_registration(
@@ -736,7 +771,17 @@ class MPCacheServerContext:
         if key.worker_id is None:
             raise ValueError("Must resolve keys with worker_id != None")
         return ipc_key_to_object_keys(
-            key, chunk_hashes, object_group_ids, shard_replication_desc
+            key,
+            chunk_hashes,
+            object_group_ids,
+            shard_replication_desc,
+            num_public=count_public_chunks(
+                key,
+                chunk_size,
+                len(chunk_hashes),
+                start_chunk=key.start // chunk_size,
+                engine_type=self.engine_type,
+            ),
         )
 
     def resolve_unfull_chunk_obj_keys(
