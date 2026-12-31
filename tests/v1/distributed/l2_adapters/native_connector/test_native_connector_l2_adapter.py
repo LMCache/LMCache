@@ -7,6 +7,7 @@ C++ IStorageConnector interface, so no Redis or C++ build is needed.
 """
 
 # Standard
+from contextlib import closing
 from types import ModuleType
 from typing import Iterator
 import ctypes
@@ -30,6 +31,7 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2AdapterListener
+from lmcache.v1.distributed.l2_adapters import create_l2_adapter, resp_l2_adapter
 from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
     NativeConnectorL2Adapter,
     _obj_to_memoryview,
@@ -839,6 +841,44 @@ class TestClose:
 
 
 class TestRESPL2AdapterConfig:
+    @pytest.mark.parametrize(
+        ("options", "capacity_gb"), [({}, 0), ({"max_capacity_gb": 4.0}, 4)]
+    )
+    def test_factory_warns_only_without_capacity(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        options: dict[str, float],
+        capacity_gb: int,
+    ) -> None:
+        """The default warns once and leaves the adapter usable without a cap."""
+        fake_module = ModuleType("lmcache.lmcache_redis")
+        monkeypatch.setattr(
+            fake_module,
+            "LMCacheRedisClient",
+            lambda *_: MockNativeConnector(),
+            raising=False,
+        )
+        monkeypatch.setitem(sys.modules, "lmcache.lmcache_redis", fake_module)
+        config = resp_l2_adapter.RESPL2AdapterConfig.from_dict(
+            {"host": "localhost", "port": 6379, **options}
+        )
+        handler = _CaptureHandler()
+        resp_l2_adapter.logger.addHandler(handler)
+        try:
+            with closing(create_l2_adapter(config)) as adapter:
+                assert adapter.get_usage().total_capacity_bytes == capacity_gb * 1024**3
+                assert adapter.get_memory_tags() == _MEMORY_TAGS
+        finally:
+            resp_l2_adapter.logger.removeHandler(handler)
+
+        if capacity_gb:
+            assert not handler.records
+        else:
+            (warning,) = handler.records
+            assert warning.levelno == logging.WARNING
+            assert "max_capacity_gb" in warning.getMessage()
+            assert "prefix-aware eviction" in warning.getMessage()
+
     def test_from_dict_minimal(self):
         # First Party
         from lmcache.v1.distributed.l2_adapters.resp_l2_adapter import (

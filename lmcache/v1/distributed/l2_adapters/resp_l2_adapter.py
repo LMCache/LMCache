@@ -138,8 +138,7 @@ def _create_resp_l2_adapter(
     config: L2AdapterConfigBase,
     l1_memory_desc: "Optional[L1MemoryDesc]" = None,
 ) -> L2AdapterInterface:
-    """Create a NativeConnectorL2Adapter backed by the
-    C++ Redis connector."""
+    """Create a native RESP adapter and warn when no L2 capacity is set."""
     try:
         # First Party
         from lmcache.lmcache_redis import (
@@ -174,6 +173,17 @@ def _create_resp_l2_adapter(
         username,
         password,
     )
+    if config.max_capacity_gb <= 0:
+        logger.warning(
+            "RESP max_capacity_gb=%g disables LMCache's capacity-based L2 usage "
+            "tracking and prefix-aware eviction. Under memory pressure, server-side "
+            "eviction (Dragonfly --cache_mode=true or Redis LRU) can remove "
+            "intermediate chunks and shorten reusable prefixes. For prefix-sensitive "
+            "workloads with one writer, disable server-side eviction, set a positive "
+            "max_capacity_gb below the server's memory limit, and configure "
+            "eviction.eviction_policy=LRU.",
+            config.max_capacity_gb,
+        )
     logger.info(
         "Created RESP L2 adapter: %s:%d (workers=%d)",
         host,
