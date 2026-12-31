@@ -235,8 +235,8 @@ def test_cxl_mode_refuses_an_l1_peers_cannot_borrow_from(tmp_path: Path) -> None
     config.l1_manager_config.read_ttl_seconds = 5
     p2p_config = P2PConfig(load_mode="cxl", cxl_pool_id="pool")
     for storage_config, needs in (
-        (config, "--l1-read-ttl-seconds above"),
-        (_storage_config(None, 0), "--l1-devdax-path"),
+        (config, "read TTL above"),
+        (_storage_config(None, 0), "Device-DAX L1"),
     ):
         manager = StorageManager(storage_config)
         try:

@@ -564,11 +564,12 @@ class MPCacheServerContext:
             for c in storage_manager_config.l1_manager_configs
         )
         self._is_multi_l1 = len(storage_manager_config.l1_manager_configs) > 1
-        self._devdax_l1_configs = [
+        devdax = [
             c
             for c in storage_manager_config.l1_manager_configs
             if l1_medium_name(c) == L1BackendType.DEVDAX.value
         ]
+        self._devdax_l1_config = devdax[0] if len(devdax) == 1 else None
         if not self._stores_unfull_chunks:
             logger.info(
                 "No unfull-chunk L1 (--unfull-chunk-l1-size-gb 0): "
@@ -604,9 +605,7 @@ class MPCacheServerContext:
     def devdax_l1_config(self) -> L1ManagerConfig | None:
         """The startup config of the one Device-DAX L1; None unless there is
         exactly one."""
-        if len(self._devdax_l1_configs) != 1:
-            return None
-        return self._devdax_l1_configs[0]
+        return self._devdax_l1_config
 
     @property
     def default_chunk_size(self) -> int:

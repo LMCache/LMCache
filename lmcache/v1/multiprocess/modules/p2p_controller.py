@@ -43,7 +43,6 @@ from lmcache.v1.distributed.l2_adapters.config import (
     get_l2_adapter_config_class,
 )
 from lmcache.v1.distributed.l2_adapters.cxl_peer_l2_adapter import (
-    READ_WINDOW_S,
     CxlPeerL2AdapterConfig,
     DevDaxSlab,
 )
@@ -88,19 +87,20 @@ _P2P_WRITER_TAG = "p2p"
 
 
 def _find_p2p_l1(
-    storage_manager: "StorageManager", tags: MemoryTags
+    storage_manager: "StorageManager", tags: MemoryTags = _P2P_L1_TAGS
 ) -> tuple[L1ManagerId, L1MemoryInfo]:
-    """Find the L1 that peers read and write: the one with the given tags.
+    """Find the L1 that peers read and write: the one local DRAM L1.
 
     Args:
         storage_manager: The storage manager whose L1s are searched.
-        tags: The memory tags to match.
+        tags: The memory tags of that L1.
 
     Returns:
         The owner id and description of that L1.
 
     Raises:
-        ValueError: The storage manager does not have exactly one such L1.
+        ValueError: The storage manager does not have exactly one local
+            DRAM L1.
     """
     matches = [
         (owner, info)
@@ -108,26 +108,10 @@ def _find_p2p_l1(
         if info.memory_tags == tags
     ]
     if len(matches) != 1:
-        kind = "Device-DAX" if tags == _CXL_L1_TAGS else "local DRAM"
-        raise ValueError(f"P2P requires exactly one {kind} L1, found {len(matches)}")
-    return matches[0]
-
-
-def _own_slab(p2p_config: P2PConfig, ctx: MPCacheServerContext) -> DevDaxSlab | None:
-    """Return the slab this server lends; None outside load mode cxl.
-
-    Raises:
-        ValueError: If there is no single Device-DAX L1 that can lend.
-    """
-    if p2p_config.load_mode != "cxl":
-        return None
-    try:
-        return DevDaxSlab.lent_by(ctx.devdax_l1_config, p2p_config.cxl_pool_id)
-    except ValueError as e:
         raise ValueError(
-            "--p2p-load-mode cxl needs one Device-DAX L1 (--l1-devdax-path) "
-            f"and --l1-read-ttl-seconds above {READ_WINDOW_S}: {e}"
-        ) from e
+            f"P2P requires exactly one local DRAM L1, found {len(matches)}"
+        )
+    return matches[0]
 
 
 def _lent(transfer_url: str, slab: DevDaxSlab | None) -> str:
@@ -227,16 +211,13 @@ def _slab_holders(instances: list[_PeerInstance]) -> dict[str, str]:
     Returns:
         Instance ids by the key _lent gives their slab.
     """
-    latest: dict[str, _PeerInstance] = {}
-    for inst in instances:
-        if inst.slab is None:
-            continue
-        key = _lent(inst.p2p_advertised_url, inst.slab)
-        if key not in latest or (
-            inst.registration_time >= latest[key].registration_time
-        ):
-            latest[key] = inst
-    return {key: inst.instance_id for key, inst in latest.items()}
+    lenders = sorted(
+        (inst for inst in instances if inst.slab is not None),
+        key=lambda inst: inst.registration_time,
+    )
+    return {
+        _lent(inst.p2p_advertised_url, inst.slab): inst.instance_id for inst in lenders
+    }
 
 
 @dataclass
@@ -304,11 +285,14 @@ class P2PController(DiscoverableModule, EngineModule):
     ) -> None:
         self._ctx = ctx
         self._p2p_config = p2p_config
-        self._slab = _own_slab(p2p_config, ctx)
-        self._l1_tags = _CXL_L1_TAGS if self._slab else _P2P_L1_TAGS
-        # Start of the lent slab.
-        self._slab_ptr = 0
-        if self._slab is not None:
+        self._slab: DevDaxSlab | None = None
+        self._l1_tags = _P2P_L1_TAGS
+        if p2p_config.load_mode == "cxl":
+            self._slab = DevDaxSlab.lent_by(
+                ctx.devdax_l1_config, p2p_config.cxl_pool_id
+            )
+            self._l1_tags = _CXL_L1_TAGS
+            # Start of the lent slab.
             self._slab_ptr = cast(L1MemoryDesc, self._p2p_l1[1].memory_desc).ptr
         self._instance_id = instance_id
         self._next_task_id = 0
@@ -345,7 +329,7 @@ class P2PController(DiscoverableModule, EngineModule):
         """
         # Peers read the L1 registered with the transfer channel: the one
         # local DRAM L1.
-        _, l1_info = self._p2p_l1
+        _, l1_info = _find_p2p_l1(self._ctx.storage_manager)
         l1_memory_desc = l1_info.memory_desc
         if l1_memory_desc is None:
             raise ValueError(
@@ -643,9 +627,8 @@ class P2PController(DiscoverableModule, EngineModule):
 
     @cached_property
     def _p2p_l1(self) -> tuple[L1ManagerId, L1MemoryInfo]:
-        """The L1 peers read and write: the local DRAM L1, or the Device-DAX
-        L1 in load mode cxl. Read once: its id and tags are fixed, and a grown
-        Device-DAX L1 warns on each read.
+        """The L1 peers read and write, read once: its id is fixed, and a
+        grown Device-DAX L1 warns on each read.
 
         Raises:
             ValueError: There is not exactly one such L1.
@@ -981,6 +964,7 @@ class P2PController(DiscoverableModule, EngineModule):
                 inst.slab,
                 self._p2p_config.lookup_timeout,
             )
+        _, l1_info = _find_p2p_l1(self._ctx.storage_manager)
         return self._peer_config_type()(
             peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
             peer_transfer_channel_server_url=inst.p2p_advertised_url,
@@ -990,7 +974,7 @@ class P2PController(DiscoverableModule, EngineModule):
             store_timeout_s=self._p2p_config.store_timeout,
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
             # Every node uses the same L1 read TTL, so the local one is the peer's.
-            read_ttl_s=self._p2p_l1[1].read_ttl_seconds,
+            read_ttl_s=l1_info.read_ttl_seconds,
         )
 
     def _peer_config_type(self) -> "type[P2PL2AdapterConfig]":

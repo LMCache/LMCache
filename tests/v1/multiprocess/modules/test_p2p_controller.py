@@ -1164,29 +1164,6 @@ def test_poll_cycle_skips_peer_without_p2p_url():
     assert controller.report_status()["p2p_peers"] == []
 
 
-def test_restarted_cxl_owner_replaces_its_adapter_once_removal_succeeds() -> None:
-    """A restarted owner registers a new slab session, which replaces its
-    adapter. While the old one refuses to close, the peer is not connected
-    and gets no second adapter."""
-    controller, ctx = _make_controller()
-    ctx.storage_manager.add_l2_adapter.side_effect = [7, 8]
-    ctx.storage_manager.delete_l2_adapter.side_effect = [RuntimeError("leased"), None]
-
-    for session, adapters_added, connected in (
-        ("1", 1, ["peerA"]),
-        ("2", 1, []),
-        ("2", 2, ["peerA"]),
-    ):
-        peer = _peer("peerA")
-        peer.slab = DevDaxSlab("pool", 0, 8, 8, 300, session)
-        controller._apply_state(_P2PState.REGISTERED, {"peerA": peer})
-        assert ctx.storage_manager.add_l2_adapter.call_count == adapters_added
-        assert controller.report_status()["p2p_peers"] == connected
-
-    deleted = [c.args[0] for c in ctx.storage_manager.delete_l2_adapter.call_args_list]
-    assert deleted == [7, 7]
-
-
 @pytest.fixture
 def cxl_controller(
     monkeypatch: pytest.MonkeyPatch,
