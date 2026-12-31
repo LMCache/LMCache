@@ -132,8 +132,8 @@ def _delete_and_wait(adp: FSL2Adapter, keys: list[ObjectKey]) -> None:
     done = threading.Event()
     report = adp._on_delete_done
 
-    def _report_then_signal(fut: Future) -> None:
-        report(fut)
+    def _report_then_signal(submitted: list[ObjectKey], fut: Future) -> None:
+        report(submitted, fut)
         done.set()
 
     adp._on_delete_done = _report_then_signal  # type: ignore[method-assign]
@@ -239,6 +239,63 @@ class TestDelete:
         finally:
             release.set()
             timer.cancel()
+
+    def test_a_key_is_submitted_once_while_its_deletion_runs(
+        self, adapter: AdapterFixture
+    ) -> None:
+        """The eviction policy offers a key on every pass until it hears of
+        the deletion. The key can be deleted again after that."""
+        adp, listener = adapter
+        k1, k2 = _key(b"\x01" * 4), _key(b"\x02" * 4)
+        _store_and_wait(adp, [k1, k2], [b"x" * 8, b"y" * 8])
+        release = threading.Event()
+        submitted: list[list[ObjectKey]] = []
+        execute_delete = adp._execute_delete
+
+        async def blocked_execute_delete(
+            keys: list[ObjectKey],
+        ) -> tuple[list[ObjectKey], list[int]]:
+            submitted.append(keys)
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)
+            return await execute_delete(keys)
+
+        adp._execute_delete = blocked_execute_delete  # type: ignore[method-assign]
+        timer = threading.Timer(0.2, release.set)
+        try:
+            adp.delete([k1])
+            adp.delete([k1])
+            timer.start()
+            _delete_and_wait(adp, [k1, k2])
+        finally:
+            release.set()
+            timer.cancel()
+        assert submitted == [[k1], [k2]]
+        assert listener.deleted == [k1, k2]
+
+        _store_and_wait(adp, [k1], [b"x" * 8])
+        _delete_and_wait(adp, [k1])
+        assert submitted[2:] == [[k1]]
+
+    def test_a_key_can_be_submitted_again_after_its_deletion_failed(
+        self, adapter: AdapterFixture
+    ) -> None:
+        adp, listener = adapter
+        k = _key()
+        _store_and_wait(adp, [k], [b"x" * 8])
+        execute_delete = adp._execute_delete
+
+        async def failing_execute_delete(
+            keys: list[ObjectKey],
+        ) -> tuple[list[ObjectKey], list[int]]:
+            raise OSError("backend is down")
+
+        adp._execute_delete = failing_execute_delete  # type: ignore[method-assign]
+        _delete_and_wait(adp, [k])
+        assert listener.deleted == []
+
+        adp._execute_delete = execute_delete  # type: ignore[method-assign]
+        _delete_and_wait(adp, [k])
+        assert listener.deleted == [k]
 
     def test_load_after_delete_is_miss(self, adapter: AdapterFixture) -> None:
         """The documented race outcome: a load for a deleted key

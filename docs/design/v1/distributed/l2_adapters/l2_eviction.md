@@ -202,8 +202,11 @@ To support eviction in a new adapter:
 5. **Implement `delete(keys)`** to submit the removal of keys from storage
    without waiting for the backend. Deletion is best-effort. Pinned keys (in use
    by an in-flight load) should be skipped; the eviction controller will retry
-   them on the next cycle. The Valkey and native connector adapters still wait
-   for the backend inside `delete()`; do not copy that.
+   them on the next cycle. An adapter with an event loop submits through
+   `_submit_delete`, which leaves out keys whose deletion is still running: the
+   controller offers a key on every cycle until `on_l2_keys_deleted` arrives.
+   The Valkey and native connector adapters still wait for the backend inside
+   `delete()`; do not copy that.
 
 6. **Implement `get_usage() -> (current, projected)`** to return the current
    storage utilization as a fraction in [0, 1]. `projected` may equal `current`

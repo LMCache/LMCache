@@ -11,10 +11,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Mapping
+import asyncio
+import functools
 import threading
 
 if TYPE_CHECKING:
     # Standard
+    from collections.abc import Callable, Coroutine
     from concurrent.futures import Future
 
     # First Party
@@ -157,6 +160,10 @@ class L2AdapterInterface(ABC):
         self._total_bytes_used: int = 0
         self._bytes_by_cache_salt: dict[str, int] = {}
         self._usage_lock = threading.Lock()
+
+        # Keys whose submitted deletion is still running (``_submit_delete``).
+        self._deleting: set[ObjectKey] = set()
+        self._deleting_lock = threading.Lock()
 
     #####################
     # Event Fd Interface
@@ -641,26 +648,72 @@ class L2AdapterInterface(ABC):
             )
         )
 
-    def _on_delete_done(self, fut: Future[tuple[list[ObjectKey], list[int]]]) -> None:
+    def _submit_delete(
+        self,
+        execute: Callable[
+            [list[ObjectKey]],
+            Coroutine[object, object, tuple[list[ObjectKey], list[int]]],
+        ],
+        keys: list[ObjectKey],
+        loop: asyncio.AbstractEventLoop,
+    ) -> None:
+        """Start ``execute(keys)`` on the adapter's event loop and return.
+
+        Keys whose deletion is still running are left out. The eviction
+        policy offers a key until it hears that the key is gone, so a deletion
+        that takes longer than the eviction interval would be submitted again
+        on every pass, and a late duplicate could remove a key that has been
+        stored anew since.
+
+        Args:
+            execute: The adapter's delete coroutine. It returns the removed
+                keys and their sizes.
+            keys: The keys to delete.
+            loop: The adapter's event loop.
+        """
+        with self._deleting_lock:
+            keys = [key for key in keys if key not in self._deleting]
+            self._deleting.update(keys)
+        if not keys:
+            return
+
+        try:
+            fut = asyncio.run_coroutine_threadsafe(execute(keys), loop)
+        except Exception as e:
+            logger.warning("%s delete failed: %s", type(self).__name__, e)
+            with self._deleting_lock:
+                self._deleting.difference_update(keys)
+            return
+        fut.add_done_callback(functools.partial(self._on_delete_done, keys))
+
+    def _on_delete_done(
+        self, keys: list[ObjectKey], fut: Future[tuple[list[ObjectKey], list[int]]]
+    ) -> None:
         """Done callback for a delete submitted to the adapter's event loop.
 
         Reports the keys the deletion removed through
         ``_notify_keys_deleted``, so ``delete()`` can return as soon as the
-        deletion is submitted.
+        deletion is submitted. The keys can be submitted again after that,
+        also when the deletion failed.
 
         Args:
+            keys: The keys that were submitted.
             fut: Future of the adapter's delete coroutine, resolving to the
                 removed keys and their sizes.
         """
-        if fut.cancelled():
-            return
         try:
-            deleted_keys, deleted_sizes = fut.result()
-        except Exception as e:
-            logger.warning("%s delete failed: %s", type(self).__name__, e)
-            return
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+            if fut.cancelled():
+                return
+            try:
+                deleted_keys, deleted_sizes = fut.result()
+            except Exception as e:
+                logger.warning("%s delete failed: %s", type(self).__name__, e)
+                return
+            if deleted_keys:
+                self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        finally:
+            with self._deleting_lock:
+                self._deleting.difference_update(keys)
 
     #####################
     # Eviction Interface

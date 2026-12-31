@@ -630,11 +630,7 @@ class S3L2Adapter(L2AdapterInterface):
         if not deletable:
             return
 
-        fut = asyncio.run_coroutine_threadsafe(
-            self._execute_delete(deletable),
-            self._loop,
-        )
-        fut.add_done_callback(self._on_delete_done)
+        self._submit_delete(self._execute_delete, deletable, self._loop)
 
     # ``get_usage()`` is inherited from ``L2AdapterInterface``. The base
     # class maintains the aggregate and per-``cache_salt`` byte totals

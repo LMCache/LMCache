@@ -467,15 +467,7 @@ class FSL2Adapter(L2AdapterInterface):
         """
         if not keys:
             return
-        try:
-            fut = asyncio.run_coroutine_threadsafe(
-                self._execute_delete(keys),
-                self._loop,
-            )
-        except Exception as e:
-            logger.warning("FSL2Adapter delete failed: %s", e)
-            return
-        fut.add_done_callback(self._on_delete_done)
+        self._submit_delete(self._execute_delete, keys, self._loop)
 
     # ``get_usage()`` is inherited from ``L2AdapterInterface``. The base
     # class maintains byte totals via ``_notify_keys_stored`` /

@@ -428,11 +428,7 @@ class HFBucketL2Adapter(L2AdapterInterface):
         if not deletable:
             return
 
-        future = asyncio.run_coroutine_threadsafe(
-            self._execute_delete(deletable),
-            self._loop,
-        )
-        future.add_done_callback(self._on_delete_done)
+        self._submit_delete(self._execute_delete, deletable, self._loop)
 
     def report_status(self) -> dict:
         usage = self.get_usage()
