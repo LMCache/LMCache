@@ -489,7 +489,7 @@ class NixlTransferChannelContext(TransferChannelContext):
     def register_memory_region(
         self, ptr: int, size: int, device_id: int | None = None
     ) -> int:
-        """Register a local memory region to read into or write from.
+        """Register a local memory region to read into.
 
         Args:
             ptr: Base address.

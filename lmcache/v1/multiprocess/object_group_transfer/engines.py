@@ -222,7 +222,7 @@ def use_nic_dma_for_dram_l1(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> No
         ValueError: If no local DRAM L1 has a registerable buffer.
         RuntimeError: If nixl is not available.
     """
-    owner = open_local_l1_channel(l1_memory, "nixl")
+    owner = open_local_l1_channel(l1_memory)
     _l1_engine_choices[owner] = TransferEngine.LOCAL_NIC_DMA
 
 

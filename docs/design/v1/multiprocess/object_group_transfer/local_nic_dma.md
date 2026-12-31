@@ -54,7 +54,7 @@ failures and `close` are the same as for a peer's objects. Only the read differs
 one `submit_read` per wave from the objects' L1 offsets, with no lease.
 A read is cancelled after 30 s.
 
-A retrieve step outside `retrieve_dma_contexts` is read before the call returns.
+As for a peer's objects, a retrieve step must run inside `retrieve_dma_contexts`.
 
 ## Store
 
@@ -62,16 +62,14 @@ A store blocks, so `finish_write` and `abort_write` stay stream callbacks queued
 after the transfer returned:
 
 1. Take a free staging half.
-2. Queue each step's gather kernels into the next free slots of the half.
-3. When the half is full, or the run or step ends: wait for the stream, submit
-   one `submit_write` for the half, and poll it until it stopped.
+2. Queue the step's gather kernels into the half and wait for the stream.
+3. Submit one `submit_write` for the step's chunks and poll it until it stopped.
 
-A run of full chunks (`maybe_execute_bulky_transfer`) fills the half before each
-write. A single step (an unfull chunk) is written by the flush that follows it.
+Each step is written on its own; `run_step` does all three before it returns.
 
 | What fails | Result |
 |---|---|
-| A gather kernel launch, or the stream wait | The store raises; nothing gathered is written. The half is reused once the stream passed the queued kernels. |
+| A gather kernel launch, or the stream wait | The store raises; nothing is written. The half is reused once the stream passed the queued kernels. |
 | The write | `RuntimeError`; the handler queues `abort_write`. |
 | The write does not stop 5 s after its cancel | `UnconfirmedDMAError`; the reservations are kept and the half is reused only once the write stopped. |
 | No half frees up in 30 s | `RuntimeError`. |
@@ -80,5 +78,6 @@ write. A single step (an unfull chunk) is written by the flush that follows it.
 
 - The L1 is still pinned for CUDA, so no GPU memory is saved yet.
 - The unfull-chunk L1 is not registered and uses host/GPU copies.
-- A store waits for each write; it does not overlap the next gather.
+- A store writes one step at a time and waits for each write; it neither batches
+  steps into one write nor overlaps the next gather.
 - An L1 that grows lazily is registered whole, as P2P does.

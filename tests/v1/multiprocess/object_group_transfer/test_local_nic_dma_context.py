@@ -21,7 +21,6 @@ from lmcache.v1.distributed.internal_api import L1MemoryDesc, L1MemoryInfo
 from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
 from lmcache.v1.multiprocess.object_group_transfer import nic_dma
 from lmcache.v1.multiprocess.object_group_transfer.api import (
-    BulkyTransfer,
     StepTransfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
@@ -45,8 +44,6 @@ from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
 )
 from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
     CHUNK_BYTES,
-    D2H,
-    H2D,
     LOCAL_L1,
     LOCAL_L1_MEMORY,
     LOCAL_L1_TAGS,
@@ -169,7 +166,7 @@ def test_a_store_writes_after_its_gather_and_returns_after_the_write(local) -> N
     ]
 
 
-def test_a_failed_write_raises_and_its_half_is_used_again(local) -> None:
+def test_a_failed_write_raises_and_a_later_store_succeeds(local) -> None:
     obj = local.channel.local_obj(chunk=0)
     done = local.store(gather_step([obj], [1], local.log))
     (task,) = local.channel.wait_for_tasks(1)
@@ -180,7 +177,6 @@ def test_a_failed_write_raises_and_its_half_is_used_again(local) -> None:
 
     done = local.store(gather_step([obj], [2], local.log))
     tasks = local.channel.wait_for_tasks(2)
-    assert local.channel.tasks[1][2][0][0] == local.channel.tasks[0][2][0][0]
     local.channel.finish(tasks[1], True)
     done.result(timeout=5)
     assert local.channel.l1_bytes(obj) == bytes([2]) * CHUNK_BYTES
@@ -207,64 +203,11 @@ def test_a_write_that_does_not_stop_is_unconfirmed_and_keeps_its_half(
     done.result(timeout=5)
 
 
-def test_a_run_is_stored_with_one_write_per_filled_half(
-    local, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Three chunks with two slots per half: the first write carries two
-    chunks, and the third chunk is gathered only after it finished."""
-    objs = [local.channel.local_obj(chunk) for chunk in (3, 1, 2)]
-
-    def run_staged_loop(*args: Any, run_step: Any, **kwargs: Any) -> None:
-        for index, obj in enumerate(objs):
-            run_step(gather_step([obj], [index + 1], local.log))
-
-    monkeypatch.setattr(nic_dma, "run_staged_loop", run_staged_loop)
-    transfer = BulkyTransfer(objs, 0, (0, 3), 0, D2H, 1, "t", [], [])
-    done = local.on_worker(lambda: local.context.maybe_execute_bulky_transfer(transfer))
-    (first,) = local.channel.wait_for_tasks(1)
-    assert [span[1] for span in local.channel.tasks[first][2]] == [
-        3 * CHUNK_BYTES,
-        CHUNK_BYTES,
-    ]
-    time.sleep(_SETTLE_S)
-    assert ("gathered", [3]) not in local.log
-
-    local.channel.finish(first, True)
-    _, second = local.channel.wait_for_tasks(2)
-    assert [span[1] for span in local.channel.tasks[second][2]] == [2 * CHUNK_BYTES]
-    local.channel.finish(second, True)
-    assert done.result(timeout=5) is True
-    assert [local.channel.l1_bytes(obj)[0] for obj in objs] == [1, 2, 3]
-
-
-def test_a_store_whose_gather_fails_writes_nothing_later(local) -> None:
-    """A step that failed drops what the store gathered before it: the next
-    store's write carries only its own chunk."""
-    stale, fresh = local.channel.local_obj(0), local.channel.local_obj(1)
+def test_a_store_whose_gather_fails_submits_no_write(local) -> None:
     broken = gather_step([local.channel.local_obj(2)], [9], local.log)
     broken.launch_kernels = lambda staging, ids: 1 / 0  # type: ignore[assignment]
-
-    def task() -> None:
-        local.context.run_step(gather_step([stale], [1], local.log))
-        local.context.run_step(broken)
-
     with pytest.raises(ZeroDivisionError):
-        local.on_worker(task).result(timeout=5)
-    # The half is reused once the stream passed the kernels queued into it.
-    wait_until(lambda: len(local.events) == 1)
-    local.events[0].complete = True
-
-    done = local.store(gather_step([fresh], [2], local.log))
-    (task_id,) = local.channel.wait_for_tasks(1)
-    assert [span[1] for span in local.channel.tasks[task_id][2]] == [CHUNK_BYTES]
-    local.channel.finish(task_id, True)
-    done.result(timeout=5)
-    assert local.channel.l1_bytes(stale) == bytes(CHUNK_BYTES)
-
-
-def test_a_bulky_retrieve_is_left_to_its_steps(local) -> None:
-    transfer = BulkyTransfer([], 0, (0, 0), 0, H2D, 1, "t", [], [])
-    assert local.context.maybe_execute_bulky_transfer(transfer) is False
+        local.store(broken).result(timeout=5)
     assert local.channel.tasks == []
 
 
@@ -306,23 +249,6 @@ def test_a_retrieve_reads_from_the_l1_and_scatters_after_the_read(local) -> None
             [[0, 1]],
         )
     ]
-
-
-def test_a_retrieve_step_outside_a_retrieve_waits_for_its_kernels(local) -> None:
-    """A transfer outside retrieve_dma_contexts returns with its kernels
-    queued, as it does with host/GPU copies."""
-    obj = local.channel.local_obj(chunk=2)
-    obj.raw_data.fill_(3)
-    done = local.on_worker(
-        lambda: run_step(_LOCAL_NIC, local.cache_context, chunk_step([obj], local.log))
-    )
-    (read,) = local.channel.wait_for_tasks(1)
-    time.sleep(_SETTLE_S)
-    assert not done.done()
-
-    local.channel.finish(read, True)
-    done.result(timeout=5)
-    assert kernels(local.log)[0][2] == [bytes([3]) * CHUNK_BYTES]
 
 
 def test_only_the_chosen_l1_uses_local_nic_dma(local) -> None:
@@ -402,7 +328,7 @@ def test_the_first_local_dram_l1_is_registered_with_a_new_channel(
         LOCAL_L1: _l1(_LOCAL_DRAM, True),
         UNFULL_CHUNK_L1: _l1(_LOCAL_DRAM, True),
     }
-    assert nic_dma.open_local_l1_channel(l1_memory, "nixl") == LOCAL_L1
+    assert nic_dma.open_local_l1_channel(l1_memory) == LOCAL_L1
     assert created == [("nixl", l1_memory[LOCAL_L1].memory_desc, "", "")]
 
 
@@ -413,7 +339,7 @@ def test_an_existing_channel_is_used_as_it_is(monkeypatch: pytest.MonkeyPatch) -
         nic_dma, "initialize_transfer_channel_context", lambda *args, **kwargs: 1 / 0
     )
     l1_memory = {LOCAL_L1: _l1(_LOCAL_DRAM, True)}
-    assert nic_dma.open_local_l1_channel(l1_memory, "nixl") == LOCAL_L1
+    assert nic_dma.open_local_l1_channel(l1_memory) == LOCAL_L1
 
 
 def test_a_server_without_a_registerable_dram_l1_is_refused() -> None:

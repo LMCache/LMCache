@@ -318,8 +318,8 @@ flowchart TD
   drawn above. See `unfull_chunk.md`.
 - **NIC DMA** always uses the per-batch loop, on retrieve only: a store
   step of objects a peer owns raises `NotImplementedError`.
-- **Local NIC DMA** takes a store's run whole and writes one staging half at
-  a time; a retrieve uses the per-batch loop.
+- **Local NIC DMA** always uses the per-batch loop: a store step is gathered
+  and written before the next one.
 - **Errors.** A retrieve raises on a missing object; a store skips the batch
   that contains one.
 - **Partial work.** When a later run raises, the earlier runs are already
