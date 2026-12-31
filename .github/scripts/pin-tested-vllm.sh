@@ -85,7 +85,7 @@ esac
 PIN_VLLM_STATUS="${PIN_VLLM_STATUS:-tested}"
 PIN_VLLM_REASON="${PIN_VLLM_REASON:-}"
 
-# Per-platform OS identifier (e.g. ubuntu-22.04, macos-latest, or
+# Per-platform OS identifier (e.g. ubuntu-24.04, macos-latest, or
 # empty for buildkite which runs on a single OS).
 OS_PLATFORM="${OS_PLATFORM:-}"
 

@@ -203,11 +203,12 @@ for ``io_engine="spdk"``, where SPDK connects the NVMe target from
 **Fixed-buffer registration and memlock:**
 
 With ``io_engine="io_uring"`` and ``enable_zero_copy=true``, the adapter
-registers the stable L1 memory range during initialization. An anonymous
+registers the stable L1 memory range during initialization. An anonymous pinned
 ``MixedMemoryAllocator`` exposes its full arena; ``LazyMemoryAllocator``
 exposes only the currently pinned prefix. POSIX shared-memory arenas do not
 expose an eligible range. Registration uses regions no larger than 1 GiB and
-does not grow when the lazy allocator expands.
+does not grow when the lazy allocator expands. Managed DRAM
+(:ref:`mp-uvm-l1`) also exposes no eligible range.
 
 The kernel charges registered buffers against ``RLIMIT_MEMLOCK`` unless the
 process has ``CAP_IPC_LOCK``. The default lazy initial prefix is 20 GiB, so

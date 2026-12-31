@@ -390,7 +390,7 @@ server offers workers one of two engine-driven transports:
    the inline path.  ``--shm-name`` is **mutually exclusive** with
    ``--l1-devdax-path`` and with ``--l1-use-hugepages``: either combination
    is rejected with a ``ValueError`` during config validation, so leave
-   ``--shm-name`` at ``""`` for those backends.  See
+   ``--shm-name`` at ``""`` for those backends and for ``--l1-use-uvm``.  See
    :ref:`mp/configuration:L1 Memory Manager`.
 
    Confirm the active transport in the vLLM worker log.  The worker creates

@@ -38,7 +38,7 @@ CPU unit tests (**Test**), Python versions:
 
 CPU device tests (**CPU device**), runner OS:
 
-- [ ] `ubuntu-22.04` — also runs the gRPC request-transport legs
+- [ ] `ubuntu-24.04` — also runs the gRPC request-transport legs
 - [ ] `macos-latest`
 
 Rust (`rust/raw_block`): these run whenever a raw-block file changes; tick to
