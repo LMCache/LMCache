@@ -16,8 +16,12 @@ its own page: :doc:`dragonfly`.
 - ``num_workers`` (int, default ``8``): C++ worker threads for I/O (> 0).
 - ``username`` (string, default ``""``): Auth username.
 - ``password`` (string, default ``""``): Auth password.
-- ``max_capacity_gb`` (float, default ``0``): Max L2 capacity in GB for usage
-  tracking / aggregate eviction. ``0`` disables tracking.
+- ``max_capacity_gb`` (float, default ``0``): L2 capacity in GB for aggregate
+  eviction. At ``0``, LMCache warns at startup and cannot trigger eviction
+  based on capacity. Server-side eviction can leave a gap in a cached prefix,
+  preventing reuse of later chunks even when they remain in L2. For a single
+  writer, see the :ref:`Dragonfly example <dragonfly-single-writer>` for
+  process-local usage tracking and prefix-aware LRU.
 
 When ``host``, ``port``, ``username``, or ``password`` are left empty, the
 adapter falls back to the corresponding environment variables at creation
