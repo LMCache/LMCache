@@ -220,9 +220,10 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
         self._lock = threading.Lock()
         self._closed = False
         self._inflight: set[Future[Any]] = set()
-        # Submissions that passed the closed check but have not scheduled
-        # their coroutine yet. close() waits for them before stopping the
-        # event loop so a racing submit cannot hit a closed loop.
+        # Submissions that passed the closed check but have not yet
+        # scheduled and tracked their future. close() waits for them
+        # before snapshotting in-flight work so a racing submit cannot
+        # leave an untracked future behind.
         self._submitting = 0
         self._submits_idle = threading.Event()
         self._submits_idle.set()
@@ -311,20 +312,22 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
         sizes = [obj.get_size() for obj in objects_snapshot]
         try:
             future = self._schedule(self._store(keys_snapshot, objects_snapshot))
+            # Track before dropping the submission count so close() cannot
+            # snapshot _inflight in the gap between schedule and tracking.
+            if future is not None:
+                self._track_future(
+                    future,
+                    lambda done: self._finish_store(
+                        task_id,
+                        keys_snapshot,
+                        sizes,
+                        done,
+                    ),
+                )
         finally:
             self._end_submit()
         if future is None:
             self._complete_closed_store(task_id)
-            return task_id
-        self._track_future(
-            future,
-            lambda done: self._finish_store(
-                task_id,
-                keys_snapshot,
-                sizes,
-                done,
-            ),
-        )
         return task_id
 
     def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
@@ -361,17 +364,19 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
             keys_snapshot = list(keys)
             try:
                 future = self._schedule(self._lookup(keys_snapshot))
+                # Track before dropping the submission count so close()
+                # cannot snapshot _inflight before this future is added.
+                if future is not None:
+                    self._track_future(
+                        future,
+                        lambda done: self._finish_lookup(task_id, keys_snapshot, done),
+                    )
             finally:
                 self._end_submit()
         if future is None:
             with self._lock:
                 self._completed_lookups[task_id] = Bitmap(len(keys))
             self._signal(self._lookup_efd)
-            return task_id
-        self._track_future(
-            future,
-            lambda done: self._finish_lookup(task_id, keys_snapshot, done),
-        )
         return task_id
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
@@ -435,17 +440,19 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
             objects_snapshot = list(objects)
             try:
                 future = self._schedule(self._load(keys_snapshot, objects_snapshot))
+                # Track before dropping the submission count so close()
+                # cannot snapshot _inflight before this future is added.
+                if future is not None:
+                    self._track_future(
+                        future,
+                        lambda done: self._finish_load(task_id, keys_snapshot, done),
+                    )
             finally:
                 self._end_submit()
         if future is None:
             with self._lock:
                 self._completed_loads[task_id] = Bitmap(len(keys))
             self._signal(self._load_efd)
-            return task_id
-        self._track_future(
-            future,
-            lambda done: self._finish_load(task_id, keys_snapshot, done),
-        )
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
@@ -503,7 +510,7 @@ class SageMakerHyperPodL2Adapter(L2AdapterInterface):
             inflight = list(self._inflight)
 
         # Let submissions that already passed the closed check schedule
-        # their coroutine, then cancel it together with the other work.
+        # and track their future, then cancel it with the other work.
         self._submits_idle.wait()
         with self._lock:
             inflight = list(self._inflight)
