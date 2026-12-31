@@ -53,7 +53,9 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
     PeerInstance,
     _P2PState,
 )
-from lmcache.v1.multiprocess.plugin_modules.cxl_p2p_controller import CxlP2PController
+from lmcache.v1.multiprocess.plugin_modules.shared_devdax_controller import (
+    SharedDevDaxController,
+)
 import lmcache.v1.memory_management as memory_management
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
@@ -1192,7 +1194,7 @@ def cxl_controller(
             read_ttl_seconds=300,
         )
     }
-    controller = CxlP2PController(
+    controller = SharedDevDaxController(
         ctx,
         P2PConfig(load_mode="cxl", cxl_pool_id="pool"),
         CoordinatorConfig(url="http://coordinator"),

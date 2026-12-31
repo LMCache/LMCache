@@ -174,7 +174,7 @@ class PeerInstance:
     p2p_advertised_url: str
     mq_port: int
     metadata: dict[str, str] = field(default_factory=dict)
-    registration_time: float = field(default=0.0, compare=False)
+    registration_time: float = 0.0
 
 
 @dataclass
@@ -182,7 +182,9 @@ class _PeerAdapter:
     """Bookkeeping for a P2P L2 adapter created for a single peer."""
 
     adapter_id: int
-    peer: PeerInstance
+    ip: str
+    p2p_advertised_url: str
+    mq_port: int
     consecutive_misses: int = 0
 
 
@@ -253,7 +255,7 @@ class P2PController(DiscoverableModule, EngineModule):
         self._orch_lock = threading.Lock()
         self._state = _P2PState.UNREGISTERED
         self._adapters: dict[str, _PeerAdapter] = {}
-        # Adapter id -> (peer id, memory key) of refused removals, retried
+        # Adapter id -> (peer id, transfer url) of refused removals, retried
         # every cycle.
         self._pending_removals: dict[int, tuple[str, str]] = {}
 
@@ -694,18 +696,13 @@ class P2PController(DiscoverableModule, EngineModule):
 
         upstream = {
             inst.instance_id: inst
-            for inst in self._connectable(instances)
-            if inst.instance_id != self._instance_id and inst.ip and inst.mq_port
+            for inst in instances
+            if inst.instance_id != self._instance_id
+            and inst.p2p_advertised_url
+            and inst.ip
+            and inst.mq_port
         }
         return self._apply_state(_P2PState.REGISTERED, upstream)
-
-    def _connectable(self, instances: list[PeerInstance]) -> list[PeerInstance]:
-        """Return the listed servers, this one included, that peers can read."""
-        return [inst for inst in instances if inst.p2p_advertised_url]
-
-    def _memory_key(self, peer: PeerInstance) -> str:
-        """Return what names the memory a peer lends: one adapter at a time."""
-        return peer.p2p_advertised_url
 
     def _fetch_instances(self) -> list[PeerInstance]:
         """Fetch and parse the coordinator's active-instance list.
@@ -798,7 +795,7 @@ class P2PController(DiscoverableModule, EngineModule):
             if current is None:
                 if self._add_adapter(inst):
                     added += 1
-            elif current.peer != inst:
+            elif self._peer_changed(current, inst):
                 self._remove_adapter(peer_id)
                 removed += 1
                 if self._add_adapter(inst):
@@ -816,6 +813,23 @@ class P2PController(DiscoverableModule, EngineModule):
                 removed += 1
         return added, removed
 
+    @staticmethod
+    def _peer_changed(adapter: _PeerAdapter, inst: PeerInstance) -> bool:
+        """Return whether a peer's advertised connection info changed.
+
+        Args:
+            adapter: The currently tracked adapter for the peer.
+            inst: The peer's freshly discovered info.
+
+        Returns:
+            ``True`` if any connection field differs.
+        """
+        return (
+            adapter.p2p_advertised_url != inst.p2p_advertised_url
+            or adapter.ip != inst.ip
+            or adapter.mq_port != inst.mq_port
+        )
+
     def _add_adapter(self, inst: PeerInstance) -> bool:
         """Create and register a peer L2 adapter for ``inst``.
 
@@ -824,14 +838,15 @@ class P2PController(DiscoverableModule, EngineModule):
 
         Returns:
             True if the adapter was created and tracked; False while an
-            earlier adapter of the same memory waits to be removed.
+            earlier adapter of the same transfer url waits to be removed.
         """
-        key = self._memory_key(inst)
-        if any(key == other for _, other in self._pending_removals.values()):
+        if any(
+            url == inst.p2p_advertised_url for _, url in self._pending_removals.values()
+        ):
             logger.debug(
                 "Not adding peer %s: an adapter for %s is still being removed",
                 inst.instance_id,
-                key,
+                inst.p2p_advertised_url,
             )
             return False
         config = self._adapter_config(inst)
@@ -841,12 +856,17 @@ class P2PController(DiscoverableModule, EngineModule):
             logger.exception("Failed to add P2P adapter for peer %s", inst.instance_id)
             return False
         with self._orch_lock:
-            self._adapters[inst.instance_id] = _PeerAdapter(adapter_id, inst)
+            self._adapters[inst.instance_id] = _PeerAdapter(
+                adapter_id=adapter_id,
+                ip=inst.ip,
+                p2p_advertised_url=inst.p2p_advertised_url,
+                mq_port=inst.mq_port,
+            )
         logger.debug(
             "Added P2P adapter %d for peer %s (%s)",
             adapter_id,
             inst.instance_id,
-            key,
+            inst.p2p_advertised_url,
         )
         return True
 
@@ -892,7 +912,7 @@ class P2PController(DiscoverableModule, EngineModule):
             logger.exception("Failed to remove P2P adapter for peer %s", peer_id)
             self._pending_removals[adapter.adapter_id] = (
                 peer_id,
-                self._memory_key(adapter.peer),
+                adapter.p2p_advertised_url,
             )
             return
         logger.debug("Removed P2P adapter for peer %s", peer_id)
