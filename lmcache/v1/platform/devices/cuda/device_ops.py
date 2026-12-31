@@ -11,6 +11,7 @@ is logged and the instance stays on the torch fallback (soft-fail, same as XPU).
 from __future__ import annotations
 
 # Standard
+from collections.abc import Callable
 from typing import ClassVar
 import ctypes
 import math
@@ -19,9 +20,15 @@ import math
 import torch
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.lmcache_native import TransferDirection
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform.base.device_ops import DeviceOps
+from lmcache.v1.platform.device_ops_helper import (
+    transfer_with_address_kernel,
+)
 from lmcache.v1.platform.torch_ops._tensor_from_ptr import _get_copy_lib
+import lmcache.lmcache_native as lmcache_native
 
 _DTYPE_TO_TYPESTR = {
     torch.float16: "<f2",
@@ -34,7 +41,13 @@ _DTYPE_TO_TYPESTR = {
     torch.uint8: "|u1",
     torch.bool: "|b1",
 }
+_MEMCPY_H2D = 1
+_MEMCPY_D2H = 2
 _MEMCPY_D2D = 3
+
+#: Chunks one kernel launch can address (``TORCH_CHECK(num_objects <= 4)`` in
+#: ``csrc/cuda/mp_mem_kernels.cu``).
+MAX_CHUNKS_PER_LAUNCH = 4
 
 logger = init_logger(__name__)
 
@@ -104,6 +117,10 @@ def _copy_from_device_pointer(
 class CudaDeviceOps(DeviceOps):
     device_type: ClassVar[str] = "cuda"
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._block_transfer_kernel: Callable[..., None] | None = None
+
     def tensor_from_ptr(
         self,
         ptr: int,
@@ -117,17 +134,127 @@ class CudaDeviceOps(DeviceOps):
         except (RuntimeError, TypeError, ValueError):
             return _copy_from_device_pointer(ptr, shape, dtype, device)
 
+    def lmcache_memcpy_async(
+        self,
+        dest: int | torch.Tensor,
+        src: int | torch.Tensor,
+        nbytes: int,
+        direction: TransferDirection,
+        host_buffer_offset: int,
+        host_buffer_alignments: int,
+    ) -> None:
+        """Copy bytes between host and device buffers.
+
+        For NVIDIA CUDA pointer copies, split at host registration boundaries
+        and enqueue each segment on the current CUDA stream. The caller must
+        keep both buffers valid until all segments complete.
+
+        Other supported copy requests use the inherited fallback.
+        """
+        if torch.version.hip is not None or (
+            isinstance(dest, torch.Tensor) or isinstance(src, torch.Tensor)
+        ):
+            super().lmcache_memcpy_async(
+                dest, src, nbytes, direction, host_buffer_offset, host_buffer_alignments
+            )
+            return
+        if not isinstance(dest, int) or not isinstance(src, int):
+            raise TypeError("CUDA staging operands must both be pointers or tensors")
+        if nbytes < 0:
+            raise ValueError("nbytes must be non-negative")
+        if host_buffer_alignments <= 0 or (
+            host_buffer_alignments & (host_buffer_alignments - 1)
+        ):
+            raise ValueError("host_buffer_alignments must be power of two")
+        if int(direction) == int(TransferDirection.H2D):
+            kind = _MEMCPY_H2D
+        elif int(direction) == int(TransferDirection.D2H):
+            kind = _MEMCPY_D2H
+        else:
+            raise ValueError(f"Unsupported direction: {direction}")
+        if nbytes == 0:
+            return
+
+        copy_lib = _get_copy_lib()
+        if copy_lib is None or not hasattr(copy_lib, "cudaMemcpyAsync"):
+            raise RuntimeError("CUDA runtime does not provide cudaMemcpyAsync")
+        copy_async = copy_lib.cudaMemcpyAsync
+        copy_async.restype = ctypes.c_int
+        copy_async.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+
+        # The default stream can race with staging-slot writes and reuse on
+        # PyTorch's non-blocking stream. Each copy must also stay within one
+        # lazy allocator host registration.
+        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
+        copied = 0
+        while copied < nbytes:
+            bytes_to_boundary = host_buffer_alignments - (
+                (host_buffer_offset + copied) % host_buffer_alignments
+            )
+            copy_size = min(nbytes - copied, bytes_to_boundary)
+            error = copy_async(
+                ctypes.c_void_p(dest + copied),
+                ctypes.c_void_p(src + copied),
+                ctypes.c_size_t(copy_size),
+                ctypes.c_int(kind),
+                stream,
+            )
+            if error != 0:
+                raise RuntimeError(f"cudaMemcpyAsync failed with error code {error}")
+            copied += copy_size
+
     def ensure_native(self) -> None:
         if self._native_bound:
             return
-        self._native_bound = True  # set early to prevent repeated attempts
         try:
             # First Party
             import lmcache.cuda_ops as native
         except ImportError:
+            # Not installed: stay on the torch baseline without retrying.
+            self._native_bound = True
             logger.warning(
                 "lmcache.cuda_ops compiled extension not found; "
                 "CudaDeviceOps stays on the torch baseline for all ops."
             )
             return
-        self.bind_native(native)
+        self._block_transfer_kernel = native.multi_layer_block_kv_transfer
+        self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
+        self._native_bound = True
+
+    def multi_layer_block_kv_transfer(
+        self,
+        paged_buffer_ptrs_tensor: torch.Tensor | list,
+        lmcache_objects_ptrs: list[int] | list[torch.Tensor],
+        block_ids: torch.Tensor | list[int],
+        device: torch.device | str,
+        direction: lmcache_native.TransferDirection,
+        shape_desc: PageBufferShapeDesc,
+        lmcache_chunk_size: int,
+        engine_kv_format: lmcache_native.EngineKVFormat,
+        skip_prefix_n_blocks: int,
+    ) -> None:
+        args = (
+            paged_buffer_ptrs_tensor,
+            lmcache_objects_ptrs,
+            block_ids,
+            device,
+            direction,
+            shape_desc,
+            lmcache_chunk_size,
+            engine_kv_format,
+            skip_prefix_n_blocks,
+        )
+        if self._block_transfer_kernel is None:
+            super().multi_layer_block_kv_transfer(*args)
+            return
+        transfer_with_address_kernel(
+            self._block_transfer_kernel,
+            *args,
+            max_chunks_per_launch=MAX_CHUNKS_PER_LAUNCH,
+        )

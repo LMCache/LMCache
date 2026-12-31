@@ -10,7 +10,8 @@
   <h3 align="center">
     <a href="https://blog.lmcache.ai/">Blog</a> |
     <a href="https://docs.lmcache.ai/">Documentation</a> |
-    <a href="https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA">Join Slack</a> |
+    <a href="https://docs.lmcache.ai/community/faq.html">FAQ</a> |
+    <a href="https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj">Join Slack</a> |
     <a href="https://docs.lmcache.ai/community/meetings.html">Community Meeting</a> |
     <a href="https://github.com/LMCache/LMCache/issues/2923">Roadmap</a>
   </h3>
@@ -21,22 +22,29 @@
   [![GitHub commit activity](https://img.shields.io/github/commit-activity/w/LMCache/LMCache)](https://github.com/LMCache/LMCache/graphs/commit-activity)
   [![GitHub contributors](https://img.shields.io/github/contributors/LMCache/LMCache)](https://github.com/LMCache/LMCache/graphs/contributors)
   [![Good first issues](https://img.shields.io/github/issues/LMCache/LMCache/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/LMCache/LMCache/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
-  [![Slack](https://img.shields.io/badge/Slack-Join%20us-4A154B?logo=slack)](https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA)
-  [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/LMCache/LMCache/)
+  [![Slack](https://img.shields.io/badge/Slack-Join%20us-4A154B?logo=slack)](https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj)
+  [![Ask DeepWiki](https://img.shields.io/badge/Ask-DeepWiki-1E88E5)](https://deepwiki.com/LMCache/LMCache/)
 
   ⭐ **If LMCache helps you serve LLMs faster and cheaper, [give us a star](https://github.com/LMCache/LMCache) — it helps more teams discover the project.**
 
 </div>
 
 ## Updates
-- [2026/05] 🔥 Agentic workload benchmark on AMD MI300X ([blog](https://blog.lmcache.ai/en/2026/05/12/benchmarking-lmcache-for-multi-turn-agentic-workloads-on-amd-mi300x/)).
-- [2026/04] 🔥 LMCache's new multiprocess (MP) architecture release ([blog](https://blog.lmcache.ai/en/2026/04/03/lmcaches-new-architecture-boosts-moe-inference-performance-by-10x/)).
-- [2026/03] LMCache at GTC 2026 ([post](https://www.linkedin.com/posts/lmcache-lab_llm-opensource-nvidiagtc-activity-7442721875664826369-pMAu?utm_source=share&utm_medium=member_desktop&rcm=ACoAADkIIvQBTyG53kXXX70OZdE5rhpllYQqmIA)).
-- [2026/01] LMCache multi-node P2P CPU memory sharing, from experimental feature to production ([blog](https://blog.lmcache.ai/en/2026/01/21/p2p-1/)).
+- [2026/12] 🔥 LMCache v0.5.8 release: security fixes, an MP-only architecture, and API keys ([blog](https://blog.lmcache.ai/en/2026/12/01/lmcache-v0-5-8-release/)).
+- [2026/11] 🔥 LMCache v0.5.7.post1 release: safer defaults and new accelerators ([blog](https://blog.lmcache.ai/en/2026/11/18/lmcache-v0-5-7-post1-release/)).
+- [2026/11] KVCache Meetup Korea 2026 ([recap](https://blog.lmcache.ai/en/2026/11/04/kvcache-meetup-korea-2026-recap/)).
+- [2026/10] 🔥 LMCache v0.5.6 release: a critical security fix and updates ([blog](https://blog.lmcache.ai/en/2026/10/20/lmcache-v0-5-6-release/)).
+- [2026/09] LMCache on Amazon SageMaker HyperPod: disaggregated prefill and decode ([blog](https://blog.lmcache.ai/en/2026/09/15/lmcache-on-amazon-sagemaker-hyperpod-disaggregated-prefill-and-decode/)).
 
 <details>
 <summary>More</summary>
 
+- [2026/08] Encrypting KV cache at rest with LMCache ([blog](https://blog.lmcache.ai/en/2026/08/19/encrypt-kv-cache-at-rest-lmcache/)).
+- [2026/06] 🔥 Tensormesh, a key LMCache contributor, secures $20M with strategic investment from AMD, NVIDIA, and CoreWeave ([blog](https://blog.lmcache.ai/en/2026/06/02/a-new-chapter-for-lmcache-and-the-kv-cache-community/)).
+- [2026/05] 🔥 Agentic workload benchmark on AMD MI300X ([blog](https://blog.lmcache.ai/en/2026/05/12/benchmarking-lmcache-for-multi-turn-agentic-workloads-on-amd-mi300x/)).
+- [2026/04] 🔥 LMCache's new multiprocess (MP) architecture release ([blog](https://blog.lmcache.ai/en/2026/04/03/lmcaches-new-architecture-boosts-moe-inference-performance-by-10x/)).
+- [2026/03] LMCache at GTC 2026 ([post](https://www.linkedin.com/posts/lmcache-lab_llm-opensource-nvidiagtc-activity-7442721875664826369-pMAu?utm_source=share&utm_medium=member_desktop&rcm=ACoAADkIIvQBTyG53kXXX70OZdE5rhpllYQqmIA)).
+- [2026/01] LMCache multi-node P2P CPU memory sharing, from experimental feature to production ([blog](https://blog.lmcache.ai/en/2026/01/21/p2p-1/)).
 - [2025/11] LMCache x CoreWeave accelerate efficient LLM inference for Cohere ([blog](https://blog.lmcache.ai/en/2025/10/29/breaking-the-memory-barrier-how-lmcache-and-coreweave-power-efficient-llm-inference-for-cohere/)).
 - [2025/10] LMCache joins the PyTorch Foundation and Tensormesh unveiled ([blog](https://blog.lmcache.ai/en/2025/10/31/tensormesh-unveiled-and-lmcache-joins-the-pytorch-foundation/), [PyTorch](https://pytorch.org/blog/lmcache-joins-pytorch-ecosystem/)).
 - [2025/09] NVIDIA Dynamo integrates LMCache, accelerating LLM inference ([blog](https://blog.lmcache.ai/en/2025/09/18/nvidia-dynamo-integrates-lmcache-accelerating-llm-inference/)).
@@ -98,9 +106,10 @@ For more setup options and examples, see:
 - [CLI Reference](https://docs.lmcache.ai/cli/index.html)
 - [Benchmarking Guide](https://docs.lmcache.ai/getting_started/benchmarking.html)
 - [Production Deployment](https://docs.lmcache.ai/mp/deployment.html)
+- [FAQ](https://docs.lmcache.ai/community/faq.html) (also in [简体中文](https://docs.lmcache.ai/zh_CN/community/faq.html))
 
 ## Contributing
-We welcome and value contributions and collaborations. Join us in improving LMCache. Check out the [Contributing Guide](https://docs.lmcache.ai/developer_guide/contributing.html) or join our [Slack community](https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA) to get started.
+We welcome and value contributions and collaborations. Join us in improving LMCache. Check out the [Contributing Guide](https://docs.lmcache.ai/developer_guide/contributing.html) or join our [Slack community](https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj) to get started.
 
 ## Adoption and Partnerships
 LMCache has a growing community of developers, researchers, industry adopters, and partners building the next generation of efficient LLM inference systems.

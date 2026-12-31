@@ -73,6 +73,9 @@ class TestCoordinatorCommandArguments:
                 '{"my_view.window": 8}',
                 "--timeout-keep-alive",
                 "15",
+                "--http-log-level",
+                "warning",
+                "--no-http-access-log",
                 "--disable-metrics",
                 "--otlp-endpoint",
                 "http://collector:4317",
@@ -96,6 +99,8 @@ class TestCoordinatorCommandArguments:
         assert args.metadata_path == "/tmp/metadata.json"
         assert args.extra_config == '{"my_view.window": 8}'
         assert args.timeout_keep_alive == 15
+        assert args.http_log_level == "warning"
+        assert args.http_access_log is False
         assert args.disable_metrics is True
         assert args.otlp_endpoint == "http://collector:4317"
         assert args.event_transport == "kafka"
@@ -107,6 +112,10 @@ class TestCoordinatorCommandArguments:
         """The blend-lookup switch parses as True when passed."""
         args = parser.parse_args(["coordinator", "--enable-blend-lookup"])
         assert args.enable_blend_lookup is True
+
+    def test_http_log_level_rejects_unknown_level(self, parser):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["coordinator", "--http-log-level", "loud"])
 
     def test_flags_default_to_none(self, parser):
         """Unset flags default to None so the config defaults win."""
@@ -120,6 +129,8 @@ class TestCoordinatorCommandArguments:
         assert args.metadata_path is None
         assert args.extra_config is None
         assert args.timeout_keep_alive is None
+        assert args.http_log_level is None
+        assert args.http_access_log is None
         assert args.disable_metrics is None
         assert args.otlp_endpoint is None
         assert args.event_transport is None
@@ -154,6 +165,8 @@ class TestCoordinatorCommandExecute:
             metadata_path="/var/lib/lmcache/metadata.json",
             extra_config='{"my_view.window": 8, "controller_packages": ["acme.c"]}',
             timeout_keep_alive=None,
+            http_log_level=None,
+            http_access_log=None,
             disable_metrics=True,
             otlp_endpoint="http://collector:4317",
             event_transport="kafka",
@@ -164,8 +177,9 @@ class TestCoordinatorCommandExecute:
 
         captured = {}
 
-        def fake_create_app(config: MPCoordinatorConfig):
+        def fake_create_app(config: MPCoordinatorConfig, http_authentication=None):
             captured["config"] = config
+            captured["http_authentication"] = http_authentication
             return MagicMock()
 
         with (
@@ -211,6 +225,14 @@ class TestCoordinatorCommandExecute:
         monkeypatch.setenv("LMCACHE_MP_COORDINATOR_PORT", "7777")
         monkeypatch.setenv("LMCACHE_MP_COORDINATOR_HOST", "10.0.0.1")
         monkeypatch.setenv("LMCACHE_MP_COORDINATOR_OTLP_ENDPOINT", "http://x:4317")
+        # No API-key source configured anywhere.
+        for env_var in (
+            "LMCACHE_API_KEY",
+            "LMCACHE_API_KEY_FILE",
+            "LMCACHE_HTTP_API_KEY",
+            "LMCACHE_HTTP_API_KEY_FILE",
+        ):
+            monkeypatch.delenv(env_var, raising=False)
 
         args = argparse.Namespace(
             host=None,
@@ -229,6 +251,8 @@ class TestCoordinatorCommandExecute:
             metadata_path=None,
             extra_config=None,
             timeout_keep_alive=None,
+            http_log_level=None,
+            http_access_log=None,
             disable_metrics=None,
             otlp_endpoint=None,
             event_transport=None,
@@ -239,8 +263,9 @@ class TestCoordinatorCommandExecute:
 
         captured = {}
 
-        def fake_create_app(config: MPCoordinatorConfig):
+        def fake_create_app(config: MPCoordinatorConfig, http_authentication=None):
             captured["config"] = config
+            captured["http_authentication"] = http_authentication
             return MagicMock()
 
         with (
@@ -254,6 +279,75 @@ class TestCoordinatorCommandExecute:
             cmd.execute(args)
 
         assert captured["config"] == MPCoordinatorConfig()
+        # No key source configured -> authentication stays disabled.
+        assert captured["http_authentication"] is not None
+        assert captured["http_authentication"].enabled is False
+
+    def test_api_key_file_enables_authentication(self, cmd, tmp_path, monkeypatch):
+        """--api-key-file builds an enabled verifier handed to create_app."""
+        # First Party
+        from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
+
+        key_file = tmp_path / "key"
+        key_file.write_text("fleet-secret\n")
+        # Isolate from ambient key env so only the CLI file drives the verifier.
+        for env_var in (
+            "LMCACHE_API_KEY",
+            "LMCACHE_API_KEY_FILE",
+            "LMCACHE_HTTP_API_KEY",
+            "LMCACHE_HTTP_API_KEY_FILE",
+        ):
+            monkeypatch.delenv(env_var, raising=False)
+
+        args = argparse.Namespace(
+            host=None,
+            port=None,
+            instance_timeout=None,
+            health_check_interval=None,
+            eviction_check_interval=None,
+            eviction_ratio=None,
+            trigger_watermark=None,
+            chunk_size=None,
+            hash_algorithm=None,
+            enable_blend_lookup=None,
+            blend_probe_stride=None,
+            checkpoint_path=None,
+            checkpoint_interval=None,
+            metadata_path=None,
+            extra_config=None,
+            timeout_keep_alive=None,
+            http_log_level=None,
+            http_access_log=None,
+            disable_metrics=None,
+            otlp_endpoint=None,
+            event_transport=None,
+            kafka_bootstrap_servers=None,
+            kafka_topic=None,
+            kafka_group_id=None,
+            api_key_file=[str(key_file)],
+        )
+
+        captured = {}
+
+        def fake_create_app(config: MPCoordinatorConfig, http_authentication=None):
+            captured["http_authentication"] = http_authentication
+            return MagicMock()
+
+        with (
+            patch("uvicorn.run"),
+            patch("lmcache.v1.mp_coordinator.observability.init_coordinator_metrics"),
+            patch(
+                "lmcache.v1.mp_coordinator.app.create_app",
+                side_effect=fake_create_app,
+            ),
+        ):
+            cmd.execute(args)
+
+        verifier = captured["http_authentication"]
+        assert verifier is not None
+        assert verifier.enabled is True
+        assert verifier.accepts_authorization_header("Bearer fleet-secret")
+        assert not verifier.accepts_authorization_header("Bearer wrong")
 
 
 class TestExtraConfig:

@@ -50,7 +50,7 @@ pr_has_label() {
     [[ ",${BUILDKITE_PULL_REQUEST_LABELS:-}," == *",${wanted_label},"* ]]
 }
 
-should_skip_k3_pipeline_for_good_first_issue() {
+should_skip_expensive_k3_pipeline() {
     local pipeline_name="${1:?pipeline name is required}"
 
     if [[ "${BUILDKITE_PULL_REQUEST:-false}" == "false" ]]; then
@@ -62,16 +62,16 @@ should_skip_k3_pipeline_for_good_first_issue() {
         return 1
     fi
 
-    if pr_has_label "good first issue"; then
-        echo "--- :label: PR has 'good first issue'; skipping ${pipeline_name} tests"
+    if pr_has_label "skip expensive ci"; then
+        echo "--- :label: PR has 'skip expensive ci'; skipping ${pipeline_name} tests"
         return 0
     fi
 
     return 1
 }
 
-should_skip_multiprocess_for_good_first_issue() {
-    should_skip_k3_pipeline_for_good_first_issue "multiprocess"
+should_skip_expensive_multiprocess_pipeline() {
+    should_skip_expensive_k3_pipeline "multiprocess"
 }
 
 # Merge the PR base branch into the current checkout for Buildkite PR builds.
@@ -79,6 +79,18 @@ should_skip_multiprocess_for_good_first_issue() {
 # than a synthetic merge commit, so tests can miss conflicts/regressions that
 # only appear once the latest base branch is merged in.
 merge_pr_base_branch() {
+    if [[ "${XPU_CANDIDATE_VALIDATION:-0}" == "1" ]]; then
+        local expected_commit="${XPU_SOURCE_COMMIT:?XPU candidate validation requires XPU_SOURCE_COMMIT}"
+        local checkout_commit
+        checkout_commit="$(git rev-parse HEAD)"
+        if [[ ! "${expected_commit}" =~ ^[0-9a-f]{40}$ || "${checkout_commit}" != "${expected_commit}" ]]; then
+            echo "ERROR: XPU wheel was built from ${expected_commit}, but tests checked out ${checkout_commit}" >&2
+            return 1
+        fi
+        echo "--- :git: Validated XPU wheel source commit ${checkout_commit}; skipping PR-base pre-merge"
+        return 0
+    fi
+
     local merge_mode
     merge_mode="$(pr_base_merge_mode)"
     case "${merge_mode}" in
@@ -192,6 +204,35 @@ check_gpu_health() {
 
     echo "  All GPUs healthy."
     return 0
+}
+
+# The base image may have been built on a different GPU host.  Do not reuse
+# its TORCH_CUDA_ARCH_LIST when compiling LMCache in this pod: a H200-built
+# image (sm_90) cannot launch kernels on an A100 (sm_80), for example.
+export_runtime_cuda_arch_list() {
+    local runtime_cuda_arches
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        runtime_cuda_arches="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader \
+            2>/dev/null | tr -d ' ' | sort -u | paste -sd ';' -)"
+        if [[ -n "$runtime_cuda_arches" ]]; then
+            export TORCH_CUDA_ARCH_LIST="$runtime_cuda_arches"
+            echo "Using runtime GPU architectures: ${TORCH_CUDA_ARCH_LIST}"
+        fi
+    fi
+}
+
+# Succeed when the installed vLLM still has --mamba-cache-mode. vLLM after
+# vllm-project/vllm#63830 removed it: Mamba align mode follows
+# --enable-prefix-caching there.
+# Usage: vllm_supports_mamba_cache_mode && args+=(--mamba-cache-mode align)
+vllm_supports_mamba_cache_mode() {
+    python3 - <<'PY'
+try:
+    from vllm.config.cache import CacheConfig
+except ImportError:
+    raise SystemExit(0)
+raise SystemExit(0 if "mamba_cache_mode" in CacheConfig.__dataclass_fields__ else 1)
+PY
 }
 
 # Find an available TCP port starting from a given port number.

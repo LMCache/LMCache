@@ -32,7 +32,9 @@ Usage (module mode)::
 """
 
 # Standard
+from bisect import bisect_left
 from collections import defaultdict
+from itertools import accumulate
 from pathlib import Path
 from typing import Any
 import argparse
@@ -61,6 +63,9 @@ _DTYPE_BYTES: dict[str, int] = {
 
 _GIB = 2**30
 
+# On high-reuse traces, rank maintenance can cost more than ten fast replays.
+_MIN_RANKED_CAPACITIES = 11
+
 
 # ---------------------------------------------------------------------------
 # Public helpers
@@ -76,6 +81,10 @@ def compute_kv_bytes_per_chunk(event: dict[str, Any]) -> int:
     per chunk (e.g. key and value tensors for all layers); their byte sizes are
     summed.
 
+    Dtype names are accepted either torch-qualified (``"torch.float16"``, how
+    the server serialises them) or bare (``"float16"``, how the table above and
+    the README example are written).
+
     Returns 0 if ``shapes`` or ``dtypes`` is empty (caller must handle this).
     """
     shapes = event.get("shapes", [])
@@ -84,7 +93,7 @@ def compute_kv_bytes_per_chunk(event: dict[str, Any]) -> int:
         return 0
     total = 0
     for shape, dt in zip(shapes, dtypes, strict=False):
-        elem_bytes = _DTYPE_BYTES.get(dt, 0)
+        elem_bytes = _DTYPE_BYTES.get(dt.removeprefix("torch."), 0)
         if elem_bytes == 0:
             warnings.warn(
                 f"Unknown dtype '{dt}' — treating as 0 bytes per element.",
@@ -173,6 +182,83 @@ def load_lookup_events(
 # ---------------------------------------------------------------------------
 
 
+def _capacity_chunks(budget: int, kv_bytes_per_chunk: int) -> int:
+    """Convert a byte budget to whole slots, rejecting nonpositive chunk costs."""
+    if kv_bytes_per_chunk <= 0:
+        raise ValueError(
+            "kv_bytes_per_chunk must be > 0.  "
+            "Either pass --kv-bytes-per-chunk or ensure the JSONL records "
+            "contain non-empty 'shapes' and 'dtypes' fields."
+        )
+
+    return budget // kv_bytes_per_chunk
+
+
+def simulate_capacity_sweep(
+    events: list[dict[str, Any]],
+    capacities_bytes: list[int],
+    kv_bytes_per_chunk: int,
+) -> list[float]:
+    """Compute token hit rates for a range of LRU capacities.
+
+    Args:
+        events: Ordered lookup events as accepted by simulate.
+        capacities_bytes: Byte budgets in any order, including duplicates.
+        kv_bytes_per_chunk: Fixed byte cost of one full chunk.
+
+    Returns:
+        One token hit rate per input budget, in input order.
+
+    Raises:
+        ValueError: For a negative budget or a nonpositive chunk cost
+            when at least one budget is requested.
+    """
+    slots = [
+        _capacity_chunks(budget, kv_bytes_per_chunk) for budget in capacities_bytes
+    ]
+    capacities = sorted({size for size in slots if size != 0})
+    # Sub-chunk budgets never hit. Replay each distinct size only once
+    # on small grids and let simulate reject negative capacities.
+    if len(capacities) < _MIN_RANKED_CAPACITIES or capacities[0] < 0:
+        rates = {0: 0.0}
+        for size in capacities:
+            budget = size * kv_bytes_per_chunk
+            result = simulate(events, budget, kv_bytes_per_chunk, fast=True)
+            rates[size] = result["token_hit_rate"]
+        return [rates[size] for size in slots]
+
+    cache = LRUCache(capacities[-1])
+    hit_deltas = [0] * len(capacities)
+    total_tokens = 0
+
+    for event in events:
+        hashes: list[str] = event.get("chunk_hashes", [])
+        chunk_size: int = event.get("chunk_size", 1)
+        total_tokens += event.get("seq_len", 0)
+
+        # Every smaller LRU is a prefix of the largest in MRU order.
+        # Start each search at the previous bound so the whole request
+        # prefix must fit. Each hit contributes to this and all larger sizes.
+        first = 0
+        for key in hashes:
+            if not cache.contains(key):
+                break
+            first = bisect_left(capacities, cache.position(key) + 1, first)
+            hit_deltas[first] += chunk_size
+
+        # Probe the entire prefix before updating recency. insert also
+        # refreshes resident keys, including those after the first miss.
+        for key in hashes:
+            cache.insert(key)
+
+    rates = {
+        capacity: hits / total_tokens if total_tokens > 0 else 0.0
+        for capacity, hits in zip(capacities, accumulate(hit_deltas), strict=True)
+    }
+    rates[0] = 0.0
+    return [rates[size] for size in slots]
+
+
 def simulate(
     events: list[dict[str, Any]],
     cache_capacity_bytes: int,
@@ -188,7 +274,8 @@ def simulate(
     events:
         Lookup events as returned by :func:`load_lookup_events`.
     cache_capacity_bytes:
-        Total cache capacity in bytes.
+        Total cache capacity in bytes. Budgets smaller than one chunk
+        cannot store any entries and produce no cache hits.
     kv_bytes_per_chunk:
         Bytes consumed by one cached chunk.
     fast:
@@ -199,15 +286,14 @@ def simulate(
     -------
     dict
         Simulation results (see source for field list).
-    """
-    if kv_bytes_per_chunk <= 0:
-        raise ValueError(
-            "kv_bytes_per_chunk must be > 0.  "
-            "Either pass --kv-bytes-per-chunk or ensure the JSONL records "
-            "contain non-empty 'shapes' and 'dtypes' fields."
-        )
 
-    cache_capacity_chunks = max(1, cache_capacity_bytes // kv_bytes_per_chunk)
+    Raises
+    ------
+    ValueError
+        If ``cache_capacity_bytes`` is negative or ``kv_bytes_per_chunk``
+        is not positive.
+    """
+    cache_capacity_chunks = _capacity_chunks(cache_capacity_bytes, kv_bytes_per_chunk)
 
     cache: LRUCacheFast | LRUCache
     if fast:

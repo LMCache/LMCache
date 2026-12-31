@@ -9,13 +9,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 import collections
 import threading
 import time
 
 # First Party
-from lmcache.logging import init_logger
+from lmcache.v1.common.errors import register_timeout_observer
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.mp_observability.event import Event, EventType
 from lmcache.v1.mp_observability.otel_init import register_gauge
 
@@ -116,10 +117,13 @@ class EventBus:
         self._thread: threading.Thread | None = None
         self._registered_subscribers: list[EventSubscriber] = []
         self._discard_count: int = 0
+        self._notified_discard_count = 0
+        self._drop_callbacks: list[Callable[[], None]] = []
         self._last_discard_warning: float = 0.0
         self._subscriber_exception_counts: dict[str, int] = {}
 
-        self._register_self_gauges()
+        if config.enabled:
+            self._register_self_gauges()
 
     def _register_self_gauges(self) -> None:
         """Register the two self-monitoring gauges via ``register_gauge``."""
@@ -142,6 +146,12 @@ class EventBus:
 
     # -- Public API --------------------------------------------------------
 
+    @property
+    def enabled(self) -> bool:
+        """Whether ``publish()`` enqueues events (``False`` for the disabled
+        default bus, where nothing ever reaches a subscriber)."""
+        return self._config.enabled
+
     def subscribe(self, event_type: EventType, callback: EventCallback) -> None:
         """Register a callback for a specific event type (thread-safe)."""
         with self._lock:
@@ -152,6 +162,15 @@ class EventBus:
         subscriber.register(self)
         with self._lock:
             self._registered_subscribers.append(subscriber)
+
+    def subscribe_drops(self, callback: Callable[[], None]) -> None:
+        """Notify callback on the drain thread when events were discarded.
+
+        Callbacks may read dropped_events_count(). Notifications are coalesced;
+        they also run when no subsequent event is published.
+        """
+        with self._lock:
+            self._drop_callbacks.append(callback)
 
     def has_subscribers(self, event_type: EventType) -> bool:
         """Return True if at least one callback is registered for *event_type*.
@@ -205,6 +224,7 @@ class EventBus:
 
         if len(self._queue) >= self._config.max_queue_size:
             self._discard_count += 1
+            self._wake.set()
             now = time.monotonic()
             if now - self._last_discard_warning >= 1.0:
                 logger.warning(
@@ -276,6 +296,25 @@ class EventBus:
         holding the bus lock.
         """
         return len(self._queue)
+
+    def queue_depth_of(self, event_types: Collection[EventType]) -> int:
+        """Number of queued events whose type is in *event_types*.
+
+        A subscriber recovering from a drop needs to know whether anything it
+        will actually receive is still queued; plain ``queue_depth`` also counts
+        events that no subscriber of its own is listening for.
+
+        Args:
+            event_types: Types to count, normally a subscriber's own.
+
+        Returns:
+            Count of matching events queued for dispatch.
+
+        Notes:
+            Snapshots the deque with a single C-level copy, as ``queue_depth``
+            reads ``len``, so no bus lock is held and publishers are not blocked.
+        """
+        return sum(event.event_type in event_types for event in tuple(self._queue))
 
     def oldest_event_lag_seconds(self) -> float:
         """Wall-clock age of the oldest queued event, or 0.0 when empty.
@@ -360,6 +399,16 @@ class EventBus:
                         event.event_type.value,
                     )
 
+        if self._discard_count != self._notified_discard_count:
+            self._notified_discard_count = self._discard_count
+            with self._lock:
+                callbacks = list(self._drop_callbacks)
+            for callback in callbacks:
+                try:
+                    callback()
+                except Exception:
+                    logger.exception("EventBus: error in drop notification")
+
 
 # ---------------------------------------------------------------------------
 # Singleton
@@ -386,9 +435,18 @@ def get_event_bus() -> EventBus:
 def init_event_bus(config: EventBusConfig | None = None) -> EventBus:
     """Replace the global singleton with a new EventBus built from *config*.
 
+    Also registers the ``TIMEOUT_RAISED`` publisher as the
+    ``LMCacheTimeoutError`` observer, so an enabled bus reports timeouts raised
+    by modules that never import MP observability.
+
     Returns the newly created bus.
     """
     global _global_bus, _observability_enabled
+    # errors imports this module, so import it at call time.
+    # First Party
+    from lmcache.v1.mp_observability.errors import publish_timeout
+
+    register_timeout_observer(publish_timeout)
     _global_bus = EventBus(config)
     _observability_enabled = config.enabled if config else True
     return _global_bus

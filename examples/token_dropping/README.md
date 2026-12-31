@@ -30,6 +30,7 @@ smaller model and a shorter dataset to fit the T4's memory.
 | Notebook | Strategy | Needs query tensor? |
 | --- | --- | --- |
 | [random_token_dropping.ipynb](./random_token_dropping.ipynb) | Drops a random subset of past tokens. Uses the KV cache only. | No |
+| [experimental/keydiff_colab.ipynb](./experimental/keydiff_colab.ipynb) | KeyDiff: keeps the tokens whose keys differ most from the average key (cosine similarity), plus the first tokens and the last window. Scores from the keys only (the setup still needs the vLLM patch, like SnapKV). Runs on a Google Colab T4. | No |
 | [snapkv_token_dropping.ipynb](./snapkv_token_dropping.ipynb) | SnapKV: keeps the first and last window, as well as the tokens the recent-window queries attend to most. Needs each request's query tensor to score importance. | Yes |
 | [rkv_token_dropping.ipynb](./rkv_token_dropping.ipynb) | R-KV: SnapKV's importance term minus a **redundancy** term, so a token is kept only if it is both attended-to and says something new. Three optimized variants live in [rkv_variants/](./rkv_variants). | Yes |
 
@@ -56,18 +57,20 @@ Colab Notebook, which can also be accessed here:
   examples were run on a single RTX 6000 PRO.
 * **LMCache**. The SDK can use either shared memory transport or pickle 
   transport. This example uses shared memory. To transfer the query tensors,
-  pass `--enable transfer_query` when starting LMCache.
+  load the qstore server module when starting LMCache:
+  `--server-module '{"module_path": "lmcache.v1.multiprocess.plugin_modules.qstore"}'`.
 * **vLLM** with below patch.
 
 ### Installing LMCache
 
-This example uses recent `dev`-branch features (`--enable transfer_query`,
+This example uses recent `dev`-branch features (the qstore server module,
 engine-driven transfer), so install LMCache **from source** rather than a
 released wheel:
 
 ```sh
 uv venv --python 3.12 && source .venv/bin/activate
 uv pip install torch                        # install torch FIRST
+uv pip install -r requirements/build.txt
 uv pip install -e . --no-build-isolation    # then build LMCache
 ```
 

@@ -11,6 +11,9 @@ import copy
 import threading
 import time
 
+# Third Party
+import torch
+
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
@@ -20,7 +23,8 @@ if TYPE_CHECKING:
 
 # First Party
 from lmcache.lmcache_native import Bitmap
-from lmcache.logging import init_logger
+from lmcache.v1.common.logging import init_logger
+from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.internal_api import L2StoreResult
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.config import (
@@ -246,6 +250,10 @@ class MockL2Adapter(L2AdapterInterface):
         with self._lock:
             return self._completed_load_tasks.pop(task_id, None)
 
+    def get_memory_tags(self) -> MemoryTags:
+        """Return the memory tags of this adapter: local storage."""
+        return MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)
+
     def close(self):
         # Stop the event loop and wait for the thread to finish
         async def _stop_tasks():
@@ -259,7 +267,9 @@ class MockL2Adapter(L2AdapterInterface):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        if self._loop.is_running():
+        # A newly started thread can still be entering run_forever().
+        # Queue shutdown even if the loop hasn't polled its first callback yet.
+        if self._loop_thread.is_alive():
             future = asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop)
             try:
                 future.result(timeout=5)  # Wait for tasks to be cancelled
@@ -486,11 +496,15 @@ class MockL2Adapter(L2AdapterInterface):
                 continue
             # load data into the provided memory object
             obj = self._memory_objects[key]
-            src_tensor = obj.tensor
-            dst_tensor = objects[i].tensor
+            # Copy bytes: ``.tensor`` reshapes all groups' bytes to the first
+            # shape, and the two raw buffers may differ in dtype and shape.
+            src_tensor = obj.raw_tensor
+            dst_tensor = objects[i].raw_tensor
             assert src_tensor is not None
             assert dst_tensor is not None
-            dst_tensor.copy_(src_tensor)
+            size = obj.get_size()
+            dst_bytes = dst_tensor.view(-1).view(torch.uint8)
+            dst_bytes[:size].copy_(src_tensor.view(-1).view(torch.uint8)[:size])
             bitmap.set(i)
             total_bytes += obj.get_size()
             accessed_keys.append(key)

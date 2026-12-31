@@ -48,6 +48,23 @@ values derived from the multimodal identifier before hashing.
 Values are capped at 31 bits so they stay positive in a signed int32, the
 narrowest integer representation token IDs may pass through downstream.
 
+## Prompt embeddings
+
+`prompt_embeds` requests have the same problem: vLLM puts token ID 0 at every
+position fed by embeddings and keys its own prefix cache on a per-block hash
+of them. `apply_prompt_embeds_to_token_ids` digests the rows in groups of 16
+positions (with the dtype) and fills those positions with the
+`mm_hash_to_token_values` expansion of the digest. Groups are aligned to the
+prompt start, so prompts sharing an embeddings prefix share the keys of the
+chunks they have in common. With a chunk size that is not a multiple of 16,
+a group straddling a chunk boundary only costs reuse of that chunk.
+In mixed mode a group with any embeddings position is substituted whole
+(its real token IDs are digested with the rows), so a lone embedding in a
+chunk carries the full digest, not one 31-bit value; groups of real token
+IDs only keep them. Only a one-position last group is left with a single
+value, and that position is the final prompt token, which vLLM recomputes
+on a full hit. MP connector only.
+
 ## History
 
 The original implementation (`hex_hash_to_int16`) collapsed the identifier
@@ -66,7 +83,9 @@ SDK) to carry per-chunk extra keys. The substitution approach achieves
 equivalent collision resistance with no interface changes and fixes all
 existing substitution call sites at once. `extra_keys` remains the right
 channel for request-scoped metadata that must NOT be baked into tokens
-(e.g. LoRA IDs).
+(e.g. LoRA IDs). The MP connector carries the LoRA adapter out of band as the
+`lora` tag (`lmcache.tag.lora`), which the MP server makes part of every
+object key.
 
 ## TODO: migrate to an explicit `extra_keys` channel
 
@@ -86,7 +105,7 @@ Do the migration when the first of these lands, not before:
 - **A second engine integration wants shared keys with vLLM semantics**
   (SGLang/TRT-LLM beyond the bypass guard).
 
-Migration sketch: (1) extend `CacheEngineKey`/`_hash_tokens` call sites to
+Migration sketch: (1) extend `ObjectKey`/`_hash_tokens` call sites to
 accept per-chunk `extra_keys`; (2) version the MP wire protocol and storage
 key schema (old entries miss, never collide); (3) reimplement `mm_hash` as
 an extra-key producer; (4) drop `apply_mm_hashes_to_token_ids` after one
@@ -99,21 +118,30 @@ recomputation).
 
 Substitution is applied on:
 
-- the in-process connector (`vllm_v1_adapter.py`: save, load, lookup),
+- the in-process connector (`vllm_v1_adapter.py` in the external
+  [`LMCache_inprocess`](https://github.com/LMCache/LMCache_inprocess)
+  package: save, load, lookup),
 - the main MP connector (`lmcache_mp_metadata.py`; every key-carrying call
-  in `lmcache_mp_connector.py` — lookup, store, retrieve, lock management,
-  eager prefetch — goes through the tracker's `get_token_ids()`).
+  reads through `packed_token_ids()`. Multimodal requests pack substituted
+  IDs from `get_token_ids()`, while text-only requests pack the vLLM token
+  buffer directly. This covers lookup, eager prefetch and lock release in
+  `lmcache_mp_connector.py`, plus store and retrieve metadata in
+  `lmcache_mp_metadata.py`).
 
 NOT yet handled (multimodal requests on these paths can still cross-hit and
 need either substitution or an MM bypass guard):
 
 - SGLang and TRT-LLM integrations
 - token-addressed SDK/CLI paths
+- `prompt_embeds` on the in-process connector
 
 ## Verification
 
-- Unit: `tests/v1/test_mm_hash_utils.py` (properties +
-  16-bit collision regression), `tests/v1/test_mp_connector_mm_keys.py`.
+- Unit: `tests/integration/vllm/test_mm_hash_utils.py` (properties +
+  16-bit collision regression),
+  `tests/integration/vllm/test_mp_connector_mm_keys.py`,
+  `tests/integration/vllm/test_prompt_embeds_hash_utils.py`,
+  `tests/integration/vllm/test_mp_connector_prompt_embeds_keys.py`.
 - Acceptance: `tests/e2e_mm/` (real-engine matrix: cross-image isolation,
   collision pressure, chunk-boundary phases, mixed traffic, multi-image,
   video modality, preemption recompute; T3 `mp_connector` scenario reruns

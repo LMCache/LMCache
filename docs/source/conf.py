@@ -43,6 +43,9 @@ extensions = [
 copybutton_prompt_text = r"^(\$ |>>> |\# )"
 copybutton_prompt_is_regexp = True
 autosectionlabel_prefix_document = True
+# Limit auto-generated section labels to depth 2 so repeated subcommand
+# subsections (e.g., "Options", "Quick start") at depth >= 3 do not collide.
+autosectionlabel_maxdepth = 2
 
 
 class MockedClassDocumenter(autodoc.ClassDocumenter):
@@ -77,6 +80,10 @@ gettext_compact = False
 html_title = project
 html_theme = "sphinxawesome_theme"
 html_static_path = ["_static"]
+# Copied verbatim to the root of the built site, not processed by Sphinx.
+# llms.txt follows the https://llmstxt.org/ convention, giving LLMs and AI
+# agents a curated map of this documentation.
+html_extra_path = ["llms.txt"]
 html_css_files = ["custom.css", "scroll.css"]
 html_js_files = ["custom.js"]
 html_favicon = "assets/lmcache-logo.png"
