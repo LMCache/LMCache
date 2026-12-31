@@ -109,6 +109,7 @@ def _event_adapter(
     parallel_strategy: ParallelStrategy | None = None,
     extra_config: dict | None = None,
     n_servers: int = 1,
+    enable_kv_event_origins: bool = True,
 ) -> tuple[LMCacheMPSchedulerAdapter, MagicMock, list[Callable]]:
     """Use cancellable streams at the stubbed network boundary."""
     _, client, _ = fake_adapter
@@ -155,6 +156,7 @@ def _event_adapter(
         parallel_strategy=parallel_strategy or _parallel_strategy(),
         extra_config=extra_config,
         enable_kv_events=True,
+        enable_kv_event_origins=enable_kv_event_origins,
     )
     assert ready.wait(5)
     return adapter, client, senders
@@ -2643,6 +2645,22 @@ def test_an_eviction_is_relayed_without_an_earlier_store(fake_adapter: tuple) ->
         # Without the server's ID nobody could order it.
         senders[-1](replace(batch, lost=False, instance_id=""))
         assert adapter.get_kv_events() == []
+    finally:
+        adapter.shutdown()
+
+
+def test_an_engine_without_origins_relays_only_what_it_announced(
+    fake_adapter: tuple,
+) -> None:
+    """Without an origin nobody could order the eviction of an unseen chunk."""
+    adapter, _, senders = _event_adapter(fake_adapter, enable_kv_event_origins=False)
+    both = replace(_event_record("removed"), block_hashes=[b"unseen", b"chunk"])
+    events = [_event_record("removed", b"unseen"), _event_record(), both]
+    try:
+        senders[-1](KVEventBatch(True, 7, 3, False, events, "node-a"))
+        stored, evicted = adapter.get_kv_events()
+        assert (stored.block_hashes, stored.origin) == ([b"chunk"], None)
+        assert evicted == CacheRemoveEvent([b"chunk"], "CPU")
     finally:
         adapter.shutdown()
 

@@ -1221,7 +1221,10 @@ def test_scheduler_kv_events_name_the_server(
     monkeypatch: pytest.MonkeyPatch,
     vllm_has_origin: bool,
 ) -> None:
-    """The origin reaches vLLM's events, and older versions publish without it."""
+    """The origin reaches vLLM's events, and older versions publish without it.
+
+    There the adapter is told to keep evictions of unseen chunks to itself.
+    """
     if not vllm_has_origin:
         monkeypatch.setattr(connector_mod, "KVEventOrigin", None)
     elif connector_mod.KVEventOrigin is None:
@@ -1230,7 +1233,10 @@ def test_scheduler_kv_events_name_the_server(
         KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
     )
     cast(Any, config).kv_events_config = SimpleNamespace(enable_kv_cache_events=True)
+    create = MagicMock(return_value=mock_io.scheduler)
+    monkeypatch.setattr(connector_mod, "LMCacheMPSchedulerAdapter", create)
     scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    assert create.call_args.kwargs["enable_kv_event_origins"] is vllm_has_origin
     origins = [
         CacheEventOrigin("node-a", 7, seq=4),
         None,

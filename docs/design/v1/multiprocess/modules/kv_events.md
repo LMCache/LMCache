@@ -81,8 +81,11 @@ eviction can be forgotten once every engine on the server has relayed a later
 `seq`.
 
 Set `--instance-id` to a value that survives a restart, for example the node
-name. The default is a new UUID for every start. vLLM versions without
-`KVEventOrigin` get the same events without it.
+name. The default is a new UUID for every start.
+
+vLLM versions without `KVEventOrigin` publish events without an origin. There,
+an engine relays only the evictions of chunks that it announced, because no
+consumer could order the others.
 
 ## Token bindings
 

@@ -950,6 +950,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
                 required_chunk_alignment=scheduler_block_size,
                 enable_kv_events=self._enable_kv_events,
+                enable_kv_event_origins=KVEventOrigin is not None,
                 engine_id=engine_id,
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}

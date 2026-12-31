@@ -620,6 +620,7 @@ class LMCacheMPSchedulerAdapter:
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
         enable_kv_events: bool = False,
+        enable_kv_event_origins: bool = False,
         engine_id: str | None = None,
     ):
         """
@@ -644,6 +645,8 @@ class LMCacheMPSchedulerAdapter:
             required_chunk_alignment: Optional model-derived chunk alignment
                 used to resolve the client effective chunk size.
             enable_kv_events: Subscribe to CPU events on every backing server.
+            enable_kv_event_origins: Put the server's log position on every
+                event. Only for engines whose events have a field for it.
         """
         (
             vllm_block_size,
@@ -746,6 +749,7 @@ class LMCacheMPSchedulerAdapter:
         self._store_request_pending_counts: dict[str, int] = {}
 
         self._kv_events_enabled = enable_kv_events
+        self._kv_event_origins_enabled = enable_kv_event_origins
         # Keep the UUID identity in the existing signed-int64 RPC field.
         self.instance_id: int | None = (
             uuid.uuid4().int & ((1 << 63) - 1) if enable_kv_events else None
@@ -754,7 +758,8 @@ class LMCacheMPSchedulerAdapter:
         self._kv_event_lock = threading.RLock()
         self._kv_event_subscriptions: dict[str, MPKVEventSubscriber] = {}
         self._kv_event_incarnations: dict[str, int | None] = {}
-        # Origin of the last batch per server; None if the server has no ID.
+        # Origin of the last batch per server; None if the server has no ID or
+        # the engine cannot publish an origin.
         self._kv_event_origins: dict[str, CacheEventOrigin | None] = {}
         # Each server invalidates only the CPU hashes it announced.
         self._announced_kv_hashes: dict[str, set[bytes]] = {}
@@ -1245,7 +1250,7 @@ class LMCacheMPSchedulerAdapter:
         # Set after a resync: a withdrawal carries the incarnation it announced.
         self._kv_event_origins[server_url] = (
             CacheEventOrigin(result.instance_id, result.incarnation)
-            if result.instance_id
+            if self._kv_event_origins_enabled and result.instance_id
             else None
         )
         for record in result.events:
