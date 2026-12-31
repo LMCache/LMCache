@@ -15,8 +15,12 @@ from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.config import EvictionConfig
+from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.eviction import L1EvictionPolicy, L2EvictionPolicy
-from lmcache.v1.distributed.eviction_policy import CreateEvictionPolicy
+from lmcache.v1.distributed.eviction_policy import (
+    ARCEvictionPolicy,
+    CreateEvictionPolicy,
+)
 from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
@@ -191,12 +195,16 @@ class L1EvictionController(EvictionController):
             self._publish_triggered(usage, watermark)
 
     def _execute_eviction_action(self, action: EvictionAction) -> None:
-        if action.destination == EvictionDestination.DISCARD:
-            self._l1_manager.delete(action.keys)
-        else:
+        if action.destination != EvictionDestination.DISCARD:
             logger.error("Unsupported eviction destination: %s", action.destination)
             logger.error("Treating it as DISCARD.")
-            self._l1_manager.delete(action.keys)
+        results = self._l1_manager.delete(action.keys)
+        if isinstance(self._eviction_policy, ARCEvictionPolicy):
+            failed_keys = [
+                key for key in action.keys if results.get(key) != L1Error.SUCCESS
+            ]
+            if failed_keys:
+                self._eviction_policy.on_eviction_failed(failed_keys)
 
 
 class L2AdapterEvictionState:

@@ -8,14 +8,18 @@ import time
 
 # Third Party
 import pytest
+import torch
 
 # First Party
 from lmcache import torch_dev
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
     L1MemoryManagerConfig,
 )
+from lmcache.v1.distributed.error import L1Error
+from lmcache.v1.distributed.eviction_policy import ARCEvictionPolicy
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.storage_controllers.eviction_controller import (
     L1EvictionController,
@@ -70,3 +74,53 @@ def test_stop_does_not_wait_for_the_next_poll(tier, l1_manager):
         elapsed = time.monotonic() - started
 
     assert elapsed < 0.5
+
+
+def test_l1_failed_eviction_does_not_become_arc_ghost_on_clear(l1_manager):
+    """A victim whose L1 delete fails with KEY_IS_LOCKED is not retired on clear()."""
+    controller = L1EvictionController(
+        l1_manager=l1_manager,
+        eviction_config=EvictionConfig(eviction_policy="ARC"),
+    )
+    policy = controller._eviction_policy
+    assert isinstance(policy, ARCEvictionPolicy)
+
+    layout = MemoryLayoutDesc(shapes=[torch.Size([16])], dtypes=[torch.uint8])
+    keys = [
+        ObjectKey(
+            chunk_hash=ObjectKey.IntHash2Bytes(i),
+            model_name="model",
+            kv_rank=0,
+        )
+        for i in (1, 2)
+    ]
+    for key in keys:
+        write = l1_manager.reserve_write([key], [False], layout)
+        assert write[key][0] == L1Error.SUCCESS
+        assert l1_manager.finish_write([key])[key] == L1Error.SUCCESS
+        del write
+
+    actions = policy.get_eviction_actions(
+        0.5, key_eligible_filter=l1_manager.is_key_evictable
+    )
+    assert actions[0].keys == [keys[0]]
+
+    # A concurrent reader locks keys[0] after is_key_evictable returns True.
+    read = l1_manager.reserve_read([keys[0]])
+    assert read[keys[0]][0] == L1Error.SUCCESS
+    controller._execute_eviction_action(actions[0])
+    assert l1_manager.finish_read([keys[0]])[keys[0]] == L1Error.SUCCESS
+    del read
+
+    l1_manager.clear()
+    assert policy.get_debug_state()["b1"] == []
+
+    write = l1_manager.reserve_write([keys[0]], [False], layout)
+    assert write[keys[0]][0] == L1Error.SUCCESS
+    assert l1_manager.finish_write([keys[0]])[keys[0]] == L1Error.SUCCESS
+    del write
+
+    state = policy.get_debug_state()
+    assert state["target_t1_size"] == 0.0
+    assert state["t1"] == [keys[0]]
+    assert state["t2"] == []
