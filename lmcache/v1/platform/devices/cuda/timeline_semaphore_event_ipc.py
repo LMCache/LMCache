@@ -51,6 +51,7 @@ import torch
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.platform.base.event_ipc import EventIPCBackend
 from lmcache.v1.platform.devices.cuda.utils import (
     _CHECK_CUDA,
     _bind_primary_context,
@@ -213,7 +214,7 @@ def _enqueue_wait(event: TimelineSemaphoreEvent, stream: object | None) -> None:
     _CHECK_CUDA(result, "cuStreamWaitValue64")
 
 
-class TimelineSemaphoreEventIPCBackend:
+class TimelineSemaphoreEventIPCBackend(EventIPCBackend):
     """CUDA event-IPC backend over semaphore slots in IPC-shared memory.
 
     Implements the

@@ -48,6 +48,7 @@ find csrc -name '*.hip' -delete 2>/dev/null || true
 export BUILD_WITH_HIP=1
 export CXX=hipcc
 export PYTORCH_ROCM_ARCH
+. tools/ensure_rust.sh
 "${PY}" setup.py bdist_wheel --dist-dir=dist_rocm_torch210_raw
 
 raw_wheels=(dist_rocm_torch210_raw/*.whl)

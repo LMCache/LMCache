@@ -29,7 +29,7 @@ change the hook deliberately and treat it as an extension-API change.
 # Standard
 from types import SimpleNamespace
 from typing import Any, Callable, cast
-from unittest.mock import ANY, MagicMock
+from unittest.mock import MagicMock
 import inspect
 import threading
 
@@ -102,7 +102,7 @@ def test_retrieve_copies_only_through_the_cache_context(monkeypatch):
         instance_id=1,
         gpu_block_ids=[[1, 2, 3], [0, 0, 9]],
         event_ipc_handle=b"x",
-    )
+    ).result()
 
     assert ok is True
     assert _copies(cache_context) == [(0, _H2D), (1, _H2D)]
@@ -203,10 +203,6 @@ def test_default_cache_context_hook_applies_server_settings(monkeypatch):
         separate_object_groups=True,
         full_sw_kv=True,
         object_group_transfer=mod.transfer_kv_per_object_group,
-        buffer_registration=ANY,
-    )
-    assert isinstance(
-        create.call_args.kwargs["buffer_registration"], mod.GDSBufferRegistration
     )
 
 

@@ -30,7 +30,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
 )
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.memory_orchestrator.pooling import (
     MemoryAllocation,
     MemoryPoolController,
@@ -40,12 +40,22 @@ from lmcache.v1.memory_orchestrator.pooling import (
 from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
 from lmcache.v1.multiprocess.http_reconfigure import ReconfigureInstanceMiddleware
 from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import create_object_key
+from tests.v1.distributed.utils import (
+    delete_l1_keys,
+    l1_managers_of,
+    record_l1_managers,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_DEVDAX_L1_INTEGRATION") != "1",
     reason="set RUN_DEVDAX_L1_INTEGRATION=1",
 )
 SLOT_BYTES = 4096
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 def test_online_capacity_tracks_workload_pressure(tmp_path: Path) -> None:
@@ -88,18 +98,18 @@ def test_online_capacity_tracks_workload_pressure(tmp_path: Path) -> None:
             shapes=[torch.Size([SLOT_BYTES])], dtypes=[torch.uint8]
         )
         keys = [create_object_key(i, model_name="pool-pressure") for i in range(6)]
-        l1 = manager.l1_managers()[0]
+        (l1,) = l1_managers_of(manager)
         resident, retired = 0, False
         try:
             while not stop.is_set():
                 if not retired and resident < len(keys):
                     key = keys[resident]
-                    objects = manager.reserve_write([key], layout)
+                    objects, owners = manager.reserve_write([key], layout)
                     if key in objects:
                         tensor = objects[key].raw_tensor
                         assert tensor is not None
                         tensor.fill_(resident + 17)
-                        manager.finish_write([key], l1_owners_of(objects))
+                        manager.finish_write([key], owners)
                         del tensor, objects
                         resident += 1
                     else:
@@ -120,7 +130,7 @@ def test_online_capacity_tracks_workload_pressure(tmp_path: Path) -> None:
                         traffic["reads"] += 1
                 # The handshake keeps the pressure peak observable on slow CI.
                 if resident == len(keys) and sampled_peak.is_set():
-                    assert manager.delete_l1_keys(keys[2:]) == (4, 0)
+                    assert delete_l1_keys(manager, keys[2:]) == (4, 0)
                     resident, retired = 2, True
                 stop.wait(0.005)
         except BaseException as error:

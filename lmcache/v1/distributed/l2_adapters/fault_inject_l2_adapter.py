@@ -28,7 +28,11 @@ import threading
 if TYPE_CHECKING:
     # First Party
     from lmcache.lmcache_native import Bitmap
-    from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+    from lmcache.v1.distributed.api import (
+        GroupedObjectKeys,
+        MemoryLayoutDesc,
+        ObjectKey,
+    )
     from lmcache.v1.distributed.internal_api import L1MemoryDesc
     from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
     from lmcache.v1.memory_management import MemoryObj
@@ -327,6 +331,26 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         usual; the gap appears later when their load fails.
         """
         return self._inner.query_lookup_and_lock_result(task_id)
+
+    def submit_lookup_and_lock_2d_task(
+        self,
+        key_groups: list[GroupedObjectKeys],
+        skip: list[Bitmap] | None = None,
+    ) -> L2TaskId:
+        """Delegate the 2D lookup-and-lock task to the inner adapter (not faulted)."""
+        return self._inner.submit_lookup_and_lock_2d_task(key_groups, skip)
+
+    def query_lookup_and_lock_2d_result(
+        self,
+        task_id: L2TaskId,
+        key_groups: list[GroupedObjectKeys] | None = None,
+    ) -> list[Bitmap] | None:
+        """Delegate to the inner adapter. Lookup results are passed through.
+
+        Like the flat pair, the 2D pair is not faulted. Only the load
+        primitive is.
+        """
+        return self._inner.query_lookup_and_lock_2d_result(task_id, key_groups)
 
     def submit_unlock(self, keys: list[ObjectKey]) -> None:
         """Delegate the unlock to the inner adapter."""

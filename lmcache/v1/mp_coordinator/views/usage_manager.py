@@ -30,8 +30,13 @@ import threading
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import CacheEventBatch, CacheEventType
-from lmcache.v1.mp_coordinator.metric_sources import register_metric_source
+from lmcache.v1.mp_coordinator.ingest.event_broadcaster import CacheEventConsumer
+from lmcache.v1.mp_coordinator.metric_sources import (
+    MetricSource,
+    register_metric_source,
+)
 from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    Durability,
     DurableComponent,
     PersistenceType,
 )
@@ -59,7 +64,9 @@ class UsageStats:
     bytes_stored: dict[str, int]
 
 
-class CacheUsageManager(View):
+class CacheUsageManager(
+    View, CacheEventConsumer, Durability, DurableComponent, MetricSource
+):
     """Thread-safe per-tier byte usage view, rolled up two ways.
 
     Every read is tier-explicit: a key resident in both tiers holds

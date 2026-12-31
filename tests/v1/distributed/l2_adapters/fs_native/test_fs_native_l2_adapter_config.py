@@ -9,6 +9,8 @@ longer be silently ignored.
 
 # Standard
 from unittest.mock import patch
+import errno
+import os
 
 # Third Party
 import pytest
@@ -18,6 +20,7 @@ from lmcache.v1.distributed.l2_adapters import fs_native_l2_adapter
 from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
     FSNativeL2AdapterConfig,
 )
+from lmcache.v1.distributed.serde.base import SerdeConfig
 
 BASE = {"type": "fs_native", "base_path": "/data/lmcache"}
 
@@ -99,3 +102,34 @@ class TestFSNativeReadPoolValidation:
     def test_constructor_rejects(self, field):
         with pytest.raises(ValueError, match=field):
             FSNativeL2AdapterConfig(base_path="/data", **{field: -1})
+
+
+def test_an_adapter_with_a_serde_never_borrows():
+    """Its files do not hold the raw bytes a borrowed view stands for."""
+    config, _ = _from_dict()
+    assert config.get_borrowed_l1_memory_tags()
+    config.serde_config = SerdeConfig(type="any")
+    assert config.get_borrowed_l1_memory_tags() == ()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_borrowing_needs_a_directory_with_direct_io(tmp_path, monkeypatch, supported):
+    """The check creates the directory and leaves nothing in it."""
+    direct = 1 << 30
+    real_open = os.open
+
+    def fake_open(path, flags, *args, **kwargs):
+        if flags & direct and not supported:
+            raise OSError(errno.EINVAL, "Invalid argument", path)
+        return real_open(path, flags & ~direct, *args, **kwargs)
+
+    monkeypatch.setattr(os, "O_DIRECT", direct, raising=False)
+    monkeypatch.setattr(os, "open", fake_open)
+    base = tmp_path / "l2"
+    config = FSNativeL2AdapterConfig(base_path=str(base))
+    if supported:
+        config.validate_l1_borrowing()
+    else:
+        with pytest.raises(ValueError, match="O_DIRECT"):
+            config.validate_l1_borrowing()
+    assert list(base.iterdir()) == []

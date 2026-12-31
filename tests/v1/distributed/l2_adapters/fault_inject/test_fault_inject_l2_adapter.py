@@ -16,7 +16,8 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.lmcache_native import Bitmap
+from lmcache.v1.distributed.api import GroupedObjectKeys, MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.l2_adapters.fault_inject_l2_adapter import (
     FaultInjectL2Adapter,
 )
@@ -254,3 +255,55 @@ def test_rate_drop_within_tolerance():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# =============================================================================
+# 2D lookup-and-lock forwarding
+# =============================================================================
+
+
+class _Inner2DAdapter(MockL2Adapter):
+    """Inner adapter with its own 2D lookup-and-lock pair."""
+
+    def __init__(self) -> None:
+        super().__init__(MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0))
+        self.calls: list[tuple[str, tuple[object, ...]]] = []
+        self.rows = [Bitmap(2, 2), Bitmap(1)]
+
+    def submit_lookup_and_lock_2d_task(self, key_groups, skip=None):
+        self.calls.append(("submit", (key_groups, skip)))
+        return 41
+
+    def query_lookup_and_lock_2d_result(self, task_id, key_groups=None):
+        self.calls.append(("query", (task_id, key_groups)))
+        return self.rows
+
+
+def test_2d_lookup_reaches_the_inner_adapters_own_2d_pair():
+    """The 2D pair is delegated like the flat pair: forwarded, not faulted."""
+    inner = _Inner2DAdapter()
+    # rate=1.0 would clear every bit if lookup were faulted.
+    wrapper = FaultInjectL2Adapter(inner, rate=1.0, seed=0, gap_indices=())
+    key_groups = [
+        GroupedObjectKeys(
+            keys=[_object_key(1), _object_key(2)],
+            object_group_id=0,
+            layout_desc=_EMPTY_LAYOUT,
+        ),
+        GroupedObjectKeys(
+            keys=[_object_key(3)], object_group_id=1, layout_desc=_EMPTY_LAYOUT
+        ),
+    ]
+    skip = [Bitmap(2), Bitmap(1)]
+    try:
+        task_id = wrapper.submit_lookup_and_lock_2d_task(key_groups, skip)
+        rows = wrapper.query_lookup_and_lock_2d_result(task_id, key_groups)
+    finally:
+        wrapper.close()
+
+    assert task_id == 41
+    assert rows is inner.rows
+    assert inner.calls == [
+        ("submit", (key_groups, skip)),
+        ("query", (41, key_groups)),
+    ]

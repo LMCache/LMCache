@@ -48,8 +48,8 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
     ``request_id``. Poll ``GET /cache/prefetches/{instance_id}/{request_id}``.
 
     Args:
-        body: Target instance, and the ``keys`` to warm or model/world_size,
-            the token_ids to warm, and the per-tenant cache_salt.
+        body: Target instance, optional engine_id and either the keys to
+            warm or the model, world size, token IDs, salt and tags.
 
     Returns:
         ``PrefetchResponse`` carrying the server's ``request_id`` (empty when the
@@ -142,9 +142,11 @@ def _forwarded_prefetch_body(body: PrefetchRequest) -> dict[str, Any]:
     rejects a keys request rather than reading empty token fields as a
     sub-chunk sequence and answering noop.
     """
+    selector = {"engine_id": body.engine_id} if body.engine_id is not None else {}
     if body.keys:
-        return {"keys": [asdict(key) for key in body.keys]}
+        return {"keys": [asdict(key) for key in body.keys], **selector}
     forwarded: dict[str, Any] = {
+        **selector,
         "model_name": body.model_name,
         "world_size": body.world_size,
         "token_ids": body.token_ids,
