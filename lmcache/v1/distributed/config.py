@@ -28,6 +28,30 @@ from lmcache.v1.platform import current_device_spec
 logger = init_logger(__name__)
 
 _L1ConfigT = TypeVar("_L1ConfigT", bound="L1ManagerConfig")
+_DEFAULT_DEVDAX_DIR = "/dev/dax"
+
+
+def default_devdax_root(devdax_path: str) -> str:
+    """Return the default Device-DAX directory root for ``devdax_path``.
+
+    Defaults to ``/dev/dax`` when ``devdax_path`` resolves inside it, and
+    otherwise the canonical parent directory of ``devdax_path`` so configured
+    mmap files can still gain sibling arenas.
+
+    Args:
+        devdax_path: Primary Device-DAX character device or mmap file path.
+
+    Returns:
+        The allowed root directory path.
+    """
+    resolved_default = os.path.realpath(_DEFAULT_DEVDAX_DIR)
+    resolved_path = os.path.realpath(devdax_path)
+    try:
+        if os.path.commonpath([resolved_default, resolved_path]) == resolved_default:
+            return _DEFAULT_DEVDAX_DIR
+    except ValueError:
+        pass
+    return os.path.dirname(resolved_path)
 
 
 def _l1_number(
@@ -354,6 +378,11 @@ class L1MemoryManagerConfig:
     """ Optional Device-DAX path to use as the L1 backing arena; the whole
     pool then lives on the device. """
 
+    devdax_root: str | None = None
+    """ Optional allowed root directory for runtime ``/reconfigure/dax/l1``
+    arena additions and removals. When unset, defaults via
+    :func:`default_devdax_root`. """
+
     devdax_offset_in_bytes: int = 0
     """ Page-aligned byte offset into ``devdax_path`` where the L1 mapping
     starts. Lets several servers share one device with disjoint ranges. """
@@ -366,6 +395,24 @@ class L1MemoryManagerConfig:
 
         if self.devdax_path is not None:
             self.devdax_path = self.devdax_path.strip()
+
+        if self.devdax_root is not None:
+            self.devdax_root = self.devdax_root.strip()
+            if not self.devdax_root:
+                raise ValueError("devdax_root must be a non-empty string")
+            if not self.devdax_path:
+                raise ValueError("devdax_root requires devdax_path")
+            resolved_root = os.path.realpath(self.devdax_root)
+            resolved_path = os.path.realpath(self.devdax_path)
+            try:
+                in_root = os.path.commonpath([resolved_root, resolved_path])
+            except ValueError:
+                in_root = ""
+            if in_root != resolved_root:
+                raise ValueError(
+                    f"devdax_path {self.devdax_path} must stay within devdax_root "
+                    f"{self.devdax_root}"
+                )
 
         if self.devdax_offset_in_bytes < 0:
             raise ValueError("devdax_offset_in_bytes must be >= 0")
@@ -680,11 +727,22 @@ class DevDaxL1ManagerConfig(L1ManagerConfig):
         if "shared" in values and "eviction" not in values:
             values = {**values, "eviction": {"eviction_policy": "noop"}}
         config = _parse_l1_common(
-            cls, values, defaults, read_ttl, write_ttl, {"path", "offset_gb", "shared"}
+            cls,
+            values,
+            defaults,
+            read_ttl,
+            write_ttl,
+            {"path", "offset_gb", "root", "shared"},
         )
+        raw_root = values.get("root")
+        if raw_root is not None and (
+            not isinstance(raw_root, str) or not raw_root.strip()
+        ):
+            raise ValueError("root must be a non-empty string")
         config.memory_config = replace(
             config.memory_config,
             devdax_path=_l1_path(values),
+            devdax_root=raw_root,
             devdax_offset_in_bytes=_l1_offset_bytes(values),
         )
         if "shared" in values:
@@ -1173,6 +1231,17 @@ def add_storage_manager_args(
         ),
     )
     memory_group.add_argument(
+        "--l1-devdax-root",
+        type=str,
+        default=None,
+        help=(
+            "Optional root directory restricting runtime /reconfigure/dax/l1 "
+            "arena additions and removals. Defaults to /dev/dax when "
+            "--l1-devdax-path is inside it, or the parent directory of "
+            "--l1-devdax-path otherwise."
+        ),
+    )
+    memory_group.add_argument(
         "--l1-mlock",
         action="store_true",
         help=(
@@ -1491,6 +1560,7 @@ def parse_args_to_config(
             raise
 
     devdax_offset = int(getattr(args, "l1_devdax_offset_gb", 0.0) * (1 << 30))
+    devdax_root = getattr(args, "l1_devdax_root", None)
     if shm_name is None:
         memory_config = L1MemoryManagerConfig(
             size_in_bytes=int(args.l1_size_gb * (1 << 30)),
@@ -1499,6 +1569,7 @@ def parse_args_to_config(
             align_bytes=args.l1_align_bytes,
             use_hugepages=use_hugepages,
             devdax_path=args.l1_devdax_path,
+            devdax_root=devdax_root,
             devdax_offset_in_bytes=devdax_offset,
             mlock=args.l1_mlock,
         )
@@ -1511,6 +1582,7 @@ def parse_args_to_config(
             shm_name=shm_name,
             use_hugepages=use_hugepages,
             devdax_path=args.l1_devdax_path,
+            devdax_root=devdax_root,
             devdax_offset_in_bytes=devdax_offset,
             mlock=args.l1_mlock,
         )

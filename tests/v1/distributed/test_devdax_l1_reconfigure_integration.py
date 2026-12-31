@@ -432,3 +432,160 @@ def test_capacity_reuse_and_batch_rollback(
     finally:
         manager.close()
     assert _open_fd_count(path) == 0
+
+
+def test_http_reconfigure_enforces_devdax_root_boundary(tmp_path: Path) -> None:
+    """``add`` and ``remove`` reject paths, ``..`` traversal, and symlinks outside
+    the configured (or parent-defaulted) Device-DAX root with HTTP 400."""
+    allowed_root = tmp_path / "allowed"
+    sub_dir = allowed_root / "sub"
+    outside_dir = tmp_path / "outside"
+    sub_dir.mkdir(parents=True)
+    outside_dir.mkdir()
+
+    primary = allowed_root / "primary.bin"
+    sibling = allowed_root / "sibling.bin"
+    nested = sub_dir / "nested.bin"
+    outside = outside_dir / "target.bin"
+    symlink_escape = allowed_root / "escape.bin"
+
+    for file_path in (primary, sibling, nested, outside):
+        with open(file_path, "xb") as handle:
+            handle.truncate(SLOT_BYTES)
+    os.symlink(outside, symlink_escape)
+
+    storage_manager = StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=L1ManagerConfig(
+                memory_config=L1MemoryManagerConfig(
+                    size_in_bytes=SLOT_BYTES,
+                    use_lazy=False,
+                    shm_name="",
+                    align_bytes=4096,
+                    devdax_path=str(primary),
+                ),
+            ),
+            eviction_config=EvictionConfig(eviction_policy="LRU"),
+        )
+    )
+    try:
+        app = FastAPI()
+        app.include_router(router)
+        app.state.engine = SimpleNamespace(storage_manager=storage_manager)
+        with TestClient(app) as client:
+            for bad_path in (
+                str(outside),
+                str(allowed_root / ".." / "outside" / "target.bin"),
+                str(symlink_escape),
+                str(allowed_root),
+            ):
+                add_resp = client.post(
+                    "/reconfigure/dax/l1/add",
+                    json={"device_path": bad_path, "size": SLOT_BYTES},
+                )
+                assert add_resp.status_code == 400, (bad_path, add_resp.json())
+                assert "outside Device-DAX root" in add_resp.json()["error"]
+                assert _open_fd_count(str(outside)) == 0
+
+                rm_resp = client.post(
+                    "/reconfigure/dax/l1/remove",
+                    json={"device_path": bad_path},
+                )
+                assert rm_resp.status_code == 400, (bad_path, rm_resp.json())
+
+            # Sibling file and normalized traversal inside allowed_root succeed.
+            ok_add = client.post(
+                "/reconfigure/dax/l1/add",
+                json={"device_path": str(sibling), "size": SLOT_BYTES},
+            )
+            assert ok_add.status_code == 200
+            assert ok_add.json()["added"]["device_path"] == os.path.realpath(sibling)
+
+            normalized_add = client.post(
+                "/reconfigure/dax/l1/add",
+                json={
+                    "device_path": str(
+                        allowed_root / "sub" / ".." / "sub" / "nested.bin"
+                    ),
+                    "size": SLOT_BYTES,
+                },
+            )
+            assert normalized_add.status_code == 200
+            assert normalized_add.json()["added"]["device_path"] == os.path.realpath(
+                nested
+            )
+
+            for added_path in (str(sibling), str(nested)):
+                ok_rm = client.post(
+                    "/reconfigure/dax/l1/remove",
+                    json={"device_path": added_path},
+                )
+                assert ok_rm.status_code == 200
+    finally:
+        storage_manager.close()
+
+    assert _open_fd_count(str(primary)) == 0
+    assert _open_fd_count(str(outside)) == 0
+
+
+def test_http_reconfigure_explicit_devdax_root_allows_parent_hierarchy(
+    tmp_path: Path,
+) -> None:
+    """Explicit ``devdax_root`` widens or pins the allowed tree when primary sits
+    in a nested directory."""
+    root = tmp_path / "dax_pool"
+    primary_dir = root / "tier0"
+    peer_dir = root / "tier1"
+    outside_dir = tmp_path / "other"
+    primary_dir.mkdir(parents=True)
+    peer_dir.mkdir()
+    outside_dir.mkdir()
+
+    primary = primary_dir / "arena0.bin"
+    peer = peer_dir / "arena1.bin"
+    outside = outside_dir / "arena2.bin"
+    for file_path in (primary, peer, outside):
+        with open(file_path, "xb") as handle:
+            handle.truncate(SLOT_BYTES)
+
+    storage_manager = StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=L1ManagerConfig(
+                memory_config=L1MemoryManagerConfig(
+                    size_in_bytes=SLOT_BYTES,
+                    use_lazy=False,
+                    shm_name="",
+                    align_bytes=4096,
+                    devdax_path=str(primary),
+                    devdax_root=str(root),
+                ),
+            ),
+            eviction_config=EvictionConfig(eviction_policy="LRU"),
+        )
+    )
+    try:
+        app = FastAPI()
+        app.include_router(router)
+        app.state.engine = SimpleNamespace(storage_manager=storage_manager)
+        with TestClient(app) as client:
+            assert (
+                client.post(
+                    "/reconfigure/dax/l1/add",
+                    json={"device_path": str(peer), "size": SLOT_BYTES},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    "/reconfigure/dax/l1/remove",
+                    json={"device_path": str(peer)},
+                ).status_code
+                == 200
+            )
+            bad = client.post(
+                "/reconfigure/dax/l1/add",
+                json={"device_path": str(outside), "size": SLOT_BYTES},
+            )
+            assert bad.status_code == 400
+    finally:
+        storage_manager.close()
