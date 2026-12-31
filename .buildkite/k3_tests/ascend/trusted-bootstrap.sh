@@ -21,6 +21,14 @@ case "${trusted_real}" in
         ;;
 esac
 
+# Enforce opt-in even if Buildkite still starts this step for the full label.
+# shellcheck source=../common_scripts/helpers.sh
+source "${TRUSTED_ROOT}/.buildkite/k3_tests/common_scripts/helpers.sh"
+if [[ "${BUILDKITE_PULL_REQUEST:-false}" != "false" ]] && ! pr_has_label "npu"; then
+    echo "+++ :fast_forward: Skipping Ascend CI because the PR lacks the npu label"
+    exit 0
+fi
+
 cd "${CHECKOUT}"
 # The checkout is untrusted. Disable hooks before any git command in it.
 git config --local core.hooksPath /dev/null

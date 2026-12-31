@@ -3,21 +3,21 @@
 **Steps editor**: paste the contents of `buildkite-pipeline.yml` after that file is on `dev`.
 
 **GitHub trigger settings**:
-- Filter: `(build.pull_request.labels includes "npu" || build.pull_request.labels includes "full") && build.pull_request.draft != true`
+- Filter: `build.pull_request.labels includes "npu" && build.pull_request.draft != true`
 - Rebuild on PR label change: Yes
 - Skip queued / cancel running branch builds: Yes
 
-This pipeline runs the Ascend 910B unit-test flow while making PR admission
-opt-in so the NPU queue is only used when requested.
+Set the filter in Buildkite to avoid queuing the bootstrap for PRs without
+`npu`. If the old filter still admits a `full` PR, the trusted bootstrap
+checks for `npu` before uploading the unit and E2E jobs.
 
 ### Trigger strategy
 
 | Condition | Result |
 |-----------|--------|
-| PR label includes `npu` | upload the Ascend pipeline |
-| PR label includes `full` | upload the Ascend pipeline |
-| any docs/asset-only change | path filter skips upload |
-| a relevant code or test change | path filter uploads the pipeline |
+| Draft PR or PR without `npu`, including `full` alone | No PR build |
+| Ready PR with `npu`, with or without `full` | Apply the path filter |
+| Ready PR with both `npu` and `force-ci` | Bypass the path filter |
 
 The path filter treats the following as trivial:
 
@@ -25,12 +25,8 @@ The path filter treats the following as trivial:
 - `.gitignore`, `.gitattributes`, `.editorconfig`, `.mailmap`, `CODEOWNERS`
 - anything under `docs/`, `asset/`, or `.github/`
 
-If you need the Ascend pipeline to run for a docs/asset-only PR, add the
-`force-ci` label.
-
 ## What this pipeline does
 
 - Runs the Ascend NPU unit tests in `.buildkite/k3_tests/ascend/pipeline.yml` on queue `Ascend910B`
-- Admits PRs carrying the `npu` or `full` label
 - Covers multiprocess tests and NPU platform tests
 - Then runs a two-NPU vLLM end-to-end: a baseline server and an LMCache server, one completion each
