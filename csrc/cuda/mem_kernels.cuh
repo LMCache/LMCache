@@ -42,4 +42,4 @@ void single_layer_kv_transfer(torch::Tensor& lmc_key_value_cache,
 void lmcache_memcpy_async(uintptr_t dest, uintptr_t src, size_t nbytes,
                           TransferDirection direction,
                           size_t host_buffer_offset,
-                          size_t host_buffer_alignments);
+                          size_t host_buffer_alignments, bool managed = false);

@@ -65,12 +65,18 @@ Recipe pages for the validated hybrid-attention architectures:
    * - GLM-5.3-Flash
      - KDA linear-attention + NoPE sparse MLA (kpool-tail scratch group)
      - :doc:`/recipes/glm5_3_flash`
+   * - GLM-5.4
+     - Loop Transformer, DSA sparse MLA + sliding-window MLA
+     - :doc:`/recipes/glm5_4`
    * - MiniMax-M3
      - Sparse attention + lightning indexer (mixed KV formats in one group)
      - :doc:`/recipes/minimax_m3`
    * - Inkling 2
      - Short convolution + sliding-window + full (DSpark drafter layers)
      - :doc:`/recipes/inkling2`
+   * - Step-5-Preview
+     - Sliding-window + sparse GQA with per-region summaries (tail ring)
+     - :doc:`/recipes/step5_preview`
 
 .. toctree::
    :hidden:
@@ -89,8 +95,10 @@ Recipe pages for the validated hybrid-attention architectures:
    /recipes/glm5_2
    /recipes/glm5_3
    /recipes/glm5_3_flash
+   /recipes/glm5_4
    /recipes/minimax_m3
    /recipes/inkling2
+   /recipes/step5_preview
 
 What Works
 ----------
