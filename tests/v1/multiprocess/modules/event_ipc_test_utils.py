@@ -3,6 +3,7 @@
 storage manager."""
 
 # Standard
+from types import SimpleNamespace
 from typing import Any
 
 
@@ -70,21 +71,20 @@ class FakeStorageManager:
     def abort_write(self, keys: list[object], l1_owners: dict[object, int]) -> None:
         return None
 
-    def finish_read_by_owner(self, batch: list[tuple[int, list[object]]]) -> None:
-        return None
+    def describe_l1_memory(self) -> dict[int, object]:
+        return {0: SimpleNamespace(memory_tags=None, memory_desc=None)}
 
-    def finish_read(self, keys: list[object]) -> None:
+    def finish_read(
+        self, keys: list[object], l1_owners: dict[object, int] | None = None
+    ) -> None:
         return None
 
     def reserve_write(
         self,
         keys: list[object],
         layout: object,
-    ) -> dict[object, object]:
-        return {}
-
-    def prepare_read_completion(self, keys, l1_owners=None):
-        return []
+    ) -> tuple[dict[object, object], dict[object, int]]:
+        return {}, {}
 
     def unsafe_read(self, keys, l1_owners=None):
         return [], []

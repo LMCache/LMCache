@@ -37,7 +37,7 @@ from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
 )
 
 _CHUNK_SIZE = 256
-_COMPLETION = ["record", "finish_read_by_owner", EventType.MP_RETRIEVE_END]
+_COMPLETION = ["record", "finish_read", EventType.MP_RETRIEVE_END]
 
 
 @pytest.fixture

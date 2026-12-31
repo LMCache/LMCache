@@ -27,8 +27,8 @@ def l1_memory_tags_of(
 ) -> dict[L1ManagerId, MemoryTags]:
     """The tags of a storage manager's L1s by id, as registration passes them."""
     return {
-        manager.l1_manager_id: manager.get_memory_tags()
-        for manager in storage_manager.l1_managers()
+        owner: info.memory_tags
+        for owner, info in storage_manager.describe_l1_memory().items()
     }
 
 

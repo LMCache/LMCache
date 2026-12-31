@@ -70,7 +70,8 @@ Store:
 
 Lookup and load:
 
-1. `PrefetchController` calls `submit_lookup_and_lock_task(keys)`.
+1. `PrefetchController` calls `submit_lookup_and_lock_2d_task(key_groups)`,
+   which the base class turns into `submit_lookup_and_lock_task(keys)`.
 2. The adapter checks `key -> device` mappings first, then scans readable
    devices if needed.
 3. The adapter calls `DaxCore.exists_many(keys, lock=True)` and returns a full

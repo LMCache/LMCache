@@ -38,11 +38,11 @@ from lmcache.v1.common.engine_dtype import (
     kv_dtype_tag_code,
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
+from lmcache.v1.transport.futures import MessagingFuture
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.client.worker_transfer import TransferContext
-    from lmcache.v1.transport.futures import MessagingFuture
 
 logger = logging.getLogger(__name__)
 
@@ -379,8 +379,10 @@ class UnifiedLMCacheMPConnector:
         self._health_event.set()
         self._lookups: dict[str, LMCacheLookupOperation] = {}
         self._active_sessions: set[str] = set()
+        self._pending_end_sessions: set[str] = set()
         self._store_submitted_tokens: dict[str, int] = {}
         self._control_futures: list[Any] = []
+        self._unlock_futures: dict[str, list[MessagingFuture[None]]] = {}
         self._heartbeat: Optional[HeartbeatThread] = None
         self._heartbeat_lock = threading.Lock()
         self._needs_store_progress_reset = False
@@ -1413,8 +1415,11 @@ class UnifiedLMCacheMPConnector:
         # STORE also creates a server-side Session via resolve_obj_keys().
         # Track it only after an RPC was actually submitted. MAX is required:
         # one successful TP/PP worker is enough for the shared Session to exist.
-        if self._sync_leader_int(int(submitted)) > 0:
-            self._active_sessions.add(request_id)
+        # Skip the extra collective when every rank already tracks the session
+        # in lockstep from an earlier lookup or store.
+        if request_id not in self._active_sessions:
+            if self._sync_leader_int(int(submitted)) > 0:
+                self._active_sessions.add(request_id)
         if event is not None:
             future.retain_reference(event)
         self._store_submitted_tokens[request_id] = aligned_end
@@ -1486,30 +1491,97 @@ class UnifiedLMCacheMPConnector:
             key = self._create_key(
                 operation, start=start, end=release_end, worker_id=None
             )
-            self._track_control_future(
-                self._req_client.free_lookup_locks(key, self.kv_world_size)
-            )
+            future = self._req_client.free_lookup_locks(key, self.kv_world_size)
+            self._unlock_futures.setdefault(request_id, []).append(future)
         operation.lock_start = end
         if end == operation.total_hit_tokens:
             operation.locks_held = False
             self._lookups.pop(request_id, None)
+
+    def _end_after_unlocks(self, request_id: str) -> MessagingFuture[None]:
+        """Keep the session alive until its independent unlock RPCs succeed."""
+        remaining: int
+
+        def submit_end() -> MessagingFuture[None]:
+            # All unlocks have completed. Never discard the server's lock
+            # ownership metadata if any release failed.
+            for unlock in unlocks:
+                try:
+                    unlock.result(timeout=0)
+                except Exception:
+                    logger.exception("LMCache unlock failed for %s", request_id)
+                    return unlock
+            return self._req_client.end_session(request_id)
+
+        def finish(done: MessagingFuture[None]) -> None:
+            try:
+                done.result(timeout=0)
+            except Exception as exc:
+                closed.set_exception(exc)
+            else:
+                closed.set_result(None)
+
+        def on_unlock(_: MessagingFuture[None]) -> None:
+            nonlocal remaining
+            with lock:
+                remaining -= 1
+                if remaining:
+                    return
+            try:
+                submit_end().add_done_callback(finish)
+            except Exception as exc:
+                logger.exception("Cannot close LMCache session %s", request_id)
+                closed.set_exception(exc)
+
+        unlocks = self._unlock_futures.pop(request_id, [])
+        if not unlocks:
+            return self._req_client.end_session(request_id)
+
+        # Only the scheduler touches the per-request map. Callbacks can run
+        # inline or on a transport thread, and RPCs may finish out of order.
+        pending = [f for f in unlocks if not f.query()]
+        if not pending:
+            return submit_end()
+
+        closed = MessagingFuture[None]()
+        remaining = len(pending)
+        lock = threading.Lock()
+        for future in pending:
+            future.add_done_callback(on_unlock)
+        return closed
 
     def end_session(self, request_id: str) -> None:
         # A local lookup object can represent an aligned-empty lookup for
         # which no LOOKUP RPC was sent. Only _active_sessions proves that a
         # LOOKUP or STORE reached the server and requires END_SESSION.
         was_active = request_id in self._active_sessions
-        self._lookups.pop(request_id, None)
-        if was_active and self.is_lookup_leader:
-            self._track_control_future(self._req_client.end_session(request_id))
+        # Discard before the leader-only RPC so a leader submission failure
+        # cannot break _active_sessions rank-lockstep symmetry.
         self._active_sessions.discard(request_id)
+        self._lookups.pop(request_id, None)
+        if self.is_lookup_leader and (
+            was_active or request_id in self._pending_end_sessions
+        ):
+            try:
+                future = self._end_after_unlocks(request_id)
+            except BaseException:
+                self._pending_end_sessions.add(request_id)
+                raise
+            self._pending_end_sessions.discard(request_id)
+            self._track_control_future(future)
 
     def finish_request(self, request_id: str) -> None:
         self.end_session(request_id)
         self._store_submitted_tokens.pop(request_id, None)
 
     def end_all_sessions(self) -> None:
-        for request_id in list(self._active_sessions):
+        request_ids = list(self._active_sessions | self._pending_end_sessions)
+        if not request_ids:
+            return
+        self._active_sessions.clear()
+        if self.is_lookup_leader:
+            self._pending_end_sessions.update(request_ids)
+        for request_id in request_ids:
             self.end_session(request_id)
 
     def clear(self) -> bool:

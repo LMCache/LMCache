@@ -68,6 +68,9 @@ from lmcache.v1.multiprocess.ext_server_module import (
     build_server_module_router,
     load_server_module_classes,
 )
+from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
+    EngineDrivenTransferModule,
+)
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
@@ -84,6 +87,31 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+class _WorkerSets:
+    """Bind the local worker-set operations for the HTTP API."""
+
+    def __init__(self, modules: list[EngineModule]) -> None:
+        self._management = next(
+            (m for m in modules if isinstance(m, ManagementModule)), None
+        )
+        self._transfers = [
+            m
+            for m in modules
+            if isinstance(m, (LMCacheDrivenTransferModule, EngineDrivenTransferModule))
+        ]
+
+    def list_ids(self) -> list[str]:
+        """List registered sets without refreshing heartbeats."""
+        if self._management is None:
+            raise RuntimeError("No ManagementModule registered")
+        return self._management.list_worker_sets()
+
+    def unregister(self, worker_set_id: str) -> None:
+        """Remove current registrations after all workers in the set stop."""
+        for module in self._transfers:
+            module.unregister_kv_cache(worker_set_id=worker_set_id)
 
 
 class MPCacheServer:
@@ -107,6 +135,7 @@ class MPCacheServer:
     ) -> None:
         self._context = context
         self._modules = modules
+        self.worker_sets = _WorkerSets(modules)
         self._p2p_server = p2p_server
 
     @property

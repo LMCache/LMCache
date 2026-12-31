@@ -86,8 +86,9 @@ jobs:
                         - '.github/actions/publish-artifacts/action.yml'
                         - '.github/scripts/build_rocm_wheel.sh'
                         - '.github/scripts/rocm_wheel_common.sh'
-                        - '.github/scripts/build_xpu_wheel.sh'
-                        - '.buildkite/k3_tests/xpu/install_xpu_dpcpp_compiler.sh'
+                        - '.github/cibuildwheel/xpu.toml'
+                        - '.github/scripts/cibw_xpu_before_all.sh'
+                        - '.github/scripts/verify_xpu_wheels.sh'
                         - '.github/scripts/build_musa_wheel.sh'
                         - '.github/scripts/build_rbln_wheel.sh'
                         - '.github/scripts/build_rocm_torch210_wheel.sh'
@@ -176,8 +177,9 @@ jobs:
         uses: ./.github/workflows/build_xpu_artifacts.yml
         with:
             xpu_image: ${{ needs.resolve-xpu-release-runtime.outputs.image }}
-        # DockerHub creds avoid anonymous rate limits pulling the oneAPI image;
-        # reusable workflows do not auto-inherit secrets.
+        # DockerHub creds avoid anonymous rate limits pulling the vLLM XPU
+        # runtime and PyTorch builder images; reusable workflows do not
+        # auto-inherit secrets.
         secrets:
           dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
 
@@ -617,10 +619,11 @@ jobs:
                   \`\`\`" \
                     dist/*.whl
 
-    # Publish XPU wheel to GitHub Release (not PyPI) when a release is published.
-    # Built with oneAPI + torch xpu pins; runtime binds to host oneAPI/SYCL libs.
+    # Publish the XPU wheels, one per CPython ABI, to a GitHub Release (not PyPI)
+    # when a release is published. Built against the torch XPU release of the
+    # vLLM XPU runtime; runtime binds to host oneAPI/SYCL libs.
     publish-xpu-github-release:
-        name: Publish XPU wheel to GitHub Release
+        name: Publish XPU wheels to GitHub Release
         if: |
             needs.build-xpu.result == 'success' &&
             needs.test.result == 'success' &&
@@ -645,7 +648,7 @@ jobs:
                   name: release-xpu-artifacts
                   path: dist
 
-            - name: Publish XPU wheel to dedicated GitHub Release
+            - name: Publish XPU wheels to dedicated GitHub Release
               env:
                   GITHUB_TOKEN: ${{ github.token }}
               run: |
@@ -654,11 +657,11 @@ jobs:
                     --target "$GITHUB_SHA" \
                     --latest=false \
                     --title "Release ${{ github.ref_name }} · Intel XPU (SYCL)" \
-                    --notes "Intel XPU/SYCL wheel for LMCache ${{ github.ref_name }}.
+                    --notes "Intel XPU/SYCL wheels for LMCache ${{ github.ref_name }}: one per CPython ABI, x86_64, manylinux_2_28.
 
-                  Built against pinned torch-xpu + oneAPI toolchain; runtime binds to host oneAPI/SYCL libraries.
+                  Built against torch ${{ needs.build-xpu.outputs.torch_version }}; install them next to that torch. Runtime binds to host oneAPI/SYCL libraries.
 
-                  Install into an upstream Intel vLLM XPU container:
+                  Install into an upstream Intel vLLM XPU container; pip picks the wheel for its Python:
                   \`\`\`
                   VERSION=${{ github.ref_name }}
                   pip install lmcache==${{ needs.build-xpu.outputs.xpu_version }} --no-deps \\
@@ -1043,11 +1046,11 @@ jobs:
                 docker buildx imagetools inspect "lmcache/standalone:${LATEST_TAG}"
 
     # Client payload (docker/Dockerfile.payload.client): the lmcache-client
-    # wheel just published plus grpcio. One image per Python minor, for stable
-    # and RC releases. Separate from publish-image so a failure here never
-    # blocks the other images.
+    # wheels just published plus grpcio, for every Python minor they were
+    # built for. For stable and RC releases. Separate from publish-image so a
+    # failure here never blocks the other images.
     publish-image-client-payload:
-        name: Build client payload image (py${{ matrix.python }}, ${{ matrix.arch }})
+        name: Build client payload image (${{ matrix.arch }})
         if: |
             needs.publish-client-pypi.result == 'success' &&
             !cancelled() &&
@@ -1056,9 +1059,6 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                # Keep in step with publish-image-client-payload-manifest.
-                python: ["3.12"]
-                arch: [amd64, arm64]
                 include:
                     - arch: amd64
                       runner: ubuntu-24.04
@@ -1070,7 +1070,7 @@ jobs:
         runs-on: ${{ matrix.runner }}
         needs: [build-client, publish-client-pypi]
         env:
-            IMAGE: lmcache/lmcache-client-payload:${{ github.ref_name }}-py${{ matrix.python }}-${{ matrix.arch }}
+            IMAGE: lmcache/lmcache-client-payload:${{ github.ref_name }}-${{ matrix.arch }}
 
         steps:
             - name: "Harden Runner"
@@ -1102,41 +1102,41 @@ jobs:
                 path: dist-client
 
             - name: Build lmcache/lmcache-client-payload image
-              env:
-                PYTHON_MINOR: ${{ matrix.python }}
               run: |
-                cp="cp${PYTHON_MINOR/./}"
-                wheel="$(cd dist-client && ls lmcache_client-*-"${cp}"-"${cp}"-*.whl)"
                 docker buildx build --load \
                   --platform linux/${{ matrix.arch }} \
                   --build-context client-wheels=dist-client \
-                  --build-arg PYTHON_VERSION=${{ matrix.python }} \
-                  --build-arg LMCACHE_CLIENT="/wheels/${wheel}" \
                   --tag "${IMAGE}" \
                   --file docker/Dockerfile.payload.client .
 
-            # Run the ENTRYPOINT copy, then import grpcio from the copy to check
-            # that it matches the Python minor. grpcio needs typing_extensions,
-            # which the image does not include.
+            # Run the ENTRYPOINT copy. Then, for every Python minor in the copy,
+            # import grpcio from it to check that minor's extension loads.
+            # grpcio needs typing_extensions, which the image does not include.
             - name: Smoke test lmcache/lmcache-client-payload
               run: |
                 test "$(docker image inspect --format '{{.Architecture}}' "${IMAGE}")" = "${{ matrix.arch }}"
                 docker run --rm -e SHARED_DIR=/out -v "$PWD/client-payload-out:/out" "${IMAGE}"
                 test -f client-payload-out/lmcache/__init__.py
-                docker run --rm -v "$PWD/client-payload-out:/p:ro" python:${{ matrix.python }}-slim sh -c \
-                  "pip install -q --root-user-action=ignore typing_extensions && PYTHONPATH=/p python -c 'import grpc; from importlib.metadata import version; assert grpc.__file__.startswith(\"/p/\"); print(version(\"lmcache-client\"), grpc.__version__)'"
+                shopt -s nullglob
+                natives=(client-payload-out/lmcache/lmcache_native.cpython-3*.so)
+                test "${#natives[@]}" -gt 0
+                for native in "${natives[@]}"; do
+                  tag="${native##*cpython-}"
+                  tag="${tag%%-*}"
+                  grpc_ext=(client-payload-out/grpc/_cython/cygrpc.cpython-"${tag}"-*.so)
+                  test "${#grpc_ext[@]}" -eq 1
+                  docker run --rm -v "$PWD/client-payload-out:/p:ro" "python:${tag:0:1}.${tag:1}-slim" sh -c \
+                    "pip install -q --root-user-action=ignore typing_extensions && PYTHONPATH=/p python -c 'import grpc, sys; from importlib.metadata import version; assert grpc.__file__.startswith(\"/p/\"); print(sys.version.split()[0], version(\"lmcache-client\"), grpc.__version__)'"
+                done
 
             - name: Push lmcache/lmcache-client-payload image to DockerHub
               run: |
                 docker push "${IMAGE}"
 
     publish-image-client-payload-manifest:
-        name: Publish client payload manifest (py${{ matrix.python }})
+        name: Publish client payload manifest
         if: needs.publish-image-client-payload.result == 'success'
         needs: [publish-image-client-payload]
-        strategy:
-            matrix:
-                python: ["3.12"]
         runs-on: ubuntu-24.04
 
         steps:
@@ -1155,23 +1155,22 @@ jobs:
             - name: Set up Docker Buildx
               uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
-            # latest-py<minor> moves only for the repository's latest release, so
+            # latest moves only for the repository's latest release, so
             # RCs (pre-releases) and reruns of older releases leave it alone.
             - name: Publish lmcache/lmcache-client-payload manifest
               env:
                 GH_TOKEN: ${{ github.token }}
                 LATEST_TAG: ${{ github.ref_name }}
-                PYTHON_MINOR: ${{ matrix.python }}
               run: |
-                tags=(--tag "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}")
+                tags=(--tag "lmcache/lmcache-client-payload:${LATEST_TAG}")
                 latest_release="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
                 if [[ "${LATEST_TAG}" == "${latest_release}" ]]; then
-                  tags+=(--tag "lmcache/lmcache-client-payload:latest-py${PYTHON_MINOR}")
+                  tags+=(--tag "lmcache/lmcache-client-payload:latest")
                 fi
                 docker buildx imagetools create "${tags[@]}" \
-                  "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}-amd64" \
-                  "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}-arm64"
-                docker buildx imagetools inspect "lmcache/lmcache-client-payload:${LATEST_TAG}-py${PYTHON_MINOR}"
+                  "lmcache/lmcache-client-payload:${LATEST_TAG}-amd64" \
+                  "lmcache/lmcache-client-payload:${LATEST_TAG}-arm64"
+                docker buildx imagetools inspect "lmcache/lmcache-client-payload:${LATEST_TAG}"
 
     # Build lmcache/sglang (SGLang release image + LMCache compiled from source) for every
     # published release, stable or RC. Separate from publish-image so an SGLang
