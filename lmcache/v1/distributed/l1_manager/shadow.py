@@ -107,6 +107,15 @@ class ShadowL1Manager(BaseL1Manager):
         """Ignore ``listener``: views are nothing to store and nothing to
         evict, so the controllers of a shadow hear no key event."""
 
+    def track_prefetch_locked(self, keys: list[ObjectKey]) -> None:
+        """Ignore ``keys`` because borrowed views hold no local bytes.
+        Tracking them would retain the views and their L2 adapters after
+        a TTL sweep."""
+
+    def get_prefetch_locked_bytes(self) -> int:
+        """Return 0 because read-locked views hold no local bytes."""
+        return 0
+
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1
     ) -> dict[ObjectKey, L1OperationResult]:
