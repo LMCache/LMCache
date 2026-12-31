@@ -3,6 +3,7 @@
 #include <torch/all.h>
 #include <c10/cuda/CUDAGuard.h>
 #include "mem_kernels.cuh"
+#include "mp_mem_kernels.cuh"
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <algorithm>
@@ -923,7 +924,37 @@ void single_layer_kv_transfer(
 void lmcache_memcpy_async(uintptr_t dest, uintptr_t src, size_t nbytes,
                           TransferDirection direction,
                           size_t host_buffer_offset,
-                          size_t host_buffer_alignments) {
+                          size_t host_buffer_alignments, bool managed) {
+  // A host copy hint can synchronously stage managed memory on the CPU.
+  // Prefer a stream-ordered copy engine operation: a plain D2D copy can
+  // occupy SMs and serialize with inference. No registration splits apply.
+  if (managed) {
+    auto* dst = reinterpret_cast<void*>(dest);
+    auto* source = reinterpret_cast<void*>(src);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+#if !defined(USE_ROCM) && CUDART_VERSION >= 12080
+    if (batch_memcpy_supported()) {
+      cudaMemcpyAttributes attrs{};
+      attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+      attrs.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+      size_t idx = 0;
+      if (stream == nullptr) stream = cudaStreamPerThread;
+  #if CUDART_VERSION >= 13000
+      CHECK_CUDA_CALL(cudaMemcpyBatchAsync(&dst, &source, &nbytes, 1, &attrs,
+                                           &idx, 1, stream));
+  #else
+      size_t failed = 0;
+      CHECK_CUDA_CALL(cudaMemcpyBatchAsync(&dst, &source, &nbytes, 1, &attrs,
+                                           &idx, 1, &failed, stream));
+  #endif
+      return;
+    }
+#endif
+    CHECK_CUDA_CALL(
+        cudaMemcpyAsync(dst, source, nbytes, cudaMemcpyDeviceToDevice, stream));
+    return;
+  }
+
   // Check that host_buffer_alignments is power of two
   TORCH_CHECK((host_buffer_alignments & (host_buffer_alignments - 1)) == 0,
               "host_buffer_alignments must be power of two");

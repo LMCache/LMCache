@@ -197,7 +197,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
        the name is ignored (the server logs a warning) and SHM stays
        disabled.  Mutually exclusive with ``--l1-devdax-path`` and
        ``--l1-use-hugepages``: either combination is rejected with a
-       ``ValueError`` at config validation.  See :ref:`mp-transfer-mode`.
+       ``ValueError`` at config validation.  UVM also requires an empty SHM
+       name.  See :ref:`mp-transfer-mode`.
    * - ``--kv-event-log-size``
      - ``32768``
      - CPU store-completion and eviction records retained for subscriptions
@@ -492,7 +493,7 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        no pool, and the server stores no unfull chunks. An unfull chunk that
        its own request has stored over (with a longer one on the hit grid)
        is evicted first, so the pool keeps the unfull chunks still waiting
-       to be read.
+       to be read. The pool inherits the first L1's ``use_uvm`` setting.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
@@ -512,6 +513,10 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        pinned memory. It requires pre-allocated hugepages
        (``sysctl vm.nr_hugepages``). Mutually exclusive with ``--shm-name``
        and ``--l1-use-lazy`` (enabling it auto-disables lazy).
+   * - ``--l1-use-uvm`` / ``--no-l1-use-uvm``
+     - ``False``
+     - Use CPU-preferred CUDA Unified Memory for an eager DRAM pool.
+       Enabling it disables lazy allocation. See :ref:`mp-uvm-l1`.
    * - ``--l1-devdax-path``
      - *(not set)*
      - Optional ``/dev/dax*`` device or mmap-able file to use as the L1
@@ -538,6 +543,28 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - ``False``
      - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot
        migrate it. See *Locked L1 on ROCm and XPU* below. ``--l1-manager`` key: ``mlock``.
+
+.. _mp-uvm-l1:
+
+CUDA Unified Memory for DRAM L1
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a large host cache, CUDA Unified Memory (UVM) can reduce the GPU memory
+used by page tables. LMCache prefetches the pool to the CPU and requests
+GPU mappings for the visible devices. Aligning the pool to 2 MiB lets the
+driver use large GPU pages when backing memory is contiguous. Actual page
+sizes depend on the driver and available memory. Mapping the entire pool
+up front can increase startup time.
+
+.. code-block:: bash
+
+   lmcache server --chunk-size 256 --eviction-policy LRU --l1-size-gb 16 --l1-use-uvm
+
+Use this option on CUDA devices with concurrent managed access. It requires
+no Linux huge-page reservation. Keep ``--shm-name`` empty and leave
+``--l1-use-hugepages`` and ``--l1-mlock`` disabled. Use separate L1 managers
+for Device-DAX or GDS. UVM pools cannot serve P2P or L2 adapters that
+require registration of a pinned L1 buffer.
 
 .. _mp-devdax-l1:
 
