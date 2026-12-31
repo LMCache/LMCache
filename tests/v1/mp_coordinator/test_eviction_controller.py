@@ -788,6 +788,25 @@ def test_consume_splits_an_unrelated_prompt_whose_offsets_keep_rising():
     assert ctrl.compute_eviction_plan()["a"] == [*first[::-1], *second[::-1]]
 
 
+def test_consume_splits_an_unrelated_prompt_after_a_chunk_without_offset():
+    """The parent also decides when the chunk before has no offset: that
+    chunk is the earlier prompt's last one, not part of the new prompt."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    first = [_make_key("a", h=f"1{i}") for i in range(2)]
+    second = [_make_key("a", h=f"2{i}") for i in range(2)]
+    unstored = _make_key("a", h="2f")
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        first + second,
+        100,
+        offsets=[0, UNKNOWN_TOKEN_OFFSET, 512, 768],
+        parents=[None, None, unstored, second[0]],
+    )
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == [*first[::-1], *second[::-1]]
+
+
 def test_consume_keeps_a_continuation_with_the_prompt_it_extends():
     """Chunks whose parent is the previous chunk extend that prompt, so
     they are evicted before the prefix they depend on."""
