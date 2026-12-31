@@ -223,7 +223,7 @@ to correlate START/END pairs.
 | `MP_RETRIEVE_START` | `device`, `engine_id`, `model_name`, `transfer_key` | `str`, `int`, `str`, `str` |
 | `MP_RETRIEVE_END` | `device`, `retrieved_count`, `engine_id`, `model_name`, `cache_salt`, `total_bytes`, `num_tokens`, `transfer_key` | `str`, `int`, `int`, `str`, `str`, `int`, `int`, `str` |
 | `MP_LOOKUP_PREFETCH_START` | *(none)* | — |
-| `MP_LOOKUP_PREFETCH_END` | `found_count`, `requested_tokens`, `apc_covered_tokens`, `hit_tokens`, `l1_hit_tokens`, `l2_hit_tokens`, `l1_hit_keys`, `l2_hit_keys`, `prompt_tokens`, `engine_hit_tokens`, `request_hit_tokens`, `early_exit_reason`, `model_name`, `cache_salt` | `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `str`, `str`, `str` |
+| `MP_LOOKUP_PREFETCH_END` | `found_count`, `chunk_size`, `requested_tokens`, `apc_covered_tokens`, `hit_tokens`, `l1_hit_tokens`, `l2_hit_tokens`, `l1_hit_keys`, `l2_hit_keys`, `prompt_tokens`, `engine_hit_tokens`, `request_hit_tokens`, `early_exit_reason`, `unfull_chunk_boundary`, `unfull_chunk_probes`, `model_name`, `cache_salt` | `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `int`, `str`, `int`, `int`, `str`, `str` |
 | `MP_LOOKUP` | `request_id`, `chunk_hashes`, `model_name`, `chunk_size`, `seq_len`, `dtypes`, `shapes`, `token_ids` | `str`, `list[str]`, `str`, `int`, `int`, `list[str]`, `list[list[int]]`, `tuple[int, ...]` (the IPC key's prompt token ids, shared by reference) |
 | `MP_VLLM_BLOCK_ALLOCATION` | `instance_id`, `model_name`, `records` | `int`, `str`, `list[BlockAllocationRecord]` (each has `req_id: str`, `new_block_ids: list[int]`, `new_token_ids: list[int]`) |
 | `MP_VLLM_END_SESSION` | `request_id` | `str` |
@@ -257,6 +257,12 @@ fully succeed.
 
 ### `MP_LOOKUP_PREFETCH_END` metadata
 
+`chunk_size` is the number of tokens per full chunk for this lookup.
+It comes from the token hasher retained by the prefetch job. For
+`no_gpu_context` there is no registration, so it is the server default.
+Subscribers can read this field without enabling `MP_LOOKUP`, which also
+materializes the prompt token IDs and carries chunk hashes.
+
 `found_count` is the contiguous prefix hit at chunk granularity, already
 divided by `world_size` at the emit site.  It is absolute: when the lookup
 key's `start` skips an engine-covered prefix (see
@@ -265,12 +271,14 @@ includes the skipped chunks, because that is the hit the engine resolves.
 The token fields below do not.  `requested_tokens` and `hit_tokens` are
 denormalized token-level counts so subscribers need not know `chunk_size`:
 
-- `requested_tokens = len(chunk_hashes) * chunk_size - apc_covered_tokens`
-  on the happy path; `0` on the two early-exit paths in `lookup()` (no
-  matching GPU context, empty `chunk_hashes`).  Sub-chunk trailing tokens
-  are excluded — they cannot hit at chunk granularity.
-- `hit_tokens`: only the tokens the lookup actually found, past the
-  skipped prefix.
+- `requested_tokens` counts the full chunks past the skipped prefix in
+  tokens, plus the trailing tokens when the lookup probes a partial chunk.
+- `hit_tokens` counts tokens found past the skipped prefix. A hit on a
+  partial chunk is included in both `hit_tokens` and `l1_hit_tokens`.
+- When `unfull_chunk_boundary` is positive, the partial hit spans
+  `unfull_chunk_boundary - found_count * chunk_size` tokens. For example,
+  a boundary of 1,500 after five 256-token chunks means 220 tokens in L1.
+  `unfull_chunk_probes` counts the tail lengths checked.
 - `apc_covered_tokens` is the APC-covered prefix LMCache was told to skip:
   the key's `start`, as fixed when the lookup was submitted and rounded down
   to `chunk_size`.  It is not the engine's exact APC hit at completion,

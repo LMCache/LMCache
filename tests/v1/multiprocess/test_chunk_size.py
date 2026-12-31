@@ -15,6 +15,7 @@ from lmcache.v1.common.custom_types import (
 )
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import MemoryLayoutDesc, PrefetchResult
+from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.engine_driven_transfer import (
     EngineDrivenTransferModule,
@@ -91,7 +92,7 @@ def test_server_status_reports_default_chunk_size() -> None:
 def test_lookup_early_exit_preserves_registered_token_hasher(
     chunk_size: int,
 ) -> None:
-    """Empty-chunk-hash early exits must keep the registered token hasher."""
+    """An empty lookup still reports and uses the model's registered size."""
     layout = MemoryLayoutDesc(
         shapes=[torch.Size([2, 1, chunk_size, 4])], dtypes=[torch.float32]
     )
@@ -114,6 +115,12 @@ def test_lookup_early_exit_preserves_registered_token_hasher(
             )
             module.lookup(short_key, tp_size=1)
             assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
+            (completed,) = [
+                call.args[0]
+                for call in get_bus.return_value.publish.call_args_list
+                if call.args[0].event_type is EventType.MP_LOOKUP_PREFETCH_END
+            ]
+            assert completed.metadata["chunk_size"] == chunk_size
             store_key = IPCCacheServerKey.from_token_ids(
                 "model-a", 1, 0, list(range(chunk_size)), 0, chunk_size, "req-1"
             )

@@ -116,6 +116,12 @@ blocks can use 256-token and 512-token chunks on the same server. Start the
 server with ``--chunk-size 256``, leave the first deployment's client minimum
 unset, and set it to ``512`` on the second.
 
+An EventBus subscriber can read ``event.metadata["chunk_size"]`` on
+``MP_LOOKUP_PREFETCH_END`` to see which size the lookup used. This avoids
+subscribing to ``MP_LOOKUP`` just for the size, which would also unpack
+the prompt token IDs. If ``early_exit_reason`` is ``no_gpu_context``, the
+value is the server default because no registration was found.
+
 All deployments registered under the same ``(model_name, world_size)`` pair
 on one server must agree on the effective size. To change it, shut down all
 engine deployments using that pair before starting workers with the new
