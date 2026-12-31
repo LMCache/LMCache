@@ -14,7 +14,10 @@ import time
 import pytest
 
 # First Party
-from lmcache.v1.client.transport.grpc_impl.client import GrpcMultiprocessClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
+from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 from tests.v1.multiprocess.transport_test_utils import requires_pygrpc_native
 import lmcache
 
@@ -50,13 +53,13 @@ def _spawn(args: list[str], port: int, log: Path) -> subprocess.Popen:
 
 def _run_until_ready(args: list[str], port: int, log: Path) -> subprocess.Popen:
     server = _spawn(args, port, log)
-    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")  # type: ignore[abstract]
+    client = GrpcMultiprocessClient(f"grpc://127.0.0.1:{port}")
     try:
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             assert server.poll() is None, log.read_text()
             try:
-                if client.ping(1).result(2):
+                if client.ping(management_pb.PingRequest(instance_id=1)).result(2).ok:
                     return server
             except (TimeoutError, ConnectionError):
                 pass

@@ -72,7 +72,7 @@ High-Level Architecture
 
 .. code-block:: text
 
-    RequestClient --> RequestServer (transport/server_factory.py)
+    GrpcMultiprocessClient --> RequestServer (transport/server_factory.py)
                            | dispatch by operation name
                            v
     EngineModule handlers owned by MPCacheServer (server.py)
@@ -164,7 +164,7 @@ details. The handler scheduling contract is transport-neutral.
      - Register an engine-driven KV cache context (CPU/accelerator
        workers using the PREPARE/COMMIT transfer path). Loaded only when
        ``--supported-transfer-mode`` is ``engine_driven`` or ``auto``.
-       Returns a ``RegisterEngineDrivenContextResponse`` carrying the
+       Returns a ``RegisterKvCacheEngineDrivenContextResponse`` carrying the
        SHM segment name and pool size when the SHM path is in use
        (empty for the inline path).
    * - ``UNREGISTER_KV_CACHE_ENGINE_DRIVEN_CONTEXT``

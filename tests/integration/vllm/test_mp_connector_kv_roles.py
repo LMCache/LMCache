@@ -165,7 +165,7 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     monkeypatch.setattr(connector_mod, "print_banner_once", MagicMock())
     monkeypatch.setattr(connector_mod, "vllm_layout_hints", lambda config: {})
-    monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", MagicMock())
+    monkeypatch.setattr(adapter_mod, "GrpcMultiprocessClient", MagicMock())
     monkeypatch.setattr(adapter_mod, "get_lmcache_chunk_size", lambda *a, **kw: 4)
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
     monkeypatch.setattr(adapter_mod, "HeartbeatThread", heartbeat)

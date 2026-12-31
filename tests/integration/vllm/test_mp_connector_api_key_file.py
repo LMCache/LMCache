@@ -20,6 +20,9 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LMCacheMPWorkerAdapter,
     ParallelStrategy,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    management_service_pb2 as management_pb,
+)
 
 _KEY = "server-side-key\n"
 
@@ -30,18 +33,18 @@ def _key_file(tmp_path: Path, value: str = _KEY) -> str:
     return str(path)
 
 
-class _RecordingFactory:
+class _RecordingClientClass:
     """Records the credential each client creation receives."""
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, str | None]] = []
 
-    def create(self, url: str, *, context: object = None, api_key: str | None = None):
+    def __call__(self, url: str, api_key: str | None = None):
         self.calls.append((url, api_key))
         client = MagicMock()
         # The adapters await a future from the server-size query, not a value.
         future = MagicMock()
-        future.result.return_value = 16
+        future.result.return_value = management_pb.GetChunkSizeResponse(chunk_size=16)
         client.get_chunk_size.return_value = future
         return client
 
@@ -85,8 +88,8 @@ class TestAdaptersUseIt:
     def test_scheduler_clients_receive_the_configured_key(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        factory = _RecordingFactory()
-        monkeypatch.setattr(adapter_mod, "RequestClientFactory", factory)
+        client_class = _RecordingClientClass()
+        monkeypatch.setattr(adapter_mod, "GrpcMultiprocessClient", client_class)
         path = _key_file(tmp_path)
 
         LMCacheMPSchedulerAdapter(
@@ -98,7 +101,7 @@ class TestAdaptersUseIt:
             extra_config={"lmcache.mp.api_key_file": path},
         )
 
-        assert factory.calls == [
+        assert client_class.calls == [
             ("tcp://one:5555", "server-side-key"),
             ("tcp://two:5555", "server-side-key"),
         ]
@@ -106,8 +109,8 @@ class TestAdaptersUseIt:
     def test_scheduler_clients_fall_back_without_the_setting(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        factory = _RecordingFactory()
-        monkeypatch.setattr(adapter_mod, "RequestClientFactory", factory)
+        client_class = _RecordingClientClass()
+        monkeypatch.setattr(adapter_mod, "GrpcMultiprocessClient", client_class)
 
         LMCacheMPSchedulerAdapter(
             ["tcp://one:5555"],
@@ -117,13 +120,13 @@ class TestAdaptersUseIt:
             parallel_strategy=ParallelStrategy(1, 0, 1, 1, 1),
         )
 
-        assert factory.calls == [("tcp://one:5555", None)]
+        assert client_class.calls == [("tcp://one:5555", None)]
 
     def test_worker_client_receives_the_configured_key(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        factory = _RecordingFactory()
-        monkeypatch.setattr(adapter_mod, "RequestClientFactory", factory)
+        client_class = _RecordingClientClass()
+        monkeypatch.setattr(adapter_mod, "GrpcMultiprocessClient", client_class)
         path = _key_file(tmp_path)
 
         LMCacheMPWorkerAdapter(
@@ -135,4 +138,4 @@ class TestAdaptersUseIt:
             extra_config={"lmcache.mp.api_key_file": path},
         )
 
-        assert factory.calls == [("tcp://one:5555", "server-side-key")]
+        assert client_class.calls == [("tcp://one:5555", "server-side-key")]

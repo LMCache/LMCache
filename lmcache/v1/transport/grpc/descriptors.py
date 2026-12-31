@@ -75,3 +75,43 @@ def iter_methods(
         for binding in get_service_bindings(rpc_client).values()
         for method in binding.descriptor.methods
     ]
+
+
+@lru_cache(maxsize=None)
+def iter_package_methods(
+    service_package: ModuleType,
+) -> list[tuple[ServiceBinding, MethodDescriptor]]:
+    """Return the RPC methods generated in one package, in descriptor order.
+
+    Args:
+        service_package: Generated Python package for one caller of a server.
+
+    Returns:
+        Each method with the binding of the service that declares it.
+
+    Raises:
+        RuntimeError: If the package has no generated services or contains
+            duplicate service names.
+    """
+    package_prefix = f"{service_package.__name__}."
+    bindings: dict[str, ServiceBinding] = {}
+    for module_info in pkgutil.iter_modules(service_package.__path__, package_prefix):
+        if not module_info.name.endswith("_pb2"):
+            continue
+        proto_module = importlib.import_module(module_info.name)
+        for descriptor in proto_module.DESCRIPTOR.services_by_name.values():
+            if descriptor.name in bindings:
+                raise RuntimeError(f"Duplicate gRPC service: {descriptor.name}")
+            grpc_module = importlib.import_module(f"{module_info.name}_grpc")
+            bindings[descriptor.name] = ServiceBinding(descriptor, grpc_module)
+    if not bindings:
+        raise RuntimeError(
+            f"No generated gRPC services found in {service_package.__name__}. "
+            "From the repository root run "
+            "`python lmcache/v1/transport/grpc/_proto_gen/_generate.py`."
+        )
+    return [
+        (binding, method)
+        for binding in bindings.values()
+        for method in binding.descriptor.methods
+    ]

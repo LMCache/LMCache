@@ -425,14 +425,14 @@ unreadable key file exits `2` before any request. Use `UNAUTHORIZED_HINT` in
 the `401` error so users learn how to supply the key.
 
 A command that also opens a request-transport client
-(`RequestClientFactory.create`) passes `lmcache_api_key(args)` as its
+(`GrpcMultiprocessClient`) passes `lmcache_api_key(args)` as its
 `api_key`. Without it the client reads only the environment variables, so a
 key given with `--api-key-file` would reach the HTTP requests but not the
 RPCs, which the server rejects:
 
 ```python
 api_key = lmcache_api_key(args)  # None when no key is configured
-client = RequestClientFactory.create(rpc_url, api_key=api_key)
+client = GrpcMultiprocessClient(rpc_url, api_key=api_key)
 ```
 
 The LMCache key is a credential for LMCache only:
@@ -448,5 +448,5 @@ The LMCache key is a credential for LMCache only:
 
 A request that sends no key is easy to miss in review, since it works against
 an unauthenticated server. When adding a call, check every `urlopen`,
-`httpx`, `requests` and `RequestClientFactory.create` call in `lmcache/cli`
+`httpx`, `requests` and `GrpcMultiprocessClient` call in `lmcache/cli`
 that reaches the same service.
