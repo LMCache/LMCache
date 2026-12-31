@@ -21,6 +21,7 @@ from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
     L1ManagerInterface,
+    L1ManagerListener,
 )
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
@@ -32,6 +33,63 @@ if TYPE_CHECKING:
     from lmcache.v1.distributed.quota_manager import QuotaManager
 
 logger = init_logger(__name__)
+
+_L1_CHECK_INTERVAL_SECONDS = 1.0
+"""Longest time between two checks of L1 usage against the watermark."""
+
+
+class _L1EvictionTrigger(L1ManagerListener):
+    """Wakes the L1 eviction loop as soon as a write needs space.
+
+    That is when a write reservation leaves usage at the watermark, or does not
+    fit, which can also happen below the watermark.
+
+    Nothing wakes the loop until an object was loaded from L2: without an L2,
+    evicted objects are lost, and the periodic check alone keeps more of them.
+
+    Note:
+        The L1 manager calls this under its lock, so it only compares counters
+        and sets flags.
+    """
+
+    def __init__(self, l1_manager: L1ManagerInterface, watermark: float) -> None:
+        self.wake = threading.Event()
+        self.write_failed = False
+        self._l2_in_use = False
+        self._l1_manager = l1_manager
+        self._watermark = watermark
+
+    def on_l1_keys_finish_write_and_reserve_read(self, keys: list[ObjectKey]) -> None:
+        # Only transfers between L1 and L2 finish a write this way.
+        if keys:
+            self._l2_in_use = True
+
+    def on_l1_keys_reserved_write(self, keys: list[ObjectKey]) -> None:
+        if not self._l2_in_use:
+            return
+        # The L1 manager reports a write that did not fit as an empty list.
+        if not keys:
+            self.write_failed = True
+            self.wake.set()
+            return
+        used_bytes, total_bytes = self._l1_manager.get_memory_usage()
+        if used_bytes >= self._watermark * total_bytes:
+            self.wake.set()
+
+    def on_l1_keys_reserved_read(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l1_keys_read_finished(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l1_keys_accessed(self, keys: list[ObjectKey]) -> None:
+        pass
 
 
 class EvictionController(StorageControllerInterface):
@@ -56,6 +114,7 @@ class EvictionController(StorageControllerInterface):
 
     def stop(self) -> None:
         self._stop_flag.set()
+        self._interrupt_wait()
         self._thread.join()
 
     @abstractmethod
@@ -85,6 +144,9 @@ class EvictionController(StorageControllerInterface):
         """
         pass
 
+    def _interrupt_wait(self) -> None:
+        """Wake the loop on stop if it waits on more than the stop flag."""
+
 
 @frozen_interface
 class L1EvictionController(EvictionController):
@@ -107,6 +169,10 @@ class L1EvictionController(EvictionController):
         self._l1_manager = l1_manager
         self._listener = L1EvictionPolicy(self._eviction_policy)
         self._l1_manager.register_listener(self._listener)
+        self._trigger = _L1EvictionTrigger(
+            l1_manager, eviction_config.trigger_watermark
+        )
+        self._l1_manager.register_listener(self._trigger)
         self._event_bus = get_event_bus()
         self._last_extra_log = time.monotonic()
 
@@ -163,12 +229,17 @@ class L1EvictionController(EvictionController):
         watermark = self._eviction_config.trigger_watermark
         eviction_ratio = self._eviction_config.eviction_ratio
 
-        while not self._stop_flag.wait(1):
+        while True:
+            self._trigger.wake.wait(_L1_CHECK_INTERVAL_SECONDS)
+            self._trigger.wake.clear()
+            if self._stop_flag.is_set():
+                return
             used_bytes, total_bytes = self._l1_manager.get_memory_usage()
             if self._eviction_config.extra_logging_enabled:
                 self._maybe_log_memory_usage(used_bytes, total_bytes)
             usage = 0 if total_bytes == 0 else used_bytes / total_bytes
-            if usage < watermark:
+            write_failed = self._trigger.write_failed
+            if usage < watermark and not write_failed:
                 logger.debug(
                     "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
                     usage,
@@ -178,9 +249,10 @@ class L1EvictionController(EvictionController):
                 continue
 
             logger.info(
-                "L1 memory usage %.2f above watermark %.2f; triggering eviction.",
+                "L1 memory usage %.2f, watermark %.2f%s; triggering eviction.",
                 usage,
                 watermark,
+                ", a write did not fit" if write_failed else "",
             )
             actions = self._eviction_policy.get_eviction_actions(
                 eviction_ratio,
@@ -188,7 +260,12 @@ class L1EvictionController(EvictionController):
             )
             for action in actions:
                 self._execute_eviction_action(action)
+            # Writes that failed during the pass did not see the space it freed.
+            self._trigger.write_failed = False
             self._publish_triggered(usage, watermark)
+
+    def _interrupt_wait(self) -> None:
+        self._trigger.wake.set()
 
     def _execute_eviction_action(self, action: EvictionAction) -> None:
         if action.destination == EvictionDestination.DISCARD:

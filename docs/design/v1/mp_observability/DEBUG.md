@@ -86,10 +86,10 @@ triggered  = increase(lmcache_mp_l1_eviction_loop_triggered_total)
 fire_ratio = triggered / ticks   # 0.0 = never fired; 1.0 = fired every cycle
 ```
 
-If `triggered == 0` over a thrash test, the benchmark completed faster
-than the 1Hz polling interval.  Lower `--eviction-trigger-watermark` or
-raise `--eviction-ratio` (or run the workload longer) to see eviction
-engage.
+If `triggered == 0` over a thrash test, usage never reached the watermark, or
+the benchmark loaded nothing from L2 and completed faster than the 1Hz check.  Lower
+`--eviction-trigger-watermark` or raise `--eviction-ratio` (or run the
+workload longer) to see eviction engage.
 
 ## Self-service checklist
 

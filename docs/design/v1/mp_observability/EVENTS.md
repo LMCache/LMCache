@@ -28,8 +28,10 @@ debug level): `L1_KEYS_EVICTED` is reserved for admitted objects, which is
 what the coordinator cache-event reporter and the L1 byte metrics assume.
 
 `L1_EVICTION_LOOP_TICK` fires once per `L1EvictionController._eviction_loop`
-iteration (default ~1Hz).  `triggered` is `True` when `usage >= watermark`
-and the policy ran this cycle, `False` otherwise.
+iteration: at least once per second, and, once an object was loaded from L2,
+also whenever a write reservation leaves usage at the watermark or does not fit.
+`triggered` is `True` when the policy ran this cycle, `False` otherwise.  A pass
+started by a write that did not fit can report `usage < watermark`.
 
 ---
 

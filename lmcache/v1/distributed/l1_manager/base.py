@@ -12,6 +12,7 @@ import weakref
 # First Party
 from lmcache.lmcache_native import TTLLock
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
     L1BackendType,
     L1ManagerId,
@@ -569,9 +570,13 @@ class BaseL1Manager(L1ManagerInterface):
             layout_desc, len(need_to_allocate)
         )
 
+        exceeds_capacity = False
         if err != L1Error.SUCCESS:
             for key, _ in need_to_allocate:
                 ret[key] = (L1Error.OUT_OF_MEMORY, None)
+            object_bytes = get_size_bytes(layout_desc.shapes, layout_desc.dtypes)
+            _, total_bytes = self._memory_manager.get_memory_usage()
+            exceeds_capacity = object_bytes * len(need_to_allocate) > total_bytes
 
             # Free the memory if partial allocation succeeded
             if allocated_objs:
@@ -593,8 +598,11 @@ class BaseL1Manager(L1ManagerInterface):
                 ret[key] = (L1Error.SUCCESS, mem_obj)
                 successful_keys.append(key)
 
-        for listener in self._registered_listeners:
-            listener.on_l1_keys_reserved_write(successful_keys)
+        # An empty list tells eviction that a write needs space. Eviction cannot
+        # make room for a write larger than L1, so do not report that one.
+        if successful_keys or not exceeds_capacity:
+            for listener in self._registered_listeners:
+                listener.on_l1_keys_reserved_write(successful_keys)
         self._event_bus.publish(
             Event(
                 event_type=EventType.L1_WRITE_RESERVED,

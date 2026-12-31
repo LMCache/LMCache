@@ -1179,8 +1179,11 @@ class L1EvictionController(EvictionController):
 ```
 
 Evicts from one L1 manager. It keeps its eviction policy up to date from the L1
-manager's notifications and periodically evicts when L1 usage crosses the
-configured watermark. Its base class `EvictionController` is not frozen, so
+manager's notifications and evicts when L1 usage crosses the configured
+watermark, which it checks once per second. Once an object was loaded from L2,
+it also evicts as soon as a write reservation leaves usage at the watermark or
+does not fit. Before that, evicted objects may be lost, and the periodic check
+alone keeps more of them. Its base class `EvictionController` is not frozen, so
 only the two members above are.
 
 ### `L2EvictionController`
