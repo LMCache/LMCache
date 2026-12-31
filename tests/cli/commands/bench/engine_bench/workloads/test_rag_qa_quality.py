@@ -240,6 +240,59 @@ class TestPromptConstruction:
         total = _PREFIX_TOKENS + _tokens(workload._system_block)
         assert total % _CHUNK == 0
 
+    def test_system_block_aligns_with_template_kwargs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Template kwargs that alter the chat prefix must govern alignment."""
+        align = 64
+        template_kwargs: dict[str, bool | int | str] = {"enable_thinking": False}
+        extra_prefix = "user\n extra prefix words\n"
+        tokenizer = make_fake_tokenizer()
+        captured_kwargs: list[dict[str, object]] = []
+
+        def apply_chat_template(
+            messages: list[dict[str, str]],
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            **kwargs: object,
+        ) -> str:
+            del tokenize, add_generation_prompt
+            captured_kwargs.append(dict(kwargs))
+            prefix = (
+                extra_prefix if kwargs.get("enable_thinking") is False else "user\n"
+            )
+            return prefix + messages[0]["content"] + "\nassistant\n"
+
+        monkeypatch.setattr(tokenizer, "apply_chat_template", apply_chat_template)
+        monkeypatch.setattr(alignment, "_FILLER_VOCAB_SIZE", 200)
+        monkeypatch.setattr(
+            rag_qa_quality, "try_load_tokenizer", lambda _name: tokenizer
+        )
+
+        config = RagQaQualityConfig.resolve(
+            dataset=_write_dataset(tmp_path, _RECORDS),
+            num_samples=1,
+            max_output_length=64,
+            doc_align_tokens=align,
+            template_kwargs=template_kwargs,
+            output_path=str(tmp_path / "out.json"),
+        )
+        workload = RagQaQualityWorkload(
+            config=config,
+            request_sender=MagicMock(),
+            stats_collector=MagicMock(),
+            progress_monitor=MagicMock(),
+            model_name="fake-model",
+            seed=7,
+        )
+
+        assert captured_kwargs == [template_kwargs]
+        prefix_tokens = len(tokenizer.encode(extra_prefix, add_special_tokens=False))
+        system_tokens = len(
+            tokenizer.encode(workload._system_block, add_special_tokens=False)
+        )
+        assert (prefix_tokens + system_tokens) % align == 0
+
     def test_shared_documents_are_padded_once(self, tmp_path, monkeypatch) -> None:
         """A shared passage must stay byte-identical wherever it appears."""
         workload, _ = _make_workload(tmp_path, monkeypatch)

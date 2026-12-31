@@ -82,9 +82,10 @@ class RagQaQualityConfig:
             bool/int/str.  Empty means the model's own template default
             applies.  The workload does not send these itself — the caller
             puts them on the shared ``RequestSender`` as
-            ``chat_template_kwargs``; here they only enter the run
-            fingerprint and the results file, so runs configured differently
-            are not mistaken for comparable.
+            ``chat_template_kwargs``; here they are passed to
+            :class:`ChunkAligner` for chat-template prefix alignment and enter
+            the run fingerprint and the results file, so runs configured
+            differently are not mistaken for comparable.
         output_path: Where the per-sample results JSON is written.
     """
 
@@ -222,7 +223,11 @@ class RagQaQualityWorkload(BaseWorkload):
                 f"--model with a HuggingFace repo ID or a local path."
             )
         self._aligner = ChunkAligner(
-            self._tokenizer, model_name, config.doc_align_tokens, seed
+            self._tokenizer,
+            model_name,
+            config.doc_align_tokens,
+            seed,
+            template_kwargs=config.template_kwargs,
         )
 
         dataset_path = resolve_dataset_path(config.dataset)
