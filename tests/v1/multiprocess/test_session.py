@@ -100,6 +100,116 @@ class TestSession:
         assert store_hashes == all_hashes[1:]
         assert session.num_chunks_processed == 3  # no extra computation
 
+    @pytest.mark.parametrize(
+        "turns",
+        [
+            pytest.param([range(12), [0, 1, 2, 3] + [9] * 6], id="diverged"),
+            pytest.param(
+                [range(12), range(6), [0, 1, 2, 3] + [9] * 10], id="truncated"
+            ),
+        ],
+    )
+    def test_replaced_tokens_drop_stale_hashes(
+        self, session: Session, hasher: TokenHasher, turns: list
+    ) -> None:
+        """A streaming session that truncates and diverges hashes its latest
+        tokens as a new session would; only the shared first chunk is kept."""
+        for tokens in turns:
+            session.set_tokens(pack_token_ids(tokens))
+            session.get_hashes(0)
+        fresh = Session(request_id="fresh", hasher=hasher)
+        fresh.set_tokens(pack_token_ids(turns[-1]))
+        end = len(turns[-1])
+
+        assert session.get_hashes(0) == fresh.get_hashes(0)
+        assert session.get_unfull_chunk_hash(end) == fresh.get_unfull_chunk_hash(end)
+
+    def test_extended_tokens_keep_hashed_chunks(self, session: Session) -> None:
+        session.set_tokens(pack_token_ids(range(8)))
+        hashes = session.get_hashes(0)
+        session.set_tokens(pack_token_ids(range(12)))
+
+        assert session.num_chunks_processed == 2
+        assert session.get_hashes(0, 8) == hashes
+
+    def test_late_prefix_keeps_tokens_and_hashes(self, session: Session) -> None:
+        """A late, shorter prefix (a TP store arriving out of order) changes
+        nothing."""
+        session.set_tokens(pack_token_ids(range(12)))
+        hashes = session.get_hashes(0)
+        session.set_tokens(pack_token_ids(range(4)))
+
+        assert session.num_chunks_processed == 3
+        assert session.get_hashes(0) == hashes
+
+    def test_stores_of_an_append_only_request_are_not_compared(
+        self, session: Session
+    ) -> None:
+        """Only a lookup can change the prompt, so only lookups pay for the
+        comparison with the held tokens."""
+        compared = []
+
+        class Tokens(bytes):
+            def startswith(self, *args) -> bool:
+                compared.append(len(self))
+                return super().startswith(*args)
+
+        for num_tokens, lookup in ((8, True), (12, False), (16, False), (16, True)):
+            packed = Tokens(pack_token_ids(range(num_tokens)))
+            session.set_tokens(packed, lookup)
+            session.get_hashes(0)
+        session.set_tokens(Tokens(pack_token_ids(range(20))))
+
+        assert compared == [8 * 4, 16 * 4]
+        assert session.num_chunks_processed == 4
+
+    @pytest.mark.parametrize(
+        "second",
+        [
+            pytest.param([0, 1, 2, 3, 90, 91, 92, 93], id="diverged"),
+            pytest.param([0, 1, 2, 3], id="truncated"),
+        ],
+    )
+    def test_second_prompt_of_a_request(
+        self, session: Session, hasher: TokenHasher, second: list
+    ) -> None:
+        """A request ID returns with another prompt. A late store of the first
+        prompt and the stores of the second one get their own hashes."""
+        first = list(range(12))
+        grown = second + [80, 81, 82, 83]
+        for tokens, lookup in (
+            (first[:8], True),
+            (first, False),
+            (second, True),
+            (first, False),
+            (grown, False),
+            (first, False),
+            (grown, False),
+        ):
+            session.set_tokens(pack_token_ids(tokens), lookup)
+            expected = hasher.compute_chunk_hashes(tokens)
+            assert session.get_hashes(0, len(tokens)) == expected
+
+    def test_replaced_tokens_keep_client_hashes(self, hasher: TokenHasher) -> None:
+        """Client-computed hashes name their chunks without tokens, so tokens
+        covering only part of them do not drop them."""
+        hashes = hasher.compute_chunk_hashes(list(range(8)))
+        session = Session(request_id="r", hasher=hasher)
+        session.update_from_key(
+            IPCCacheServerKey.from_chunk_hashes(
+                model_name="m",
+                world_size=1,
+                worker_id=0,
+                chunk_hashes=hashes,
+                start=0,
+                end=8,
+                request_id="r",
+            )
+        )
+        session.set_tokens(pack_token_ids(range(4)))
+
+        assert session.get_hashes(0, 8) == hashes
+
 
 class TestSessionManager:
     def test_get_or_create_new(self, session_manager: SessionManager) -> None:

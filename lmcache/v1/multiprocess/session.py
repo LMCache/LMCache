@@ -63,40 +63,57 @@ class Session:
     extras: dict[str, Any] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     lookup_layout: "LayoutDescEntry | None" = None
+    #: Whether a lookup brought tokens that do not extend the held ones.
+    #: ``None`` until the first lookup.
+    _tokens_replaced: bool | None = field(default=None, repr=False)
 
-    def set_tokens(self, packed_token_ids: bytes) -> None:
+    def set_tokens(self, packed_token_ids: bytes, lookup: bool = False) -> None:
         """Update the token sequence without rolling back to an older prefix.
+
+        Cached chunk hashes are kept only up to the first full chunk whose
+        tokens changed; :meth:`get_hashes` computes the later ones again.
+
+        A request changes its prompt with a lookup, and its stores and
+        retrieves only extend the tokens. These are compared with the held
+        tokens only once a lookup has replaced some, because a late store of
+        the old prompt can follow it, and for a request without a lookup.
 
         Args:
             packed_token_ids: Complete packed token sequence, starting at
                 position 0.
+            lookup: Whether the tokens come with a lookup.
         """
         with self._lock:
+            if lookup and not self._tokens_replaced:
+                self._tokens_replaced = not packed_token_ids.startswith(self.tokens)
             # TP stores can arrive out of order. A late prefix must not
             # shrink the session while another rank reads its parent hash.
             if len(packed_token_ids) < len(self.tokens) and self.tokens.startswith(
                 packed_token_ids
             ):
                 return
-            self.tokens = packed_token_ids
+            old_tokens, self.tokens = self.tokens, packed_token_ids
+            if self._tokens_replaced is not False:
+                self._drop_stale_hashes(old_tokens)
 
-    def update_from_key(self, key: IPCCacheServerKey) -> None:
+    def update_from_key(self, key: IPCCacheServerKey, lookup: bool = False) -> None:
         """Take the request's prompt from ``key``: its tokens or its hashes.
 
         For a key carrying client-computed chunk hashes of ``[0, key.end)``,
         the hashes of chunks not hashed yet are appended, as hashing the
-        tokens would have; chunks already hashed keep their hashes, matching
-        the token path, where :meth:`set_tokens` never rehashes them.
+        tokens would have; chunks already hashed keep their hashes.
 
         Args:
             key: Key carrying ``token_bytes`` or ``chunk_hashes``.
+            lookup: Whether the key belongs to a lookup (see
+                :meth:`set_tokens`).
 
         Raises:
             ValueError: If the key's hashes cannot be used (see
                 :meth:`TokenHasher.client_chunk_hashes`).
         """
         if not key.chunk_hashes:
-            self.set_tokens(key.token_bytes)
+            self.set_tokens(key.token_bytes, lookup)
             return
         hashes = self.hasher.client_chunk_hashes(key)
         with self._lock:
@@ -238,6 +255,30 @@ class Session:
             self.last_prefix_hash = h
             self.chunk_hashes.append(h)
             self.num_chunks_processed += 1
+
+    def _drop_stale_hashes(self, old_tokens: bytes) -> None:
+        """Drop the hashes of chunks that no longer hold their old tokens.
+
+        A streaming session can truncate its sequence for a new turn and then
+        diverge. A hash covers its chunk and every chunk before it, so the
+        first changed chunk and all later ones lose theirs. Chunks named by
+        client-computed hashes keep them: tokens do not define those hashes.
+
+        Args:
+            old_tokens: Packed tokens the cached hashes were computed from.
+        """
+        num_hashed = self.num_chunks_processed
+        stride = self.hasher.chunk_size * TOKEN_STRIDE
+        if self.tokens.startswith(old_tokens[: num_hashed * stride]):
+            return
+        kept = min(self.client_hashed_tokens // self.hasher.chunk_size, num_hashed)
+        while kept < num_hashed and self.tokens.startswith(
+            old_tokens[kept * stride : (kept + 1) * stride], kept * stride
+        ):
+            kept += 1
+        del self.chunk_hashes[kept:]
+        self.num_chunks_processed = kept
+        self.last_prefix_hash = self.chunk_hashes[-1] if kept else None
 
     def begin_lookup(
         self, key: IPCCacheServerKey, layout: "LayoutDescEntry | None" = None
