@@ -466,7 +466,7 @@ class LookupMixin:
         )
         row_windows = tuple(row.sliding_window_size for row in spec.key_groups)
         session = self._ctx.session_manager.get_or_create(rid)
-        session.update_from_key(key)
+        session.update_from_key(key, lookup=True)
         session.begin_lookup(key, registration)
         handle = self._ctx.storage_manager.submit_prefetch_task(
             spec,

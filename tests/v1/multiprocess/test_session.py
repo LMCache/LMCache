@@ -142,6 +142,54 @@ class TestSession:
         assert session.num_chunks_processed == 3
         assert session.get_hashes(0) == hashes
 
+    def test_stores_of_an_append_only_request_are_not_compared(
+        self, session: Session
+    ) -> None:
+        """Only a lookup can change the prompt, so only lookups pay for the
+        comparison with the held tokens."""
+        compared = []
+
+        class Tokens(bytes):
+            def startswith(self, *args) -> bool:
+                compared.append(len(self))
+                return super().startswith(*args)
+
+        for num_tokens, lookup in ((8, True), (12, False), (16, False), (16, True)):
+            packed = Tokens(pack_token_ids(range(num_tokens)))
+            session.set_tokens(packed, lookup)
+            session.get_hashes(0)
+        session.set_tokens(Tokens(pack_token_ids(range(20))))
+
+        assert compared == [8 * 4, 16 * 4]
+        assert session.num_chunks_processed == 4
+
+    @pytest.mark.parametrize(
+        "second",
+        [
+            pytest.param([0, 1, 2, 3, 90, 91, 92, 93], id="diverged"),
+            pytest.param([0, 1, 2, 3], id="truncated"),
+        ],
+    )
+    def test_second_prompt_of_a_request(
+        self, session: Session, hasher: TokenHasher, second: list
+    ) -> None:
+        """A request ID returns with another prompt. A late store of the first
+        prompt and the stores of the second one get their own hashes."""
+        first = list(range(12))
+        grown = second + [80, 81, 82, 83]
+        for tokens, lookup in (
+            (first[:8], True),
+            (first, False),
+            (second, True),
+            (first, False),
+            (grown, False),
+            (first, False),
+            (grown, False),
+        ):
+            session.set_tokens(pack_token_ids(tokens), lookup)
+            expected = hasher.compute_chunk_hashes(tokens)
+            assert session.get_hashes(0, len(tokens)) == expected
+
     def test_replaced_tokens_keep_client_hashes(self, hasher: TokenHasher) -> None:
         """Client-computed hashes name their chunks without tokens, so tokens
         covering only part of them do not drop them."""
