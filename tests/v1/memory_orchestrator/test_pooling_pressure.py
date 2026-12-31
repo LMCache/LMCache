@@ -40,13 +40,22 @@ from lmcache.v1.memory_orchestrator.pooling import (
 from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router
 from lmcache.v1.multiprocess.http_reconfigure import ReconfigureInstanceMiddleware
 from tests.v1.distributed.l2_adapters.dax.test_dax_l2_adapter import create_object_key
-from tests.v1.distributed.utils import delete_l1_keys
+from tests.v1.distributed.utils import (
+    delete_l1_keys,
+    l1_managers_of,
+    record_l1_managers,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("RUN_DEVDAX_L1_INTEGRATION") != "1",
     reason="set RUN_DEVDAX_L1_INTEGRATION=1",
 )
 SLOT_BYTES = 4096
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 def test_online_capacity_tracks_workload_pressure(tmp_path: Path) -> None:
@@ -89,7 +98,7 @@ def test_online_capacity_tracks_workload_pressure(tmp_path: Path) -> None:
             shapes=[torch.Size([SLOT_BYTES])], dtypes=[torch.uint8]
         )
         keys = [create_object_key(i, model_name="pool-pressure") for i in range(6)]
-        l1 = manager.l1_managers()[0]
+        (l1,) = l1_managers_of(manager)
         resident, retired = 0, False
         try:
             while not stop.is_set():

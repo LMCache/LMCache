@@ -201,7 +201,7 @@ afterwards.
    every L1 lock and every L2 lock outside the plan, then set both locked maps
    to the plan.
 4. **Reserve** (`_transition_to_load_phase`). For each L2 adapter in the plan,
-   `reserve_write` staging buffers in its affinity L1 manager under a
+   `reserve_write` staging buffers in the L1 manager it loads into under a
    per-request write tag, with retention decided per key by
    `policy.plan_l1_retention` (every key is retained under `NO_LOCK`). For an
    L1 the request may read, it passes `allow_resident=True`, so a key another
@@ -248,8 +248,11 @@ decision: under `prefix` the fold, under `full` every locked cell, under
 **Errors.** Any exception while advancing a request aborts it
 (`_abort_request`): the three maps are walked to return L2 locks, delete
 staging buffers and release L1 read locks, an all-zero result is published,
-and the request is retired. `stop()` does the same for every in-flight
-request. Outstanding adapter tasks are left to complete on their own.
+and the request is retired. An adapter may write a load's staging buffers
+until it reports the load or fails the query, so while other loads of the
+request are in flight all of this waits, and their results are discarded as
+they arrive. `stop()` releases every in-flight request without waiting.
+Outstanding lookup tasks are left to complete on their own.
 
 ## Policy
 
@@ -301,9 +304,9 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
 
 ## Known limitations
 
-- **One L1 manager.** `_get_l2_affinity_manager` returns the only manager;
-  `L1ManagerDescriptor` is the hook for describing managers to the policy once
-  L1-L2 affinity is configurable.
+- **The policy does not see L1 managers.** `_get_load_l1` picks the L1 a request
+  loads into; `L1ManagerDescriptor` is the hook for describing managers to the
+  policy.
 - **Conservative multi-L1 admission.** A lookup-phase request's worst-case
   bytes are charged in full to every L1 manager with an active L2 adapter,
   because which adapter (and so which L1) serves each cell is known only after
@@ -336,6 +339,9 @@ drives the public interface with a real `DramL1Manager` and `MockL2Adapter`:
   cells, `"whole_chunk"` keeps only the columns every row reserved); a key
   another writer admits after the lock pass is still served under both
   `"prefix"` and `"full"`; an L1 hit survives a racing evictor.
+- `TestAbortDuringLoads` — an error on one adapter's load keeps every buffer
+  reserved until the other adapters' loads end, and never waits for a load
+  that already ended.
 - `TestAbandonPrefetchRequest` — abandoning a finished request hands its
   read locks to the caller and drops its result; abandoning one still loading
   hands over nothing, and the request releases its locks and publishes no

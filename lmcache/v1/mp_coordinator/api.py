@@ -13,9 +13,9 @@ from __future__ import annotations
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
 
 # First Party
+from lmcache.v1.distributed.api import CacheEventType as CacheEventType
 from lmcache.v1.distributed.api import (
     EncodedObjectKey,
     ObjectKey,
@@ -35,22 +35,6 @@ CACHE_EVENT_SCHEMA_VERSION = 1
 by ``POST /events``. Bumped when a field is added, removed or changes meaning,
 so an ``events``-level trace file names the shape its records hold and a
 replayer can refuse one it does not understand."""
-
-
-class CacheEventType(str, Enum):
-    """The kind of cache-state change a :class:`CacheEventBatch` reports.
-
-    ``STORE`` commits placements; ``DELETE`` removes them (owners report
-    evictions as deletes); ``ACCESS`` refreshes recency and counts a use
-    without changing placement state. ``CONFIG`` carries no placement at
-    all: it declares one compartment's declared usable capacity, so the
-    fleet view has a denominator for the bytes the other three report.
-    """
-
-    STORE = "store"
-    DELETE = "delete"
-    ACCESS = "access"
-    CONFIG = "config"
 
 
 @dataclass(frozen=True)
@@ -181,7 +165,10 @@ class CacheEventBatch:
             values of the same ``instance_id``.
         seq: Per-``(instance_id, incarnation)`` monotonic batch counter,
             starting at 1.
-        event_type: What happened to every entry in the batch.
+        event_type: What happened to every entry in the batch. ``STORE``
+            and ``DELETE`` add and remove placements, ``ACCESS`` refreshes
+            recency, and ``CONFIG`` declares one compartment's usable
+            capacity. Never ``RESERVE``, which stays inside the server.
         tier: The cache tier the events apply to (``l1`` or ``l2``;
             never ``all``).
         backend: The storage backend within the tier (``"dram"``,
@@ -231,11 +218,13 @@ class CacheEventBatch:
                 on a placement-bearing batch (``store``/``delete``) or on
                 ``config``, ``incarnation``, ``ts``, ``capacity_bytes`` or
                 ``capacity_revision`` is negative, ``seq`` < 1, ``tier`` is
-                not a concrete tier (``l1``/``l2``), or a ``config`` batch
-                carries entries.
+                not a concrete tier (``l1``/``l2``), a ``config`` batch
+                carries entries, or ``event_type`` is ``reserve``.
         """
         if not self.instance_id:
             raise ValueError("instance_id must be non-empty")
+        if self.event_type == CacheEventType.RESERVE:
+            raise ValueError("reserve events stay inside the server")
         if not self.backend and self.event_type != CacheEventType.ACCESS:
             raise ValueError(
                 f"backend must be non-empty for {self.event_type.value} batches"

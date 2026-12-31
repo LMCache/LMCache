@@ -145,7 +145,8 @@ void execute_object_group_transfer(
   const auto do_staging = [&](const std::vector<StagingCopy>& staging) {
     for (const auto& copy : staging) {
       lmcache_memcpy_async(copy.dest, copy.src, copy.nbytes, direction,
-                           copy.host_offset, host_buffer_alignment);
+                           copy.host_offset, host_buffer_alignment,
+                           copy.managed);
     }
   };
 
