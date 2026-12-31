@@ -6,8 +6,7 @@ readonly INTEL_APT_KEY_URL="https://apt.repos.intel.com/oneapi/intel-oneapi-arch
 readonly INTEL_APT_KEY_FINGERPRINT="E9BF0AFC46D6E8B7DA5882F1BAC6F0C353D04109"
 readonly INTEL_APT_KEYSERVER_URL="https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x${INTEL_APT_KEY_FINGERPRINT}"
 readonly INTEL_APT_SOURCE="https://apt.repos.intel.com/oneapi"
-readonly KEYRING_PATH="/usr/share/keyrings/intel-oneapi-archive-keyring.gpg"
-readonly SOURCE_PATH="/etc/apt/sources.list.d/lmcache-oneapi.list"
+readonly INTEL_APT_SOURCE_FILE="lmcache-oneapi.list"
 
 usage() {
     cat <<'EOF'
@@ -89,7 +88,7 @@ select_compiler_version() {
                 dpkg --compare-versions "$candidate" gt "$selected"; }; then
             selected="$candidate"
         fi
-    done < <(apt-cache madison "$package" | awk -F '|' '{
+    done < <(apt-cache "${apt_options[@]}" madison "$package" | awk -F '|' '{
         version = $2
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", version)
         if (version != "") print version
@@ -153,12 +152,28 @@ fi
 echo "Detected DPC++ runtime ${runtime_version} from ${runtime_source}"
 echo "Will select ${compiler_package} to match ${runtime_version} (${runtime_source})."
 
-apt-get update
-apt-get install -y --no-upgrade --no-install-recommends ca-certificates curl gnupg
+apt_workdir="$(mktemp -d)"
+trap 'find "$apt_workdir" -depth -delete' EXIT
+chmod 0755 "$apt_workdir"
+install -d -m 0755 "$apt_workdir/sources" "$apt_workdir/lists"
+for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    if [[ -f "$source" && "${source##*/}" != "$INTEL_APT_SOURCE_FILE" ]] &&
+        ! grep -Fq "${INTEL_APT_SOURCE#https://}" "$source"; then
+        ln -s "$source" "$apt_workdir/sources/"
+    fi
+done
+apt_options=(
+    -o "Dir::Etc::sourceparts=$apt_workdir/sources"
+    -o "Dir::State::lists=$apt_workdir/lists"
+    -o 'Dir::Cache::pkgcache='
+    -o 'Dir::Cache::srcpkgcache='
+)
+apt-get "${apt_options[@]}" update
+apt-get "${apt_options[@]}" install -y --no-upgrade --no-install-recommends \
+    ca-certificates curl gnupg
 
-temporary_key="$(mktemp)"
-temporary_keyring="$(mktemp)"
-trap 'rm -f "$temporary_key" "$temporary_keyring"' EXIT
+temporary_key="$apt_workdir/intel-key"
+keyring="$apt_workdir/intel-keyring.gpg"
 if ! curl --fail --silent --location "$INTEL_APT_KEY_URL" \
     --output "$temporary_key"; then
     echo "Intel key URL unavailable; using its pinned key from Ubuntu keyserver." >&2
@@ -177,12 +192,23 @@ if [[ "$actual_fingerprint" != "$INTEL_APT_KEY_FINGERPRINT" ]]; then
     exit 1
 fi
 
-gpg --batch --yes --dearmor --output "$temporary_keyring" "$temporary_key"
-install -m 0644 "$temporary_keyring" "$KEYRING_PATH"
+gpg --batch --dearmor --output "$keyring" "$temporary_key"
+chmod 0644 "$keyring"
 printf 'deb [arch=amd64 signed-by=%s] %s all main\n' \
-    "$KEYRING_PATH" "$INTEL_APT_SOURCE" >"$SOURCE_PATH"
+    "$keyring" "$INTEL_APT_SOURCE" >"$apt_workdir/sources/$INTEL_APT_SOURCE_FILE"
 
-apt-get update
+# Verify Intel's original indexes before parsing them. Extra blank lines between
+# records can trip APT's parser; only repair the temporary, verified copies.
+apt-get "${apt_options[@]}" -o pkgCacheFile::Generate=false \
+    -o Acquire::GzipIndexes=false -o APT::Update::Error-Mode=any update
+for index in "$apt_workdir/lists"/apt.repos.intel.com_oneapi_dists_all_main_binary-*_Packages; do
+    [[ -f "$index" ]] || continue
+    perl -0777 -pe 's/\n{3,}/\n\n/g' "$index" >"$apt_workdir/normalized"
+    if ! cmp -s "$index" "$apt_workdir/normalized"; then
+        echo "Removed extra blank lines from ${index##*/}."
+        mv "$apt_workdir/normalized" "$index"
+    fi
+done
 
 compiler_package_version="$runtime_version"
 if [[ -z "$runtime_package" ]]; then
@@ -193,16 +219,16 @@ if [[ -z "$runtime_package" ]]; then
 fi
 
 if [[ -z "$compiler_package_version" ]] ||
-    ! apt-cache show "${compiler_package}=${compiler_package_version}" >/dev/null 2>&1; then
+    ! apt-cache "${apt_options[@]}" show "${compiler_package}=${compiler_package_version}" >/dev/null; then
     echo "Intel's APT repository has no ${compiler_package} matching ${runtime_version}." >&2
     echo "Available versions:" >&2
-    apt-cache madison "$compiler_package" >&2 || true
+    apt-cache "${apt_options[@]}" madison "$compiler_package" >&2 || true
     exit 1
 fi
 
 echo "Matching compiler package version: ${compiler_package_version}"
 install_plan="$(
-    apt-get -s --no-upgrade --no-install-recommends install \
+    apt-get "${apt_options[@]}" -s --no-upgrade --no-install-recommends install \
         "${compiler_package}=${compiler_package_version}"
 )"
 echo "APT package changes planned:"
@@ -222,7 +248,7 @@ if [[ -z "$runtime_package" ]] &&
     exit 1
 fi
 
-apt-get install -y --no-upgrade --no-install-recommends \
+apt-get "${apt_options[@]}" install -y --no-upgrade --no-install-recommends \
     "${compiler_package}=${compiler_package_version}"
 
 if [[ -n "$runtime_package" ]]; then

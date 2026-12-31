@@ -244,6 +244,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # Shutdown
     logger.info("Shutting down LMCache HTTP server...")
+    launcher = getattr(app.state, "plugin_launcher", None)
+    if launcher is not None:
+        launcher.stop_plugins()
+    # Stop the bus, which flushes the last cache events, before deregistering:
+    # the coordinator fences our L1 then, and nothing fences what arrives after.
+    get_event_bus().stop()
     coordinator_registration_task = getattr(
         app.state, "coordinator_registration_task", None
     )
@@ -254,10 +260,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     coordinator_client = getattr(app.state, "coordinator_client", None)
     if coordinator_client is not None:
         await coordinator_client.aclose()
-    launcher = getattr(app.state, "plugin_launcher", None)
-    if launcher is not None:
-        launcher.stop_plugins()
-    get_event_bus().stop()
     request_server.close()
     engine.close()
     shutdown_grpc_otel_metrics()
@@ -318,7 +320,8 @@ def run_http_server(
             raise ValueError(
                 "P2P requires a single L1 memory region the transfer channel "
                 "can register; it is incompatible with GDS L1 (--gds-l1-path) "
-                "and Device-DAX L1 (--l1-devdax-path)."
+                "and Device-DAX L1 (--l1-devdax-path), as well as managed "
+                "DRAM (--l1-use-uvm)."
             )
     if mp_config.p2p_config.enable_write:
         if not mp_config.p2p_config.enabled:

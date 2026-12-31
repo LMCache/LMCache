@@ -608,7 +608,9 @@ For **external** native connector plugins (``native_plugin``):
 2. Connector class exposing the 6 required methods (+ optional ``submit_batch_delete`` for eviction)
 3. Python factory class for backend selection
 4. ``pip install -e .`` and configure via ``--l2-adapter`` JSON
-5. Unit tests (see ``examples/lmc_external_native_connector/tests/``)
+5. Unit tests in your package (``TestNativePluginFactory`` in
+   ``tests/v1/distributed/l2_adapters/test_l2_adapter_factory.py`` shows how
+   the factory loads a connector)
 
 
 Built-in Aerospike backend (optional)
@@ -669,5 +671,5 @@ Additional Resources
 - Native plugin adapter source:
   ``lmcache/v1/distributed/l2_adapters/native_connector_l2_adapter.py``
 - Design document:
-  ``lmcache/v1/distributed/l2_adapters/design_docs/plugin.md``
+  ``docs/design/v1/distributed/l2_adapters/plugin.md``
 - RESP backend user guide: :doc:`RESP (Native Redis/Valkey) <../../mp/l2_storage/resp>`
