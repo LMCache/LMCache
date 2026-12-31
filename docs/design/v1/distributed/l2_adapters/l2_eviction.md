@@ -147,7 +147,9 @@ it calls `adapter.get_usage()` which returns
 `(current_usage, usage_after_ongoing_eviction)`. If `current_usage` exceeds
 that adapter's `trigger_watermark`, the policy's
 `get_eviction_actions(eviction_ratio)` is called and the resulting keys are
-passed to `adapter.delete()`.
+passed to `adapter.delete()`. An adapter is skipped while deletions it submitted
+earlier are still running: its usage still includes the bytes they free, so
+another pass would evict too much.
 
 ### Eviction Policy (`eviction_policy/`)
 
@@ -203,8 +205,10 @@ To support eviction in a new adapter:
    without waiting for the backend. Deletion is best-effort. Pinned keys (in use
    by an in-flight load) should be skipped; the eviction controller will retry
    them on the next cycle. An adapter with an event loop submits through
-   `_submit_delete`, which leaves out keys whose deletion is still running: the
-   controller offers a key on every cycle until `on_l2_keys_deleted` arrives.
+   `_submit_delete`, which leaves out keys whose deletion is still running, unless
+   they have been stored again. `_has_running_deletes()` pauses the eviction of the
+   adapter until the deletions end, and `StorageManager.delete_l2_adapter` waits
+   for them before it closes the adapter.
    The Valkey and native connector adapters still wait for the backend inside
    `delete()`; do not copy that.
 

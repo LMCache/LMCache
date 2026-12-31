@@ -15,8 +15,10 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+import asyncio
 import errno
 import os
+import threading
 import time
 
 # Third Party
@@ -25,6 +27,7 @@ import torch
 
 # First Party
 from lmcache import torch_dev, torch_device_type
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.distributed import storage_manager as storage_manager_mod
 from lmcache.v1.distributed.api import (
     MemoryLayoutDesc,
@@ -43,6 +46,7 @@ from lmcache.v1.distributed.config import (
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters import p2p_l2_adapter as p2p_mod
 from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
+from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import FSL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
     FSNativeL2AdapterConfig,
 )
@@ -398,6 +402,42 @@ class TestStorageManagerRuntimeAdapters:
             assert status["store_controller"]["num_l2_adapters"] == 0
             assert status["prefetch_controller"]["num_l2_adapters"] == 0
         finally:
+            sm.close()
+
+    def test_delete_waits_for_running_deletions(
+        self, empty_storage_manager_config, tmp_path
+    ):
+        """Closing would cancel a submitted deletion, so removal drains them."""
+        sm = StorageManager(empty_storage_manager_config)
+        release = threading.Event()
+        try:
+            adapter_id = sm.add_l2_adapter(FSL2AdapterConfig(str(tmp_path)))
+            adapter = adapter_by_id(sm, adapter_id)
+            key = make_object_key(1)
+            path = Path(adapter._key_to_path(key))
+            path.write_bytes(b"x")
+            execute_delete = adapter._execute_delete
+
+            async def held_execute_delete(
+                keys: list[ObjectKey],
+            ) -> tuple[list[ObjectKey], list[int]]:
+                await asyncio.get_running_loop().run_in_executor(None, release.wait)
+                return await execute_delete(keys)
+
+            adapter._execute_delete = held_execute_delete
+            adapter.delete([key])
+
+            with pytest.raises(LMCacheTimeoutError, match="deletions"):
+                sm.delete_l2_adapter(adapter_id, timeout=2.0)
+            assert active_adapter_ids(sm) == {adapter_id}
+            assert path.exists()
+
+            release.set()
+            sm.delete_l2_adapter(adapter_id, timeout=10.0)
+            assert active_adapter_ids(sm) == set()
+            assert not path.exists()
+        finally:
+            release.set()
             sm.close()
 
     def test_delete_keeps_adapter_when_close_fails(

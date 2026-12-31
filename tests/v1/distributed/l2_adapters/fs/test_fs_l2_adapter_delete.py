@@ -9,7 +9,7 @@ accounting and feed the coordinator's cache-event stream.
 
 # Standard
 from collections.abc import Iterator
-from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 import asyncio
@@ -21,9 +21,15 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.config import EvictionConfig
 from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
     FSL2Adapter,
     FSL2AdapterConfig,
+)
+from lmcache.v1.distributed.quota_manager import QuotaManager
+from lmcache.v1.distributed.storage_controllers.eviction_controller import (
+    L2AdapterEvictionState,
+    L2EvictionController,
 )
 from lmcache.v1.memory_management import MemoryObj
 
@@ -123,25 +129,47 @@ def _store_and_wait(
 
 
 def _delete_and_wait(adp: FSL2Adapter, keys: list[ObjectKey]) -> None:
-    """Call ``delete`` and wait until the deletion it submitted has finished.
+    """Call ``delete`` and wait until the removed keys are reported."""
+    adp.delete(keys)
+    assert adp._wait_for_deletes(5.0), "delete did not finish within 5s"
 
-    ``delete`` returns once the removal is submitted; the removed keys are
-    reported from the deletion's done callback, which this wraps to know when
-    it has run.
+
+@contextmanager
+def _held_deletes(
+    adp: FSL2Adapter, removed_first: int = 0
+) -> Iterator[tuple[list[list[ObjectKey]], threading.Event]]:
+    """Hold back every deletion of ``adp`` until the yielded event is set.
+
+    A deletion removes its first ``removed_first`` keys before it is held.
+    Yields the submitted batches and the event.
     """
-    done = threading.Event()
-    report = adp._on_delete_done
+    submitted: list[list[ObjectKey]] = []
+    release = threading.Event()
+    execute_delete = adp._execute_delete
 
-    def _report_then_signal(submitted: list[ObjectKey], fut: Future) -> None:
-        report(submitted, fut)
-        done.set()
+    async def held_execute_delete(
+        keys: list[ObjectKey],
+    ) -> tuple[list[ObjectKey], list[int]]:
+        removed, sizes = await execute_delete(keys[:removed_first])
+        submitted.append(keys)
+        await asyncio.get_running_loop().run_in_executor(None, release.wait)
+        rest, rest_sizes = await execute_delete(keys[removed_first:])
+        return removed + rest, sizes + rest_sizes
 
-    adp._on_delete_done = _report_then_signal  # type: ignore[method-assign]
+    adp._execute_delete = held_execute_delete  # type: ignore[method-assign]
     try:
-        adp.delete(keys)
-        assert done.wait(timeout=5.0), "delete did not finish within 5s"
+        yield submitted, release
     finally:
-        del adp._on_delete_done
+        release.set()
+        adp._wait_for_deletes(5.0)
+        del adp._execute_delete
+
+
+def _wait_for_batches(submitted: list[list[ObjectKey]], n: int) -> None:
+    deadline = time.monotonic() + 5.0
+    while len(submitted) < n and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert len(submitted) == n
 
 
 class TestDelete:
@@ -215,30 +243,15 @@ class TestDelete:
         adp, listener = adapter
         k = _key()
         _store_and_wait(adp, [k], [b"q" * 8])
-        release = threading.Event()
-        execute_delete = adp._execute_delete
-
-        async def blocked_execute_delete(
-            keys: list[ObjectKey],
-        ) -> tuple[list[ObjectKey], list[int]]:
-            await asyncio.get_running_loop().run_in_executor(None, release.wait)
-            return await execute_delete(keys)
-
-        adp._execute_delete = blocked_execute_delete  # type: ignore[method-assign]
-        timer = threading.Timer(2.0, release.set)
-        timer.start()
-        try:
-            start = time.monotonic()
+        with _held_deletes(adp) as (_, release):
             adp.delete([k])
-            assert time.monotonic() - start < 1.0
+            assert adp._has_running_deletes()
+            assert not adp._wait_for_deletes(0.0)
             assert listener.deleted == []
-            deadline = time.monotonic() + 5.0
-            while listener.deleted != [k] and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert listener.deleted == [k]
-        finally:
             release.set()
-            timer.cancel()
+            assert adp._wait_for_deletes(5.0)
+        assert listener.deleted == [k]
+        assert not adp._has_running_deletes()
 
     def test_a_key_is_submitted_once_while_its_deletion_runs(
         self, adapter: AdapterFixture
@@ -248,33 +261,78 @@ class TestDelete:
         adp, listener = adapter
         k1, k2 = _key(b"\x01" * 4), _key(b"\x02" * 4)
         _store_and_wait(adp, [k1, k2], [b"x" * 8, b"y" * 8])
-        release = threading.Event()
-        submitted: list[list[ObjectKey]] = []
-        execute_delete = adp._execute_delete
-
-        async def blocked_execute_delete(
-            keys: list[ObjectKey],
-        ) -> tuple[list[ObjectKey], list[int]]:
-            submitted.append(keys)
-            await asyncio.get_running_loop().run_in_executor(None, release.wait)
-            return await execute_delete(keys)
-
-        adp._execute_delete = blocked_execute_delete  # type: ignore[method-assign]
-        timer = threading.Timer(0.2, release.set)
-        try:
+        with _held_deletes(adp) as (submitted, release):
             adp.delete([k1])
             adp.delete([k1])
-            timer.start()
-            _delete_and_wait(adp, [k1, k2])
-        finally:
+            adp.delete([k1, k2])
             release.set()
-            timer.cancel()
-        assert submitted == [[k1], [k2]]
-        assert listener.deleted == [k1, k2]
+            assert adp._wait_for_deletes(5.0)
+            assert submitted == [[k1], [k2]]
+            assert sorted(listener.deleted, key=str) == [k1, k2]
 
-        _store_and_wait(adp, [k1], [b"x" * 8])
-        _delete_and_wait(adp, [k1])
-        assert submitted[2:] == [[k1]]
+            _store_and_wait(adp, [k1], [b"x" * 8])
+            _delete_and_wait(adp, [k1])
+            assert submitted[2:] == [[k1]]
+
+    def test_a_key_stored_again_is_deleted_again(self, adapter: AdapterFixture) -> None:
+        """A batch can remove one key long before its last one. If that key is
+        stored again meanwhile, its next deletion is a new one."""
+        adp, _ = adapter
+        k1, k2 = _key(b"\x01" * 4), _key(b"\x02" * 4)
+        _store_and_wait(adp, [k1, k2], [b"x" * 8, b"y" * 8])
+        with _held_deletes(adp, removed_first=1) as (submitted, _):
+            adp.delete([k1, k2])
+            _wait_for_batches(submitted, 1)
+            _store_and_wait(adp, [k1], [b"z" * 8])
+            adp.delete([k1])
+            adp.delete([k1])
+            _wait_for_batches(submitted, 2)
+        assert submitted == [[k1, k2], [k1]]
+        assert _lookup_and_wait(adp, [k1, k2]) == [False, False]
+        assert adp.get_usage().total_bytes_used == 0
+
+    def test_a_key_stored_again_is_not_reported_as_deleted(
+        self, adapter: AdapterFixture
+    ) -> None:
+        """The policy has to go on tracking a key that is there."""
+        adp, listener = adapter
+        k1, k2 = _key(b"\x01" * 4), _key(b"\x02" * 4)
+        _store_and_wait(adp, [k1, k2], [b"x" * 8, b"y" * 8])
+        with _held_deletes(adp, removed_first=1) as (submitted, _):
+            adp.delete([k1, k2])
+            _wait_for_batches(submitted, 1)
+            _store_and_wait(adp, [k1], [b"z" * 5])
+        assert listener.deleted == [k2]
+        assert _lookup_and_wait(adp, [k1, k2]) == [True, False]
+        assert adp.get_usage().total_bytes_used == 5
+
+    def test_eviction_waits_for_the_running_deletions(
+        self, adapter: AdapterFixture
+    ) -> None:
+        """Usage includes the bytes of a running deletion, and a read can move
+        its key to the back of the LRU. The next pass must not take another
+        key for it."""
+        adp, _ = adapter
+        config = EvictionConfig(
+            "IsolatedLRU", trigger_watermark=1.0, eviction_ratio=0.25
+        )
+        state = L2AdapterEvictionState(0, adp, config)
+        quota = QuotaManager()
+        quota.set_quota("alice", 35)
+        controller = L2EvictionController([state], quota)
+        keys = [_key(bytes([i]) * 4) for i in range(4)]
+        _store_and_wait(adp, keys, [b"x" * 10] * 4)
+        with _held_deletes(adp) as (submitted, release):
+            controller._check_and_evict(state)
+            _wait_for_batches(submitted, 1)
+            state.listener.on_l2_keys_accessed(submitted[0])
+            controller._check_and_evict(state)
+            release.set()
+            assert adp._wait_for_deletes(5.0)
+            controller._check_and_evict(state)
+            assert adp._wait_for_deletes(5.0)
+        assert [len(batch) for batch in submitted] == [1]
+        assert adp.get_usage().total_bytes_used == 30
 
     def test_a_key_can_be_submitted_again_after_its_deletion_failed(
         self, adapter: AdapterFixture
