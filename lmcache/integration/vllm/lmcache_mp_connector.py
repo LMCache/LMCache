@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Iterable
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 import math
 import sys
@@ -46,6 +47,13 @@ try:
 except ImportError:
     # vLLM without the kv_cache_access hook (vllm-project/vllm#66605).
     KVCacheAccess = None  # type: ignore[assignment,misc]
+
+try:
+    # Third Party
+    from vllm.distributed.kv_events import KVEventOrigin
+except ImportError:
+    # vLLM without the origin field on its KV events.
+    KVEventOrigin = None  # type: ignore[assignment,misc]
 
 
 # Third Party
@@ -102,7 +110,7 @@ from lmcache.v1.common.engine_dtype import (
     kv_dtype_tag_code,
 )
 from lmcache.v1.common.logging import init_logger as lmcache_init_logger
-from lmcache.v1.common.utils import CacheRemoveEvent
+from lmcache.v1.common.utils import CacheEvent, CacheRemoveEvent
 
 try:
     # First Party
@@ -224,6 +232,13 @@ def _worker_extra_config(vllm_config: "VllmConfig") -> dict[str, Any]:
         )
     )
     return {**extra_config, _USE_VMM_API_KEY: use_vmm_api}
+
+
+def _kv_event_origin(event: CacheEvent) -> dict[str, Any]:
+    """The event's origin as a keyword for vLLM versions that have the field."""
+    if KVEventOrigin is None or event.origin is None:
+        return {}
+    return {"origin": KVEventOrigin(**asdict(event.origin))}
 
 
 def _convert_kv_event_hash(block_hash: bytes | int | None) -> bytes | int | None:
@@ -935,6 +950,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 extra_config=vllm_config.kv_transfer_config.kv_connector_extra_config,
                 required_chunk_alignment=scheduler_block_size,
                 enable_kv_events=self._enable_kv_events,
+                enable_kv_event_origins=KVEventOrigin is not None,
                 engine_id=engine_id,
             )
             self.request_trackers: dict[str, LMCacheMPRequestTracker] = {}
@@ -2054,7 +2070,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             ]
             if isinstance(event, CacheRemoveEvent):
                 blocks.append(
-                    BlockRemoved(block_hashes=block_hashes, medium=event.medium)
+                    BlockRemoved(
+                        block_hashes=block_hashes,
+                        medium=event.medium,
+                        **_kv_event_origin(event),
+                    )
                 )
                 continue
             blocks.append(
@@ -2066,6 +2086,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     block_size=event.block_size,
                     medium=event.medium,
                     lora_name=event.lora_name,
+                    **_kv_event_origin(event),
                 )
             )
         return blocks

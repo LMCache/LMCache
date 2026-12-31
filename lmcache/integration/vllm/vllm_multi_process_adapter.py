@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 import enum
@@ -60,6 +60,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import num_packed_tokens
 from lmcache.v1.common.utils import (
     CacheEvent,
+    CacheEventOrigin,
     CacheRemoveEvent,
     CacheStoreEvent,
     LayoutHints,
@@ -619,6 +620,7 @@ class LMCacheMPSchedulerAdapter:
         extra_config: dict[str, Any] | None = None,
         required_chunk_alignment: int | None = None,
         enable_kv_events: bool = False,
+        enable_kv_event_origins: bool = False,
         engine_id: str | None = None,
     ):
         """
@@ -643,6 +645,8 @@ class LMCacheMPSchedulerAdapter:
             required_chunk_alignment: Optional model-derived chunk alignment
                 used to resolve the client effective chunk size.
             enable_kv_events: Subscribe to CPU events on every backing server.
+            enable_kv_event_origins: Put the server's log position on every
+                event. Only for engines whose events have a field for it.
         """
         (
             vllm_block_size,
@@ -745,6 +749,7 @@ class LMCacheMPSchedulerAdapter:
         self._store_request_pending_counts: dict[str, int] = {}
 
         self._kv_events_enabled = enable_kv_events
+        self._kv_event_origins_enabled = enable_kv_event_origins
         # Keep the UUID identity in the existing signed-int64 RPC field.
         self.instance_id: int | None = (
             uuid.uuid4().int & ((1 << 63) - 1) if enable_kv_events else None
@@ -753,6 +758,9 @@ class LMCacheMPSchedulerAdapter:
         self._kv_event_lock = threading.RLock()
         self._kv_event_subscriptions: dict[str, MPKVEventSubscriber] = {}
         self._kv_event_incarnations: dict[str, int | None] = {}
+        # Origin of the last batch per server; None if the server has no ID or
+        # the engine cannot publish an origin.
+        self._kv_event_origins: dict[str, CacheEventOrigin | None] = {}
         # Each server invalidates only the CPU hashes it announced.
         self._announced_kv_hashes: dict[str, set[bytes]] = {}
         if enable_kv_events:
@@ -769,6 +777,7 @@ class LMCacheMPSchedulerAdapter:
             assert self.instance_id is not None
             for url, client in self.req_clients.items():
                 self._kv_event_incarnations[url] = None
+                self._kv_event_origins[url] = None
                 self._announced_kv_hashes[url] = set()
                 self._kv_event_subscriptions[url] = MPKVEventSubscriber(
                     client,
@@ -1238,21 +1247,39 @@ class LMCacheMPSchedulerAdapter:
             self._resync_kv_events(server_url, "server_restart")
         elif result.lost:
             self._resync_kv_events(server_url, "events_lost")
+        # Set after a resync: a withdrawal carries the incarnation it announced.
+        self._kv_event_origins[server_url] = (
+            CacheEventOrigin(result.instance_id, result.incarnation)
+            if self._kv_event_origins_enabled and result.instance_id
+            else None
+        )
         for record in result.events:
             self._apply_kv_event_record(server_url, record)
 
     def _apply_kv_event_record(self, server_url: str, record: KVEventRecord) -> None:
-        """Publish CPU changes once, removing only previously announced hashes."""
+        """Publish CPU changes once, and every eviction that has an origin."""
         if record.medium != "CPU":
             return
         announced = self._announced_kv_hashes[server_url]
+        origin = self._kv_event_origins[server_url]
+        if origin is not None:
+            origin = replace(origin, seq=record.seq)
         if record.kind == KV_EVENT_KIND_REMOVED:
-            hashes = [h for h in record.block_hashes if h in announced]
+            # An idle engine may still hold back the store of a chunk that this
+            # one never announced. With its place in the server's log, the
+            # eviction lets a consumer ignore that store when it arrives.
+            hashes = [
+                h for h in record.block_hashes if origin is not None or h in announced
+            ]
             if not hashes:
                 return
             announced.difference_update(hashes)
             self._buffer_kv_events(
-                [CacheRemoveEvent(block_hashes=list(hashes), medium=record.medium)]
+                [
+                    CacheRemoveEvent(
+                        block_hashes=list(hashes), medium=record.medium, origin=origin
+                    )
+                ]
             )
         elif record.kind == KV_EVENT_KIND_STORED:
             hashes = [h for h in record.block_hashes if h not in announced]
@@ -1269,6 +1296,7 @@ class LMCacheMPSchedulerAdapter:
                         lora_id=None,
                         medium=record.medium,
                         lora_name=None,
+                        origin=origin,
                     )
                 ]
             )
@@ -1280,11 +1308,15 @@ class LMCacheMPSchedulerAdapter:
         self._kv_event_resyncs[reason].inc()
         logger.warning("Resynchronizing CPU KV events after %s", reason)
         if self._announced_kv_hashes[server_url]:
+            origin = self._kv_event_origins[server_url]
+            if origin is not None:
+                origin = replace(origin, withdrawn=True)
             self._buffer_kv_events(
                 [
                     CacheRemoveEvent(
                         block_hashes=sorted(self._announced_kv_hashes[server_url]),
                         medium="CPU",
+                        origin=origin,
                     )
                 ]
             )

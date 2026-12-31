@@ -55,6 +55,38 @@ queued completion cannot reconstruct readiness across a dropped eviction. Every
 required object must subsequently report a committed copy before another Stored
 is emitted.
 
+## Origin of relayed events
+
+Several engines can subscribe to one server, and each of them republishes the
+records on its own KV event stream, late if it is idle. A consumer that reads
+all of these streams cannot order them by the engines' sequence numbers. Every
+batch therefore names the server (`instance_id`), and the vLLM connector puts a
+`KVEventOrigin` on each event it publishes:
+
+| Field | Value |
+| --- | --- |
+| `location` | the server's `instance_id` |
+| `incarnation` | the batch's `incarnation`, new after every server restart |
+| `seq` | the record's `seq`; unset on a withdrawal |
+| `withdrawn` | set when the engine takes back its announcements after a restart, a loss or a closed stream; unset on an eviction |
+
+Every engine relays an eviction, also of a chunk that it never announced: it
+may have joined after the store left the replay window, while an idle engine
+still holds that store back. A withdrawal names only what its engine announced
+and says nothing about the server.
+
+A consumer can keep the last `seq` of a chunk, also after an eviction, and
+ignore a store with a lower one. Each engine relays the log in order, so the
+eviction can be forgotten once every engine on the server has relayed a later
+`seq`.
+
+Set `--instance-id` to a value that survives a restart, for example the node
+name. The default is a new UUID for every start.
+
+vLLM versions without `KVEventOrigin` publish events without an origin. There,
+an engine relays only the evictions of chunks that it announced, because no
+consumer could order the others.
+
 ## Token bindings
 
 A Stored record carries the chunk's tokens and parent hash, so a complete chunk

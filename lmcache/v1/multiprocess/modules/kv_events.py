@@ -141,6 +141,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
     Args:
         ctx: Shared engine context providing the event bus.
         kv_event_log_size: Records retained for replay; zero disables the channel.
+        instance_id: Server identity sent with every batch.
 
     Raises:
         ValueError: If kv_event_log_size is negative.
@@ -163,18 +164,21 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         return cls(
             build_ctx.engine_context,
             kv_event_log_size=build_ctx.mp_config.kv_event_log_size,
+            instance_id=build_ctx.mp_config.instance_id,
         )
 
     def __init__(
         self,
         ctx: MPCacheServerContext,
         kv_event_log_size: int = MPServerConfig.kv_event_log_size,
+        instance_id: str = "",
     ) -> None:
         if kv_event_log_size < 0:
             raise ValueError(
                 f"kv_event_log_size must be >= 0 (got {kv_event_log_size})"
             )
         self._ctx = ctx
+        self._instance_id = instance_id
         self._kv_events_enabled = kv_event_log_size > 0 and bool(
             self._ctx.event_bus.enabled
         )
@@ -347,6 +351,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 next_cursor=next_cursor,
                 lost=lost,
                 events=records,
+                instance_id=self._instance_id,
             )
 
     def _append_kv_event(

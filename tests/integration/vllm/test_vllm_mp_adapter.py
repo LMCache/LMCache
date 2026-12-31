@@ -40,7 +40,11 @@ from lmcache.v1.common.custom_types import (
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
-from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent
+from lmcache.v1.common.utils import (
+    CacheEventOrigin,
+    CacheRemoveEvent,
+    CacheStoreEvent,
+)
 from lmcache.v1.platform.ipc_policy import (
     is_isolated_ipc,
     is_use_vmm_api,
@@ -105,6 +109,7 @@ def _event_adapter(
     parallel_strategy: ParallelStrategy | None = None,
     extra_config: dict | None = None,
     n_servers: int = 1,
+    enable_kv_event_origins: bool = True,
 ) -> tuple[LMCacheMPSchedulerAdapter, MagicMock, list[Callable]]:
     """Use cancellable streams at the stubbed network boundary."""
     _, client, _ = fake_adapter
@@ -151,6 +156,7 @@ def _event_adapter(
         parallel_strategy=parallel_strategy or _parallel_strategy(),
         extra_config=extra_config,
         enable_kv_events=True,
+        enable_kv_event_origins=enable_kv_event_origins,
     )
     assert ready.wait(5)
     return adapter, client, senders
@@ -2575,6 +2581,86 @@ def test_stream_failure_or_loss_withdraws_announced_cpu_placements(
             assert client.subscribe_kv_events.call_args.args[2] == 0
             senders[-1](batch)
             assert isinstance(adapter.get_kv_events()[0], CacheStoreEvent)
+    finally:
+        adapter.shutdown()
+
+
+@pytest.mark.parametrize("reset", ["restart", "lost"])
+def test_cpu_events_carry_the_server_log_position(
+    fake_adapter: tuple,
+    reset: str,
+) -> None:
+    """Relayed events name the server, its incarnation and the record's place."""
+    adapter, _, senders = _event_adapter(fake_adapter)
+    origin = CacheEventOrigin("node-a", 7)
+    batch = KVEventBatch(
+        True,
+        7,
+        9,
+        False,
+        [
+            replace(_event_record(chunk=b"evicted"), seq=4),
+            replace(_event_record("removed", b"evicted"), seq=6),
+            replace(_event_record(chunk=b"held"), seq=9),
+        ],
+        "node-a",
+    )
+    try:
+        senders[-1](batch)
+        assert [event.origin for event in adapter.get_kv_events()] == [
+            replace(origin, seq=seq) for seq in (4, 6, 9)
+        ]
+        incarnation = 8 if reset == "restart" else 7
+        senders[-1](
+            replace(
+                batch,
+                incarnation=incarnation,
+                lost=reset == "lost",
+                events=[replace(_event_record(chunk=b"held"), seq=12)],
+            )
+        )
+        # The withdrawal names the incarnation that the chunk was announced with.
+        assert [event.origin for event in adapter.get_kv_events()] == [
+            replace(origin, withdrawn=True),
+            replace(origin, incarnation=incarnation, seq=12),
+        ]
+        # A server that sends no ID cannot be told apart from others.
+        senders[-1](replace(batch, incarnation=incarnation, instance_id=""))
+        assert {event.origin for event in adapter.get_kv_events()} == {None}
+    finally:
+        adapter.shutdown()
+
+
+def test_an_eviction_is_relayed_without_an_earlier_store(fake_adapter: tuple) -> None:
+    """An engine that joined after the store still passes the eviction on."""
+    adapter, _, senders = _event_adapter(fake_adapter)
+    evicted = replace(_event_record("removed", b"evicted"), seq=30)
+    # The first batch of a late joiner: the log no longer starts at seq 1.
+    batch = KVEventBatch(True, 7, 30, True, [evicted], "node-a")
+    try:
+        senders[-1](batch)
+        assert adapter.get_kv_events() == [
+            CacheRemoveEvent([b"evicted"], "CPU", CacheEventOrigin("node-a", 7, seq=30))
+        ]
+        # Without the server's ID nobody could order it.
+        senders[-1](replace(batch, lost=False, instance_id=""))
+        assert adapter.get_kv_events() == []
+    finally:
+        adapter.shutdown()
+
+
+def test_an_engine_without_origins_relays_only_what_it_announced(
+    fake_adapter: tuple,
+) -> None:
+    """Without an origin nobody could order the eviction of an unseen chunk."""
+    adapter, _, senders = _event_adapter(fake_adapter, enable_kv_event_origins=False)
+    both = replace(_event_record("removed"), block_hashes=[b"unseen", b"chunk"])
+    events = [_event_record("removed", b"unseen"), _event_record(), both]
+    try:
+        senders[-1](KVEventBatch(True, 7, 3, False, events, "node-a"))
+        stored, evicted = adapter.get_kv_events()
+        assert (stored.block_hashes, stored.origin) == ([b"chunk"], None)
+        assert evicted == CacheRemoveEvent([b"chunk"], "CPU")
     finally:
         adapter.shutdown()
 

@@ -1134,6 +1134,17 @@ def test_event_channel_enabled_and_disabled_state(
     )
 
 
+def test_event_batches_name_the_server() -> None:
+    build_ctx = ModuleBuildContext(
+        MagicMock(event_bus=EventBus(EventBusConfig())),
+        MPServerConfig(instance_id="node-a"),
+        CoordinatorConfig(),
+    )
+    module = KVEventModule.create(build_ctx)
+    assert isinstance(module, KVEventModule)
+    assert module.read_kv_events("model", 0, 8).instance_id == "node-a"
+
+
 def test_event_log_validates_arguments() -> None:
     with pytest.raises(ValueError, match="kv_event_log_size"):
         _event_module(size=-1)

@@ -29,6 +29,7 @@ message KVEventBatch {
   int64 next_cursor = 3;
   bool lost = 4;
   repeated KVEventRecord events = 5;
+  string instance_id = 6;
 }
 
 service KVEventService {

@@ -684,7 +684,7 @@ def test_response_encoder_compiles_its_codec_once(
         kv_event_service_pb2.KVEventBatch, KVEventBatch
     )
     record = KVEventRecord(1, "stored", "cpu", "model", [b"h"], None, [1, 2, 3])
-    batch = KVEventBatch(True, 1, 2, False, [record])
+    batch = KVEventBatch(True, 1, 2, False, [record], "node-a")
 
     first = encode(batch).SerializeToString()
     after_first = len(compiled)
