@@ -51,7 +51,11 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
     _MAX_MISSES,
     P2PController,
     _P2PState,
-    _PeerInstance,
+)
+from lmcache.v1.multiprocess.peer_link import (
+    PeerInstance,
+    create_peer_link,
+    transfer_channel,
 )
 import lmcache.v1.memory_management as memory_management
 
@@ -822,8 +826,8 @@ def _peer(
     url: str = "tc-host:9",
     ip: str = "10.0.0.2",
     mq_port: int = 5555,
-) -> _PeerInstance:
-    return _PeerInstance(
+) -> PeerInstance:
+    return PeerInstance(
         instance_id=instance_id,
         ip=ip,
         p2p_advertised_url=url,
@@ -841,9 +845,10 @@ def test_reconcile_adds_new_peer(
     """A newly discovered peer gets one adapter of the load mode's type, with
     the right urls, deadlines and read TTL."""
     controller, ctx = _make_controller()
-    controller._p2p_config = P2PConfig(
+    p2p_config = P2PConfig(
         advertise_url="me:1", load_mode=load_mode, lookup_timeout=7.0, load_timeout=3.0
     )
+    controller._link = create_peer_link(p2p_config, ctx)
     ctx.storage_manager.add_l2_adapter.return_value = 7
 
     controller._apply_state(_P2PState.REGISTERED, {"peerA": _peer("peerA")})
@@ -998,7 +1003,7 @@ def test_startup_needs_one_local_dram_l1_with_a_buffer(
         for i, buffer in enumerate(buffers)
     }
     with (
-        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
+        patch.object(transfer_channel, "initialize_transfer_channel_context") as init,
         pytest.raises(ValueError, match=error),
     ):
         P2PController(
@@ -1017,8 +1022,8 @@ def test_a_borrowing_server_with_too_short_a_read_ttl_refuses_to_start():
     _describe_p2p_l1(ctx, read_ttl_seconds=10)
     config = P2PConfig(advertise_url="me:1", load_mode="gdr", load_timeout=30.0)
     with (
-        patch.object(p2p_controller, "initialize_transfer_channel_context") as init,
-        patch.object(p2p_controller, "delete_transfer_channel_context") as delete,
+        patch.object(transfer_channel, "initialize_transfer_channel_context") as init,
+        patch.object(transfer_channel, "delete_transfer_channel_context") as delete,
         pytest.raises(ValueError, match="l1-read-ttl-seconds"),
     ):
         P2PController(ctx, config, CoordinatorConfig(), instance_id="self")

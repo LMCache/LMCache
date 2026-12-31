@@ -44,6 +44,17 @@ New public classes, in `l2_adapters/cxl_peer_l2_adapter.py`:
 | `CxlPeerL2AdapterConfig` | `PeerL2AdapterConfigBase` subclass registered as `cxl_peer`: the peer's RPC URL, this host's path of the pool device, the peer's `DevDaxSlab`, and the lookup timeout. |
 | `CxlPeerL2Adapter` | `BorrowingPeerL2AdapterBase` subclass. It adds no public method. |
 
+New package `multiprocess/peer_link/`, so that the P2P controller in
+`multiprocess/modules/` names no load mode:
+
+| Name | Contract |
+|---|---|
+| `PeerLink` | What the controller asks about the way peers are linked: the L1 they read (`l1_tags`, `l1_id`), what to start (`start`), which listed servers to connect (`select_peers`), what names a peer's memory (`memory_key`), whether a new peer replaces an old one at once (`takes_over`), the L2 adapter to add (`adapter_config`), and which objects peers can reach (`can_serve`). |
+| `TransferChannelLink` | Load modes `l1` and `gdr`, moved from the controller unchanged. |
+| `CxlPeerLink` | Load mode `cxl`. |
+| `PeerInstance` | Frozen dataclass: a listed server, moved from the controller, with its registration `metadata` and `registration_time`. |
+| `create_peer_link(p2p_config, ctx)` | Picks the link of the configured load mode. |
+
 Changed public interfaces:
 
 | Path | Change | Why |
@@ -89,8 +100,8 @@ copy from it may still be queued.
 
 `--p2p-load-mode cxl` turns it on. The server adds a CXL shadow L1 and
 registers its `DevDaxSlab` (pool, range, read TTL, a session id per process)
-as coordinator metadata. The P2P controller, otherwise the same as for `l1`,
-serves `(CXL, LOCAL)` instead of the DRAM L1, starts no transfer channel, and
+as coordinator metadata. The P2P controller is the same as for `l1`; its
+`CxlPeerLink` serves `(CXL, LOCAL)` instead of the DRAM L1, starts no transfer channel, and
 connects each server of the same pool.
 
 - **Disjoint slabs**: each server writes only its own slab and reads its
