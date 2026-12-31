@@ -24,8 +24,7 @@ interface docstrings. The tests focus on:
 4. reserve_write() - Reserve a staging object per key
    - Returns KEY_NOT_WRITABLE if the key is already resident, or the same
      tag already stages the key
-   - Reserves the leading keys that fit and returns OUT_OF_MEMORY for the
-     rest
+   - Returns OUT_OF_MEMORY if allocation fails
    - Returns SUCCESS and MemoryObj on success; the staging object is owned
      by the tag and invisible until admitted
 
@@ -890,44 +889,16 @@ class TestReserveWrite:
 
         manager.close()
 
-    def test_reserve_write_reserves_the_leading_keys_that_fit(
-        self, small_l1_config, large_layout
-    ):
-        """When only some keys fit, the leading keys are reserved and the
-        rest return OUT_OF_MEMORY."""
+    def test_reserve_write_out_of_memory(self, small_l1_config, large_layout):
+        """Test that reserve_write returns OUT_OF_MEMORY when allocation fails."""
         manager = DramL1Manager(small_l1_config)
         keys = [make_object_key(i) for i in range(10)]
         is_temporary = [False] * 10
 
-        # 10 objects of 8MB do not all fit in 64MB, but some do.
+        # Request more memory than available (8MB * 10 = 80MB > 64MB)
         result = manager.reserve_write(keys, is_temporary, large_layout)
 
-        errors = [result[key][0] for key in keys]
-        num_reserved = errors.count(L1Error.SUCCESS)
-        assert 0 < num_reserved < len(keys)
-        num_failed = len(keys) - num_reserved
-        expected = [L1Error.SUCCESS] * num_reserved
-        expected += [L1Error.OUT_OF_MEMORY] * num_failed
-        assert errors == expected
-        for key in keys[:num_reserved]:
-            assert result[key][1] is not None
-        for key in keys[num_reserved:]:
-            assert result[key][1] is None
-
-        manager.close()
-
-    def test_reserve_write_out_of_memory_when_nothing_fits(self, small_l1_config):
-        """Every key returns OUT_OF_MEMORY when not even one object fits."""
-        manager = DramL1Manager(small_l1_config)
-        keys = [make_object_key(i) for i in range(3)]
-        # One object is 128MB, larger than the whole 64MB L1.
-        too_large_layout = MemoryLayoutDesc(
-            shapes=[torch.Size([4096, 8192])],
-            dtypes=[torch.float32],
-        )
-
-        result = manager.reserve_write(keys, [False] * 3, too_large_layout)
-
+        # All keys should return OUT_OF_MEMORY
         for key in keys:
             assert result[key][0] == L1Error.OUT_OF_MEMORY
             assert result[key][1] is None
