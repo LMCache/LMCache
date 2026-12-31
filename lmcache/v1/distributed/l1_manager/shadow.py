@@ -223,6 +223,23 @@ class ShadowL1Manager(BaseL1Manager):
         """Return 0: placeholders hold no local bytes."""
         return 0
 
+    @l1_mgr_synchronized
+    def delete(
+        self, keys: list[ObjectKey], force: bool = False
+    ) -> dict[ObjectKey, L1Error]:
+        """Delete keys; free dead views whose replacement was freed."""
+        ret = super().delete(keys, force=force)
+        if self._replaced:
+            self._free_replaced_locked()
+        return ret
+
+    @l1_mgr_synchronized
+    def clear(self, force: bool = False) -> None:
+        """Clear views; free dead views whose replacement was freed."""
+        super().clear(force=force)
+        if self._replaced:
+            self._free_replaced_locked()
+
     def close(self) -> None:
         """Release every view, read-locked or not; idempotent. Outstanding
         GPU work is synchronized first so no read lands from a released
