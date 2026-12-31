@@ -7,6 +7,7 @@ from lmcache.v1.distributed.serde.aesgcm import (
 from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
 from lmcache.v1.distributed.serde.base import (
     Deserializer,
+    ObjectGroupKindResolver,
     SerdeConfig,
     SerdeProcessor,
     SerdeTaskId,
@@ -57,6 +58,7 @@ __all__ = [
     "MemoryObjGroup",
     "MultiDeserializer",
     "MultiSerializer",
+    "ObjectGroupKindResolver",
     "SerdeConfig",
     "SerdeProcessor",
     "SerdeTaskId",

@@ -101,8 +101,17 @@ classes and register a factory.
   any safety margin inside this method (the fp8 serializer returns
   `1.5 × num_elements` for exactly this reason).
 - Must only depend on `layout_desc` (shapes + dtypes). The wrapper
-  uses the first object's layout to size temps for the whole batch,
-  so a data-dependent estimate would break all-or-nothing allocation.
+  reserves all temps of a task up front (all-or-nothing), so a
+  data-dependent estimate would break allocation.
+- The wrapper sizes **each temp for its own object**: it calls
+  `SerdeProcessor.estimate_serialized_size_for_keys(layout_desc, [key])`
+  with that object's layout and key, which `AsyncSerdeProcessor` answers
+  with `Serializer.estimate_serialized_size_for_key(layout_desc, key)`.
+  A task may mix layouts -- a prefetch loads every object group of a
+  request in one task, and recurrent state serializes larger than
+  attention KV -- so no object's size may be assumed from another's. The
+  per-key default ignores `key`; codecs that size by object group kind
+  (see below) override it.
 
 ### `Deserializer.deserialize(src, dst, key) -> None`
 
@@ -184,6 +193,68 @@ instance.
 - `estimate_serialized_size` returns `int(total_elements × 1.5)` — the
   exact fp8 size is `num_elements × 1 byte`, and the 1.5× headroom
   absorbs future format changes or alignment padding.
+
+## Recurrent state (hybrid models)
+
+`fp8` and `turboquant` must not quantize Mamba/GDN recurrent state (unscaled
+FP8 underflows small FP32 SSM values). They tell it apart from attention KV
+by the **object group's declared kind** (`AttnWindowDesc.group_kinds`), not
+by shape: single-token attention KV (`[2, L, 1, D]`, SGLang
+`[1, 2 * L, 1, D]`) has the same `num_tokens == 1` geometry.
+
+```
+MPCacheServerContext
+  └─ StorageManager(object_group_kind_resolver=registry.find_object_group_kind)
+       └─ SerdeL2AdapterWrapper ─► SerdeProcessor.set_object_group_kind_resolver
+            └─ Serializer / Deserializer: resolver(key) == "recurrent"?
+```
+
+`LayoutDescRegistry.find_object_group_kind(key)` resolves the kind from
+`(model_name, world size packed in kv_rank, object_group_id)`. Object keys
+carry no engine ID, so when the same model and world size have several
+registrations (engine-ID ones and a legacy one without an engine ID alike),
+the kind resolves only if they all declare the same kind for the group
+(their chunk sizes and other fields may differ); otherwise it is `None`.
+Without a resolver every object is treated as attention KV.
+
+The wrapper does **not** hand the live registry to the codecs. Encode and
+decode run asynchronously after submission, and the last worker of a model
+can unregister in between: a live lookup would then return `None`, and FP8
+would decode a recurrent frame header as FP8 values and report a hit. So:
+
+1. Codecs opt in with `requires_object_group_kind = True` (the
+   `RecurrentStateAware` mixin sets it, so `fp8`, `turboquant` and their
+   `mamba_int8` variants do); `SerdeProcessor.requires_object_group_kind`
+   is true when either codec opts in. For other serdes the wrapper never
+   resolves kinds, so writes the store controller queued before a model's
+   last worker unregistered are still stored.
+2. For an opted-in serde, `submit_store_task` / `submit_load_task` resolve
+   each object group's kind once and pin it (reference counted per group)
+   until the task finishes; the codecs resolve through the pins.
+3. A group with no registered kind at submission fails the store or
+   reports the load as a miss, without touching L2.
+4. Every exit after pinning finalizes the task, which releases its pins --
+   including a size estimate that raises (e.g. TurboQuant rejecting an
+   unsupported layout). A leaked pin would make a re-registration of the
+   group with a different kind fail every later task.
+5. A codec that is asked for a kind its resolver cannot give raises
+   `ValueError` instead of assuming attention KV, so the task fails and a
+   load reports a miss.
+
+Recurrent-state objects are stored as a versioned frame:
+
+```
+[b"LMCRS\0" (6 B) | version (1 B) | encoding (1 B) | payload]
+```
+
+`encoding` is `0` (verbatim) or `1` (opt-in `mamba_int8`: verbatim conv +
+CPU per-row-128 symmetric INT8 FP32 SSM + one FP32 scale per row, ~3.64x
+smaller). The reader dispatches on the stored encoding, so toggling
+`mamba_int8` never misreads an entry. The deserializer rejects any other
+header with `ValueError`, which the wrapper
+reports as a load miss. This invalidates entries written before the frame
+existed (FP32 recurrent state cast to one FP8 byte per element) instead of
+restoring them as corrupted state; bump the version on any layout change.
 
 ## Extension Guide
 
