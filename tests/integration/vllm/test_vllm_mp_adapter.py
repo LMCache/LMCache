@@ -234,6 +234,9 @@ class FakeHeartbeatThread:
         self.calls.append("stop")
         self.stop_requested = True
 
+    def wake(self) -> None:
+        self.calls.append("wake")
+
     def simulate_successful_ping(self) -> None:
         """Mimic one successful heartbeat cycle: on the unhealthy->healthy
         edge the recover callback runs first, and the event is set only
@@ -1708,6 +1711,72 @@ def test_warmup_heartbeat_leaves_a_lost_registration_to_the_first_transfer(
         contexts[1].submit_retrieve.assert_called_once()
     finally:
         adapter.shutdown()
+
+
+@pytest.mark.parametrize("trigger", ["get_finished", "lazy_get_finished", "restore"])
+def test_warmup_heartbeat_recovers_on_step_or_restore(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    """Step poll or wake after sleep ends legacy warmup and re-registers."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    adapter.lazy_offload = trigger == "lazy_get_finished"
+    client = fake_adapter[1]
+    client.ping_registered.return_value.result.side_effect = lambda **kw: (
+        len(contexts) > 1
+    )
+    client.ping.return_value = MagicMock(
+        **{"result.side_effect": lambda **kw: not adapter._kv_caches_released}
+    )
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", HeartbeatThread)
+    adapter.start_heartbeat(warming_up=True)
+    heartbeat = adapter._heartbeat
+    assert heartbeat is not None
+    try:
+        deadline = time.monotonic() + 5
+        while heartbeat.total_runs == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert not adapter.is_healthy and len(contexts) == 1
+        if trigger == "restore":
+            adapter.unregister_kv_caches()
+            adapter.restore_kv_caches()
+        elif trigger == "lazy_get_finished":
+            adapter.get_finished_with_lazy_offload()
+        else:
+            adapter.get_finished(set())
+        assert adapter._health_event.wait(timeout=5)
+        assert adapter.transfer_ctx is contexts[1]
+    finally:
+        adapter.shutdown()
+
+
+@pytest.mark.parametrize("warming_up", [False, True])
+def test_restore_recovers_when_stale_heartbeat_publishes_healthy(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch, warming_up: bool
+) -> None:
+    """Stale health published across restore still probe-fails and re-registers."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    fake_adapter[1].ping.return_value.result.return_value = True
+    monkeypatch.setattr(adapter_mod, "HeartbeatThread", HeartbeatThread)
+    monkeypatch.setattr(HeartbeatThread, "start", lambda self: None)
+    adapter.start_heartbeat(warming_up=warming_up)
+    heartbeat = adapter._heartbeat
+    assert heartbeat is not None
+    adapter.unregister_kv_caches()
+    adapter._health_event.clear()
+    wake = MagicMock()
+    monkeypatch.setattr(heartbeat, "wake", wake)
+    publish = heartbeat._healthy_callback
+
+    def _restore_and_publish() -> bool:
+        adapter.restore_kv_caches()
+        return publish()
+
+    heartbeat.register_healthy_callback(_restore_and_publish)
+    heartbeat._execute()
+    assert adapter.is_healthy and adapter.transfer_ctx is None
+    wake.assert_called_once_with()
+    heartbeat._execute()
+    assert adapter.is_healthy and adapter.transfer_ctx is contexts[1]
 
 
 def test_heartbeat_first_ping_runs_callback_before_setting_event() -> None:

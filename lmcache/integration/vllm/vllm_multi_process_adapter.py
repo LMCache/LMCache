@@ -1680,7 +1680,8 @@ class LMCacheMPWorkerAdapter:
     def start_heartbeat(self, *, warming_up: bool = False) -> None:
         """Start heartbeat once after registration, without waiting for I/O.
 
-        ``warming_up``: only ping; re-register from the first transfer on."""
+        ``warming_up``: only ping until warmup ends (first transfer, step poll,
+        or KV cache restore)."""
         if not warming_up:
             self._ensure_heartbeat_started()
             return
@@ -1739,6 +1740,7 @@ class LMCacheMPWorkerAdapter:
                 mq_timeout. The caches stay unregistered, so calling this
                 again retries.
         """
+        wake_heartbeat = False
         with self._registration_lock:
             if not self._kv_caches_released:
                 return
@@ -1748,10 +1750,14 @@ class LMCacheMPWorkerAdapter:
                     "when it recovers"
                 )
                 self._kv_caches_released = False
-                return
-            logger.info("Registering KV caches again after the engine re-backed them")
-            if self._send_register_kv_caches_request(self.kv_caches):
-                self._kv_caches_released = False
+                wake_heartbeat = True
+            else:
+                logger.info(
+                    "Registering KV caches again after the engine re-backed them"
+                )
+                if self._send_register_kv_caches_request(self.kv_caches):
+                    self._kv_caches_released = False
+        self._end_warmup(force_wake=wake_heartbeat)
 
     def _block_ids_per_group(self, op: LoadStoreOp) -> list[list[int]]:
         return expand_engine_block_ids(self.engine_group_infos, op.block_ids)
@@ -1866,16 +1872,24 @@ class LMCacheMPWorkerAdapter:
         Registration-aware probes recover lost KV state before restoring health.
         The first call also ends the warmup phase.
         """
-        if self._heartbeat is not None and not self._engine_warming_up:
+        if self._heartbeat is None:
+            with self._heartbeat_lock:
+                if self._heartbeat is None:
+                    self._start_heartbeat_locked()
+        self._end_warmup()
+
+    def _end_warmup(self, *, force_wake: bool = False) -> None:
+        """End the warmup phase and wake the heartbeat when recovery is needed."""
+        if not self._engine_warming_up and not force_wake:
             return
         with self._heartbeat_lock:
-            if self._heartbeat is None:
-                self._start_heartbeat_locked()
-            elif self._engine_warming_up:
-                self._engine_warming_up = False
-                if not self.is_healthy:
-                    # Recover now, not at the next interval.
-                    self._heartbeat.wake()
+            was_warming_up = self._engine_warming_up
+            self._engine_warming_up = False
+            if self._heartbeat is not None and (
+                force_wake or (was_warming_up and not self.is_healthy)
+            ):
+                # Recover now, not at the next interval.
+                self._heartbeat.wake()
 
     def _start_heartbeat_locked(self) -> None:
         """Create and start the heartbeat; the caller holds ``_heartbeat_lock``."""
@@ -1898,15 +1912,15 @@ class LMCacheMPWorkerAdapter:
     def _send_registration_probe(self) -> bool | None:
         """Probe primary KV state, except while the engine has released it."""
         with self._registration_lock:
-            context = None if self._kv_caches_released else self.transfer_ctx
+            released = self._kv_caches_released
+            has_kv_caches = bool(self.kv_caches)
+            context = None if released else self.transfer_ctx
         if context is None:
-            return (
-                True
-                if send_ping(
-                    self.req_client, self._heartbeat_interval, self.instance_id
-                )
-                else None
-            )
+            if not send_ping(
+                self.req_client, self._heartbeat_interval, self.instance_id
+            ):
+                return None
+            return released or not has_kv_caches
         registration_type = (
             "register_kv_cache_engine_driven_context"
             if isinstance(context, EngineDrivenTransferContext)
@@ -1944,7 +1958,7 @@ class LMCacheMPWorkerAdapter:
             return False
 
         if self._engine_warming_up:
-            # A lost registration stays unhealthy until the first transfer.
+            # A lost registration stays unhealthy until warmup ends.
             with self._registration_lock:
                 expected = self._kv_caches_released or self.transfer_ctx is not None
             return self._last_probe is True and expected
@@ -2321,6 +2335,7 @@ class LMCacheMPWorkerAdapter:
             take care of deduplicating the request IDs and only return the request
             IDs that have not been returned before.
         """
+        self._end_warmup()
         if self.dispatcher is not None:
             dispatch(
                 self.dispatcher,
@@ -2452,6 +2467,7 @@ class LMCacheMPWorkerAdapter:
                 "get_finished_with_lazy_offload is only available in lazy offload mode"
             )
 
+        self._end_warmup()
         if self.dispatcher is not None:
             dispatch(self.dispatcher, "reclaim")
 
