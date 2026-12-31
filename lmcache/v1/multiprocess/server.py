@@ -75,7 +75,7 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
-from lmcache.v1.multiprocess.object_group_transfer import (
+from lmcache.v1.multiprocess.object_group_transfer.engines import (
     reset_l1_engine_choices,
     use_nic_dma_for_dram_l1,
 )
