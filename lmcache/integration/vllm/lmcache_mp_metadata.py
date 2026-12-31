@@ -286,16 +286,13 @@ class LMCacheMPRequestTracker:
     def num_computed_tokens(self) -> int:
         """Upper bound on the tokens whose KV is in the engine's blocks.
 
-        The APC hit is floored to the hit alignment, so scheduled tokens plus
-        the larger hit can fall short of the engine's real computed position
-        (a partial hybrid hit starts past the floored hit). Taking the max
-        keeps those tokens storable. Both store paths use this one bound.
+        The connector records vLLM's computed position, plus the tokens
+        scheduled in the current step, before either store path runs for a
+        scheduled request. That position already covers the APC and LMCache
+        hits, without the flooring the connector applies to the APC hit for
+        its own bookkeeping, so it is the single bound both store paths use.
         """
-        return max(
-            self.num_scheduled_tokens
-            + max(self.num_vllm_hit_tokens, self.num_lmcache_hit_tokens),
-            self.num_engine_computed_tokens,
-        )
+        return self.num_engine_computed_tokens
 
     def num_allocated_blocks(self) -> dict[int, int]:
         return {
@@ -418,27 +415,8 @@ class LMCacheMPRequestMetadata:
         # NOTE: the invariant here is that `num_stored_tokens` should
         # always be a multiple of `lmcache_tokens_per_chunk`
         # TODO: This should be checked every time we update the num_stored_tokens
-        #
-        # Why computed_tokens uses max(num_vllm_hit_tokens, num_lmcache_hit_tokens):
-        #
-        # Both values represent a prefix of tokens whose KV data is already
-        # available (either from vLLM APC or from LMCache), so they must NOT
-        # be summed (that would double-count the overlapping prefix).
-        #
-        # * num_lmcache_hit_tokens: LMCache-hit tokens are already counted in
-        #   num_stored_tokens (set during lookup), so they must be included
-        #   here to keep the upper bound consistent.  They are NOT re-stored.
-        # * num_vllm_hit_tokens: LMCache stores in units of chunks, so
-        #   num_lmcache_hit_tokens is rounded DOWN to the nearest chunk
-        #   boundary.  When vLLM APC hits more tokens than that rounded value
-        #   (e.g. APC=704 tokens, LMCache=512 tokens after chunk alignment),
-        #   using only num_lmcache_hit_tokens would set the upper bound too
-        #   low and silently skip the APC-hit tokens that fall between the
-        #   two values, causing under-storing.  Taking the max ensures we
-        #   always use the tighter (larger) of the two hit counts.
-        #
-        # Lower bound: vLLM's real computed position. Partial hybrid hits
-        # (e.g. DCP) start past the floored vLLM hit.
+        # vLLM's computed position is the bound. Partial hybrid hits (e.g.
+        # DCP) start past the floored vLLM hit the connector records.
         computed_tokens = tracker.num_computed_tokens()
         # Each group covers ``len(block_ids) * tokens_per_block`` tokens; the
         # storable prefix is bounded by the least-covered group (e.g.

@@ -92,12 +92,12 @@ def test_aligned_hits_are_unchanged():
     assert _store_range(tracker) == (64, 192)
 
 
-def test_without_engine_position_falls_back_to_hits():
-    """No engine position: old bound."""
+def test_without_engine_position_stores_nothing():
+    """No engine position recorded yet: nothing is known computed."""
     tracker = _tracker()
     _lookup(tracker, vllm_hit=112, lmcache_hit=64)
     tracker.increase_num_scheduled_tokens(188)
-    assert _store_range(tracker) == (64, 192)
+    assert _store_range(tracker) is None
 
 
 def test_lookahead_holds_back_chunk_until_next_token_exists():
