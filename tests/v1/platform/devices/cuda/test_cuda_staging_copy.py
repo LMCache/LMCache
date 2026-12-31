@@ -15,18 +15,9 @@ from lmcache.v1.gpu_connector import gpu_ops
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform.devices.cuda import device_ops
 from lmcache.v1.platform.torch_ops import mem_kernels
-
-# The base branch can still use the allocator package from before #7255.
-try:
-    # First Party
-    from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
-except ModuleNotFoundError as exc:
-    if exc.name != "lmcache.v1.memory_allocators":
-        raise
-    # First Party
-    from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
-        LazyMemoryAllocator,
-    )
+from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
+    LazyMemoryAllocator,
+)
 
 
 @pytest.mark.parametrize(
@@ -46,7 +37,7 @@ def test_cuda_pointer_copy_uses_current_stream_and_splits_registrations(
         torch.cuda, "current_stream", lambda: SimpleNamespace(cuda_stream=0x3000)
     )
 
-    device_ops.CudaDeviceOps().lmcache_memcpy_async(
+    device_ops._CudaTorchDeviceOps().lmcache_memcpy_async(
         0x1000, 0x2000, 16, direction, 14, 16
     )
 
@@ -70,7 +61,7 @@ def test_lazy_cuda_staging_preserves_stream_order(
 ) -> None:
     """Lazy staging preserves stream order across a registration boundary."""
     # A fresh ops instance keeps the Python fallback active in native builds.
-    monkeypatch.setattr(gpu_ops, "device_ops", device_ops.CudaDeviceOps())
+    monkeypatch.setattr(gpu_ops, "device_ops", device_ops._CudaTorchDeviceOps())
     registration_size = LazyMemoryAllocator.PIN_CHUNK_SIZE
     allocator = LazyMemoryAllocator(2 * registration_size, 2 * registration_size)
     chunk_bytes = 28 << 20

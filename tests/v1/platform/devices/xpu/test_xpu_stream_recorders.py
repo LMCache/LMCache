@@ -22,7 +22,7 @@ from lmcache.v1.multiprocess.native_completion import (
     submit_callback_to_stream,
 )
 from lmcache.v1.platform.devices.xpu.cache_context import _XpuHostCallbackStream
-from lmcache.v1.platform.devices.xpu.device_ops import XpuDeviceOps
+from lmcache.v1.platform.devices.xpu.device_ops import XpuDeviceOps, _XpuTorchDeviceOps
 
 if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
     pytest.skip("requires an XPU device", allow_module_level=True)
@@ -38,9 +38,8 @@ except ImportError:
 _BUSY_MATMULS = 40
 
 
-def _python_fallback() -> XpuDeviceOps:
-    """An XpuDeviceOps with native ops left unbound."""
-    return XpuDeviceOps()
+def _python_fallback() -> _XpuTorchDeviceOps:
+    return _XpuTorchDeviceOps()
 
 
 def _native() -> Any:

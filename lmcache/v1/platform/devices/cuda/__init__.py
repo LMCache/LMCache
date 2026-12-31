@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 # First Party
+from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform.base.device_spec import DeviceSpec
 from lmcache.v1.platform.base.pin_memory import PinMemoryBackend
 from lmcache.v1.platform.devices.cuda.pin_memory import CudaPinMemoryBackend
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
     from lmcache.v1.platform.base.device_ops import DeviceOps
     from lmcache.v1.platform.base.event_ipc import EventIPCBackend
     from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
+
+logger = init_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Event IPC backend selection
@@ -120,8 +123,19 @@ class CudaDeviceSpec(DeviceSpec):
     @property
     def ops_cls(self) -> type[DeviceOps]:
         # First Party
-        from lmcache.v1.platform.devices.cuda.device_ops import CudaDeviceOps
+        from lmcache.v1.platform.devices.cuda.device_ops import (
+            CudaDeviceOps,
+            _CudaTorchDeviceOps,
+        )
 
+        try:
+            # First Party
+            import lmcache.cuda_ops  # noqa: F401
+        except ModuleNotFoundError as exc:
+            if exc.name != "lmcache.cuda_ops":
+                raise
+            logger.warning("lmcache.cuda_ops is absent. Using CUDA Torch operations.")
+            return _CudaTorchDeviceOps
         return CudaDeviceOps
 
     @property

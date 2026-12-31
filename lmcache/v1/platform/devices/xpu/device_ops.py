@@ -1,11 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""XPU ops backend: bind the SYCL ops over the torch baseline.
-
-:class:`XpuDeviceOps` calls :meth:`bind_native` in :meth:`ensure_native`
-to layer the SYCL extension on top of the torch baseline.  If the extension
-is not built, a warning is logged and the instance stays on the torch
-fallback.
-"""
+"""XPU ops backend: bind the SYCL ops over the torch baseline."""
 
 # Future
 from __future__ import annotations
@@ -18,7 +12,6 @@ from typing import ClassVar
 import torch
 
 # First Party
-from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.ops_types import PageBufferShapeDesc
 from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.device_ops_helper import (
@@ -28,8 +21,6 @@ from lmcache.v1.platform.devices.xpu.tensor_from_ptr import (
     construct_xpu_tensor_from_data_pointer,
 )
 import lmcache.lmcache_native as lmcache_native
-
-logger = init_logger(__name__)
 
 #: Chunks per kernel launch. The SYCL kernel has no per-launch limit; this
 #: matches the CUDA kernel's, and raising it needs validation on XPU hardware.
@@ -49,12 +40,8 @@ def _synchronize_all_xpu_devices() -> None:
         torch.xpu.synchronize(device_index)
 
 
-class XpuDeviceOps(DeviceOps):
+class _XpuTorchDeviceOps(DeviceOps):
     device_type: ClassVar[str] = "xpu"
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._block_transfer_kernel: Callable[..., None] | None = None
 
     def tensor_from_ptr(
         self,
@@ -79,10 +66,6 @@ class XpuDeviceOps(DeviceOps):
     ) -> None:
         """Publish a completion only after prior XPU work finishes.
 
-        Fallback for builds without ``lmcache.xpu_ops``. The native
-        recorder replaces this through :meth:`bind_native` and orders the
-        record with a SYCL queue barrier instead of blocking the caller.
-
         Args:
             stream_ptr: ``sycl::queue *`` of the stream the work was
                 submitted to; the fallback waits on every device instead.
@@ -102,9 +85,6 @@ class XpuDeviceOps(DeviceOps):
     ) -> None:
         """Record an event only after prior XPU work finishes.
 
-        Fallback for builds without ``lmcache.xpu_ops``; see
-        :meth:`record_completion_on_stream`.
-
         Args:
             stream_ptr: ``sycl::queue *`` of the stream the work was
                 submitted to; the fallback waits on every device instead.
@@ -118,21 +98,34 @@ class XpuDeviceOps(DeviceOps):
             stream_ptr, event_type_name, session_id, str_metadata, int_metadata
         )
 
+
+class XpuDeviceOps(DeviceOps):
+    device_type: ClassVar[str] = "xpu"
+
+    def tensor_from_ptr(
+        self,
+        ptr: int,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        return construct_xpu_tensor_from_data_pointer(ptr, shape, dtype, device)
+
     def ensure_native(self) -> None:
         if self._native_bound:
             return
-        try:
-            # First Party
-            import lmcache.xpu_ops as sycl
-        except ImportError:
-            # Not installed: stay on the torch baseline without retrying.
-            self._native_bound = True
-            logger.warning(
-                "lmcache.xpu_ops not built; XpuDeviceOps stays on the "
-                "torch baseline for all ops."
-            )
-            return
-        self._block_transfer_kernel = sycl.multi_layer_block_kv_transfer
+        # First Party
+        import lmcache.xpu_ops as sycl
+
+        self._block_transfer_kernel: Callable[..., None] = (
+            sycl.multi_layer_block_kv_transfer
+        )
+        _ = (
+            sycl.record_completion_on_stream,
+            sycl.drain_recorded_completions,
+            sycl.record_event_on_stream,
+            sycl.drain_recorded_events,
+        )
         self.bind_native(sycl, skip={"multi_layer_block_kv_transfer"})
         self._native_bound = True
 
@@ -148,7 +141,8 @@ class XpuDeviceOps(DeviceOps):
         engine_kv_format: lmcache_native.EngineKVFormat,
         skip_prefix_n_blocks: int,
     ) -> None:
-        args = (
+        transfer_with_address_kernel(
+            self._block_transfer_kernel,
             paged_buffer_ptrs_tensor,
             lmcache_objects_ptrs,
             block_ids,
@@ -158,12 +152,5 @@ class XpuDeviceOps(DeviceOps):
             lmcache_chunk_size,
             engine_kv_format,
             skip_prefix_n_blocks,
-        )
-        if self._block_transfer_kernel is None:
-            super().multi_layer_block_kv_transfer(*args)
-            return
-        transfer_with_address_kernel(
-            self._block_transfer_kernel,
-            *args,
             max_chunks_per_launch=MAX_CHUNKS_PER_LAUNCH,
         )
