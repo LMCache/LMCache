@@ -215,8 +215,7 @@ Consequences:
 `reserve_write` and `PrefetchResult.l1_owners` report. Code outside
 `lmcache/v1/distributed/` addresses an L1 through it:
 
-- The P2P controller's `TransferChannelLink`
-  (`multiprocess/peer_link/transfer_channel.py`) looks for the one entry tagged `MemoryTags(DRAM, LOCAL)`
+- `p2p_controller.py` looks for the one entry tagged `MemoryTags(DRAM, LOCAL)`
   at start and registers its `memory_desc` with the transfer channel (zero
   or several such entries, or a `None` descriptor, fail startup). It checks
   the load timeout against that entry's `read_ttl_seconds` and passes the TTL

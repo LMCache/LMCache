@@ -54,6 +54,7 @@ from lmcache.v1.multiprocess.config import (
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules import p2p_controller
 from lmcache.v1.multiprocess.modules.p2p_controller import P2PController
+from lmcache.v1.multiprocess.plugin_modules.cxl_p2p import CxlP2PController
 from lmcache.v1.platform import current_device_spec
 from tests.v1.distributed.utils import (
     l1_managers_of,
@@ -179,7 +180,7 @@ def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cluste
         managers[name] = manager
         slab = DevDaxSlab.lent_by(config.l1_manager_config, "pool")
         register(name, slab)
-        controllers[name] = P2PController(
+        controllers[name] = CxlP2PController(
             cast(
                 MPCacheServerContext,
                 SimpleNamespace(
@@ -241,7 +242,7 @@ def test_cxl_mode_refuses_an_l1_peers_cannot_borrow_from(tmp_path: Path) -> None
         manager = StorageManager(storage_config)
         try:
             with pytest.raises(ValueError, match=needs):
-                P2PController(
+                CxlP2PController(
                     cast(
                         MPCacheServerContext,
                         SimpleNamespace(
