@@ -26,6 +26,10 @@ from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.engine_context import LayoutDescRegistry
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
 from lmcache.v1.multiprocess.session import SessionManager
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lookup_service_pb2 as lookup_pb,
+)
+from lmcache.v1.transport.grpc.messages import cache_key_to_proto
 
 REQUEST_ID = "req-abandoned"
 CHUNK_SIZE = 256
@@ -73,12 +77,12 @@ def _module_with_unconsumed_lookup(
         end=num_tokens,
         request_id=REQUEST_ID,
     )
-    module.lookup(key, 1)
+    module.lookup(lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=1))
     return module, ctx
 
 
 def _end_session(module: LookupModule, ctx: MagicMock) -> None:
-    module.end_session(REQUEST_ID)
+    module.end_session(lookup_pb.EndSessionRequest(request_id=REQUEST_ID))
 
 
 def _expire_session(module: LookupModule, ctx: MagicMock) -> None:
@@ -119,10 +123,13 @@ def test_ended_request_with_a_consumed_lookup_releases_nothing() -> None:
         l1_owners=OWNERS,
     )
     assert (
-        module.query_prefetch_status(REQUEST_ID).restorable_hit_tokens == 2 * CHUNK_SIZE
+        module.query_prefetch_status(
+            lookup_pb.QueryPrefetchStatusRequest(request_id=REQUEST_ID)
+        ).restorable_hit_tokens
+        == 2 * CHUNK_SIZE
     )
 
-    module.end_session(REQUEST_ID)
+    module.end_session(lookup_pb.EndSessionRequest(request_id=REQUEST_ID))
 
     ctx.storage_manager.abandon_prefetch_task.assert_not_called()
     ctx.storage_manager.finish_read.assert_not_called()
@@ -155,9 +162,11 @@ def test_unregister_during_lookup_keeps_original_readers() -> None:
         return False
 
     ctx.event_bus.has_subscribers.side_effect = retire_a
-    module.lookup(key, 2, engine_id="a")
+    module.lookup(
+        lookup_pb.LookupRequest(key=cache_key_to_proto(key), tp_size=2, engine_id="a")
+    )
     (row,) = ctx.storage_manager.submit_prefetch_task.call_args.args[0].key_groups
-    module.end_session(REQUEST_ID)
+    module.end_session(lookup_pb.EndSessionRequest(request_id=REQUEST_ID))
     assert registry.get_chunk_size("m", 2) == 512
     assert row.num_kv_readers == 2
     ctx.storage_manager.abandon_prefetch_task.assert_called_once_with(

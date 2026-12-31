@@ -39,7 +39,7 @@ message GetQRingRequest {
   optional string engine_id = 3;
 }
 
-// QRingInfo mirrors the Python msgspec.Struct field-by-field.
+// Allocation state and IPC descriptors for a worker's query ring.
 message QRingInfo {
   int64 instance_id = 1;
   int64 worker_id = 2;

@@ -4,9 +4,8 @@
 //
 // Static entry point for out-of-tree server modules: the server-module router
 // built in ext_server_module.py dispatches by method name to the plugin
-// registered under the same name. Unlike every other service, this one is
-// registered through TransportServiceRegistrar rather than by binding a
-// built-in server module, so it carries no @request_handler.
+// registered under the same name. The router binds the regular and
+// client-affinity calls to distinct handler scheduling policies.
 
 syntax = "proto3";
 

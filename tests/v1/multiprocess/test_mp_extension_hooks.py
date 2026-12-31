@@ -95,7 +95,7 @@ def test_retrieve_copies_only_through_the_cache_context(monkeypatch):
     module, _reads, _copied = _make_module(monkeypatch, 3, num_chunks_in_sw=[-1, 1])
     cache_context = module.get_and_touch_context_entry(1).cache_context
 
-    _handle, ok = module.retrieve(
+    _handle, ok = module.retrieve_into_paged_cache(
         key=SimpleNamespace(
             request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
         ),
@@ -111,7 +111,7 @@ def test_retrieve_copies_only_through_the_cache_context(monkeypatch):
 def test_store_copies_only_through_the_cache_context(monkeypatch):
     module, cache_context, _reads, _copied = _make_checkpoint_module(monkeypatch)
 
-    _handle, ok = module.store(
+    _handle, ok, _mask = module.store_with_chunk_mask(
         SimpleNamespace(request_id="req", worker_id=1, has_unfull_chunk=_no_unfull),
         1,
         [[0, 1, 2, 3], [-1, -1, 0, 1], [-1, -1, 2, 3]],
@@ -159,7 +159,7 @@ def test_register_builds_the_context_through_the_hook():
     engine_type = next(iter(mod.EngineType))
 
     with pytest.raises(_StopHere):
-        module.register_kv_cache(
+        module.register_paged_cache(
             7, kv_caches, "m", 1, engine_type, {}, infos, event_profile=None
         )
 
@@ -217,7 +217,7 @@ def _register_with_hook_result(cache_context: Any) -> None:
     module._ctx = MagicMock(default_chunk_size=16)
     module._lock = threading.Lock()
     module._cache_contexts = {}
-    module.register_kv_cache(
+    module.register_paged_cache(
         7, [], "m", 1, next(iter(mod.EngineType)), {}, [], event_profile=None
     )
 

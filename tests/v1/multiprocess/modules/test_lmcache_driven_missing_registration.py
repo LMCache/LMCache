@@ -2,6 +2,7 @@
 """Missing-registration responses for LMCache-driven GPU transfers."""
 
 # Standard
+from typing import Any
 from unittest.mock import MagicMock
 
 # Third Party
@@ -12,6 +13,10 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
+from lmcache.v1.transport.grpc.messages import block_ids_to_proto, cache_key_to_proto
 
 
 def _cache_key(
@@ -50,15 +55,21 @@ def test_missing_registration_returns_terminal_false(method_name: str) -> None:
     producer_event = b"worker-producer-event"
     key = _cache_key(world_size=1, worker_id=0, request_id="request")
 
-    result = getattr(module, method_name)(
-        key,
-        42,
-        [[0]],
-        producer_event,
+    fields: dict[str, Any] = dict(
+        key=cache_key_to_proto(key),
+        instance_id=42,
+        gpu_block_ids=block_ids_to_proto([[0]]),
+        event_ipc_handle=producer_event,
     )
+    if method_name == "store":
+        reply = module.store(lmcache_driven_pb.StoreRequest(**fields))
+    else:
+        reply = module.retrieve(
+            lmcache_driven_pb.RetrieveRequest(**fields, skip_first_n_tokens=0)
+        )
 
     # RETRIEVE answers through a Deferred, completed here before it returns.
     if method_name == "retrieve":
-        result = result.result()
-    assert result == (b"", False)
+        reply = reply.result()
+    assert (reply.result.event_ipc_handle, reply.result.success) == (b"", False)
     module.get_and_touch_context_entry.assert_called_once_with(42)

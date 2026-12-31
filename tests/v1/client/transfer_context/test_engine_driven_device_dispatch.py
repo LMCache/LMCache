@@ -17,6 +17,9 @@ from lmcache.v1.client.transfer_context.base import (
     scatter_cpu_to_paged_kv,
 )
 from lmcache.v1.platform import current_device_spec
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
 import lmcache
 
 
@@ -165,7 +168,11 @@ def test_cpu_context_never_synchronizes_accelerator(
     )
     kv = {"layer_0": torch.arange(512).reshape(2, 4, 4, 2, 8).float()}
     expected = kv["layer_0"].clone()
-    ctx = worker_transfer.EngineDrivenTransferContext(1, MagicMock())
+    req_client = MagicMock()
+    register = req_client.register_kv_cache_engine_driven_context
+    reply = engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+    register.return_value.result.return_value = reply
+    ctx = worker_transfer.EngineDrivenTransferContext(1, req_client)
     ctx.register(kv, "test", 1, 4, 1.0, layout_hints={"kv_layout": "NHD"})
     transport.prepare_store.return_value = None
     transport.commit_store.return_value = True

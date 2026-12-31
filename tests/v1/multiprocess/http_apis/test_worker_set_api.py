@@ -19,6 +19,12 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.server import MPCacheServer
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    lmcache_driven_service_pb2 as lmcache_driven_pb,
+)
 
 
 def test_worker_set_cleanup_in_auto_mode() -> None:
@@ -43,8 +49,18 @@ def test_worker_set_cleanup_in_auto_mode() -> None:
         for _ in range(2):
             assert http.delete("/worker-sets/t%2Fp1").status_code == 204
 
-    for module in (gpu, engine):
-        assert (
-            module.unregister_kv_cache.call_args_list
-            == [call(worker_set_id="t/p1")] * 2
-        )
+    assert (
+        gpu.unregister_kv_cache.call_args_list
+        == [call(lmcache_driven_pb.UnregisterKvCacheRequest(worker_set_id="t/p1"))] * 2
+    )
+    assert (
+        engine.unregister_kv_cache_engine_driven_context.call_args_list
+        == [
+            call(
+                engine_driven_pb.UnregisterKvCacheEngineDrivenContextRequest(
+                    worker_set_id="t/p1"
+                )
+            )
+        ]
+        * 2
+    )

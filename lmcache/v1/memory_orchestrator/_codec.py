@@ -4,12 +4,16 @@
 # Standard
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict
-from typing import TypeVar, cast
+from typing import TypeVar
 
 # Third Party
 from google.protobuf.message import Message
 
 # First Party
+from lmcache.v1.distributed.p2p_messages import (
+    object_key_from_proto,
+    object_key_to_proto,
+)
 from lmcache.v1.memory_orchestrator._proto_gen import memory_orchestrator_pb2 as pb2
 from lmcache.v1.memory_orchestrator.api import (
     DeleteStatus,
@@ -28,10 +32,8 @@ from lmcache.v1.memory_orchestrator.api import (
     WriteRequest,
     WriteStatus,
 )
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
-from lmcache.v1.transport.grpc.proto_codec import (
-    compile_response_decoder_for_type,
-    compile_response_encoder_for_type,
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2,
 )
 
 _WireT = TypeVar("_WireT")
@@ -53,24 +55,6 @@ _DELETE_STATUS_FROM_PROTO = {wire: api for api, wire in _DELETE_STATUS_TO_PROTO.
 def _from_proto(cls: type[_ApiT], msg: Message) -> _ApiT:
     """Build the api dataclass ``cls`` from the same-named fields of ``msg``."""
     return cls(**{f.name: getattr(msg, f.name) for f in msg.DESCRIPTOR.fields})
-
-
-_encode_key = compile_response_encoder_for_type(
-    p2p_service_pb2.ObjectKey, WireObjectKey
-)
-_decode_key = compile_response_decoder_for_type(
-    p2p_service_pb2.ObjectKey, WireObjectKey
-)
-
-
-def _key_to_proto(key: WireObjectKey) -> p2p_service_pb2.ObjectKey:
-    """Convert an object key to its wire form."""
-    return cast(p2p_service_pb2.ObjectKey, _encode_key(key))
-
-
-def _key_from_proto(msg: p2p_service_pb2.ObjectKey) -> WireObjectKey:
-    """Convert a wire object key."""
-    return cast(WireObjectKey, _decode_key(msg))
 
 
 def _handle_to_proto(handle: ExtentHandle | None) -> pb2.Handle | None:
@@ -123,7 +107,7 @@ def envelope_from_proto(msg: pb2.Envelope) -> Envelope:
 def write_request_to_proto(entry: WriteRequest) -> pb2.WriteEntry:
     """Convert a write request to its wire entry."""
     return pb2.WriteEntry(
-        key=_key_to_proto(entry.key),
+        key=object_key_to_proto(entry.key),
         payload_bytes=entry.payload_bytes,
         layout=_layout_to_proto(entry.layout),
     )
@@ -132,7 +116,7 @@ def write_request_to_proto(entry: WriteRequest) -> pb2.WriteEntry:
 def write_request_from_proto(msg: pb2.WriteEntry) -> WriteRequest:
     """Convert a wire write entry."""
     return WriteRequest(
-        key=_key_from_proto(msg.key),
+        key=object_key_from_proto(msg.key),
         payload_bytes=msg.payload_bytes,
         layout=_layout_from_proto(msg.layout),
     )
@@ -140,12 +124,16 @@ def write_request_from_proto(msg: pb2.WriteEntry) -> WriteRequest:
 
 def read_request_to_proto(entry: ReadRequest) -> pb2.ReadEntry:
     """Convert a read request to its wire entry."""
-    return pb2.ReadEntry(key=_key_to_proto(entry.key), reader_count=entry.reader_count)
+    return pb2.ReadEntry(
+        key=object_key_to_proto(entry.key), reader_count=entry.reader_count
+    )
 
 
 def read_request_from_proto(msg: pb2.ReadEntry) -> ReadRequest:
     """Convert a wire read entry."""
-    return ReadRequest(key=_key_from_proto(msg.key), reader_count=msg.reader_count)
+    return ReadRequest(
+        key=object_key_from_proto(msg.key), reader_count=msg.reader_count
+    )
 
 
 def write_grant_to_proto(grant: WriteGrantResult) -> pb2.WriteGrant:
@@ -218,14 +206,14 @@ def delete_keys_to_proto(
     keys: Sequence[WireObjectKey],
 ) -> list[p2p_service_pb2.ObjectKey]:
     """Convert the keys of a delete request to their wire form."""
-    return [_key_to_proto(key) for key in keys]
+    return [object_key_to_proto(key) for key in keys]
 
 
 def delete_keys_from_proto(
     msgs: Iterable[p2p_service_pb2.ObjectKey],
 ) -> list[WireObjectKey]:
     """Convert the wire keys of a delete request."""
-    return [_key_from_proto(msg) for msg in msgs]
+    return [object_key_from_proto(msg) for msg in msgs]
 
 
 def delete_status_to_proto(status: DeleteStatus) -> pb2.DeleteObjectsReply.Status:

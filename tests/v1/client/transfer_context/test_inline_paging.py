@@ -11,8 +11,11 @@ import torch
 # First Party
 from lmcache.v1.client.transfer_context import inline
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
-from lmcache.v1.common.custom_types import PrepareRetrieveResponse
+from lmcache.v1.common.custom_types import IPCCacheServerKey
 from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     decode_tensors,
@@ -22,6 +25,7 @@ from lmcache.v1.transport.tensor_wire import (
 
 SHAPE = (4, 8)
 CHUNK = [torch.full(SHAPE, float(i)) for i in range(5)]
+KEY = IPCCacheServerKey.from_token_ids("model", 1, 0, [1, 2, 3])
 
 
 class _Client:
@@ -31,11 +35,12 @@ class _Client:
         self.groups = groups
         self.pages: list[tuple[int, int, bytes]] = []
 
-    def commit_store(self, _key, _iid, data, start, count) -> MessagingFuture:
-        self.pages.append((start, count, data))
-        return _done(True)
+    def commit_store(self, request: Any) -> MessagingFuture:
+        self.pages.append((request.chunk_start, request.chunk_count, request.data))
+        return _done(engine_driven_pb.CommitStoreResponse(success=True))
 
-    def prepare_retrieve(self, _key, _iid, start, count) -> MessagingFuture:
+    def prepare_retrieve(self, request: Any) -> MessagingFuture:
+        start, count = request.chunk_start, request.chunk_count
         self.pages.append((start, count, b""))
         end = start + count if count else 5
         if self.groups is None:
@@ -50,7 +55,7 @@ class _Client:
                     for ix, ts in self.groups
                 ]
             )
-        return _done(PrepareRetrieveResponse(success=True, data=data))
+        return _done(engine_driven_pb.PrepareRetrieveResponse(success=True, data=data))
 
 
 def _done(value: Any) -> MessagingFuture:
@@ -72,7 +77,7 @@ def two_chunk_pages(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_store_is_sent_in_pages() -> None:
     client = _Client(None)
-    assert _ctx(client).commit_store(cast(Any, None), 1, CHUNK)
+    assert _ctx(client).commit_store(KEY, 1, CHUNK)
     assert [(s, c) for s, c, _ in client.pages] == [(0, 2), (2, 2), (4, 0)]
     sent = [
         decode_tensors(
@@ -89,7 +94,7 @@ def test_store_is_sent_in_pages() -> None:
     # even when its trailing chunks were skipped.
     client = _Client(None)
     groups = [([0, 1, 2], CHUNK[:3]), ([2], CHUNK[2:3])]
-    assert _ctx(client).commit_store(cast(Any, None), 1, groups)
+    assert _ctx(client).commit_store(KEY, 1, groups)
     assert [(s, c) for s, c, _ in client.pages] == [(0, 2), (2, 0)]
     expected = [(torch.Size(SHAPE), torch.float32, 5)] * 2
     last = decode_grouped_tensors(client.pages[1][2], expected=expected)
@@ -98,7 +103,7 @@ def test_store_is_sent_in_pages() -> None:
 
 def test_retrieve_reassembles_pages() -> None:
     client = _Client(None)
-    chunks = _ctx(client).prepare_retrieve(cast(Any, None), 1, 5)
+    chunks = _ctx(client).prepare_retrieve(KEY, 1, 5)
     assert [(s, c) for s, c, _ in client.pages] == [(0, 2), (2, 2), (4, 0)]
     assert chunks is not None
     assert all(torch.equal(a, b) for a, b in zip(chunks, CHUNK, strict=True))
@@ -108,9 +113,7 @@ def test_retrieve_reassembles_pages() -> None:
     groups = [([0, 1, 2, 3, 4], CHUNK), ([3, 4], CHUNK[3:])]
     client = _Client(groups)
     expected = [(torch.Size(SHAPE), torch.float32, 5)] * 2
-    merged = _ctx(client).prepare_retrieve_multigroup(
-        cast(Any, None), 1, expected, [0, 3]
-    )
+    merged = _ctx(client).prepare_retrieve_multigroup(KEY, 1, expected, [0, 3])
     assert [(s, c) for s, c, _ in client.pages] == [(0, 2), (2, 1), (3, 1), (4, 0)]
     assert merged is not None
     assert [ix for ix, _ in merged] == [[0, 1, 2, 3, 4], [3, 4]]

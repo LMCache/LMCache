@@ -7,7 +7,7 @@ from __future__ import annotations
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlparse
 import importlib.util
 import math
@@ -18,6 +18,12 @@ import time
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+
+if TYPE_CHECKING:
+    # First Party
+    from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+        management_service_pb2 as management_pb,
+    )
 
 logger = init_logger(__name__)
 
@@ -36,7 +42,7 @@ _POLL_INTERVAL_SECONDS = 0.5
 _SHUTDOWN_TIMEOUT_SECONDS = 10.0
 
 
-def _load_mp_health_dependencies() -> "_RequestClientFactory":
+def _load_mp_health_dependencies() -> "_RequestClientClass":
     """Load health probe dependencies when a probe is executed.
 
     The request client modules may require torch through transitive imports,
@@ -45,12 +51,12 @@ def _load_mp_health_dependencies() -> "_RequestClientFactory":
     without torch.
 
     Returns:
-        The transport client factory used to send a PING request.
+        The request client class used to send a PING request.
     """
     # First Party
-    from lmcache.v1.client.transport.factory import RequestClientFactory
+    from lmcache.v1.transport.grpc.client import GrpcMultiprocessClient
 
-    return cast(_RequestClientFactory, RequestClientFactory)
+    return cast(_RequestClientClass, GrpcMultiprocessClient)
 
 
 def _build_autostart_config_from_url(
@@ -235,20 +241,20 @@ def _normalize_local_host(server_host: str) -> str:
 
 
 class _MessagingFuture(Protocol):
-    def result(self, timeout: float | None = None) -> object:
+    def result(self, timeout: float | None = None) -> management_pb.PingResponse:
         """Return the completed result, or raise if unavailable."""
 
 
 class _RequestClient(Protocol):
-    def ping(self, instance_id: int | None) -> _MessagingFuture:
+    def ping(self, request: management_pb.PingRequest) -> _MessagingFuture:
         """Probe the server, optionally checking a registered instance."""
 
     def close(self) -> None:
         """Close the request client."""
 
 
-class _RequestClientFactory(Protocol):
-    def create(
+class _RequestClientClass(Protocol):
+    def __call__(
         self,
         server_url: str,
         *,
@@ -538,10 +544,15 @@ def is_mp_server_healthy(
     """
     client: _RequestClient | None = None
     try:
-        factory = _load_mp_health_dependencies()
-        client = factory.create(server_url, api_key=api_key)
-        future = client.ping(None)
-        return bool(future.result(timeout=timeout))
+        client_class = _load_mp_health_dependencies()
+        # First Party
+        from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+            management_service_pb2 as management_pb,
+        )
+
+        client = client_class(server_url, api_key=api_key)
+        future = client.ping(management_pb.PingRequest())
+        return bool(future.result(timeout=timeout).ok)
     except Exception:
         logger.debug("LMCache MP server PING failed", exc_info=True)
         return False

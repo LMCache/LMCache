@@ -16,8 +16,13 @@ import pytest
 # First Party
 from lmcache.v1.common.identity import identity_tags_match
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
-from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import p2p_service_pb2
-from lmcache.v1.transport.grpc.proto_codec import compile_request_codec_for_types
+from lmcache.v1.distributed.p2p_messages import (
+    object_key_from_proto,
+    object_key_to_proto,
+)
+from lmcache.v1.transport.grpc._proto_gen.cache_server.p2p import (
+    p2p_service_pb2,
+)
 from tests.import_utils import lmcache_subprocess_env
 
 
@@ -147,17 +152,25 @@ def test_decoded_key_lists_find_the_original_keys(codec: ModuleType) -> None:
 
 
 def test_grpc_decoded_keys_find_hashed_originals() -> None:
-    encode, decode = compile_request_codec_for_types(
-        p2p_service_pb2.P2pUnlockObjectsRequest, (list[ObjectKey],)
-    )
     keys = [ObjectKey(bytes([i]), "model", 0, tags={"tenant": "a"}) for i in range(4)]
     slots = {key: index for index, key in enumerate(keys)}
     fresh = [ObjectKey(bytes([i]), "model", 0, tags={"tenant": "a"}) for i in range(4)]
 
-    message = encode((keys,), {})
-    (decoded,) = decode(message)
+    message = p2p_service_pb2.P2pUnlockObjectsRequest(
+        keys=[object_key_to_proto(key) for key in keys],
+    )
+    wire = message.SerializeToString()
+    decoded = [
+        object_key_from_proto(key)
+        for key in p2p_service_pb2.P2pUnlockObjectsRequest.FromString(wire).keys
+    ]
 
-    assert message.SerializeToString() == encode((fresh,), {}).SerializeToString()
+    assert (
+        wire
+        == p2p_service_pb2.P2pUnlockObjectsRequest(
+            keys=[object_key_to_proto(key) for key in fresh],
+        ).SerializeToString()
+    )
     assert [slots[key] for key in decoded] == list(range(4))
 
 

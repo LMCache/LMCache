@@ -201,7 +201,8 @@ in its handlers is that socket, not the client.
 Envelope client calls
 ---------------------
 
-``RequestClient`` exposes ``server_module_call``:
+``GrpcMultiprocessClient`` exposes
+``server_module_call``:
 
 .. code-block:: python
 

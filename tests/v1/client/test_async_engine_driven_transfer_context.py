@@ -24,6 +24,9 @@ from lmcache.v1.client.async_engine_driven import (
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    engine_driven_service_pb2 as engine_driven_pb,
+)
 
 
 @dataclass
@@ -193,7 +196,11 @@ def test_submit_retrieve_waits_for_event_before_scatter(
     kv_caches = {
         "layer_0": torch.zeros(2, 4, 4, 2, 8, dtype=torch.float32),
     }
-    ctx = AsyncEngineDrivenTransferContext(1, MagicMock())
+    req_client = MagicMock()
+    register = req_client.register_kv_cache_engine_driven_context
+    reply = engine_driven_pb.RegisterKvCacheEngineDrivenContextResponse()
+    register.return_value.result.return_value = reply
+    ctx = AsyncEngineDrivenTransferContext(1, req_client)
     ctx.register(
         kv_caches,
         model_name="test",

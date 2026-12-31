@@ -55,7 +55,7 @@ message DeviceIpcWrapper {
   bytes descriptor_payload = 1;
 }
 
-// EngineGroupInfo mirrors the Python msgspec.Struct field-by-field.
+// Engine-provided layout and parallelism metadata for a layer group.
 message EngineGroupInfo {
   int64 engine_group_id = 1;
   repeated int64 layer_indices = 2;

@@ -125,7 +125,12 @@ def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     pool = AffinityThreadPool(1, thread_name_prefix="instance")
     yield SimpleNamespace(
         retrieve=lambda: pool.submit(
-            module.retrieve, key, 1, [[0, 1]], b"producer", affinity_key=1
+            module.retrieve_into_paged_cache,
+            key,
+            1,
+            [[0, 1]],
+            b"producer",
+            affinity_key=1,
         ),
         log=log,
         ended=ended,

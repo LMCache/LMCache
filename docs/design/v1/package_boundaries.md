@@ -56,9 +56,8 @@ for small follow-up migrations while existing behavior remains unchanged.
 | Package | Responsibility |
 | --- | --- |
 | `lmcache.v1.client` | Worker registration, subscriptions, transfer lifecycle and other inference-worker workflows. |
-| `lmcache.v1.client.transport` | Outbound RPC calls, pending requests, polling and client-side connection cleanup. |
 | `lmcache.v1.common` | DTOs, key/layout descriptions and pure helpers needed by both endpoints. It must not depend on endpoint implementations or become a home for platform code. |
-| `lmcache.v1.transport` | Operation IDs, protobuf schemas/bindings, framing, shared serialization and error envelopes used by both endpoints. It must not own sockets, listeners, request execution or service business logic. |
+| `lmcache.v1.transport` | Protobuf schemas/bindings, the generic gRPC client, framing, shared serialization and error envelopes used by both endpoints. It must not own listeners, request execution or service business logic. |
 | `lmcache.v1.platform` | Device detection, device operations, IPC primitives and platform plugins. Its existing path remains stable; the client wheel includes only its proven client-required closure. |
 | `lmcache.integration` | Inference-engine adapters. Their existing public paths remain stable and supported integrations are included without making every engine dependency mandatory. |
 | `lmcache.sdk` | Public programmatic client API. Its existing path remains stable and it is included after server-only dependencies leave its import closure. |

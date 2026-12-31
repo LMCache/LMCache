@@ -53,6 +53,14 @@ from lmcache.v1.multiprocess.modules.p2p_controller import (
     _PeerInstance,
 )
 import lmcache.v1.memory_management as memory_management
+from tests.v1.multiprocess.transport_test_utils import (
+    in_process_peer,
+    peer_finish_write,
+    peer_lookup,
+    peer_query,
+    peer_reserve,
+    peer_unlock,
+)
 
 _INVALID = TransferChannelAddress(offset=-1, size=0)
 _DRAM_LOCAL = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
@@ -139,20 +147,20 @@ def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
     keys = [_make_key(0), _make_key(1)]
     layout = _make_layout_desc()
     group_layout_descs = {0: layout}
-    task_id = controller.p2p_lookup_and_lock(keys, group_layout_descs)
+    task_id = peer_lookup(in_process_peer(controller), keys, group_layout_descs)
 
     assert task_id == 0
     (spec,), _kwargs = ctx.storage_manager.submit_prefetch_task.call_args
     assert [row.keys for row in spec.key_groups] == [keys]
     assert [row.object_group_id for row in spec.key_groups] == [0]
-    assert spec.key_groups[0].layout_desc is layout
+    assert spec.key_groups[0].layout_desc == layout
     assert spec.allowed_l1_memory_tags == frozenset(
         {MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)}
     )
     assert spec.allowed_l2_memory_tags == frozenset()
     assert spec.fetching_policy == "full"
     # A second call gets a distinct id.
-    assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == 1
+    assert peer_lookup(in_process_peer(controller), keys, group_layout_descs) == 1
 
 
 def test_lookup_and_lock_rows_in_first_seen_order() -> None:
@@ -170,14 +178,14 @@ def test_lookup_and_lock_rows_in_first_seen_order() -> None:
         _make_key(2, object_group_id=1),
         _make_key(3, object_group_id=0),
     ]
-    controller.p2p_lookup_and_lock(keys, layouts)
+    peer_lookup(in_process_peer(controller), keys, layouts)
 
     (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
     assert [row.object_group_id for row in spec.key_groups] == [1, 0]
     assert spec.key_groups[0].keys == [keys[0], keys[2]]
     assert spec.key_groups[1].keys == [keys[1], keys[3]]
-    assert spec.key_groups[0].layout_desc is layouts[1]
-    assert spec.key_groups[1].layout_desc is layouts[0]
+    assert spec.key_groups[0].layout_desc == layouts[1]
+    assert spec.key_groups[1].layout_desc == layouts[0]
     assert spec.fetching_policy == "full"
 
 
@@ -208,7 +216,7 @@ def test_lookup_and_lock_serves_mixed_replication_requester_rows() -> None:
     )
     keys = [key for row in requester_rows for key in row.keys]
 
-    controller.p2p_lookup_and_lock(keys, layouts)
+    peer_lookup(in_process_peer(controller), keys, layouts)
 
     ctx.storage_manager.submit_prefetch_task.assert_called_once()
     (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
@@ -231,9 +239,9 @@ def test_lookup_and_lock_uneven_rows_report_misses() -> None:
         _make_key(1, object_group_id=0),
         _make_key(2, object_group_id=1),
     ]
-    task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    task_id = peer_lookup(in_process_peer(controller), keys, layouts)
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert controller.p2p_query_lookup_results(task_id) == [_INVALID] * 3
+    assert peer_query(in_process_peer(controller), task_id) == [_INVALID] * 3
 
 
 def test_lookup_and_lock_uneven_kv_rank_rows_report_misses() -> None:
@@ -246,9 +254,9 @@ def test_lookup_and_lock_uneven_kv_rank_rows_report_misses() -> None:
         ObjectKey(chunk_hash=b"c1", model_name="m", kv_rank=0, object_group_id=0),
         ObjectKey(chunk_hash=b"c0", model_name="m", kv_rank=1, object_group_id=0),
     ]
-    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    task_id = peer_lookup(in_process_peer(controller), keys, {0: _make_layout_desc()})
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert controller.p2p_query_lookup_results(task_id) == [_INVALID] * 3
+    assert peer_query(in_process_peer(controller), task_id) == [_INVALID] * 3
 
 
 def test_lookup_and_lock_key_without_layout_reports_miss():
@@ -256,11 +264,13 @@ def test_lookup_and_lock_key_without_layout_reports_miss():
     manager and resolves to a miss."""
     controller, ctx = _make_controller()
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
-    task_id = controller.p2p_lookup_and_lock(
-        [_make_key(0, object_group_id=3)], {0: _make_layout_desc()}
+    task_id = peer_lookup(
+        in_process_peer(controller),
+        [_make_key(0, object_group_id=3)],
+        {0: _make_layout_desc()},
     )
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert controller.p2p_query_lookup_results(task_id) == [_INVALID]
+    assert peer_query(in_process_peer(controller), task_id) == [_INVALID]
 
 
 def test_lookup_and_lock_empty_keys_completes_immediately():
@@ -269,10 +279,10 @@ def test_lookup_and_lock_empty_keys_completes_immediately():
     controller, ctx = _make_controller()
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(0)])
 
-    task_id = controller.p2p_lookup_and_lock([], {0: _make_layout_desc()})
+    task_id = peer_lookup(in_process_peer(controller), [], {0: _make_layout_desc()})
 
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert controller.p2p_query_lookup_results(task_id) == []
+    assert peer_query(in_process_peer(controller), task_id) == []
 
 
 def test_query_lookup_results_builds_addresses_for_prefix():
@@ -283,14 +293,14 @@ def test_query_lookup_results_builds_addresses_for_prefix():
     ctx.storage_manager.submit_prefetch_task.return_value = handle
 
     keys = [_make_key(0), _make_key(1), _make_key(2)]
-    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    task_id = peer_lookup(in_process_peer(controller), keys, {0: _make_layout_desc()})
 
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(3, 2)])
     obj0 = MagicMock(shm_offset=100, shm_byte_length=10)
     obj1 = MagicMock(shm_offset=200, shm_byte_length=20)
     ctx.storage_manager.unsafe_read.return_value = ([keys[0], keys[1]], [obj0, obj1])
 
-    addresses = controller.p2p_query_lookup_results(task_id)
+    addresses = peer_query(in_process_peer(controller), task_id)
     assert addresses == [
         TransferChannelAddress(offset=100, size=10),
         TransferChannelAddress(offset=200, size=20),
@@ -306,7 +316,7 @@ def test_query_lookup_results_builds_addresses_for_sparse_hits():
     ctx.storage_manager.submit_prefetch_task.return_value = handle
 
     keys = [_make_key(0), _make_key(1), _make_key(2)]
-    task_id = controller.p2p_lookup_and_lock(keys, {0: _make_layout_desc()})
+    task_id = peer_lookup(in_process_peer(controller), keys, {0: _make_layout_desc()})
 
     found = Bitmap(3)
     found.batched_set([0, 2])
@@ -315,7 +325,7 @@ def test_query_lookup_results_builds_addresses_for_sparse_hits():
     obj2 = MagicMock(shm_offset=300, shm_byte_length=30)
     ctx.storage_manager.unsafe_read.return_value = ([keys[0], keys[2]], [obj0, obj2])
 
-    addresses = controller.p2p_query_lookup_results(task_id)
+    addresses = peer_query(in_process_peer(controller), task_id)
     ctx.storage_manager.unsafe_read.assert_called_once_with(
         [keys[0], keys[2]], l1_owners=dict.fromkeys([keys[0], keys[2]], _L1_ID)
     )
@@ -340,7 +350,7 @@ def test_query_lookup_results_multi_group_addresses_in_request_order():
         _make_key(2, object_group_id=1),  # row 0 (group 1), col 1
         _make_key(3, object_group_id=0),  # row 1 (group 0), col 1
     ]
-    task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    task_id = peer_lookup(in_process_peer(controller), keys, layouts)
 
     row_g1 = Bitmap(2)
     row_g1.set(1)  # keys[2] found
@@ -350,7 +360,7 @@ def test_query_lookup_results_multi_group_addresses_in_request_order():
     obj2 = MagicMock(shm_offset=200, shm_byte_length=20)
     ctx.storage_manager.unsafe_read.return_value = ([keys[2], keys[1]], [obj2, obj1])
 
-    addresses = controller.p2p_query_lookup_results(task_id)
+    addresses = peer_query(in_process_peer(controller), task_id)
     ctx.storage_manager.unsafe_read.assert_called_once_with(
         [keys[2], keys[1]], l1_owners=dict.fromkeys([keys[2], keys[1]], _L1_ID)
     )
@@ -388,7 +398,7 @@ def test_query_lookup_results_interleaved_kv_ranks_in_request_order() -> None:
         key(b"c1", 1, 0),  # row (0, 1), col 1
         key(b"c1", 0, 1),  # row (1, 0), col 1
     ]
-    task_id = controller.p2p_lookup_and_lock(keys, layouts)
+    task_id = peer_lookup(in_process_peer(controller), keys, layouts)
     (spec,), _ = ctx.storage_manager.submit_prefetch_task.call_args
     assert [row.keys for row in spec.key_groups] == [
         [keys[0], keys[3]],
@@ -408,7 +418,7 @@ def test_query_lookup_results_interleaved_kv_ranks_in_request_order() -> None:
     objs = [MagicMock(shm_offset=100 * i, shm_byte_length=i) for i in (3, 1, 2, 5)]
     ctx.storage_manager.unsafe_read.return_value = (found, objs)
 
-    addresses = controller.p2p_query_lookup_results(task_id)
+    addresses = peer_query(in_process_peer(controller), task_id)
     ctx.storage_manager.unsafe_read.assert_called_once_with(
         found, l1_owners=dict.fromkeys(found, _L1_ID)
     )
@@ -428,20 +438,22 @@ def test_query_lookup_results_exactly_once():
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
         total_requested_keys=1
     )
-    task_id = controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+    task_id = peer_lookup(
+        in_process_peer(controller), [_make_key(0)], {0: _make_layout_desc()}
+    )
 
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
 
-    assert controller.p2p_query_lookup_results(task_id) == [
+    assert peer_query(in_process_peer(controller), task_id) == [
         TransferChannelAddress(offset=-1, size=0)
     ]
-    assert controller.p2p_query_lookup_results(task_id) is None
+    assert peer_query(in_process_peer(controller), task_id) is None
 
 
 def test_query_lookup_results_unknown_task():
     """Querying an unknown task id returns None."""
     controller, _ = _make_controller()
-    assert controller.p2p_query_lookup_results(999) is None
+    assert peer_query(in_process_peer(controller), 999) is None
 
 
 def test_query_lookup_results_in_progress():
@@ -451,13 +463,15 @@ def test_query_lookup_results_in_progress():
     ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
         total_requested_keys=1
     )
-    task_id = controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+    task_id = peer_lookup(
+        in_process_peer(controller), [_make_key(0)], {0: _make_layout_desc()}
+    )
 
     ctx.storage_manager.query_prefetch_status.return_value = None
-    assert controller.p2p_query_lookup_results(task_id) is None
+    assert peer_query(in_process_peer(controller), task_id) is None
     # Job is still alive; status flips to done on the next poll.
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
-    assert controller.p2p_query_lookup_results(task_id) is not None
+    assert peer_query(in_process_peer(controller), task_id) is not None
 
 
 class _FakeClock:
@@ -482,22 +496,22 @@ def test_abandoned_lookup_is_dropped_after_lookup_timeout(
         total_requested_keys=1
     )
     layouts = {0: _make_layout_desc()}
-    abandoned = controller.p2p_lookup_and_lock([_make_key(0)], layouts)
+    abandoned = peer_lookup(in_process_peer(controller), [_make_key(0)], layouts)
 
     # Still within the timeout: a new lookup keeps the old job.
     clock.now += P2PConfig().lookup_timeout - 1
-    controller.p2p_lookup_and_lock([_make_key(1)], layouts)
+    peer_lookup(in_process_peer(controller), [_make_key(1)], layouts)
     assert controller.report_status()["active_p2p_lookup_jobs"] == 2
     ctx.storage_manager.query_prefetch_status.assert_not_called()
 
     # Past the timeout: the next lookup drops the abandoned job only.
     clock.now += 2
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
-    controller.p2p_lookup_and_lock([_make_key(2)], layouts)
+    peer_lookup(in_process_peer(controller), [_make_key(2)], layouts)
     assert controller.report_status()["active_p2p_lookup_jobs"] == 2
     ctx.storage_manager.query_prefetch_status.assert_called_once()
     ctx.storage_manager.finish_read.assert_not_called()
-    assert controller.p2p_query_lookup_results(abandoned) is None
+    assert peer_query(in_process_peer(controller), abandoned) is None
 
 
 def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch):
@@ -511,24 +525,24 @@ def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch)
     )
     timeout = P2PConfig().lookup_timeout
     layouts = {0: _make_layout_desc()}
-    controller.p2p_lookup_and_lock([_make_key(0)], layouts)
+    peer_lookup(in_process_peer(controller), [_make_key(0)], layouts)
 
     # First scan: the expired job is still running, so it is kept.
     clock.now += timeout + 1
     ctx.storage_manager.query_prefetch_status.return_value = None
-    controller.p2p_lookup_and_lock([_make_key(1)], layouts)
+    peer_lookup(in_process_peer(controller), [_make_key(1)], layouts)
     assert controller.report_status()["active_p2p_lookup_jobs"] == 2
 
     # Within one timeout of that scan, lookups do not scan again.
     ctx.storage_manager.query_prefetch_status.reset_mock()
     ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
-    controller.p2p_lookup_and_lock([_make_key(2)], layouts)
+    peer_lookup(in_process_peer(controller), [_make_key(2)], layouts)
     assert controller.report_status()["active_p2p_lookup_jobs"] == 3
     ctx.storage_manager.query_prefetch_status.assert_not_called()
 
     # The next scan finds it finished and drops only that job.
     clock.now += timeout
-    controller.p2p_lookup_and_lock([_make_key(3)], layouts)
+    peer_lookup(in_process_peer(controller), [_make_key(3)], layouts)
     assert controller.report_status()["active_p2p_lookup_jobs"] == 3
     ctx.storage_manager.query_prefetch_status.assert_called_once()
 
@@ -537,7 +551,7 @@ def test_unlock_objects_calls_finish_read():
     """p2p_unlock_objects releases the keys in the local DRAM L1 by id."""
     controller, ctx = _make_controller()
     keys = [_make_key(0), _make_key(1)]
-    controller.p2p_unlock_objects(keys)
+    peer_unlock(in_process_peer(controller), keys)
     ctx.storage_manager.finish_read.assert_called_once_with(
         keys, l1_owners=dict.fromkeys(keys, _L1_ID)
     )
@@ -546,7 +560,7 @@ def test_unlock_objects_calls_finish_read():
 def test_unlock_objects_empty_is_noop():
     """Unlocking an empty key list does nothing."""
     controller, ctx = _make_controller()
-    controller.p2p_unlock_objects([])
+    peer_unlock(in_process_peer(controller), [])
     ctx.storage_manager.finish_read.assert_not_called()
 
 
@@ -560,7 +574,7 @@ def test_reserve_write_returns_one_address_per_key_in_request_order():
         {keys[1]: _L1_ID},
     )
 
-    addresses = controller.p2p_reserve_write(keys, _make_layout_desc())
+    addresses = peer_reserve(in_process_peer(controller), keys, _make_layout_desc())
 
     assert addresses == [
         _INVALID,
@@ -572,7 +586,9 @@ def test_reserve_write_returns_one_address_per_key_in_request_order():
 def test_finish_write_rejects_mismatched_lengths():
     controller, _ctx = _make_controller()
     with pytest.raises(ValueError):
-        controller.p2p_finish_write([_make_key(0), _make_key(1)], [True])
+        peer_finish_write(
+            in_process_peer(controller), [_make_key(0), _make_key(1)], [True]
+        )
 
 
 @pytest.fixture
@@ -672,9 +688,12 @@ def test_received_objects_land_in_the_p2p_l1(
     controller = _controller_on(storage_manager)
     keys = [_make_key(0), _make_key(1)]
 
-    addresses = controller.p2p_reserve_write(keys, _make_layout_desc())
+    addresses = peer_reserve(in_process_peer(controller), keys, _make_layout_desc())
     assert all(address.is_valid() for address in addresses)
-    assert controller.p2p_finish_write(keys, [True, True]) == [True, True]
+    assert peer_finish_write(in_process_peer(controller), keys, [True, True]) == [
+        True,
+        True,
+    ]
 
     assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == keys
     assert _resident_keys(storage_manager, keys, _CXL_LOCAL) == []
@@ -688,17 +707,22 @@ def test_failed_writes_leave_no_reservation_behind(
     storage_manager = storage_with_p2p_l1_second
     controller = _controller_on(storage_manager)
     keys = [_make_key(0), _make_key(1)]
-    addresses = controller.p2p_reserve_write(keys, _make_layout_desc())
+    addresses = peer_reserve(in_process_peer(controller), keys, _make_layout_desc())
     assert all(address.is_valid() for address in addresses)
     reserved_bytes = storage_manager.get_l1_usage()[0]
 
-    assert controller.p2p_finish_write(keys, [True, False]) == [True, False]
+    assert peer_finish_write(in_process_peer(controller), keys, [True, False]) == [
+        True,
+        False,
+    ]
 
     assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == [keys[0]]
     assert _write_locked_counts(storage_manager) == [0, 0]
     assert 2 * storage_manager.get_l1_usage()[0] == reserved_bytes
     # The discarded key can be written again.
-    assert controller.p2p_reserve_write([keys[1]], _make_layout_desc())[0].is_valid()
+    assert peer_reserve(in_process_peer(controller), [keys[1]], _make_layout_desc())[
+        0
+    ].is_valid()
 
 
 def test_partial_reserve_writes_only_the_keys_not_resident(
@@ -708,14 +732,16 @@ def test_partial_reserve_writes_only_the_keys_not_resident(
     storage_manager = storage_with_p2p_l1_second
     controller = _controller_on(storage_manager)
     keys = [_make_key(0), _make_key(1)]
-    controller.p2p_reserve_write(keys[:1], _make_layout_desc())
-    controller.p2p_finish_write(keys[:1], [True])
+    peer_reserve(in_process_peer(controller), keys[:1], _make_layout_desc())
+    peer_finish_write(in_process_peer(controller), keys[:1], [True])
 
-    resident, reserved = controller.p2p_reserve_write(keys, _make_layout_desc())
+    resident, reserved = peer_reserve(
+        in_process_peer(controller), keys, _make_layout_desc()
+    )
 
     assert not resident.is_valid()
     assert reserved.is_valid()
-    assert controller.p2p_finish_write(keys[1:], [True]) == [True]
+    assert peer_finish_write(in_process_peer(controller), keys[1:], [True]) == [True]
     assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == keys
     assert _write_locked_counts(storage_manager) == [0, 0]
 
@@ -735,14 +761,18 @@ def test_peer_write_and_local_store_of_a_key_do_not_disturb_each_other(
 
     def reserve(peer: bool) -> None:
         if peer:
-            address = controller.p2p_reserve_write(keys, _make_layout_desc())[0]
+            address = peer_reserve(
+                in_process_peer(controller), keys, _make_layout_desc()
+            )[0]
             assert address.is_valid()
         else:
             local_owners.update(_reserve_local_store(storage_manager, keys))
 
     def commit(peer: bool) -> None:
         if peer:
-            assert controller.p2p_finish_write(keys, [True]) == [True]
+            assert peer_finish_write(in_process_peer(controller), keys, [True]) == [
+                True
+            ]
         else:
             storage_manager.finish_write(keys, local_owners)
 
@@ -767,13 +797,15 @@ def test_late_peer_reply_leaves_a_local_store_of_the_key_alone(
     storage_manager = storage_with_p2p_l1_second
     controller = _controller_on(storage_manager)
     keys = [_make_key(0)]
-    assert controller.p2p_reserve_write(keys, _make_layout_desc())[0].is_valid()
+    assert peer_reserve(in_process_peer(controller), keys, _make_layout_desc())[
+        0
+    ].is_valid()
     storage_manager.delete_keys(
         keys, l1_memory_tags=frozenset({_DRAM_LOCAL}), l2_memory_tags=None, force=True
     )
     local_owners = _reserve_local_store(storage_manager, keys)
 
-    controller.p2p_finish_write(keys, [peer_write_ok])
+    peer_finish_write(in_process_peer(controller), keys, [peer_write_ok])
 
     assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == []
     assert sum(_write_locked_counts(storage_manager)) == 1
@@ -788,12 +820,14 @@ def test_finish_write_does_not_detect_a_lost_reservation(
     storage_manager = storage_with_p2p_l1_second
     controller = _controller_on(storage_manager)
     keys = [_make_key(0)]
-    assert controller.p2p_reserve_write(keys, _make_layout_desc())[0].is_valid()
+    assert peer_reserve(in_process_peer(controller), keys, _make_layout_desc())[
+        0
+    ].is_valid()
     storage_manager.delete_keys(
         keys, l1_memory_tags=frozenset({_DRAM_LOCAL}), l2_memory_tags=None, force=True
     )
 
-    assert controller.p2p_finish_write(keys, [True]) == [True]
+    assert peer_finish_write(in_process_peer(controller), keys, [True]) == [True]
     assert _resident_keys(storage_manager, keys, _DRAM_LOCAL) == []
 
 
@@ -804,7 +838,7 @@ def test_report_status_counts_active_jobs():
         total_requested_keys=1
     )
     assert controller.report_status()["active_p2p_lookup_jobs"] == 0
-    controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+    peer_lookup(in_process_peer(controller), [_make_key(0)], {0: _make_layout_desc()})
     status = controller.report_status()
     assert status["active_p2p_lookup_jobs"] == 1
     assert status["p2p_enabled"] is False

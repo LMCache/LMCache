@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """Generate Python gRPC bindings from LMCache service schemas.
 
-Each ``_proto_gen`` package mirrors the ``protos`` directory next to it.
-Without arguments this builds every package in ``GENERATED_PACKAGES``; pass
-package names to build only those. Run it as a file from the repository root,
+Each ``_proto_gen`` package mirrors the ``protos`` directory next to it, and
+every such pair under ``lmcache`` is built. Pass package names to build only
+those. Run it as a file from the repository root,
 the way ``setup.py`` and CI do::
 
     python lmcache/v1/transport/grpc/_proto_gen/_generate.py
@@ -19,10 +19,24 @@ import sys
 GENERATED_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = GENERATED_DIR.parents[4]
 GENERATED_PACKAGE = "lmcache.v1.transport.grpc._proto_gen"
-GENERATED_PACKAGES = (
-    GENERATED_PACKAGE,
-    "lmcache.v1.memory_orchestrator._proto_gen",
-)
+
+
+def _find_generated_packages() -> tuple[str, ...]:
+    """Return every ``_proto_gen`` package with a ``protos`` directory beside it.
+
+    The transport package comes first because the others may import its
+    schemas.
+    """
+    found = {
+        ".".join(path.relative_to(PROJECT_ROOT).parts)
+        for path in (PROJECT_ROOT / "lmcache").rglob("_proto_gen")
+        if (path / "__init__.py").is_file() and (path.parent / "protos").is_dir()
+    }
+    found.discard(GENERATED_PACKAGE)
+    return (GENERATED_PACKAGE, *sorted(found))
+
+
+GENERATED_PACKAGES = _find_generated_packages()
 
 SPDX_HEADER = "# SPDX-License-Identifier: Apache-2.0\n"
 MYPY_IGNORE = "# mypy: ignore-errors\n"
@@ -143,8 +157,8 @@ def generate(generated_package: str = GENERATED_PACKAGE) -> None:
             root. Defaults to the multiprocess transport bindings.
 
     Note:
-        Generate the multiprocess bindings before the memory orchestrator,
-        which imports its P2P messages. ``GENERATED_PACKAGES`` has this order.
+        Generate the transport bindings first: other packages may import
+        their schemas. ``GENERATED_PACKAGES`` has this order.
 
     Raises:
         RuntimeError: If no schemas exist, compilation fails, or a generated
@@ -159,7 +173,7 @@ def generate(generated_package: str = GENERATED_PACKAGE) -> None:
     # Third Party
     from grpc_tools import protoc
 
-    # The orchestrator imports the P2P key and layout schemas.
+    # Other packages may import the transport schemas.
     transport_proto_dir = _package_dir(GENERATED_PACKAGE).parent / "protos"
     module_packages: dict[str, str] = {}
     for source_dir, package in (

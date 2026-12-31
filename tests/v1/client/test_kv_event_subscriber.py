@@ -2,7 +2,7 @@
 """Subscriber lifetime and ordering through the public stream/client boundary."""
 
 # Standard
-from dataclasses import replace
+from dataclasses import asdict, replace
 from unittest.mock import MagicMock
 import queue
 import subprocess
@@ -20,7 +20,13 @@ from lmcache.v1.client.kv_event_subscriber import (
 )
 from lmcache.v1.common.custom_types import KVEventBatch, KVEventRecord
 from lmcache.v1.transport.futures import MessagingStream
-from lmcache.v1.transport.request_client import RequestClient
+from lmcache.v1.transport.grpc._proto_gen.cache_server.client import (
+    kv_event_service_pb2 as kv_event_pb,
+)
+
+_REQUEST = kv_event_pb.SubscribeKvEventsRequest(
+    instance_id=41, model_name="model", cursor=0, max_events=1024
+)
 
 
 def test_import_does_not_load_inference_engines() -> None:
@@ -54,17 +60,17 @@ class EventChannel:
         self.cancelled = threading.Event()
         self.subscribed = threading.Event()
         self.reading = threading.Event()
-        self.client = MagicMock(spec=RequestClient)
+        self.client = MagicMock()
         self.client.subscribe_kv_events.side_effect = self.subscribe
 
-    def subscribe(self, *args: object) -> MessagingStream[KVEventBatch]:
+    def subscribe(self, *args: object) -> MessagingStream[kv_event_pb.KVEventBatch]:
         """Record the receiving thread and return a blocking cancellable stream."""
         self.receivers.append(threading.current_thread())
         self.attempts.append(time.monotonic())
         self.subscribed.set()
         return MessagingStream(self.read, self.cancel)
 
-    def read(self, closed: threading.Event) -> KVEventBatch:
+    def read(self, closed: threading.Event) -> kv_event_pb.KVEventBatch:
         """Read a batch, propagate an injected failure, or finish on cancellation."""
         self.reading.set()
         value = self.inbox.get(timeout=5)
@@ -72,7 +78,7 @@ class EventChannel:
             raise StopIteration
         if isinstance(value, Exception):
             raise value
-        return value
+        return kv_event_pb.KVEventBatch(**asdict(value))
 
     def cancel(self) -> None:
         """Wake a blocked read and record stream cancellation."""
@@ -102,7 +108,7 @@ def test_batches_keep_payload_and_order() -> None:
             [batch] for batch in batches
         ]
         assert subscriber.drain() == []
-        channel.client.subscribe_kv_events.assert_called_once_with(41, "model", 0, 1024)
+        channel.client.subscribe_kv_events.assert_called_once_with(_REQUEST)
     finally:
         subscriber.close()
     subscriber.close()
@@ -134,7 +140,7 @@ def test_stream_end_and_disconnect_replay_after_interruptible_delay(
         assert time.monotonic() - start >= 0.9
         assert channel.client.subscribe_kv_events.call_count == 2
         assert all(
-            call.args == (41, "model", 0, 1024)
+            call.args == (_REQUEST,)
             for call in channel.client.subscribe_kv_events.call_args_list
         )
     finally:
@@ -258,7 +264,7 @@ def test_close_cancels_stream_returned_by_inflight_subscription() -> None:
     entered = threading.Event()
     release = threading.Event()
 
-    def subscribe(*args: object) -> MessagingStream[KVEventBatch]:
+    def subscribe(*args: object) -> MessagingStream[kv_event_pb.KVEventBatch]:
         entered.set()
         assert release.wait(5)
         return channel.subscribe(*args)

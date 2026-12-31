@@ -5,6 +5,7 @@
 from abc import abstractmethod
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from types import ModuleType
 from typing import Any
 import threading
 
@@ -19,8 +20,10 @@ from lmcache.v1.multiprocess.transport.grpc_impl.server_handlers import (
     bind_module_handlers,
     build_service_handlers,
 )
+from lmcache.v1.transport.grpc._proto_gen.cache_server import client as client_services
 from lmcache.v1.transport.grpc.descriptors import (
     ServiceBinding,
+    client_method_name,
     get_service_bindings,
 )
 from lmcache.v1.transport.grpc.endpoint import parse_grpc_target
@@ -43,13 +46,13 @@ class GrpcMultiprocessServerBase(RequestServer):
         max_gpu_workers: int,
         grpc_server_workers: int,
         authentication: APIKeyVerifier | None = None,
-        rpc_client: type | None = None,
+        service_package: ModuleType = client_services,
     ) -> None:
         if max_cpu_workers <= 0:
             raise ValueError("max_cpu_workers must be greater than 0")
         init_logger("grpc")
         self._bind_url = bind_url
-        self._rpc_client = rpc_client
+        self._service_package = service_package
         self._authentication = authentication or APIKeyVerifier()
         self._affinity_pool = AffinityThreadPool(
             max_workers=max_gpu_workers,
@@ -77,19 +80,26 @@ class GrpcMultiprocessServerBase(RequestServer):
                 earlier handler for the same request type.
 
         Raises:
-            TypeError: If a module handler does not match its protocol types.
-            ValueError: If a module exposes invalid handler metadata.
+            ValueError: If a module exposes invalid handler metadata or an
+                operation outside the selected protobuf services.
         """
-        handlers_by_operation = bind_module_handlers(modules, self._rpc_client)
+        handlers_by_operation = bind_module_handlers(modules)
         server = self._grpc_server()
-        for binding in get_service_bindings(self._rpc_client).values():
+        bindings = get_service_bindings(service_package=self._service_package).values()
+        operations = {
+            client_method_name(method.name)
+            for binding in bindings
+            for method in binding.descriptor.methods
+        }
+        unknown = handlers_by_operation.keys() - operations
+        if unknown:
+            raise ValueError(f"Handlers for unknown gRPC operations: {sorted(unknown)}")
+        for binding in bindings:
             add_servicer = getattr(
                 binding.grpc_module,
                 f"add_{binding.descriptor.name}Servicer_to_server",
             )
-            service_handlers = build_service_handlers(
-                binding, handlers_by_operation, self._rpc_client
-            )
+            service_handlers = build_service_handlers(binding, handlers_by_operation)
             add_servicer(self._make_servicer(binding, service_handlers), server)
         register_grpc_services(modules, server)
 

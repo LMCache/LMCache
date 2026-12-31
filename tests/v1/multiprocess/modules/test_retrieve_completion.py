@@ -194,7 +194,9 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         has_unfull_chunk=lambda size: False,
     )
     yield SimpleNamespace(
-        retrieve=lambda: module.retrieve(key, 1, [[0, 1]], b"producer"),
+        retrieve=lambda: module.retrieve_into_paged_cache(
+            key, 1, [[0, 1]], b"producer"
+        ),
         order=order,
         ended=ended,
         handed_off=handed_off,
@@ -474,7 +476,9 @@ def test_an_unfull_chunk_that_shares_a_block_waits_for_the_full_chunks(
         return 0
 
     monkeypatch.setattr(harness.module, "_retrieve_unfull_chunk_objects", unfull)
-    response = harness.module.retrieve(harness.key, 1, [block_ids], b"producer")
+    response = harness.module.retrieve_into_paged_cache(
+        harness.key, 1, [block_ids], b"producer"
+    )
     assert response.result() == (b"completion-handle", True)
     queued = [call for call in harness.order if call in ("settle", "unfull")]
     assert queued == (["settle", "unfull"] if settles else ["unfull"])

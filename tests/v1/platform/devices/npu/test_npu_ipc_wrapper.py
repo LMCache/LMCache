@@ -18,7 +18,6 @@ from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 from lmcache.v1.platform.devices.npu import NpuDeviceSpec
 from lmcache.v1.platform.devices.npu.ipc_wrapper import NpuIPCWrapper, PlaneRecord
 from lmcache.v1.transport.grpc._proto_gen import common_pb2
-from lmcache.v1.transport.grpc.codecs.common import get_message_codecs
 
 requires_npu = pytest.mark.skipif(
     not (hasattr(torch, "npu") and torch.npu.is_available()),
@@ -220,11 +219,12 @@ def _spawn_worker(encoded: list[bytes], result_queue: mp.Queue) -> None:
     """Decode the wrappers, report restored forms and plane checksums."""
     try:
         torch.npu.init()
-        codec = get_message_codecs()[0]
         checksums = []
         forms = []
         for payload in encoded:
-            wrapper = codec.reader(common_pb2.DeviceIpcWrapper.FromString(payload))
+            wrapper = DeviceIPCWrapper.Deserialize(
+                common_pb2.DeviceIpcWrapper.FromString(payload).descriptor_payload
+            )
             value = wrapper.to_tensor()
             forms.append(isinstance(value, torch.Tensor))
             planes = (value,) if isinstance(value, torch.Tensor) else value
@@ -254,11 +254,11 @@ def test_multiprocess_roundtrip_preserves_registration_form() -> None:
     single_sum = float(single.sum().cpu().item())
     wrappers = [NpuIPCWrapper.wrap(bare), NpuIPCWrapper.wrap((single,))]
 
-    codec = get_message_codecs()[0]
     encoded = []
     for wrapper in wrappers:
-        message = common_pb2.DeviceIpcWrapper()
-        codec.writer(message, wrapper)
+        message = common_pb2.DeviceIpcWrapper(
+            descriptor_payload=DeviceIPCWrapper.Serialize(wrapper)
+        )
         encoded.append(message.SerializeToString())
     result_queue = ctx.Queue()
     process = ctx.Process(target=_spawn_worker, args=(encoded, result_queue))

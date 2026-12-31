@@ -35,7 +35,7 @@ format:
   `REGISTER_KV_CACHE`. Keeping every wrapper under `DeviceIPCWrapper` lets the
   transport encode any mix of wrappers through one schema without per-type
   union branching.
-- The codec in `lmcache/v1/transport/grpc/codecs/common.py` calls
+- `device_ipc_to_proto` in `lmcache/v1/transport/grpc/messages.py` calls
   `DeviceIPCWrapper.Serialize()` and writes the resulting bytes into the
   protobuf `descriptor_payload` field, so every subclass instance encodes
   through the same path.

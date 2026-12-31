@@ -41,7 +41,7 @@ transport shares:
 
 ## How to dispatch
 
-- The codec in `lmcache/v1/transport/grpc/codecs/common.py` calls `DeviceIPCWrapper.Serialize()` and stores the bytes in the protobuf `descriptor_payload` field, so every subclass instance encodes through the same path.
+- `device_ipc_to_proto` in `lmcache/v1/transport/grpc/messages.py` calls `DeviceIPCWrapper.Serialize()` and stores the bytes in the protobuf `descriptor_payload` field, so every subclass instance encodes through the same path.
 - Each wrapper implements `to_wire` / `from_wire` for its explicit descriptor. `Deserialize` validates the version, tag and fields before selecting a local implementation; only `to_tensor()` opens device resources.
 - `KVCache = list[DeviceIPCWrapper]` is the shared request payload type, so a single `list[...]` payload can mix any of the wrappers and the server needs zero per-type branching.
 
