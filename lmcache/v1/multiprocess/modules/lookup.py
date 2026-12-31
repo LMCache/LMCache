@@ -43,6 +43,7 @@ from lmcache.v1.multiprocess.kv_load_policy import (
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
 from lmcache.v1.multiprocess.session import Session
+from lmcache.v1.multiprocess.unfull_tail_store import _TailKey, _UnfullTailStore
 
 logger = init_logger(__name__)
 
@@ -300,17 +301,21 @@ class LookupModule(DiscoverableModule, EngineModule):
     """
 
     module_name = "lookup"
+    _tail_store: _UnfullTailStore | None = None
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
         """Build the lookup module; it applies to every configuration."""
-        return cls(
+        store = _UnfullTailStore.for_server(build_ctx)
+        module = cls(
             build_ctx.engine_context,
             create_kv_load_policy(
                 build_ctx.mp_config.kv_load_policy,
                 build_ctx.mp_config.runtime_plugin_config.extra_config,
             ),
         )
+        module._tail_store = store
+        return module
 
     def __init__(
         self,
@@ -1141,8 +1146,8 @@ class LookupModule(DiscoverableModule, EngineModule):
             each locked key.
 
         Note:
-            Each candidate is tried with its own L1-only prefetch, longest
-            first, until one hits. Shorter candidates are never locked, so a
+            Each candidate is tried with an L1-only prefetch, then retried
+            after an optional disk refill. Shorter candidates are never locked, so a
             read-once (temporary) tail below the hit survives; a candidate
             some object group misses is released by the prefetch itself.
         """
@@ -1196,7 +1201,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 chunk_size,
             )
             handle = self._ctx.storage_manager.submit_prefetch_task(
-                PrefetchTaskSpec(
+                spec := PrefetchTaskSpec(
                     key_groups=key_groups,
                     # No L2 adapter: served from L1, complete on submit.
                     allowed_l2_memory_tags=frozenset(),
@@ -1206,9 +1211,27 @@ class LookupModule(DiscoverableModule, EngineModule):
             result = self._ctx.storage_manager.query_prefetch_status(handle)
             assert result is not None, "an L1-only prefetch completes on submit"
             # A partial hit keeps no lock, so a miss here holds nothing.
-            hit, _retain = fold_unfold_grouped(
-                result.hit_cells, [row.sliding_window_size for row in key_groups]
-            )
+            windows = [row.sliding_window_size for row in key_groups]
+            hit, _retain = fold_unfold_grouped(result.hit_cells, windows)
+            if self._tail_store is not None:
+                tails = [
+                    _TailKey(
+                        row.keys[0], boundary - hit_tokens, chunk_size, row.layout_desc
+                    )
+                    for row in key_groups
+                ]
+                if not hit and self._restore_tails(tails):
+                    # Retry the same grouped L1 probe. A successful reservation
+                    # alone never counts as a hit or grants a read lock.
+                    handle = self._ctx.storage_manager.submit_prefetch_task(
+                        spec, external_request_id=key.request_id
+                    )
+                    result = self._ctx.storage_manager.query_prefetch_status(handle)
+                    assert result is not None
+                    hit, _retain = fold_unfold_grouped(result.hit_cells, windows)
+                if hit:
+                    for tail in tails:
+                        self._tail_store.record_hit(tail)
             if hit:
                 return boundary, num_checked, result.l1_owners
         return 0, len(candidate_boundaries), {}
@@ -1225,6 +1248,39 @@ class LookupModule(DiscoverableModule, EngineModule):
         if job is None:
             return
         self._ctx.storage_manager.abandon_prefetch_task(job.handle)
+
+    def _restore_tails(self, tails: list[_TailKey]) -> bool:
+        """Refill available ranks through the normal unfull-chunk L1 write policy.
+
+        A rejected reservation can be an existing L1 copy or lack of space.
+        Only a subsequent grouped prefetch can establish a usable hit.
+        """
+        assert self._tail_store is not None
+        storage = self._ctx.storage_manager
+        restored = False
+        for tail in tails:
+            loaded = self._tail_store.load(tail, consume=False)
+            if loaded is None:
+                continue
+            key = tail.refill_key()
+            reserved, owners = storage.reserve_write(
+                [key], tail.layout, is_temporary=loaded.temporary_unfull_chunk
+            )
+            if key not in reserved:
+                continue
+            try:
+                for index, tensor in enumerate(loaded.tensors):
+                    region = reserved[key].get_tensor(index)
+                    if region is None:
+                        raise ValueError("tail reservation is no longer valid")
+                    region.copy_(tensor)
+            except (ValueError, RuntimeError):
+                storage.abort_write([key], owners)
+                logger.exception("Could not refill unfull-chunk L1")
+                continue
+            storage.finish_write([key], owners)
+            restored = True
+        return restored
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""

@@ -54,6 +54,7 @@ from lmcache.v1.multiprocess.object_group_transfer import (
     downsample_and_stage_block_ids,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
+    has_unfull_chunk_lead_block,
     retrieve_dma_contexts,
     split_unfull_chunk_block_ids,
     transfer_kv_per_object_group,
@@ -65,6 +66,7 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     UnconfirmedDMAError,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.unfull_tail_store import _TailKey, _UnfullTailStore
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.event_ipc import (
     EventIPCBackend,
@@ -421,6 +423,34 @@ class ContextEntry:
         return self.token_hasher.chunk_size
 
 
+@dataclass
+class _TailWrite:
+    """A reserved L1 object and the slots its stream will actually initialize."""
+
+    key: _TailKey
+    obj: MemoryObj
+    slots: list[slice]
+    temporary: bool
+
+    def persist(self, store: _UnfullTailStore) -> None:
+        """Snapshot after DMA and before L1 admission, excluding stale padding.
+
+        Args:
+            store: The disk tier shared by this server's modules.
+        """
+        regions = []
+        for index, slots in enumerate(self.slots):
+            source = self.obj.get_tensor(index)
+            if source is None:
+                return
+            # Direct and staged copies can both leave bytes from older requests
+            # in skipped blocks, unused lead regions and the final partial block.
+            region = torch.zeros_like(source)
+            region[..., slots, :].copy_(source[..., slots, :])
+            regions.append(region)
+        store.save(self.key, tuple(regions), temporary_unfull_chunk=self.temporary)
+
+
 class LMCacheDrivenTransferModule(
     DiscoverableModule, InstanceLivenessTarget, EngineModule
 ):
@@ -439,6 +469,8 @@ class LMCacheDrivenTransferModule(
     """
 
     module_name = "lmcache_driven_transfer"
+    _tail_store: _UnfullTailStore | None = None
+    _tail_writes: dict[str, list[_TailWrite]]
     _liveness_targets: Iterable[InstanceLivenessTarget] = ()
 
     @classmethod
@@ -447,11 +479,16 @@ class LMCacheDrivenTransferModule(
         mode = build_ctx.mp_config.supported_transfer_mode
         if mode == "engine_driven":
             return None
+        store = _UnfullTailStore.for_server(build_ctx)
         module = cls(
             build_ctx.engine_context,
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
         )
         module._liveness_targets = build_ctx.liveness_targets
+        module._tail_store = store
+        if module._tail_store is not None:
+            module._tail_writes = {}
+            module.register_host_func("persist_tail", module._persist_tail, str)
         build_ctx.registration_targets["register_kv_cache"] = module
         return module
 
@@ -1218,6 +1255,9 @@ class LMCacheDrivenTransferModule(
             l1_owners: dict[ObjectKey, L1ManagerId] = {}
             total_bytes: int = 0
             store_succeeded = False
+            tail_writes: list[_TailWrite] | None = (
+                [] if unfull_obj_keys and self._tail_store is not None else None
+            )
             try:
                 for obj_group_id in range(num_object_groups):
                     obj_keys = obj_keys_per_obj_group[obj_group_id]
@@ -1278,9 +1318,25 @@ class LMCacheDrivenTransferModule(
                         unfull_block_ids,
                         l1_owners,
                         chunk_size,
+                        tail_writes,
                     )
                     all_dict.update(unfull_reserved)
                     total_bytes += unfull_copied_bytes
+                    if tail_writes:
+                        # The next callback admits the objects into L1. Snapshot
+                        # them in stream order while we still own the write locks.
+                        with self._lock:
+                            self._tail_writes[transfer_key] = tail_writes
+                        try:
+                            submit_callback_to_stream(
+                                cache_context.cupy_stream, "persist_tail", transfer_key
+                            )
+                        except Exception:
+                            with self._lock:
+                                self._tail_writes.pop(transfer_key, None)
+                            logger.exception(
+                                "Could not schedule unfull-chunk persistence"
+                            )
 
                 store_succeeded = True
             except UnconfirmedDMAError:
@@ -1799,6 +1855,17 @@ class LMCacheDrivenTransferModule(
             )
         )
 
+    def _persist_tail(self, transfer_key: str) -> None:
+        """Persist completed copies independently of the L1 completion callback."""
+        with self._lock:
+            writes = self._tail_writes.pop(transfer_key)
+        assert self._tail_store is not None
+        for write in writes:
+            try:
+                write.persist(self._tail_store)
+            except (OSError, ValueError, RuntimeError):
+                logger.exception("Could not persist unfull chunk for %s", transfer_key)
+
     def _store_unfull_chunk_objects(
         self,
         cache_context: BaseCacheContext,
@@ -1807,6 +1874,7 @@ class LMCacheDrivenTransferModule(
         block_ids: list[list[int]],
         l1_owners: dict[ObjectKey, L1ManagerId],
         chunk_size: int,
+        tail_writes: list[_TailWrite] | None,
     ) -> tuple[dict[ObjectKey, MemoryObj], int]:
         """Reserve and copy out one object per object group for an unfull chunk.
 
@@ -1827,6 +1895,8 @@ class LMCacheDrivenTransferModule(
                 before its copy so a failed store can abort it after the
                 stream drains.
             chunk_size: Effective logical tokens per registered chunk.
+            tail_writes: Collects the regions to persist at successful stream
+                completion, or None when persistence is disabled.
 
         Returns:
             The reserved objects, keyed by object key, and the bytes copied
@@ -1872,9 +1942,10 @@ class LMCacheDrivenTransferModule(
         for obj_group_id, (obj_key, object_buffer) in enumerate(
             zip(obj_keys, object_buffers, strict=True)
         ):
+            layout = get_unfull_chunk_layout_desc(cache_context, obj_group_id)
             group_reserved, group_owners = self._ctx.storage_manager.reserve_write(
                 [obj_key],
-                get_unfull_chunk_layout_desc(cache_context, obj_group_id),
+                layout,
                 is_temporary=is_temporary,
             )
             reserved.update(group_reserved)
@@ -1893,6 +1964,31 @@ class LMCacheDrivenTransferModule(
                 object_buffer,
                 lmcache_native.TransferDirection.D2H,
             )
+            if tail_writes is not None:
+                valid = key.end % chunk_size
+                slots = []
+                leads = []
+                for index in manager.object_groups[obj_group_id].kernel_group_indices:
+                    group = manager.kernel_groups[index]
+                    start = skip_blocks[index] * group.slots_per_block
+                    # A recurrent block is a complete snapshot even at a
+                    # partial boundary. Attention stores only valid slots.
+                    trim = (
+                        0
+                        if group.recurrent_state
+                        else group.calculate_slots(-valid % group.tokens_per_block)
+                    )
+                    slots.append(slice(start, -trim or None))
+                    if has_unfull_chunk_lead_block(cache_context, index):
+                        leads.append(slice(None) if lead_blocks[index] else slice(0))
+                tail_writes.append(
+                    _TailWrite(
+                        _TailKey(obj_key, valid, chunk_size, layout),
+                        memory_obj,
+                        slots + leads,
+                        is_temporary,
+                    )
+                )
         return reserved, copied_bytes
 
     def _retrieve_unfull_chunk_objects(

@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     # First Party
     from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
     from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
+    from lmcache.v1.multiprocess.unfull_tail_store import _UnfullTailStore
 
 # Method set that makes up the InstanceLivenessTarget contract. A module that
 # defines all four is driven by the periodic reaper.
@@ -181,6 +182,8 @@ class ModuleBuildContext:
         self.engine_context = engine_context
         self.mp_config = mp_config
         self.coordinator_config = coordinator_config
+        # One disk namespace for STORE completion, LOOKUP and explicit CLEAR.
+        self.unfull_tail_store: _UnfullTailStore | None = None
         self.liveness_targets = _LivenessTargets()
         # Registration RPC names contributed by their owning transfer modules.
         self.registration_targets: dict[str, InstanceLivenessTarget] = {}

@@ -25,6 +25,7 @@ from lmcache.v1.multiprocess.engine_module import (
     drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.multiprocess.unfull_tail_store import _UnfullTailStore
 
 logger = init_logger(__name__)
 
@@ -53,6 +54,7 @@ class ManagementModule(DiscoverableModule, EngineModule):
     """
 
     module_name = "management"
+    _tail_store: _UnfullTailStore | None = None
     # Build last so every liveness target is available; reverse close order
     # then stops the reaper before those targets release their state.
     deferred = True
@@ -61,7 +63,8 @@ class ManagementModule(DiscoverableModule, EngineModule):
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
         """Build with every liveness target collected so far."""
         mp_config = build_ctx.mp_config
-        return cls(
+        store = _UnfullTailStore.for_server(build_ctx)
+        module = cls(
             build_ctx.engine_context,
             liveness_targets=build_ctx.liveness_targets,
             registration_targets=build_ctx.registration_targets,
@@ -71,6 +74,8 @@ class ManagementModule(DiscoverableModule, EngineModule):
             ),
             experimental=build_ctx.experimental,
         )
+        module._tail_store = store
+        return module
 
     def __init__(
         self,
@@ -216,10 +221,12 @@ class ManagementModule(DiscoverableModule, EngineModule):
 
     @request_handler(HandlerType.BLOCKING)
     def clear(self, force: bool = False) -> None:
-        """Clear all stored KV cache data from the storage manager."""
+        """Clear the storage manager and any persisted MP tails."""
         with self._clear_lock:
             self._ctx.storage_manager.memcheck()
             self._ctx.storage_manager.clear(force=force)
+            if self._tail_store is not None:
+                self._tail_store.clear()
             self._ctx.storage_manager.memcheck()
 
     @request_handler(operation="noop")
