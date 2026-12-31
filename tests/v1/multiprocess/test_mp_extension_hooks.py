@@ -241,6 +241,42 @@ def test_a_context_from_a_hook_override_gets_its_dma_contexts(monkeypatch):
             shm_unlink(wrapper.shm_name)
 
 
+@pytest.mark.parametrize(
+    "engine, chosen",
+    [("gpu_dma", {}), ("nic_dma", {1: TransferEngine.LOCAL_NIC_DMA})],
+)
+def test_registration_passes_the_engine_chosen_for_the_dram_l1(
+    monkeypatch, engine, chosen
+):
+    """With nic_dma the DRAM L1 is registered with the transfer channel and
+    gets local NIC DMA; by default no L1 is given another engine."""
+    cache_context = MagicMock()
+    build = MagicMock(side_effect=_StopHere)
+    over_nic = MagicMock(return_value={1: TransferEngine.LOCAL_NIC_DMA})
+    monkeypatch.setattr(mod, "build_dma_contexts", build)
+    monkeypatch.setattr(mod, "dram_l1_over_nic", over_nic)
+    monkeypatch.setattr(mod, "DeviceHostFuncDispatcher", MagicMock())
+
+    class _Module(LMCacheDrivenTransferModule):
+        def _create_cache_context(self, kv_caches, **kwargs):
+            return cache_context
+
+    ctx = MagicMock(default_chunk_size=16)
+    module = _Module(ctx, dram_l1_transfer_engine=engine)
+    with pytest.raises(_StopHere):
+        module.register_kv_cache(
+            7, [], "m", 1, next(iter(mod.EngineType)), {}, [], event_profile=None
+        )
+    assert build.call_args.args[0] is cache_context
+    assert build.call_args.args[2] == chosen
+    if engine == "nic_dma":
+        over_nic.assert_called_once_with(
+            ctx.storage_manager.describe_l1_memory.return_value
+        )
+    else:
+        over_nic.assert_not_called()
+
+
 def test_a_context_whose_dma_contexts_cannot_be_built_is_closed(monkeypatch):
     cache_context = MagicMock()
     monkeypatch.setattr(

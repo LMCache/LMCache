@@ -50,8 +50,10 @@ from lmcache.v1.multiprocess.native_completion import (
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
     DeferredBlockIds,
+    TransferEngine,
     build_dma_contexts,
     downsample_and_stage_block_ids,
+    dram_l1_over_nic,
     get_unfull_chunk_layout_desc,
     get_unfull_chunk_staging_buffer,
     retrieve_dma_contexts,
@@ -440,6 +442,7 @@ class LMCacheDrivenTransferModule(
 
     module_name = "lmcache_driven_transfer"
     _liveness_targets: Iterable[InstanceLivenessTarget] = ()
+    _dram_l1_transfer_engine: str = "gpu_dma"
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -450,13 +453,26 @@ class LMCacheDrivenTransferModule(
         module = cls(
             build_ctx.engine_context,
             fd_socket_path=fd_channel_path(build_ctx.mp_config.port),
+            dram_l1_transfer_engine=build_ctx.mp_config.dram_l1_transfer_engine,
         )
         module._liveness_targets = build_ctx.liveness_targets
         build_ctx.registration_targets["register_kv_cache"] = module
         return module
 
-    def __init__(self, ctx: MPCacheServerContext, fd_socket_path: str = "") -> None:
+    def __init__(
+        self,
+        ctx: MPCacheServerContext,
+        fd_socket_path: str = "",
+        dram_l1_transfer_engine: str = "gpu_dma",
+    ) -> None:
+        """
+        Args:
+            ctx: The server context.
+            fd_socket_path: Where to serve the fd channel; empty serves none.
+            dram_l1_transfer_engine: MPServerConfig.dram_l1_transfer_engine.
+        """
         self._ctx = ctx
+        self._dram_l1_transfer_engine = dram_l1_transfer_engine
         self._cache_contexts: dict[int, ContextEntry] = {}
         # Guards all reads/writes of _cache_contexts. The reaper mutates it
         # outside the request handlers, so register/unregister/store/retrieve and
@@ -886,7 +902,7 @@ class LMCacheDrivenTransferModule(
         )
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
-            build_dma_contexts(cache_context, self._l1_memory_tags)
+            build_dma_contexts(cache_context, self._l1_memory_tags, self._l1_engines)
             rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups
@@ -1964,6 +1980,14 @@ class LMCacheDrivenTransferModule(
                 lmcache_native.TransferDirection.H2D,
             )
         return copied_bytes
+
+    @cached_property
+    def _l1_engines(self) -> dict[L1ManagerId, TransferEngine]:
+        """The L1s that do not use the engine of their memory tags. Read at
+        the first registration, when P2P has created its transfer channel."""
+        if self._dram_l1_transfer_engine != "nic_dma":
+            return {}
+        return dram_l1_over_nic(self._ctx.storage_manager.describe_l1_memory())
 
     @cached_property
     def _l1_memory_tags(self) -> dict[L1ManagerId, MemoryTags]:

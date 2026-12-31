@@ -147,6 +147,13 @@ Source: ``lmcache/v1/multiprocess/config.py``
        so workers of either device type can connect without manual
        configuration.
        Choices: ``lmcache_driven``, ``engine_driven``, ``auto``.
+   * - ``--dram-l1-transfer-engine``
+     - ``gpu_dma``
+     - How the server-driven path moves KV between GPU memory and the DRAM
+       L1. ``gpu_dma`` (default) uses host/GPU copies. ``nic_dma`` uses RDMA
+       reads and writes through the NIC; it needs ``nixl`` and a NIC that can
+       register GPU memory, and stores then wait for each write.
+       Choices: ``gpu_dma``, ``nic_dma``.
    * - ``--isolated-ipc`` / ``--no-isolated-ipc``
      - ``false``
      - Assume engine workers and this server run in containers that share

@@ -96,9 +96,9 @@ All names below are exported from
   - `submit_read(local_addresses, remote_addresses) -> int` — returns a task id.
     The two address lists must have equal length; element *i* of `remote` is read
     into element *i* of `local`.
-  - `submit_write(local_addresses, remote_addresses) -> int` — returns a task
-    id. Element *i* of `local` is written into element *i* of `remote`; the two
-    must have the same size.
+  - `submit_write(local_addresses, remote_addresses, local_region=None) -> int`
+    — returns a task id. Element *i* of `local` is written into element *i* of
+    `remote`; the two must have the same size.
   - `query_status(task_id: int) -> TransferChannelTransferResult` — one query
     for both directions; a task id says nothing about its direction.
   - `close() -> None`
@@ -134,9 +134,18 @@ client.submit_read(local, remote, local_region=region)
 ctx.deregister_memory_region(region)
 ```
 
-Without `region`, calls use L1. One read targets one region, and a
+Without `region`, calls use L1. One read or write uses one region, and a
 region's size must be a multiple of the L1 alignment. Only `nixl` supports
-extra regions, and only for reads: `submit_write` always sends from L1.
+extra regions.
+
+### Local client
+
+`ctx.get_local_transfer_channel_client()` returns a client whose remote side is
+the context's own L1, so a region can be written into, or read from, the local
+L1 through the transport. `nixl` only: the agent names itself as the remote
+agent. A `nixl` context created with an empty `listen_url` starts no server and
+serves only this client. See
+[local_nic_dma.md](../../multiprocess/object_group_transfer/local_nic_dma.md).
 
 ## How a read flows
 

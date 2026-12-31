@@ -115,6 +115,11 @@ class MPServerConfig:
     (STORE/RETRIEVE, supports CUDA IPC and CPU SHM), 'engine_driven' for
     engine-driven transfer (PREPARE/COMMIT), or 'auto' to enable both."""
 
+    dram_l1_transfer_engine: Literal["gpu_dma", "nic_dma"] = "gpu_dma"
+    """How the LMCache-driven path moves KV between GPU memory and the DRAM
+    L1: 'gpu_dma' for host/GPU copies, 'nic_dma' for RDMA reads and writes
+    through the NIC (needs nixl)."""
+
     isolated_ipc: bool = False
     """Whether IPC mechanisms must work across isolated containers (no shared
     host IPC namespace or /dev/shm); see lmcache.v1.platform.ipc_policy.
@@ -555,6 +560,16 @@ def add_mp_server_args(
         "Default is 'lmcache_driven'.",
     )
     mp_group.add_argument(
+        "--dram-l1-transfer-engine",
+        type=str,
+        default="gpu_dma",
+        choices=["gpu_dma", "nic_dma"],
+        help="How the LMCache-driven path moves KV between GPU memory and "
+        "the DRAM L1: 'gpu_dma' for host/GPU copies, 'nic_dma' for RDMA "
+        "reads and writes through the NIC (needs nixl and an RDMA NIC that "
+        "reaches GPU memory). Default is 'gpu_dma'.",
+    )
+    mp_group.add_argument(
         "--isolated-ipc",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -744,6 +759,7 @@ def parse_args_to_mp_server_config(
         enable_dedup_content_kv=args.enable_dedup_content_kv,
         enable_blend_reorder=args.enable_blend_reorder,
         supported_transfer_mode=args.supported_transfer_mode,
+        dram_l1_transfer_engine=args.dram_l1_transfer_engine,
         isolated_ipc=args.isolated_ipc,
         runtime_plugin_config=RuntimePluginConfig(
             locations=(args.runtime_plugin_locations or []),

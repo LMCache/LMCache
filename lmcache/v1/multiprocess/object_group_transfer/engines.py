@@ -7,6 +7,7 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
+from types import MappingProxyType
 from typing import Hashable, Mapping, Sequence, cast
 import enum
 
@@ -20,6 +21,7 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
 )
+from lmcache.v1.distributed.internal_api import L1MemoryInfo
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -38,8 +40,10 @@ from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
     GpuDmaEngine,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
+    LocalNicDmaContext,
     NicDmaContext,
     NicDmaEngine,
+    open_local_l1_channel,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,
@@ -60,6 +64,9 @@ class TransferEngine(enum.Enum):
     """Borrowed file, on any file system: a read into staging, then a scatter."""
     NIC_DMA = "nic_dma"
     """Object a peer owns: a transfer-channel read into GPU memory."""
+    LOCAL_NIC_DMA = "local_nic_dma"
+    """Object of the server's own DRAM L1, by choice: a transfer-channel
+    read into, or write from, GPU memory."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -75,10 +82,16 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 
 
 class _L1TagLookup(AttachedDMA):
-    """The memory tags of the server's L1s, held with the DMA contexts."""
+    """The memory tags of the server's L1s and the engines chosen for some
+    of them, held with the DMA contexts."""
 
-    def __init__(self, l1_memory_tags: Mapping[L1ManagerId, MemoryTags]) -> None:
+    def __init__(
+        self,
+        l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
+        l1_engines: Mapping[L1ManagerId, "TransferEngine"],
+    ) -> None:
         self.l1_memory_tags = l1_memory_tags
+        self.l1_engines = l1_engines
 
     def close(self) -> None:
         """Nothing to release."""
@@ -90,7 +103,8 @@ _L1_TAG_LOOKUP = "l1_tag_lookup"
 def select_engine(
     cache_context: BaseCacheContext, memory_obj: MemoryObj
 ) -> TransferEngine:
-    """Return the engine for the memory tags of the object's L1.
+    """Return the engine chosen for the object's L1, else the engine for
+    the L1's memory tags.
 
     Args:
         cache_context: The transfer's cache context.
@@ -108,6 +122,9 @@ def select_engine(
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
     lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
+    chosen = lookup.l1_engines.get(l1_manager_id)
+    if chosen is not None:
+        return chosen
     return ENGINE_BY_MEMORY_TAGS[lookup.l1_memory_tags[l1_manager_id]]
 
 
@@ -118,6 +135,7 @@ _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
     TransferEngine.FILE_DMA: _BORROWED_DMA,
     TransferEngine.NIC_DMA: _BORROWED_DMA,
+    TransferEngine.LOCAL_NIC_DMA: _BORROWED_DMA,
 }
 
 
@@ -150,6 +168,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.NVME_DMA: NvmeDmaContext,
     TransferEngine.FILE_DMA: FileDmaContext,
     TransferEngine.NIC_DMA: NicDmaContext,
+    TransferEngine.LOCAL_NIC_DMA: LocalNicDmaContext,
 }
 """Each engine's context class."""
 
@@ -157,6 +176,7 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 def build_dma_contexts(
     cache_context: BaseCacheContext,
     l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
+    l1_engines: Mapping[L1ManagerId, TransferEngine] = MappingProxyType({}),
 ) -> None:
     """Build and attach GPU DMA and each engine the server's L1s select.
 
@@ -167,18 +187,20 @@ def build_dma_contexts(
         cache_context: A cache context without DMA contexts.
         l1_memory_tags: The memory tags of the server's L1s by L1 manager
             id; select_engine looks an object's L1 up in it.
+        l1_engines: The engine of each L1 that does not use the engine of
+            its memory tags, by L1 manager id.
 
     Raises:
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
-    engines = {TransferEngine.GPU_DMA} | {
+    engines = {TransferEngine.GPU_DMA, *l1_engines.values()} | {
         ENGINE_BY_MEMORY_TAGS[tags]
-        for tags in l1_memory_tags.values()
-        if tags in ENGINE_BY_MEMORY_TAGS
+        for owner, tags in l1_memory_tags.items()
+        if owner not in l1_engines and tags in ENGINE_BY_MEMORY_TAGS
     }
     contexts: dict[Hashable, AttachedDMA] = {
-        _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
+        _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags, dict(l1_engines))
     }
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
@@ -189,6 +211,30 @@ def build_dma_contexts(
             rollback.callback(context.close)
         cache_context.attach_dma_contexts(contexts)
         rollback.pop_all()
+
+
+def dram_l1_over_nic(
+    l1_memory: Mapping[L1ManagerId, L1MemoryInfo],
+) -> dict[L1ManagerId, TransferEngine]:
+    """Choose local NIC DMA for the server's DRAM L1.
+
+    The L1 is registered with a nixl transfer channel, created here unless
+    P2P already created one.
+
+    Args:
+        l1_memory: The server's L1s, in write-placement order.
+
+    Returns:
+        The l1_engines for build_dma_contexts: local NIC DMA for the first
+        local DRAM L1 with a registerable buffer. Other L1s keep the engine
+        of their memory tags.
+
+    Raises:
+        ValueError: If no local DRAM L1 has a registerable buffer.
+        RuntimeError: If nixl is not available.
+    """
+    owner = open_local_l1_channel(l1_memory, "nixl")
+    return {owner: TransferEngine.LOCAL_NIC_DMA}
 
 
 def get_dma_context(
@@ -258,7 +304,8 @@ def run_step(
         ValueError: If an object and its region differ in size.
         NotImplementedError: If a store has an object a peer owns.
         RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
-            queued on return.
+            queued on return; or if a store's write failed.
+        UnconfirmedDMAError: If a store's write may still be running.
     """
     context = get_dma_context(cache_context, engine)
     contexts = current_dma_contexts()

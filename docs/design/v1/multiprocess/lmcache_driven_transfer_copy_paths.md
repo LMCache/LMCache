@@ -14,7 +14,7 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `maybe_execute_unfull_chunk_transfer`, `run_step`, `settle`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan for a run, and the direct copy for the unfull chunk |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes; `NvmeDmaContext`, which stages every batch through `run_step` |
-| `nic_dma.py` | `NicDmaContext`: reads objects a peer owns into its own staging slots and queues their kernels after the reads landed; `NicDmaEngine`: the thread that watches those reads |
+| `nic_dma.py` | `NicDmaContext`: reads objects a peer owns into its own staging slots and queues their kernels after the reads landed; `NicDmaEngine`: the thread that watches those reads; `LocalNicDmaContext`: the same for the server's own DRAM L1, and its store |
 | `dispatch.py` | `transfer_kv_per_object_group`: gives each run to its engine's context, else stages it per batch |
 | `unfull_chunk.py` | the request's trailing unfull chunk |
 
@@ -85,6 +85,7 @@ class DMAContext:                    # the on-stream default
 | NVMe DMA with `io_concurrency` > 0 (off-stream) | Each read is checked on the host before its scatter is queued. | `NvmeDmaContext`: runs and steps are queued for its pipeline thread; `flush` reports once nothing of the retrieve is in flight. See [multi_l1_transfer.md](multi_l1_transfer.md#nvme-dma-overlapped-aligned-io). |
 | NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it keeps each step in `run_step`; `flush` reads them, one batched read per peer, and queues the kernels once the reads landed. `settle` does the same and waits. |
 | File DMA (off-stream) | As NIC DMA, with file reads. | `FileDmaContext`, see [file_dma.md](object_group_transfer/file_dma.md). |
+| Local NIC DMA (off-stream, opt-in) | As NIC DMA, from the server's own DRAM L1; a store waits for its gather kernels and its write. | `LocalNicDmaContext`, see [local_nic_dma.md](object_group_transfer/local_nic_dma.md). |
 
 `engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to its context class;
 with `_ENGINES` it is the only place that pairs an engine with its behaviour.
@@ -317,6 +318,8 @@ flowchart TD
   drawn above. See `unfull_chunk.md`.
 - **NIC DMA** always uses the per-batch loop, on retrieve only: a store
   step of objects a peer owns raises `NotImplementedError`.
+- **Local NIC DMA** takes a store's run whole and writes one staging half at
+  a time; a retrieve uses the per-batch loop.
 - **Errors.** A retrieve raises on a missing object; a store skips the batch
   that contains one.
 - **Partial work.** When a later run raises, the earlier runs are already
