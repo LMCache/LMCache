@@ -390,13 +390,23 @@ The HTTP frontend is included when running ``lmcache server``.
      - Log one line per HTTP request. Turn it off when ``/metrics`` scrapes
        and health probes bury the rest of the log; failed requests are then
        not logged either.
+   * - ``--ssl-certfile`` and ``--ssl-keyfile``
+     - unset
+     - Supply both readable PEM files to enable HTTPS on the MP listener.
+   * - ``--ssl-ca-certs``
+     - unset
+     - PEM file containing the trusted client CAs. Requires the server pair.
+   * - ``--require-client-cert``
+     - off
+     - Require a trusted client certificate on every connection, including
+       health probes. Requires all three TLS files.
    * - ``--api-key-file``
      - unset
      - Read a bearer API key from a file. Repeat the option to accept multiple
        keys during rotation. ``LMCACHE_API_KEY_FILE`` and
        ``LMCACHE_API_KEY`` provide environment alternatives. All sources
-       are cumulative. When none are set, authentication is disabled. ``/``
-       and ``/healthcheck`` remain public when authentication is enabled.
+       are cumulative. Without keys, bearer authentication is disabled.
+       The bearer check exempts ``/`` and ``/healthcheck``.
 
 P2P
 ---

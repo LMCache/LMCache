@@ -2,26 +2,33 @@
 """Runtime L2 adapter reconfiguration endpoints for MP mode."""
 
 # Standard
-from typing import Protocol, cast
+from typing import Annotated, Protocol, TypeAlias, cast
 import asyncio
 
 # Third Party
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 # First Party
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
 from lmcache.v1.multiprocess.http_apis.dax_reconfigure import (
+    DaxAddRequest,
+    DaxRemoveRequest,
+    DaxResizeRequest,
     parse_dax_reconfigure_request,
 )
 from lmcache.v1.multiprocess.http_apis.reconfigure_schemas import (
+    AdapterIndex,
+    ReconfigurePayload,
     get_engine_from_request,
     reconfigure_error_response,
     validation_error_response,
 )
 
 router = APIRouter()
+
+_Name: TypeAlias = Annotated[str, Path(min_length=1, max_length=128)]
 
 _REQUEST_PARSERS = {"dax": parse_dax_reconfigure_request}
 
@@ -44,9 +51,15 @@ class _EngineLike(Protocol):
 class GenericReconfigureRequest(BaseModel):
     """Request body for generic ``POST /reconfigure/{backend}/l2/{operation}``."""
 
-    model_config = ConfigDict(extra="allow")
+    model_config = ConfigDict(extra="forbid")
 
-    adapter_index: int = 0
+    adapter_index: AdapterIndex = 0
+    enabled: StrictBool = False
+
+
+_L2Request: TypeAlias = (
+    DaxAddRequest | DaxRemoveRequest | DaxResizeRequest | GenericReconfigureRequest
+)
 
 
 def _get_storage_manager(request: Request) -> _StorageManagerLike | JSONResponse:
@@ -128,21 +141,23 @@ def _resolve_backend_adapter_index(
 
 
 def _generic_operation_payload(
-    payload: dict[str, object],
+    payload: ReconfigurePayload,
 ) -> tuple[int, dict[str, object]] | JSONResponse:
     try:
         body = GenericReconfigureRequest.model_validate(payload)
     except ValidationError as exc:
         return validation_error_response(exc)
 
-    operation_payload = dict(body.model_extra or {})
+    operation_payload = body.model_dump(
+        mode="json", exclude={"adapter_index"}, exclude_unset=True
+    )
     return body.adapter_index, operation_payload
 
 
 def _operation_payload(
     backend: str,
     operation: str,
-    payload: dict[str, object],
+    payload: ReconfigurePayload,
 ) -> tuple[int, dict[str, object]] | JSONResponse:
     parser = _REQUEST_PARSERS.get(backend)
     if parser is not None:
@@ -151,7 +166,7 @@ def _operation_payload(
 
 
 @router.get("/reconfigure/{backend}/l2/status", response_model=None)
-async def reconfigure_status(backend: str, request: Request) -> dict | JSONResponse:
+async def reconfigure_status(backend: _Name, request: Request) -> dict | JSONResponse:
     """Return runtime reconfiguration status for one backend type."""
     sm = _get_storage_manager(request)
     if isinstance(sm, JSONResponse):
@@ -166,22 +181,28 @@ async def reconfigure_status(backend: str, request: Request) -> dict | JSONRespo
 
 @router.post("/reconfigure/{backend}/l2/{operation}", response_model=None)
 async def reconfigure_backend(
-    backend: str,
-    operation: str,
-    payload: dict[str, object],
+    backend: _Name,
+    operation: _Name,
+    payload: _L2Request,
     request: Request,
 ) -> dict | JSONResponse:
     """Apply a runtime reconfiguration operation to one backend type."""
-    sm = _get_storage_manager(request)
-    if isinstance(sm, JSONResponse):
-        return sm
     try:
         normalized_backend = _normalize_backend(backend)
         normalized_operation = _normalize_operation(operation)
-        resolved = _operation_payload(normalized_backend, normalized_operation, payload)
+        # Add and resize share fields. Validate the submitted fields against
+        # the URL-selected operation without injecting another model's defaults.
+        resolved = _operation_payload(
+            normalized_backend,
+            normalized_operation,
+            payload.model_dump(mode="json", exclude_unset=True),
+        )
         if isinstance(resolved, JSONResponse):
             return resolved
         adapter_index, operation_payload = resolved
+        sm = _get_storage_manager(request)
+        if isinstance(sm, JSONResponse):
+            return sm
 
         def reconfigure() -> dict:
             """Keep status-probe locks and the operation off the event loop."""

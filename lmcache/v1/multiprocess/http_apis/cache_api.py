@@ -20,12 +20,12 @@ engine internals directly (no service) and validate inline.
 
 # Standard
 from http import HTTPStatus
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 import asyncio
 import hashlib
 
 # Third Party
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request
 import torch
 
 # First Party
@@ -59,10 +59,10 @@ _CLEAR_TIER = Tier.L1
 async def list_cache_objects(
     request: Request,
     tier: Tier = Tier.L2,
-    adapter: str | None = Query(default=None),
-    model_name: str | None = Query(default=None),
+    adapter: str | None = Query(default=None, min_length=1, max_length=1024),
+    model_name: str | None = Query(default=None, min_length=1, max_length=1024),
     page_size: int = Query(default=_DEFAULT_PAGE_SIZE, ge=1, le=_MAX_PAGE_SIZE),
-    page_token: str | None = Query(default=None),
+    page_token: str | None = Query(default=None, max_length=8192),
 ) -> dict[str, object]:
     """List cache objects resident in one tier/adapter, paginated.
 
@@ -90,13 +90,13 @@ async def delete_cache_objects(
 
     Responses:
         200: ``{"accepted", "ok"[, "error"]}``.
-        400: batch too large or an ``ObjectKey`` invariant violation.
-            404: adapter matches none. 422: body validation.
+        400: an ``ObjectKey`` invariant violation.
+        404: adapter matches none. 422: body validation.
         503: server not initialized, or no L2 adapters configured (tier
             includes L2).
     """
     return await get_context(request).object_service.delete_objects(
-        body.tier, body.adapter, body.keys, body.force
+        body.tier, body.adapter, list(body.keys), body.force
     )
 
 
@@ -112,7 +112,7 @@ async def submit_prefetch(body: PrefetchRequest, request: Request) -> dict[str, 
     Responses:
         202: ``{"request_id", "chunks", "status": "submitted"}``, or
             ``{"chunks": 0, "status": "noop"}`` for a sub-chunk sequence.
-        400: token cap exceeded, invalid ``cache_salt``, keys that disagree
+        400: invalid ``cache_salt``, keys that disagree
             on model/salt/tags/world size, or unsupported tiers.
         422: body validation, including both or neither of ``keys`` /
             ``token_ids``.
@@ -140,7 +140,9 @@ async def submit_prefetch(body: PrefetchRequest, request: Request) -> dict[str, 
 
 
 @router.get("/cache/prefetches/{request_id}", response_model=None)
-async def get_prefetch(request_id: str, request: Request) -> dict[str, object]:
+async def get_prefetch(
+    request_id: Annotated[str, Path(min_length=1, max_length=1024)], request: Request
+) -> dict[str, object]:
     """Poll a submitted warm prefetch.
 
     Responses:
@@ -322,7 +324,7 @@ async def cache_checksums(body: ChecksumRequest, request: Request) -> dict[str, 
     Responses:
         200: ``{"status": "success", "chunk_size", "num_chunks",
             "chunk_checksums", "layerwise", "block_id_ranges"}``.
-        400: no ``block_ids`` or non-positive ``chunk_size``.
+        422: missing or invalid ``block_ids`` or ``chunk_size``.
         404: unknown ``instance_id`` or empty KV. 501: unsupported engine/format.
         503: server not initialized.
     """
@@ -338,14 +340,6 @@ async def cache_checksums(body: ChecksumRequest, request: Request) -> dict[str, 
         raise HTTPException(
             status_code=HTTPStatus.NOT_FOUND,
             detail="instance_id %d not registered" % body.instance_id,
-        )
-    if not body.block_ids:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST, detail="block_ids is required"
-        )
-    if body.chunk_size <= 0:
-        raise HTTPException(
-            status_code=HTTPStatus.BAD_REQUEST, detail="chunk_size must be positive"
         )
     kv_tensors = ctx.kv_tensors
     if not kv_tensors:

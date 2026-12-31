@@ -89,54 +89,34 @@ class TestPutQuota:
             5.0 * (1024**3)
         )
 
-    def test_missing_limit_gb_is_400(self, client):
-        c, _, _ = client
-        resp = c.put("/quota/alice", json={})
-        assert resp.status_code == 400
-        assert "limit_gb" in resp.json()["error"]
-
-    def test_non_numeric_limit_is_400(self, client):
-        c, _, _ = client
-        resp = c.put("/quota/alice", json={"limit_gb": "huge"})
-        assert resp.status_code == 400
-        assert "numeric" in resp.json()["error"]
-
-    def test_negative_limit_is_400(self, client):
-        c, _, _ = client
-        resp = c.put("/quota/alice", json={"limit_gb": -1.0})
-        assert resp.status_code == 400
-        assert "non-negative" in resp.json()["error"]
-
-    def test_nan_limit_is_400(self, client):
-        """``nan`` would propagate to ``int()`` below and raise a 500;
-        reject it cleanly at parse time.
-
-        Strict JSON doesn't allow ``NaN``, but Python's ``json.loads``
-        accepts it as an extension — so a client that uses the same
-        library (including anyone who calls ``json.dumps(allow_nan=True)``)
-        can send it. Use a raw ``content=`` body to bypass the
-        strict-JSON serializer in the test client.
-        """
-        c, _, _ = client
+    @pytest.mark.parametrize(
+        ("body", "error_type"),
+        [
+            (b"{}", "missing"),
+            (b'{"limit_gb": "huge"}', "float_type"),
+            (b'{"limit_gb": -1}', "greater_than_equal"),
+            (b'{"limit_gb": NaN}', "finite_number"),
+            (b'{"limit_gb": Infinity}', "finite_number"),
+            (b'{"limit_gb": 1e300}', "less_than"),
+        ],
+    )
+    def test_invalid_quota(
+        self,
+        client: tuple[TestClient, MagicMock, dict[str, int]],
+        body: bytes,
+        error_type: str,
+    ) -> None:
+        """Use raw bytes to exercise non-finite inputs rejected by JSON encoders."""
+        c, engine, _ = client
         resp = c.put(
-            "/quota/alice",
-            content=b'{"limit_gb": NaN}',
-            headers={"content-type": "application/json"},
+            "/quota/alice", content=body, headers={"content-type": "application/json"}
         )
-        assert resp.status_code == 400
-        assert "finite" in resp.json()["error"]
-
-    def test_inf_limit_is_400(self, client):
-        """Same rationale as NaN — ``Infinity`` is a Python json
-        extension, so a malicious client can still send it."""
-        c, _, _ = client
-        resp = c.put(
-            "/quota/alice",
-            content=b'{"limit_gb": Infinity}',
-            headers={"content-type": "application/json"},
-        )
-        assert resp.status_code == 400
-        assert "finite" in resp.json()["error"]
+        assert resp.status_code == 422
+        error = resp.json()["detail"][0]
+        assert error["loc"] == ["body", "limit_gb"]
+        assert error["type"] == error_type
+        assert "input" not in error
+        assert not engine.storage_manager.quota_manager.has_quota("alice")
 
     def test_zero_limit_is_accepted(self, client):
         """Zero is a valid limit — it registers the salt but evaluates

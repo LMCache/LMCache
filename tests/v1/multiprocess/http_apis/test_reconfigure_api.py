@@ -18,6 +18,7 @@ import pytest
 # First Party
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
 from lmcache.v1.mp_coordinator.registrar import keep_registered
+from lmcache.v1.multiprocess.http_apis.error_handlers import register_error_handlers
 from lmcache.v1.multiprocess.http_apis.l1_reconfigure_api import router as l1_router
 from lmcache.v1.multiprocess.http_apis.reconfigure_api import router
 from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
@@ -85,6 +86,7 @@ class _FakeEngine:
 def _client(sm: _FakeStorageManager) -> TestClient:
     app = FastAPI()
     app.include_router(router)
+    register_error_handlers(app)
     app.state.engine = _FakeEngine(storage_manager=sm)
     return TestClient(app)
 
@@ -291,7 +293,8 @@ def test_add_forwards_offset_as_bytes() -> None:
         "/reconfigure/dax/l2/add",
         json={"device_path": "/dev/daxX.X", "size": "1GiB", "offset": -1},
     )
-    assert bad.status_code == 400
+    assert bad.status_code == 422
+    assert any("offset" in error["loc"] for error in bad.json()["detail"])
 
 
 def test_size_rejects_boolean_and_float_payloads() -> None:
@@ -315,7 +318,8 @@ def test_add_rejects_pathological_size_string_without_echoing_input():
         json={"device_path": "/dev/daxX.X", "size": bad_size},
     )
 
-    assert resp.status_code == 400
+    assert resp.status_code == 422
+    assert any("size" in error["loc"] for error in resp.json()["detail"])
     assert bad_size not in resp.text
     assert sm.calls == []
 

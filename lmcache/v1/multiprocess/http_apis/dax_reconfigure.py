@@ -6,14 +6,17 @@ from typing import Literal
 
 # Third Party
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 # First Party
 from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureError
 from lmcache.v1.multiprocess.http_apis.reconfigure_schemas import (
     OFFSET_ERROR,
     SIZE_ERROR,
+    AdapterIndex,
+    DevicePath,
     OffsetRequest,
+    ReconfigurePayload,
     SizeRequest,
     resolve_offset_bytes,
     resolve_size_bytes,
@@ -26,8 +29,8 @@ class DaxAddRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    adapter_index: int = 0
-    device_path: str
+    adapter_index: AdapterIndex = 0
+    device_path: DevicePath
     size: SizeRequest
     offset: OffsetRequest | None = None
 
@@ -37,10 +40,10 @@ class DaxRemoveRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    adapter_index: int = 0
-    device_path: str
+    adapter_index: AdapterIndex = 0
+    device_path: DevicePath
     mode: Literal["migrate", "evict", "drain"] = "migrate"
-    force: bool = False
+    force: StrictBool = False
     offset: OffsetRequest | None = None
 
 
@@ -49,11 +52,11 @@ class DaxResizeRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    adapter_index: int = 0
-    device_path: str
+    adapter_index: AdapterIndex = 0
+    device_path: DevicePath
     size: SizeRequest
     mode: Literal["migrate", "evict"] = "migrate"
-    force: bool = False
+    force: StrictBool = False
     offset: OffsetRequest | None = None
 
 
@@ -66,7 +69,7 @@ def _dax_offset_bytes(offset: OffsetRequest | None) -> int | JSONResponse:
 
 def parse_dax_reconfigure_request(
     operation: str,
-    payload: dict[str, object],
+    payload: ReconfigurePayload,
 ) -> tuple[int, dict[str, object]] | JSONResponse:
     """Validate a DAX operation and return its adapter index and payload."""
     try:

@@ -14,6 +14,7 @@ from http import HTTPStatus
 
 # Third Party
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 # First Party
@@ -33,7 +34,7 @@ _STATUS_BY_ERROR: dict[type[CacheControlError], HTTPStatus] = {
 
 
 def register_error_handlers(app: FastAPI) -> None:
-    """Register the cache-control domain-error handler on ``app``.
+    """Register request validation and cache-control error handlers on ``app``.
 
     Must be called on the ``FastAPI`` app (not a router); router auto-discovery
     does not pick up exception handlers.
@@ -51,5 +52,17 @@ def register_error_handlers(app: FastAPI) -> None:
         else:
             status = HTTPStatus.INTERNAL_SERVER_ERROR
         return JSONResponse(status_code=status, content={"detail": str(exc)})
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        # Invalid input can be a large batch or a non-finite number that
+        # cannot be serialized back into a JSON response.
+        detail = [
+            {key: error[key] for key in ("type", "loc", "msg")}
+            for error in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     app.add_exception_handler(CacheControlError, _handle)
