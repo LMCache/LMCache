@@ -829,6 +829,10 @@ def test_status_does_not_count_a_timed_out_load() -> None:
         task_id = adapter.submit_load_task(keys, objects)
         time.sleep(0.01)
 
+        assert adapter.query_load_result(task_id) is None
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
         assert adapter.query_load_result(task_id).test(0) is False
         assert adapter.report_status()["loaded_objects"] == 0
         assert adapter.report_status()["loaded_bytes"] == 0
@@ -889,6 +893,10 @@ def test_load_deadline_expired_yields_failure():
         destination = MagicMock(shm_offset=0, shm_byte_length=10)
         task_id = adapter.submit_load_task(keys, [destination])
         time.sleep(0.02)
+        assert adapter.query_load_result(task_id) is None
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
         bitmap = adapter.query_load_result(task_id)
         assert bitmap is not None
         assert bitmap.popcount() == 0
@@ -1105,6 +1113,13 @@ def test_store_past_its_deadline_fails(stuck_step: str):
 
         task_id = adapter.submit_store_task(keys, _store_objects(2))
         time.sleep(0.02)
+        if stuck_step == "transfer":
+            # Keep reservations held until the in-flight write finishes.
+            assert task_id not in adapter.pop_completed_store_tasks()
+            req_client.p2p_finish_write.assert_not_called()
+            tc_client.query_status.return_value = TransferChannelTransferResult(
+                finished=True, succeeded_mask=[True, True]
+            )
         result = _poll_store_result(adapter, task_id)
 
         assert result.is_successful() is False
@@ -1642,9 +1657,9 @@ def test_closing_with_a_lookup_in_flight_logs_no_error(caplog, monkeypatch):
         assert adapter.report_status()["is_healthy"] is True
 
 
-def test_store_timeout_waits_for_cancelled_transfer_before_releasing_peer():
-    """gh-7674: a timed-out store keeps its peer reservations until the
-    transfer is cancelled and confirmed stopped."""
+def test_store_timeout_waits_for_transfer_finish_before_releasing_peer():
+    """gh-7674: a timed-out store holds peer reservations until query_status
+    reports finished, without calling cancel() (unsafe on NIXL)."""
     keys = [_key(0), _key(1)]
     with _adapter(write_enabled=True, store_timeout_s=0.01) as (
         adapter,
@@ -1657,23 +1672,27 @@ def test_store_timeout_waits_for_cancelled_transfer_before_releasing_peer():
         tc_client.query_status.return_value = TransferChannelTransferResult(
             finished=False
         )
-        tc_client.cancel.return_value = False
         task_id = adapter.submit_store_task(keys, _store_objects(2))
         time.sleep(0.02)
 
-        # Transfer still running: no release, no result yet.
+        # Transfer still running: no release, no cancel, no result yet.
         assert task_id not in adapter.pop_completed_store_tasks()
         req_client.p2p_finish_write.assert_not_called()
-        tc_client.cancel.assert_called()
+        tc_client.cancel.assert_not_called()
 
-        tc_client.cancel.return_value = True
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[False, False]
+        )
         result = _poll_store_result(adapter, task_id)
         assert result is not None and result.is_successful() is False
+        assert result.bytes_transferred() == 0
         req_client.p2p_finish_write.assert_called_once_with(keys, [False, False])
+        tc_client.cancel.assert_not_called()
 
 
-def test_load_timeout_waits_for_cancelled_transfer_before_returning():
-    """gh-7674: a timed-out load is only reported once the read is cancelled."""
+def test_load_timeout_waits_for_transfer_finish_before_returning(caplog, monkeypatch):
+    """gh-7674: a timed-out load holds destination buffers until query_status
+    reports finished, warns only once, and never calls cancel()."""
     keys = [_key(0)]
     with _adapter(load_timeout_s=0.01) as (
         adapter,
@@ -1682,29 +1701,43 @@ def test_load_timeout_waits_for_cancelled_transfer_before_returning():
         tc_client,
         _notifier,
     ):
+        monkeypatch.setattr(p2p_mod.logger, "handlers", [caplog.handler])
+        caplog.set_level(logging.WARNING, logger=p2p_mod.logger.name)
         adapter._remote_addresses[keys[0]] = TransferChannelAddress(offset=100, size=10)
         tc_client.submit_read.return_value = 1
         tc_client.query_status.return_value = TransferChannelTransferResult(
             finished=False
         )
-        tc_client.cancel.return_value = False
         destination = MagicMock(shm_offset=0, shm_byte_length=10)
         task_id = adapter.submit_load_task(keys, [destination])
         time.sleep(0.02)
 
+        # Two polls while transfer is still running: hold buffers, warn once.
         assert adapter.query_load_result(task_id) is None
-        tc_client.cancel.assert_called()
+        assert adapter.query_load_result(task_id) is None
+        tc_client.cancel.assert_not_called()
+        timeout_warnings = [
+            r
+            for r in caplog.records
+            if r.levelno == logging.WARNING and "timed out" in r.message
+        ]
+        assert len(timeout_warnings) == 1
 
-        tc_client.cancel.return_value = True
+        # Once finished (even with succeeded_mask=[True]), report failure.
+        tc_client.query_status.return_value = TransferChannelTransferResult(
+            finished=True, succeeded_mask=[True]
+        )
         bitmap = adapter.query_load_result(task_id)
         assert bitmap is not None and bitmap.popcount() == 0
+        assert adapter.report_status()["loaded_objects"] == 0
+        assert adapter.report_status()["loaded_bytes"] == 0
+        tc_client.cancel.assert_not_called()
 
 
-def test_store_timeout_does_not_commit_if_transfer_finishes_during_cancel(
-    caplog, monkeypatch
-):
-    """A store that times out while cancelling must release as failed even if
-    a subsequent poll sees is_finished() == True, and warn only once."""
+def test_store_timeout_does_not_commit_if_transfer_finishes_late(caplog, monkeypatch):
+    """A store that times out while in flight must release as failed even if
+    a subsequent poll sees is_finished() == True with all-True succeeded_mask,
+    warn only once, and never call cancel()."""
     keys = [_key(0), _key(1)]
     with _adapter(write_enabled=True, store_timeout_s=0.01) as (
         adapter,
@@ -1719,35 +1752,40 @@ def test_store_timeout_does_not_commit_if_transfer_finishes_during_cancel(
         tc_client.query_status.return_value = TransferChannelTransferResult(
             finished=False
         )
-        tc_client.cancel.return_value = False
         task_id = adapter.submit_store_task(keys, _store_objects(2))
         time.sleep(0.02)
 
-        # Two polls while cancellation is still pending: only one warning.
+        # Two polls while the transfer is still running: only one warning.
         assert task_id not in adapter.pop_completed_store_tasks()
         assert task_id not in adapter.pop_completed_store_tasks()
         timeout_warnings = [
             r
             for r in caplog.records
-            if r.levelno == logging.WARNING and "timed out waiting for the transfer" in r.message
+            if r.levelno == logging.WARNING
+            and "timed out waiting for the transfer" in r.message
         ]
         assert len(timeout_warnings) == 1
         req_client.p2p_finish_write.assert_not_called()
+        tc_client.cancel.assert_not_called()
 
-        # Cancellation stops the transfer and the next poll sees finished=True
-        # with all-True succeeded_mask: must NOT commit; release as failed.
+        # Transfer finishes late with all-True succeeded_mask: must NOT commit;
+        # release as failed.
         tc_client.query_status.return_value = TransferChannelTransferResult(
             finished=True, succeeded_mask=[True, True]
         )
         result = _poll_store_result(adapter, task_id)
         assert result is not None and result.is_successful() is False
-        assert result.bytes_transferred == 0
+        assert result.bytes_transferred() == 0
         req_client.p2p_finish_write.assert_called_once_with(keys, [False, False])
-        assert len(
-            [
-                r
-                for r in caplog.records
-                if r.levelno == logging.WARNING
-                and "timed out waiting for the transfer" in r.message
-            ]
-        ) == 1
+        tc_client.cancel.assert_not_called()
+        assert (
+            len(
+                [
+                    r
+                    for r in caplog.records
+                    if r.levelno == logging.WARNING
+                    and "timed out waiting for the transfer" in r.message
+                ]
+            )
+            == 1
+        )

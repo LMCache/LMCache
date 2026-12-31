@@ -97,6 +97,7 @@ class _LoadTask:
     deadline: float
     objects: list[MemoryObj] = field(default_factory=list)
     failed: bool = False
+    timed_out: bool = False
 
 
 @dataclass
@@ -1230,7 +1231,12 @@ class P2PL2Adapter(PeerL2AdapterBase):
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
-        """Return a completed read on a late poll. Only unfinished reads time out."""
+        """Return a completed read on a late poll.
+
+        An unfinished read past its deadline is held until the transport reports
+        it finished; cancelling is unsafe because NIXL can still write into
+        reused destination buffers after ``cancel()`` returns ``True``.
+        """
         task = self._load_tasks.get(task_id)
         if task is None:
             return None
@@ -1239,15 +1245,16 @@ class P2PL2Adapter(PeerL2AdapterBase):
             return Bitmap(len(task.keys))
         result = self._tc_client.query_status(task.read_task_id)
         if not result.is_finished():
-            if time.monotonic() <= task.deadline:
-                return None
-            # Do not release the destination buffers until the transport has
-            # stopped writing into them (#7674): cancel first and retry on the
-            # next poll while the transfer is still running.
-            if not self._cancel_transfer(task.read_task_id):
-                return None
+            if not task.timed_out and time.monotonic() > task.deadline:
+                task.timed_out = True
+                logger.warning(
+                    "P2P load task %d timed out; waiting for transfer to finish "
+                    "before releasing buffers",
+                    task_id,
+                )
+            return None
+        if task.timed_out:
             del self._load_tasks[task_id]
-            logger.warning("P2P load task %d timed out; treating as a failure", task_id)
             return Bitmap(len(task.keys))
 
         bitmap = Bitmap(len(task.keys))
@@ -1427,24 +1434,22 @@ class P2PL2Adapter(PeerL2AdapterBase):
     ) -> L2StoreResult | None:
         """Once the transfer finished, tell the peer what to commit."""
         result = self._tc_client.query_status(write_task_id)
-        if task.timed_out or (not result.is_finished() and now > task.deadline):
-            if not task.timed_out:
+        if not result.is_finished():
+            if not task.timed_out and now > task.deadline:
                 task.timed_out = True
                 logger.warning(
                     "P2P store to %s timed out waiting for the transfer",
                     self._config.peer_mq_server_url,
                 )
-            # Cancel and wait for the NIC to stop before telling the peer
-            # to release its reservations (#7674): an RDMA write still in
-            # flight could overwrite buffers reallocated to another request.
-            if not result.is_finished() and not self._cancel_transfer(write_task_id):
-                return None
+            # Do not tell the peer to release its reservations while the write
+            # is still running (#7674): cancelling is unsafe because NIXL can
+            # keep writing into buffers after cancel() returns True.
+            return None
+        if task.timed_out:
             self._req_client.p2p_finish_write(
                 task.reserved_keys, [False] * len(task.reserved_keys)
             )
             return L2StoreResult(False, 0)
-        if not result.is_finished():
-            return None
 
         # The peer keeps the keys that were written and drops the rest, but
         # the task only succeeds if every one of its keys made it.
@@ -1489,17 +1494,6 @@ class P2PL2Adapter(PeerL2AdapterBase):
             )
             return L2StoreResult(False, 0)
         return L2StoreResult(True, sum(obj.shm_byte_length for obj in task.objects))
-
-    def _cancel_transfer(self, task_id: int) -> bool:
-        """Cancel a transfer task; True once no more bytes can move (#7674)."""
-        try:
-            return self._tc_client.cancel(task_id)
-        except KeyError:
-            # Already reported finished between the status check and cancel.
-            return True
-        except Exception:
-            logger.exception("P2P transfer task %d failed to cancel", task_id)
-            return True
 
     def _fail_store_if_expired(
         self, task: _StoreTask, now: float, step: str
