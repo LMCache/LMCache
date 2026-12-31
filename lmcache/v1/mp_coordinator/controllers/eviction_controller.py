@@ -21,13 +21,23 @@ import msgspec
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import EncodedObjectKey, ObjectKey, Tier
+from lmcache.v1.distributed.api import (
+    EncodedObjectKey,
+    ObjectKey,
+    ObjectKeyIdentity,
+    Tier,
+)
 from lmcache.v1.distributed.eviction import EvictionPolicy
 from lmcache.v1.distributed.eviction_policy.isolated_lru import (
     IsolatedLRUEvictionPolicy,
 )
 from lmcache.v1.distributed.quota_manager import QuotaManager
-from lmcache.v1.mp_coordinator.api import CacheEventBatch, CacheEventType
+from lmcache.v1.mp_coordinator.api import (
+    UNKNOWN_TOKEN_OFFSET,
+    CacheEventBatch,
+    CacheEventEntry,
+    CacheEventType,
+)
 from lmcache.v1.mp_coordinator.controllers.base import (
     Controller,
     ControllerRuntime,
@@ -136,6 +146,13 @@ class FleetEvictionController(
     def consume(self, batch: CacheEventBatch) -> None:
         """Apply one gate-admitted batch to the LRU.
 
+        Stores reach the policy ordered by prompt (see
+        :func:`_order_stored_keys`), accesses in emission order (their
+        entries carry no token offsets). The policy can then put a prompt's
+        later chunks nearest the LRU head: evicting a chunk strands every
+        chunk after it, since chunk hashes are prefix-chained. Of two
+        prompts stored in one batch, the earlier one stays nearer the head.
+
         A delete drops the key from the LRU only once its **last** L2
         placement is gone: usage is per placement, so while another copy
         still holds bytes the key must stay evictable, or those bytes
@@ -149,13 +166,16 @@ class FleetEvictionController(
         """
         if batch.tier != Tier.L2:
             return
-        for entry in batch.entries:
-            key = entry.key.to_object_key()
-            if batch.event_type == CacheEventType.STORE:
-                self.on_store(key)
-            elif batch.event_type == CacheEventType.ACCESS:
-                self.on_lookup(key)
-            elif batch.event_type == CacheEventType.DELETE:
+        # The policy walks each call's keys in reverse, so a prompt's last
+        # chunk is the first of its chunks to be evicted.
+        if batch.event_type == CacheEventType.STORE:
+            self.on_store(_order_stored_keys(batch.entries))
+            return
+        keys = [entry.key.to_object_key() for entry in batch.entries]
+        if batch.event_type == CacheEventType.ACCESS:
+            self.on_lookup(keys)
+        elif batch.event_type == CacheEventType.DELETE:
+            for key in keys:
                 if self._usage_manager.get_key_bytes(Tier.L2, key) == 0:
                     self.on_remove(key)
 
@@ -167,13 +187,22 @@ class FleetEvictionController(
             instance_id: The restarted or departed instance (unused).
         """
 
-    def on_store(self, key: ObjectKey) -> None:
-        """Register a stored key in the LRU (bytes go to the usage view)."""
-        self._policy.on_keys_created([key])
+    def on_store(self, keys: list[ObjectKey]) -> None:
+        """Register stored keys in the LRU (bytes go to the usage view).
 
-    def on_lookup(self, key: ObjectKey) -> None:
-        """Touch ``key`` in the LRU (move to MRU end)."""
-        self._policy.on_keys_touched([key])
+        Args:
+            keys: Keys in chunk order, the most recent prompt first; the
+                policy puts the last one nearest the LRU head.
+        """
+        self._policy.on_keys_created(keys)
+
+    def on_lookup(self, keys: list[ObjectKey]) -> None:
+        """Touch ``keys`` in the LRU (move to MRU end), in chunk order.
+
+        Args:
+            keys: Keys in emission order, as for :meth:`on_store`.
+        """
+        self._policy.on_keys_touched(keys)
 
     def on_remove(self, key: ObjectKey) -> None:
         """Drop ``key`` from the LRU (bytes go to the usage view)."""
@@ -538,6 +567,73 @@ class FleetEvictionController(
             key_count,
             salt_count,
         )
+
+
+def _order_stored_keys(entries: list[CacheEventEntry]) -> list[ObjectKey]:
+    """Order a store batch's keys the way the policy takes one prompt's.
+
+    The policy evicts a list from its end. Every chunk therefore comes
+    before the chunks that continue it, and of two prompts the one stored
+    last comes first. A chunk counts as stored when the last chunk behind
+    it was: a prompt that goes on after another one was stored takes its
+    first chunks along.
+
+    The batch does not say which chunks form a prompt: the store loop
+    batches keys written by any request. A chunk continues the one before
+    it, unless its offset or its parent hash says otherwise:
+
+    - Nothing precedes offset 0.
+    - A parent hash that is not the chunk before names the chunk it
+      continues, if the batch holds that one. The parent has the rank, model
+      and salt of the chunk itself.
+    - Without a parent hash, an offset that does not rise starts a prompt.
+      Chunks without an offset just before it go with that prompt: a last
+      chunk filed there is only evicted late, but a first chunk filed with
+      the earlier prompt would be evicted before the rest of its own.
+
+    Args:
+        entries: The batch's entries, in emission order.
+
+    Returns:
+        The batch's keys, for one :meth:`FleetEvictionController.on_store`.
+    """
+    keys: list[ObjectKey] = []
+    parents: list[int | None] = []
+    index_of: dict[ObjectKeyIdentity, int] = {}
+    first_unplaced: int | None = None
+    last_offset = UNKNOWN_TOKEN_OFFSET
+    for i, entry in enumerate(entries):
+        key = entry.key.to_object_key()
+        parent = i - 1 if i else None
+        offset = entry.token_offset
+        if offset == UNKNOWN_TOKEN_OFFSET:
+            if first_unplaced is None:
+                first_unplaced = i
+        else:
+            parent_hash = bytes.fromhex(entry.parent_hash_hex)
+            parent_id = replace(key.identity, chunk_hash=parent_hash)
+            if offset == 0:
+                parent = None
+            elif parent_hash and keys and keys[-1].identity != parent_id:
+                parent = index_of.get(parent_id)
+            elif offset <= last_offset and first_unplaced is not None:
+                parents[first_unplaced] = None
+            elif offset <= last_offset and not parent_hash:
+                parent = None
+            first_unplaced = None
+            last_offset = offset
+        keys.append(key)
+        parents.append(parent)
+        index_of[key.identity] = i
+
+    indexes = range(len(keys))
+    # For each chunk, the index of the last one stored behind it.
+    last_stored = list(indexes)
+    for i in reversed(indexes):
+        parent = parents[i]
+        if parent is not None:
+            last_stored[parent] = max(last_stored[parent], last_stored[i])
+    return [keys[i] for i in sorted(indexes, key=lambda i: (-last_stored[i], i))]
 
 
 def _decode_pin(entry: Mapping[str, object]) -> tuple[ObjectKey, int]:

@@ -143,6 +143,13 @@ def test_a_negative_dropped_events_is_rejected():
     assert resp.status_code == 422
 
 
+def test_a_parent_hash_that_is_not_hex_is_rejected():
+    entry = {"key": _key(), "size_bytes": 1024, "parent_hash_hex": "zz"}
+    with _client() as client:
+        resp = client.post("/events", json={"batches": [_batch(entries=[entry])]})
+    assert resp.status_code == 422
+
+
 def test_duplicate_and_stale_batches_are_counted():
     with _client() as client:
         _post_events(client, [_batch(incarnation=2, seq=1)])

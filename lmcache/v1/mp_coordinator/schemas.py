@@ -371,11 +371,14 @@ class CacheEventsRequest(BaseModel):
 
         Raises:
             ValueError: If an entry's key cannot convert into an
-                ``ObjectKey`` (surfaced as 422).
+                ``ObjectKey``, or its ``parent_hash_hex`` is not hex
+                (surfaced as 422).
         """
         for batch in value:
             for entry in batch.entries:
                 entry.key.to_object_key()
+                if entry.parent_hash_hex:
+                    bytes.fromhex(entry.parent_hash_hex)
         return value
 
 
