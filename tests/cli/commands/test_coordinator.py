@@ -117,6 +117,10 @@ class TestCoordinatorCommandArguments:
         with pytest.raises(SystemExit):
             parser.parse_args(["coordinator", "--http-log-level", "loud"])
 
+    def test_blend_chunk_size_is_an_alias(self, parser):
+        args = parser.parse_args(["coordinator", "--blend-chunk-size", "512"])
+        assert args.chunk_size == 512
+
     def test_flags_default_to_none(self, parser):
         """Unset flags default to None so the config defaults win."""
         args = parser.parse_args(["coordinator"])
