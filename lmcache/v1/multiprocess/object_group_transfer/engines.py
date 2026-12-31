@@ -39,7 +39,6 @@ from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
     GpuDmaEngine,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
-    LocalNicDmaContext,
     NicDmaContext,
     NicDmaEngine,
     open_local_l1_channel,
@@ -62,10 +61,8 @@ class TransferEngine(enum.Enum):
     FILE_DMA = "file_dma"
     """Borrowed file, on any file system: a read into staging, then a scatter."""
     NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory."""
-    LOCAL_NIC_DMA = "local_nic_dma"
-    """Object of the server's own DRAM L1, by choice: a transfer-channel
-    read into, or write from, GPU memory."""
+    """Object a peer owns: a transfer-channel read into GPU memory. By
+    choice also the server's own DRAM L1, which it can write too."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -132,7 +129,6 @@ _ENGINES: dict[TransferEngine, DMAEngine] = {
     TransferEngine.NVME_DMA: NvmeDmaEngine(),
     TransferEngine.FILE_DMA: _BORROWED_DMA,
     TransferEngine.NIC_DMA: _BORROWED_DMA,
-    TransferEngine.LOCAL_NIC_DMA: _BORROWED_DMA,
 }
 
 
@@ -165,7 +161,6 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
     TransferEngine.NVME_DMA: NvmeDmaContext,
     TransferEngine.FILE_DMA: FileDmaContext,
     TransferEngine.NIC_DMA: NicDmaContext,
-    TransferEngine.LOCAL_NIC_DMA: LocalNicDmaContext,
 }
 """Each engine's context class."""
 
@@ -208,7 +203,7 @@ def build_dma_contexts(
 
 
 def use_nic_dma_for_dram_l1(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> None:
-    """Choose local NIC DMA for the server's DRAM L1, for the cache contexts
+    """Choose NIC DMA for the server's DRAM L1, for the cache contexts
     built from now on.
 
     The L1 is registered with a nixl transfer channel, created here unless
@@ -223,7 +218,7 @@ def use_nic_dma_for_dram_l1(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> No
         RuntimeError: If nixl is not available.
     """
     owner = open_local_l1_channel(l1_memory)
-    _l1_engine_choices[owner] = TransferEngine.LOCAL_NIC_DMA
+    _l1_engine_choices[owner] = TransferEngine.NIC_DMA
 
 
 def reset_l1_engine_choices() -> None:

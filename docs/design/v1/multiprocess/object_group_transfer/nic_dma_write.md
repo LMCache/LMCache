@@ -33,12 +33,12 @@ flowchart LR
 
 1. Take a free staging half.
 2. Queue the step's gather kernels into the half and wait for the stream.
-3. Call `_start_write(targets)` for the step's chunks, each with its staging
-   offset, and poll the transfer it returns until it stopped.
+3. Start one write for the step's chunks, each from its staging offset, and
+   poll the transfer until it stopped.
 
-Each step is written on its own. `_start_write` is the only target-specific
-part: it picks the channel client and the remote addresses, as `_start_read`
-does for a wave.
+Each step is written on its own. Starting the write is the only
+target-specific part: it picks the channel client and the remote addresses.
+`_start_local` does it for the server's own L1.
 
 | What fails | Result |
 |---|---|
@@ -49,10 +49,13 @@ does for a wave.
 
 ## Local DRAM L1
 
-`LocalNicDmaContext` supplies `_start_read` and `_start_write` for objects of the
-server's own DRAM L1: one `submit_read` or `submit_write` between the staging
-region and the objects' L1 offsets, with no lease. A transfer is cancelled after
-30 s.
+There is no separate engine or context for it: the transfer is the same whether
+the registered DRAM is a peer's or the server's own. `NicDmaContext` tells the two
+apart by the object. A `BorrowedMemoryObj` is read through its adapter under a
+lease. Any other object is in the server's own L1 and is read or written by
+`_start_local`: one `submit_read` or `submit_write` on the channel's local client
+between the staging region and the objects' L1 offsets, with no lease. Such a
+transfer is cancelled after 30 s.
 
 ### Transfer channel
 
@@ -76,7 +79,7 @@ the NIC next to the GPU.
 
 `ENGINE_BY_MEMORY_TAGS` still maps `(DRAM, LOCAL)` to `GPU_DMA`. With the flag, the
 server calls `use_nic_dma_for_dram_l1` once at startup, after P2P has created its
-transfer channel. It records `LOCAL_NIC_DMA` for one L1 id: the first local DRAM
+transfer channel. It records `NIC_DMA` for one L1 id: the first local DRAM
 L1 with a registerable buffer. `build_dma_contexts` and `select_engine` look an
 L1's id up there before its memory tags, so the transfer modules are unchanged.
 The server forgets the choice at close. The
@@ -99,8 +102,8 @@ around them is:
    shadow L1 has no writable placeholder.
 2. Reserve before the write: `p2p_reserve_write` on the peer returns the L1
    addresses, as the DRAM P2P store in `p2p_l2_adapter.py` already does.
-3. `_start_write` for a peer: `submit_write` on that peer's client with
-   `local_region` set to the staging, one transfer per peer.
+3. Start the write for a peer, next to `_start_local`: `submit_write` on that
+   peer's client with `local_region` set to the staging, one transfer per peer.
 4. Commit after the write: `p2p_finish_write` with the write's result, and the
    same call to drop the reservation when the store fails or is unconfirmed.
 

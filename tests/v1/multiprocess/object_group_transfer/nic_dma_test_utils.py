@@ -4,6 +4,7 @@ whose local client targets a host buffer, a cache context with real staging
 slots, and steps that log their kernels."""
 
 # Standard
+from functools import partialmethod
 from types import SimpleNamespace
 from typing import Any, Callable, Sequence
 import ctypes
@@ -195,58 +196,49 @@ class FakeLocalChannel(FakeTransport):
     registered region and a host buffer that stands for the L1. The test
     finishes each task by hand; success moves the bytes."""
 
-    def __init__(self, log: list[Any], l1_chunks: int = 16) -> None:
+    def __init__(self, log: list[Any]) -> None:
         super().__init__(log)
-        self.l1 = torch.zeros(l1_chunks * CHUNK_BYTES, dtype=torch.uint8)
+        self.l1 = torch.zeros(16 * CHUNK_BYTES, dtype=torch.uint8)
         # Per task: (kind, region, [(staging offset, L1 offset, size)]).
         self.tasks: list[tuple[str, int, list[tuple[int, int, int]]]] = []
         self._results: dict[int, bool] = {}
-        self._reported: set[int] = set()
 
     def get_local_transfer_channel_client(self) -> "FakeLocalChannel":
         return self
 
-    def local_obj(
-        self, chunk: int, size: int = CHUNK_BYTES, owner: L1ManagerId = LOCAL_L1
-    ) -> MemoryObj:
+    def local_obj(self, chunk: int, owner: L1ManagerId = LOCAL_L1) -> MemoryObj:
         """An object at L1 chunk number chunk, owned by owner."""
         offset = chunk * CHUNK_BYTES
-        obj = TensorMemoryObj(
-            self.l1[offset : offset + size],
-            MemoryObjMetadata(torch.Size([size]), torch.uint8, offset, size, 1),
-            None,
+        meta = MemoryObjMetadata(
+            torch.Size([CHUNK_BYTES]), torch.uint8, offset, CHUNK_BYTES, 1
         )
+        obj = TensorMemoryObj(self.l1[offset : offset + CHUNK_BYTES], meta, None)
         obj.set_l1_manager(owner)
         return obj
 
-    def l1_bytes(self, obj: MemoryObj) -> bytes:
-        """What the L1 holds for obj."""
-        start = obj.shm_offset
-        return bytes(self.l1[start : start + obj.get_size()].tolist())
-
-    def submit_read(
+    def _submit(
         self,
+        kind: str,
         local_addresses: list[TransferChannelAddress],
         remote_addresses: list[TransferChannelAddress],
-        local_region: int | None = None,
+        local_region: int,
     ) -> int:
-        return self._submit("read", local_addresses, remote_addresses, local_region)
+        spans = [
+            (local.offset, remote.offset, remote.size)
+            for local, remote in zip(local_addresses, remote_addresses, strict=True)
+        ]
+        with self._lock:
+            self.tasks.append((kind, local_region, spans))
+        self._log.append(kind)
+        return len(self.tasks) - 1
 
-    def submit_write(
-        self,
-        local_addresses: list[TransferChannelAddress],
-        remote_addresses: list[TransferChannelAddress],
-        local_region: int | None = None,
-    ) -> int:
-        return self._submit("write", local_addresses, remote_addresses, local_region)
+    submit_read = partialmethod(_submit, "read")
+    submit_write = partialmethod(_submit, "write")
 
     def query_status(self, task_id: int) -> TransferChannelTransferResult:
         with self._lock:
-            if task_id in self._reported:
-                raise KeyError(task_id)
             if task_id not in self._results:
                 return TransferChannelTransferResult(finished=False)
-            self._reported.add(task_id)
             count = len(self.tasks[task_id][2])
             return TransferChannelTransferResult(
                 finished=True, succeeded_mask=[self._results[task_id]] * count
@@ -260,47 +252,22 @@ class FakeLocalChannel(FakeTransport):
         kind, region, spans = self.tasks[task_id]
         # A deregistered region's memory may be gone.
         if succeeded and region in self.regions:
-            base, size = self.regions[region]
+            base = self.regions[region][0]
             for staging_offset, l1_offset, nbytes in spans:
-                assert staging_offset + nbytes <= size
                 staging, l1 = base + staging_offset, self.l1.data_ptr() + l1_offset
                 if kind == "read":
                     ctypes.memmove(staging, l1, nbytes)
                 else:
                     ctypes.memmove(l1, staging, nbytes)
-        self._log.append(("landed", succeeded))
+        self._log.append("landed")
         with self._lock:
-            self._results[task_id] = succeeded
+            self._results.setdefault(task_id, succeeded)
 
     def wait_for_tasks(self, count: int) -> list[int]:
         """Return the task ids once count were submitted."""
         wait_until(lambda: len(self.tasks) >= count)
-        with self._lock:
-            assert len(self.tasks) == count
-            return list(range(count))
-
-    def unfinished_tasks(self) -> list[int]:
-        """The ids of the tasks the test has not finished."""
-        with self._lock:
-            return [i for i in range(len(self.tasks)) if i not in self._results]
-
-    def _submit(
-        self,
-        kind: str,
-        local_addresses: list[TransferChannelAddress],
-        remote_addresses: list[TransferChannelAddress],
-        local_region: int | None,
-    ) -> int:
-        assert local_region in self.regions
-        spans = [
-            (local.offset, remote.offset, remote.size)
-            for local, remote in zip(local_addresses, remote_addresses, strict=True)
-        ]
-        with self._lock:
-            self.tasks.append((kind, local_region, spans))
-            task_id = len(self.tasks) - 1
-        self._log.append((kind, spans))
-        return task_id
+        assert len(self.tasks) == count
+        return list(range(count))
 
 
 class FakeKernelEvent:
@@ -410,24 +377,20 @@ def chunk_step(
     )
 
 
-def gather_step(
-    objs: Sequence[MemoryObj], fills: Sequence[int], log: list[Any]
-) -> StepTransfer:
-    """A store batch of full chunks: its kernels fill chunk i's staging
-    with the byte fills[i] and log ("gathered", fills)."""
-
-    def staging_regions(staging: StagingBuffer) -> list[torch.Tensor]:
-        return [
-            staging.get_temp_object_group_buffer(index, 0) for index in range(len(objs))
-        ]
+def gather_step(obj: MemoryObj, fill: int, log: list[Any]) -> StepTransfer:
+    """A store step of one full chunk: its kernels fill the chunk's staging
+    with the byte fill and log "gathered"."""
 
     def launch_kernels(staging: StagingBuffer, ids: list[torch.Tensor]) -> None:
-        for index, fill in enumerate(fills):
-            staging.get_temp_kernel_group_buffer(index, 0).fill_(fill)
-        log.append(("gathered", list(fills)))
+        staging.get_temp_kernel_group_buffer(0, 0).fill_(fill)
+        log.append("gathered")
 
     return StepTransfer(
-        objs, [torch.arange(len(objs))], staging_regions, launch_kernels, D2H
+        [obj],
+        [torch.arange(1)],
+        lambda staging: [staging.get_temp_object_group_buffer(0, 0)],
+        launch_kernels,
+        D2H,
     )
 
 

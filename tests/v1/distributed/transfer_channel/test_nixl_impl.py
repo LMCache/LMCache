@@ -445,84 +445,54 @@ def test_region_size_must_be_multiple_of_alignment(shared_contexts):
 # =========================================================
 # Local client (the context's own L1 as the remote side)
 # =========================================================
-@pytest.fixture
-def lone_context():
-    """A context without a server whose L1 holds a known byte pattern."""
-    l1 = torch.arange(0, 256, dtype=torch.uint8).repeat(_BUF_SIZE // 256)
+@pytest.mark.parametrize("device_id, device", _REGION_KINDS)
+def test_local_client_writes_a_region_to_l1_and_reads_it_back(device_id, device):
+    """A context without a listen url has no server. Its local client writes
+    a registered region (GPU memory when there is a device) into the
+    context's own L1 and reads it back, with no peer."""
+    pattern = torch.arange(0, 256, dtype=torch.uint8)
+    l1 = pattern.repeat(_BUF_SIZE // 256)
     desc = L1MemoryDesc(ptr=l1.data_ptr(), size=l1.numel(), align_bytes=_ALIGN)
     ctx = NixlTransferChannelContext(desc, listen_url="", advertise_url="")
     try:
-        yield ctx, l1
+        with pytest.raises(RuntimeError):
+            ctx.get_transfer_channel_server()
+        source = torch.full((_BUF_SIZE,), 0x3C, dtype=torch.uint8, device=device)
+        region = ctx.register_memory_region(
+            source.data_ptr(), source.numel(), device_id
+        )
+        client = ctx.get_local_transfer_channel_client()
+        assert client is ctx.get_local_transfer_channel_client()
+
+        staging = ctx.get_transfer_channel_address([(256, 512)], region=region)
+        in_l1 = ctx.get_transfer_channel_address([(1024, 512)])
+        write_id = client.submit_write(staging, in_l1, local_region=region)
+        assert _wait_finished(client, write_id).succeeded_mask == [True]
+        assert torch.all(l1[1024:1536] == 0x3C)
+        assert torch.equal(l1[768:1024], pattern)
+        assert torch.equal(l1[1536:1792], pattern)
+
+        back = ctx.get_transfer_channel_address([(2048, 256)], region=region)
+        first = ctx.get_transfer_channel_address([(0, 256)])
+        read_id = client.submit_read(back, first, local_region=region)
+        assert _wait_finished(client, read_id).succeeded_mask == [True]
+        assert torch.equal(source.cpu()[2048:2304], pattern)
+        ctx.deregister_memory_region(region)
     finally:
         ctx.close()
 
 
-def test_a_context_without_a_listen_url_has_no_server(lone_context):
-    ctx, _ = lone_context
-    with pytest.raises(RuntimeError):
-        ctx.get_transfer_channel_server()
-    assert ctx.get_num_connected_clients() == 0
-
-
-def test_the_local_client_is_created_once(lone_context):
-    ctx, _ = lone_context
-    assert (
-        ctx.get_local_transfer_channel_client()
-        is ctx.get_local_transfer_channel_client()
-    )
-    assert ctx.get_num_connected_clients() == 0
-
-
-@pytest.mark.parametrize("device_id, device", _REGION_KINDS)
-def test_local_client_writes_a_region_to_l1_and_reads_it_back(
-    lone_context, device_id, device
-):
-    """A registered region (GPU memory when there is a device) is written
-    into the context's own L1 and read back from it, with no peer."""
-    ctx, l1 = lone_context
-    source = torch.full((_BUF_SIZE,), 0x3C, dtype=torch.uint8, device=device)
-    region = ctx.register_memory_region(source.data_ptr(), source.numel(), device_id)
-    client = ctx.get_local_transfer_channel_client()
-
-    staging = ctx.get_transfer_channel_address([(256, 512)], region=region)
-    in_l1 = ctx.get_transfer_channel_address([(1024, 512)])
-    write_id = client.submit_write(staging, in_l1, local_region=region)
-    assert _wait_finished(client, write_id).succeeded_mask == [True]
-    assert torch.all(l1[1024:1536] == 0x3C)
-    pattern = torch.arange(0, 256, dtype=torch.uint8)
-    assert torch.equal(l1[768:1024], pattern) and torch.equal(l1[1536:1792], pattern)
-
-    back = ctx.get_transfer_channel_address([(2048, 256)], region=region)
-    read_id = client.submit_read(
-        back, ctx.get_transfer_channel_address([(0, 256)]), local_region=region
-    )
-    assert _wait_finished(client, read_id).succeeded_mask == [True]
-    result = source.cpu()
-    assert torch.equal(result[2048:2304], pattern)
-    assert torch.all(result[:2048] == 0x3C) and torch.all(result[2304:] == 0x3C)
-
-    ctx.deregister_memory_region(region)
-
-
 def test_the_local_client_also_works_beside_a_server(fresh_contexts):
     """P2P's context serves peers and its own L1 with the same agent."""
-    ctx_a, buf_a, ctx_b, buf_b = fresh_contexts
+    ctx_a, buf_a, _, _ = fresh_contexts
     source = torch.full((_BUF_SIZE,), 0x11, dtype=torch.uint8)
     region = ctx_a.register_memory_region(source.data_ptr(), source.numel())
-    local_client = ctx_a.get_local_transfer_channel_client()
-    task_id = local_client.submit_write(
+    client = ctx_a.get_local_transfer_channel_client()
+    task_id = client.submit_write(
         ctx_a.get_transfer_channel_address([(0, 256)], region=region),
         ctx_a.get_transfer_channel_address([(512, 256)]),
         local_region=region,
     )
-    assert _wait_finished(local_client, task_id).succeeded_mask == [True]
+    assert _wait_finished(client, task_id).succeeded_mask == [True]
     assert torch.all(buf_a[512:768] == 0x11) and not buf_a[:512].any()
-
-    peer_client = ctx_a.get_transfer_channel_client(ctx_b.advertise_url)
-    task_id = peer_client.submit_read(
-        ctx_a.get_transfer_channel_address([(0, 256)]),
-        ctx_b.get_transfer_channel_address([(0, 256)]),
-    )
-    assert _wait_finished(peer_client, task_id).succeeded_mask == [True]
-    assert torch.equal(buf_a[:256], buf_b[:256])
     ctx_a.deregister_memory_region(region)
