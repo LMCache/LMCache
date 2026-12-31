@@ -992,10 +992,10 @@ class LookupModule(DiscoverableModule, EngineModule):
 
         Takes the result from the storage manager (each result is returned
         once), records the model-wide hit length, lock model and retained L1
-        owners on the session, emits ``MP_LOOKUP_PREFETCH_END`` and drops the
-        job. This is the only path that moves lookup state into the session,
-        so ``query_prefetch_status`` and ``free_lookup_locks`` cannot disagree
-        about what a lookup locked.
+        owners on the session, emits ``MP_LOOKUP_PREFETCH_END`` with the job's
+        chunk size and drops the job. This is the only path that moves lookup
+        state into the session, so ``query_prefetch_status`` and
+        ``free_lookup_locks`` cannot disagree about what a lookup locked.
 
         Returns:
             The restorable hit and advisory FULL coverage for recurrent groups.
@@ -1069,6 +1069,7 @@ class LookupModule(DiscoverableModule, EngineModule):
                 session_id=job.request_id,
                 metadata={
                     "found_count": found_count,
+                    "chunk_size": chunk_size,
                     "requested_tokens": job.requested_tokens,
                     # Hit-rate counters cover only the looked-up range; the
                     # engine-covered prefix gets its own field.

@@ -236,6 +236,9 @@ def test_end_event_splits_hits_by_tier(
         l2_rows=l2_rows,
     )
 
+    assert meta["chunk_size"] == CHUNK_SIZE
+    assert "token_ids" not in meta
+    assert "chunk_hashes" not in meta
     assert meta["l1_hit_tokens"] == l1_chunks * CHUNK_SIZE
     assert meta["l2_hit_tokens"] == l2_chunks * CHUNK_SIZE
     assert meta["l1_hit_tokens"] + meta["l2_hit_tokens"] == meta["hit_tokens"]
@@ -347,6 +350,7 @@ def test_early_exit_still_reports_request_level_fields():
     )
 
     assert meta["early_exit_reason"] == "no_gpu_context"
+    assert meta["chunk_size"] == CHUNK_SIZE
     assert meta["prompt_tokens"] == _PROMPT_TOKENS
     assert meta["engine_hit_tokens"] == 500
     assert meta["request_hit_tokens"] == 500
