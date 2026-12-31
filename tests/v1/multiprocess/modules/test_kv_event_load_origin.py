@@ -49,7 +49,7 @@ from lmcache.v1.mp_observability.event_bus import EventBus, EventBusConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.modules.kv_events import KVEventModule
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
-from tests.v1.distributed.utils import delete_l1_keys
+from tests.v1.distributed.utils import delete_l1_keys, record_l1_managers
 
 MODEL = "model"
 CHUNK = 16
@@ -197,6 +197,11 @@ class _Harness:
         )
         events = KVEventModule(ctx, kv_event_log_size=256) if kv_events else None
         return _Server(self.bus, ctx, LookupModule(ctx), events)
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.fixture

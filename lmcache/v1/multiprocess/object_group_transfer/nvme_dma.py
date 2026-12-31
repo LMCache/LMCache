@@ -597,7 +597,8 @@ class NvmeDmaContext(DMAContext):
         """Overlap a run on the slot streams if every chunk can be aligned I/O.
 
         Inside retrieve_dma_contexts the run is only queued, unless another
-        chunk of the group writes one of its blocks.
+        chunk of the group writes one of its blocks. A store first waits on the
+        host for the cache context's stream.
 
         Args:
             transfer: A run of slab-backed objects.
@@ -728,8 +729,9 @@ class NvmeDmaContext(DMAContext):
         slab: GDSContext | None,
         wait: bool,
     ) -> None:
-        """Queue steps on the pipeline. With wait, or outside
-        retrieve_dma_contexts, also wait for them and raise their error."""
+        """Queue steps on the pipeline, a store's once the cache context's
+        stream is done. With wait, or outside retrieve_dma_contexts, also wait
+        for them and raise their error."""
         # The steps own their block ids: the cache context's buffer is
         # restaged while a queued run waits, and after a run whose slot
         # stream would not drain.
@@ -742,6 +744,13 @@ class NvmeDmaContext(DMAContext):
             kept.append(replace(step, block_ids=owned[key]))
         # After the copies: they are queued on that stream too.
         ready = self._cache_context.stream.record_event()
+        if (
+            slab is not None
+            and steps[0].direction == lmcache_native.TransferDirection.D2H
+        ):
+            # Kernels queued on a slot stream behind the engine's forward pass
+            # slow that pass down. A store's caller waits for the store anyway.
+            ready.synchronize()
         flushed = current_dma_contexts() is not None
         if not wait and flushed:
             pipeline.submit(_Job(kept, slab, ready, flushed))

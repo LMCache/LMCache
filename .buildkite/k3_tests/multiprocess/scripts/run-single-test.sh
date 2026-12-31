@@ -142,6 +142,7 @@ elif [ "$TEST_NAME" = "multi_chunk_size" ]; then
     export LAUNCH_SECOND_ENGINE=true
     export LAUNCH_BASELINE=false
     export ENGINE_USE_ALL_DEVICES=true
+    export LMCACHE_MP_MQ_TIMEOUT="${LMCACHE_MP_MQ_TIMEOUT:-60}"
 elif [ "$TEST_NAME" = "eviction_aware_lazy_offload" ]; then
     export LMCACHE_MP_LAZY_OFFLOAD=true
     export LMCACHE_MP_LAZY_OFFLOAD_POLICY=EVICTION_AWARE

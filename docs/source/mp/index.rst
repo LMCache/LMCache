@@ -385,11 +385,14 @@ L2 Adapters
 
 ``lmcache/v1/distributed/l2_adapters/``
 
-The ``L2AdapterInterface`` (in ``base.py``) defines three async task methods:
+The ``L2AdapterInterface`` (in ``base.py``) defines three kinds of
+non-blocking tasks, each completed through its own event fd:
 
-- ``submit_store_task(key, data)`` -- Push data to L2.
-- ``submit_lookup_and_lock_task(keys)`` -- Check if keys exist in L2.
-- ``submit_load_task(keys, layout_desc)`` -- Load data from L2 into L1.
+- ``submit_store_task(keys, objects)`` -- Store L1 objects in L2.
+- ``submit_lookup_and_lock_2d_task(key_groups)`` -- Find and lock the objects
+  of a request, one bitmap per row, read with
+  ``query_lookup_and_lock_2d_result``.
+- ``submit_load_task(keys, objects)`` -- Load objects from L2 into L1 buffers.
 
 The factory function ``create_l2_adapter()`` (in ``__init__.py``) uses
 ``isinstance()`` on the config type to instantiate the correct adapter.

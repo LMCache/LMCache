@@ -19,6 +19,13 @@ import pytest
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
+from lmcache.v1.distributed.internal_api import L1MemoryInfo
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
@@ -173,7 +180,15 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
         [f"g{g}c{c}" for c in range(num_chunks)] for g in range(num_object_groups)
     ]
     ctx = MagicMock()
+    # One L1 holds every read lock, so the lookup reports no owners.
     ctx.get_read_owners.return_value = None
+    ctx.storage_manager.describe_l1_memory.return_value = {
+        L1ManagerId(0): L1MemoryInfo(
+            memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+            memory_desc=None,
+            read_ttl_seconds=300,
+        )
+    }
     ctx.default_chunk_size = 128
     ctx.null_block_id = 0
     ctx.resolve_obj_keys.return_value = obj_keys

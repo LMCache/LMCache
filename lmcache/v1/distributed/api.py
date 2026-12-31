@@ -9,7 +9,7 @@ Could be implemented by native code in the future
 # Standard
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING, ClassVar, Literal, get_args
 import enum
 
 # First Party
@@ -137,6 +137,8 @@ class L1BackendType(str, enum.Enum):
     DRAM = "dram"
     DEVDAX = "devdax"
     GDS = "gds"
+    STORAGE = "storage"
+    """Files. Only a shadow L1 reports it: it holds views, not bytes."""
 
 
 class MemorySegment(str, enum.Enum):
@@ -162,6 +164,10 @@ class MemorySegment(str, enum.Enum):
     STORAGE = "storage"
     """Any other storage medium."""
 
+    ANY = "any"
+    """Every segment, in :meth:`MemoryTags.matches`. No L1 manager or L2
+    adapter reports it."""
+
 
 class MemoryResidency(str, enum.Enum):
     """Where the bytes of an L1 or L2 reside relative to this host.
@@ -182,6 +188,10 @@ class MemoryResidency(str, enum.Enum):
     local host. Unlike LOCAL and REMOTE, the objects carry no tensor: readers
     read the bytes into a device region of their own."""
 
+    ANY = "any"
+    """Every residency, in :meth:`MemoryTags.matches`. No L1 manager or L2
+    adapter reports it."""
+
 
 @frozen_interface
 @dataclass(frozen=True)
@@ -191,14 +201,49 @@ class MemoryTags:
     Note:
         Only for prefetch target filtering and L1-L2 affinity. Any other
         use needs agreement from @ApostaC first. Tags are compared by exact
-        equality.
+        equality of ``segment``, ``residency`` and ``id``. To select by part
+        of the tags, set the other fields to ``ANY`` and use :meth:`matches`.
     """
+
+    ANY_ID: ClassVar[str] = "any"
+    """The ``id`` that stands for every location in :meth:`matches`. Not a
+    name a location can have."""
 
     segment: MemorySegment
     """The kind of memory or storage that holds the bytes."""
 
     residency: MemoryResidency
     """Where the bytes reside relative to this host."""
+
+    id: str = ANY_ID
+    """Names the one location the tags belong to. ``ANY_ID`` for tags that
+    only describe a kind of memory, such as the L1 tags an adapter wants."""
+
+    def matches(self, other: "MemoryTags") -> bool:
+        """Compare with ``other``, treating ``ANY`` as a wildcard.
+
+        A field matches when both sides hold the same value or either side
+        holds ``ANY`` (``MemorySegment.ANY``, ``MemoryResidency.ANY``,
+        ``ANY_ID``). The result does not depend on which side is the
+        pattern.
+
+        Args:
+            other: The tags to compare with.
+
+        Returns:
+            True when ``segment``, ``residency`` and ``id`` all match.
+        """
+        return (
+            (
+                self.segment == other.segment
+                or MemorySegment.ANY in (self.segment, other.segment)
+            )
+            and (
+                self.residency == other.residency
+                or MemoryResidency.ANY in (self.residency, other.residency)
+            )
+            and (self.id == other.id or MemoryTags.ANY_ID in (self.id, other.id))
+        )
 
 
 @dataclass(frozen=True)
@@ -640,6 +685,61 @@ class KeyListPage:
     next_page_token: str | None
     """``None`` means this is the last page. Otherwise pass the token
     verbatim to the next call to fetch the next page."""
+
+
+class CacheEventType(str, enum.Enum):
+    """What a ``CacheEvent`` reports.
+
+    Shared by cache policies and by the batches a server sends to the
+    coordinator. Subclasses ``str`` so a member serializes as its value.
+    """
+
+    RESERVE = "reserve"
+    """Keys got a write reservation at the location. Stays inside the
+    server: it is not reported to the coordinator."""
+
+    STORE = "store"
+    """Keys became readable at the location."""
+
+    ACCESS = "access"
+    """Keys were used at the location."""
+
+    DELETE = "delete"
+    """Keys left the location. An eviction is reported as a delete."""
+
+    CONFIG = "config"
+    """The location was attached, started draining or was removed, or its
+    capacity or a setting changed."""
+
+
+@dataclass(frozen=True)
+class CacheEvent:
+    """Something that happened to keys at one location.
+
+    Attributes:
+        type: What happened.
+        location: Where it happened.
+        keys: The keys it happened to. Empty for ``CONFIG``.
+        sizes: Bytes of each key, in the order of ``keys``; ``0`` where the
+            size is not reported.
+
+    Raises:
+        ValueError: If ``sizes`` and ``keys`` differ in length, or a
+            ``CONFIG`` event carries keys.
+    """
+
+    type: CacheEventType
+    location: MemoryTags
+    keys: list[ObjectKey]
+    sizes: list[int]
+
+    def __post_init__(self) -> None:
+        if len(self.sizes) != len(self.keys):
+            raise ValueError(
+                f"CacheEvent has {len(self.keys)} keys and {len(self.sizes)} sizes"
+            )
+        if self.type is CacheEventType.CONFIG and self.keys:
+            raise ValueError("A CONFIG event is about a location and carries no keys")
 
 
 @frozen_interface
