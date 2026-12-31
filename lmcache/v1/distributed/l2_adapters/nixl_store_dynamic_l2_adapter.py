@@ -25,7 +25,8 @@ Secondary lookup (always on):
 from __future__ import annotations
 
 # Standard
-from typing import Optional
+from collections.abc import Callable, Coroutine
+from typing import Any, Optional
 import asyncio
 import threading
 
@@ -169,6 +170,17 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         self._completed_lookup_tasks: dict[L2TaskId, Bitmap] = {}
         self._completed_load_tasks: dict[L2TaskId, Bitmap] = {}
         self._lock = threading.Lock()
+        self._closed = False
+        # True once close() has released every resource. A close() that
+        # raised before that point can be retried.
+        self._close_finished = False
+        self._close_lock = threading.Lock()
+        # Submissions that passed the closed check but have not scheduled
+        # their work yet. close() waits for them before stopping the event
+        # loop so a racing submit cannot hit a closed loop.
+        self._submitting = 0
+        self._submits_idle = threading.Event()
+        self._submits_idle.set()
 
         # Asyncio event loop running in a background thread
         self._loop = asyncio.new_event_loop()
@@ -199,12 +211,23 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        with self._lock:
-            task_id = self._get_next_task_id()
+        task_id, closed = self._begin_submit()
+        if closed:
+            with self._lock:
+                self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
+            self._signal_store_event()
+            return task_id
 
-        asyncio.run_coroutine_threadsafe(
-            self._execute_store_in_the_loop(keys, objects, task_id), self._loop
-        )
+        try:
+            scheduled = self._schedule_coro(
+                self._execute_store_in_the_loop(keys, objects, task_id)
+            )
+        finally:
+            self._end_submit()
+        if not scheduled:
+            with self._lock:
+                self._completed_store_tasks[task_id] = L2StoreResult(False, 0)
+            self._signal_store_event()
         return task_id
 
     def pop_completed_store_tasks(self) -> dict[L2TaskId, L2StoreResult]:
@@ -220,10 +243,23 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     def submit_lookup_and_lock_task(
         self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
     ) -> L2TaskId:
-        with self._lock:
-            task_id = self._get_next_task_id()
+        task_id, closed = self._begin_submit()
+        if closed:
+            with self._lock:
+                self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
+            self._signal_lookup_event()
+            return task_id
 
-        self._loop.call_soon_threadsafe(self._execute_lookup_in_the_loop, keys, task_id)
+        try:
+            scheduled = self._schedule_callback(
+                self._execute_lookup_in_the_loop, keys, task_id
+            )
+        finally:
+            self._end_submit()
+        if not scheduled:
+            with self._lock:
+                self._completed_lookup_tasks[task_id] = Bitmap(len(keys))
+            self._signal_lookup_event()
         return task_id
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
@@ -238,7 +274,13 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     if (obj := self._memory_objects.get(key)) is not None:
                         obj.decrease_pin_count()
 
-        self._loop.call_soon_threadsafe(_unlock_keys, keys)
+        _, closed = self._begin_submit()
+        if closed:
+            return
+        try:
+            self._schedule_callback(_unlock_keys, keys)
+        finally:
+            self._end_submit()
 
     #####################
     # Load Interface
@@ -249,12 +291,23 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         keys: list[ObjectKey],
         objects: list[MemoryObj],
     ) -> L2TaskId:
-        with self._lock:
-            task_id = self._get_next_task_id()
+        task_id, closed = self._begin_submit()
+        if closed:
+            with self._lock:
+                self._completed_load_tasks[task_id] = Bitmap(len(keys))
+            self._signal_load_event()
+            return task_id
 
-        asyncio.run_coroutine_threadsafe(
-            self._execute_load_in_loop(keys, objects, task_id), self._loop
-        )
+        try:
+            scheduled = self._schedule_coro(
+                self._execute_load_in_loop(keys, objects, task_id)
+            )
+        finally:
+            self._end_submit()
+        if not scheduled:
+            with self._lock:
+                self._completed_load_tasks[task_id] = Bitmap(len(keys))
+            self._signal_load_event()
         return task_id
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
@@ -325,6 +378,24 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         return nixl_backend_memory_tags(self._config.backend, self._config.shared)
 
     def close(self):
+        """Stop the event loop and release the adapter resources.
+
+        Idempotent: once a close() has finished, later calls return at once.
+        Submissions that arrive after close() began are completed as a failed
+        store or a miss instead of being scheduled on the closed loop.
+        """
+        with self._close_lock:
+            if self._close_finished:
+                return
+            with self._lock:
+                self._closed = True
+            # Let submissions that already passed the closed check schedule
+            # their work, so it is cancelled with the other loop tasks.
+            self._submits_idle.wait()
+            self._close_resources()
+            self._close_finished = True
+
+    def _close_resources(self) -> None:
         # Stop the event loop and wait for all in-flight tasks to finish
         async def _stop_tasks():
             tasks = [
@@ -371,6 +442,55 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     # Helper functions
     ##################
 
+    def _begin_submit(self) -> tuple[L2TaskId, bool]:
+        """Allocate a task id and register an in-flight submission.
+
+        Returns:
+            The task id and whether the adapter is closed. When it is not
+            closed, the caller must call ``_end_submit`` once the work is
+            scheduled.
+        """
+        with self._lock:
+            task_id = self._get_next_task_id()
+            if self._closed:
+                return task_id, True
+            self._submitting += 1
+            self._submits_idle.clear()
+            return task_id, False
+
+    def _end_submit(self) -> None:
+        with self._lock:
+            self._submitting -= 1
+            if self._submitting == 0:
+                self._submits_idle.set()
+
+    def _schedule_coro(self, coro: Coroutine[Any, Any, Any]) -> bool:
+        """Schedule ``coro`` on the adapter loop.
+
+        Returns False if the loop is already stopped or closed; the
+        coroutine is closed in that case so it is not reported as never
+        awaited.
+        """
+        try:
+            asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except RuntimeError:
+            coro.close()
+            logger.warning("DynamicNixlStoreL2Adapter event loop is not running")
+            return False
+        return True
+
+    def _schedule_callback(self, callback: Callable[..., Any], *args: Any) -> bool:
+        """Schedule ``callback`` on the adapter loop.
+
+        Returns False if the loop is already stopped or closed.
+        """
+        try:
+            self._loop.call_soon_threadsafe(callback, *args)
+        except RuntimeError:
+            logger.warning("DynamicNixlStoreL2Adapter event loop is not running")
+            return False
+        return True
+
     def _run_event_loop(self) -> None:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
@@ -381,13 +501,21 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         return task_id
 
     def _signal_store_event(self) -> None:
-        self._store_efd.notify()
+        self._signal_event(self._store_efd)
 
     def _signal_lookup_event(self) -> None:
-        self._lookup_efd.notify()
+        self._signal_event(self._lookup_efd)
 
     def _signal_load_event(self) -> None:
-        self._load_efd.notify()
+        self._signal_event(self._load_efd)
+
+    @staticmethod
+    def _signal_event(notifier: Any) -> None:
+        # Notify unless close() already closed the notifier.
+        try:
+            notifier.notify()
+        except (OSError, ValueError):
+            logger.debug("DynamicNixlStoreL2Adapter notifier already closed")
 
     def _release_inflight_store_locked(self, key: ObjectKey) -> None:
         """Remove ``key`` from the in-flight set and wake its waiters.
