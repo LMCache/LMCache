@@ -59,6 +59,8 @@ class _FakeBackend:
         self._get_count = 0
         self._delete_count = 0
         self._head_count = 0
+        # DELETEs that stay open until the test finishes them.
+        self._held_deletes: dict[str, ConcurrentFuture] = {}
 
     def reset(self):
         with self._lock:
@@ -67,6 +69,7 @@ class _FakeBackend:
             self._get_chunk_size = None
             self._put_count = self._get_count = 0
             self._delete_count = self._head_count = 0
+            self._held_deletes.clear()
 
     def get(self, key: str) -> bytes | None:
         with self._lock:
@@ -79,6 +82,11 @@ class _FakeBackend:
     def delete(self, key: str) -> bool:
         with self._lock:
             return self._data.pop(key, None) is not None
+
+    def hold_delete(self, key: str) -> ConcurrentFuture:
+        """Leave the DELETE of ``key`` open until the returned future ends."""
+        with self._lock:
+            return self._held_deletes.setdefault(key, ConcurrentFuture())
 
     def contains(self, key: str) -> bool:
         with self._lock:
@@ -294,6 +302,10 @@ class _FakeS3Request:
             elif method == "DELETE":
                 with _BACKEND._lock:
                     _BACKEND._delete_count += 1
+                    held = _BACKEND._held_deletes.pop(key_str, None)
+                if held is not None:
+                    self.finished_future = held
+                    return
                 _BACKEND.delete(key_str)
                 if on_headers is not None:
                     on_headers(204, [])
@@ -740,6 +752,52 @@ class TestEviction:
     def test_delete_on_unknown_key(self, adapter):
         # Should not raise.
         adapter.delete([create_object_key(42)])
+
+    def test_key_stored_again_while_the_batch_runs(self, adapter):
+        """One DELETE of a batch has ended, the other is still running. A
+        store of the first key makes it a new key, which can be deleted."""
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        first, second = create_object_key(1), create_object_key(2)
+        path = _object_key_to_string(first)
+        self._store(adapter, first, create_memory_obj())
+        self._store(adapter, second, create_memory_obj())
+        held = _BACKEND.hold_delete(_object_key_to_string(second))
+        try:
+            adapter.delete([first, second])
+            assert wait_until(lambda: not _BACKEND.contains(path))
+            self._store(adapter, first, create_memory_obj())
+            assert listener.stored == [[first], [second], [first]]
+
+            adapter.delete([first])
+            assert wait_until(lambda: listener.deleted == [[first]])
+            assert not _BACKEND.contains(path)
+        finally:
+            held.set_result(None)
+        assert adapter._wait_for_deletes(5.0)
+        assert listener.deleted == [[first], [second]]
+        assert adapter.get_usage().total_bytes_used == 0
+
+    @pytest.mark.parametrize("stored_again", [False, True])
+    def test_failed_delete_keeps_the_key_tracked(self, adapter, stored_again):
+        """A key whose DELETE failed is still there, and counts once."""
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        key = create_object_key(1)
+        self._store(adapter, key, create_memory_obj())
+        held = _BACKEND.hold_delete(_object_key_to_string(key))
+        adapter.delete([key])
+        assert wait_until(lambda: key not in adapter._key_sizes)
+        if stored_again:
+            self._store(adapter, key, create_memory_obj())
+        held.set_exception(RuntimeError("injected"))
+        assert adapter._wait_for_deletes(5.0)
+        assert listener.deleted == []
+        assert adapter.get_usage().total_bytes_used == 64
+
+        adapter.delete([key])
+        assert wait_until(lambda: listener.deleted == [[key]])
+        assert adapter.get_usage().total_bytes_used == 0
 
     def test_delete_returns_before_the_backend_finishes(self, adapter):
         """delete() only submits: it returns while the backend delete is

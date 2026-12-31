@@ -344,6 +344,14 @@ class SerdeL2AdapterWrapper(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         self._inner.delete(keys)
 
+    def _has_running_deletes(self) -> bool:
+        """Whether a deletion of the inner adapter is still running."""
+        return self._inner._has_running_deletes()
+
+    def _wait_for_deletes(self, timeout: float) -> bool:
+        """Wait for the inner adapter's deletions; see the base class."""
+        return self._inner._wait_for_deletes(timeout)
+
     def list_l2_keys(
         self,
         model_name: str | None = None,

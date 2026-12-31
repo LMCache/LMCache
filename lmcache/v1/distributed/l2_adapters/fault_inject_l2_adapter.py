@@ -423,6 +423,14 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         """Delegate the delete to the inner adapter."""
         self._inner.delete(keys)
 
+    def _has_running_deletes(self) -> bool:
+        """Whether a deletion of the inner adapter is still running."""
+        return self._inner._has_running_deletes()
+
+    def _wait_for_deletes(self, timeout: float) -> bool:
+        """Wait for the inner adapter's deletions; see the base class."""
+        return self._inner._wait_for_deletes(timeout)
+
     def get_usage(self) -> AdapterUsage:
         """Return the inner adapter's usage; this layer holds no data of its own."""
         return self._inner.get_usage()

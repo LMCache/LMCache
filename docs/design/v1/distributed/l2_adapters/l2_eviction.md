@@ -209,6 +209,10 @@ To support eviction in a new adapter:
    they have been stored again. `_has_running_deletes()` pauses the eviction of the
    adapter until the deletions end, and `StorageManager.delete_l2_adapter` waits
    for them before it closes the adapter.
+   An adapter that tells new keys by its own size entries takes them out before it
+   deletes, so that a store that ends while the batch still runs counts as new, and
+   puts those of a failed deletion back with `_restore_sizes()`. A wrapper forwards
+   `_has_running_deletes()` and `_wait_for_deletes()` to its inner adapter.
    The Valkey and native connector adapters still wait for the backend inside
    `delete()`; do not copy that.
 

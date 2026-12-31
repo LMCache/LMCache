@@ -746,6 +746,26 @@ class L2AdapterInterface(ABC):
                     del self._delete_of[key]
             self._deletes_changed.notify_all()
 
+    def _restore_sizes(
+        self, key_sizes: dict[ObjectKey, int], sizes: dict[ObjectKey, int]
+    ) -> None:
+        """Put back the size entries of keys whose deletion failed.
+
+        An adapter that tells new keys by its size entries takes the entries
+        out before it deletes, so that a store that ends meanwhile counts as
+        new. If such a key was stored again and its deletion failed, its bytes
+        are charged twice, and the old ones come off here.
+
+        Args:
+            key_sizes: The adapter's size entries; the caller holds their lock.
+            sizes: The entries taken out for keys that were not deleted.
+        """
+        stored_again = [key for key in sizes if key in key_sizes]
+        if stored_again:
+            self._record_deleted_bytes(stored_again, [sizes[k] for k in stored_again])
+        for key, size in sizes.items():
+            key_sizes.setdefault(key, size)
+
     def _has_running_deletes(self) -> bool:
         """Whether a deletion submitted by ``delete()`` is still running.
 

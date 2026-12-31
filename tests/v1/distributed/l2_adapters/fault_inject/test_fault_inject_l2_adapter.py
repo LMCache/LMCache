@@ -262,6 +262,22 @@ if __name__ == "__main__":
 # =============================================================================
 
 
+def test_running_deletes_are_those_of_the_inner_adapter():
+    """Eviction and adapter removal ask the wrapper, which never deletes."""
+    wrapper, inner = _make_adapter()
+    running = object()
+    try:
+        inner._running_deletes.add(running)
+        assert wrapper._has_running_deletes()
+        assert not wrapper._wait_for_deletes(0.01)
+
+        inner._forget_delete(running, [])
+        assert not wrapper._has_running_deletes()
+        assert wrapper._wait_for_deletes(0.01)
+    finally:
+        wrapper.close()
+
+
 class _Inner2DAdapter(MockL2Adapter):
     """Inner adapter with its own 2D lookup-and-lock pair."""
 

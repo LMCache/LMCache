@@ -1258,6 +1258,10 @@ class S3L2Adapter(L2AdapterInterface):
         listener fanout still fires while base-class byte accounting
         stays balanced.
         """
+        # The entries go before the requests do: a key that is stored again
+        # while another DELETE of the batch is running then counts as new.
+        with self._lock:
+            sizes = {k: self._key_sizes.pop(k) for k in keys if k in self._key_sizes}
         futures = []
         indexed = []
         for key in keys:
@@ -1277,10 +1281,12 @@ class S3L2Adapter(L2AdapterInterface):
                 logger.warning("S3L2Adapter DELETE failed for %s: %s", key_str, result)
                 continue
             with self._lock:
-                sz = self._key_sizes.pop(key, None)
-                self._object_size_cache.pop(key_str, None)
+                if key not in self._key_sizes:
+                    self._object_size_cache.pop(key_str, None)
             deleted_keys.append(key)
-            deleted_sizes.append(sz if sz is not None else 0)
+            deleted_sizes.append(sizes.pop(key, 0))
+        with self._lock:
+            self._restore_sizes(self._key_sizes, sizes)
         return deleted_keys, deleted_sizes
 
 

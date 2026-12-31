@@ -416,6 +416,53 @@ class TestEviction:
     def test_delete_on_unknown_key(self, adapter: HFBucketL2Adapter) -> None:
         adapter.delete([create_object_key(42)])
 
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_key_stored_again_while_the_batch_runs(
+        self,
+        adapter: HFBucketL2Adapter,
+        fake_client: _FakeBucketClient,
+        monkeypatch: pytest.MonkeyPatch,
+        fails: bool,
+    ) -> None:
+        """The batch has removed its first file and is still running. A store
+        of that key makes it a new key, and it stays when the batch ends."""
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        keys = [create_object_key(1), create_object_key(2)]
+        first_deleted, release = threading.Event(), threading.Event()
+        delete_files = fake_client.delete_files
+
+        def delete_one_and_wait(bucket_id: str, delete: Sequence[str]) -> None:
+            delete_files(bucket_id, delete[:1])
+            first_deleted.set()
+            release.wait(5.0)
+            if fails:
+                raise RuntimeError("injected")
+            delete_files(bucket_id, delete[1:])
+
+        def store(batch: list[ObjectKey]) -> None:
+            adapter.submit_store_task(batch, [create_memory_obj() for _ in batch])
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            adapter.pop_completed_store_tasks()
+
+        store(keys)
+        monkeypatch.setattr(fake_client, "delete_files", delete_one_and_wait)
+        try:
+            adapter.delete(keys)
+            assert first_deleted.wait(5.0)
+            store(keys[:1])
+            assert listener.stored == [keys, keys[:1]]
+        finally:
+            release.set()
+        assert adapter._wait_for_deletes(5.0)
+
+        assert listener.deleted == ([] if fails else [keys[1:]])
+        assert adapter.get_usage().total_bytes_used == (128 if fails else 64)
+        adapter.submit_lookup_and_lock_task(keys[:1], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(adapter.get_lookup_and_lock_event_fd())
+        found = adapter.query_lookup_and_lock_result(adapter._next_task_id - 1)
+        assert found is not None and found.test(0)
+
     def test_delete_returns_before_the_backend_finishes(
         self, adapter: HFBucketL2Adapter
     ) -> None:

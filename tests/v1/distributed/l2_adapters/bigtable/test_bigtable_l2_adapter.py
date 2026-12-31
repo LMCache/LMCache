@@ -423,6 +423,58 @@ class TestBigtableL2Adapter:
             timer.cancel()
             adapter.close()
 
+    def test_key_stored_again_while_the_batch_runs(self):
+        """The batch has deleted its first row and is still running. A store
+        of that key makes it a new key, and it stays when the batch ends."""
+        adapter = BigtableL2Adapter(create_test_config())
+        stored: list[ObjectKey] = []
+        deleted: list[ObjectKey] = []
+
+        class TestListener(L2AdapterListener):
+            def on_l2_keys_stored(self, keys, sizes):
+                stored.extend(keys)
+
+            def on_l2_keys_accessed(self, keys):
+                pass
+
+            def on_l2_keys_deleted(self, keys):
+                deleted.extend(keys)
+
+        def store(keys):
+            count = len(stored) + len(keys)
+            objects = [create_test_memory_obj(1, 256) for _ in keys]
+            adapter.submit_store_task(keys, objects)
+            assert wait_until(lambda: len(stored) == count)
+
+        first_deleted, release = threading.Event(), threading.Event()
+        bulk_mutate_rows = FakeTable.bulk_mutate_rows
+
+        async def delete_one_and_wait(table, entries, **kwargs):
+            if len(entries) == 1:
+                return await bulk_mutate_rows(table, entries, **kwargs)
+            results = await bulk_mutate_rows(table, entries[:1], **kwargs)
+            first_deleted.set()
+            await asyncio.get_running_loop().run_in_executor(None, release.wait)
+            return results + await bulk_mutate_rows(table, entries[1:], **kwargs)
+
+        adapter.register_listener(TestListener())
+        first, second = create_test_key(1), create_test_key(2)
+        try:
+            store([first, second])
+            usage = adapter.get_usage().total_bytes_used
+            with mock.patch.object(FakeTable, "bulk_mutate_rows", delete_one_and_wait):
+                adapter.delete([first, second])
+                assert first_deleted.wait(5.0)
+                store([first])
+                release.set()
+                assert adapter._wait_for_deletes(5.0)
+            assert stored == [first, second, first]
+            assert deleted == [second]
+            assert adapter.get_usage().total_bytes_used == usage // 2
+        finally:
+            release.set()
+            adapter.close()
+
     def test_circuit_breaker_consecutive_connection_failures_disables_adapter(self):
         cfg = create_test_config()
         adapter = BigtableL2Adapter(cfg)
