@@ -992,6 +992,7 @@ def _construct_scheduler(
             tensor_parallel_size=world_size,
             pipeline_parallel_size=1,
             decode_context_parallel_size=1,
+            max_dcp_size=1,
         ),
         cache_config=cache_config,
         scheduler_config=SimpleNamespace(

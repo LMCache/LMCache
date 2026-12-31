@@ -5,6 +5,7 @@
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Sequence
 import threading
 import time
@@ -22,11 +23,12 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
+    MemoryTags,
     ObjectKey,
     ShardReplicationDesc,
 )
-from lmcache.v1.distributed.storage_manager import L1WriteCompletion, l1_owners_of
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.mp_observability.event_bus import EventBus
@@ -207,8 +209,8 @@ class _RetrieveCompletion:
             finished, so a late caller does not keep it alive.
         event_backend: Records and exports event.
         event: The completion event, recorded behind the last kernel.
-        read_completion: Releases the retrieve's read locks; None if it
-            holds none.
+        read_completion: The L1 owner of each key the retrieve holds a read
+            lock on, released with ``finish_read``. Empty if it holds none.
         event_bus: Publishes end_event.
         end_event: MP_RETRIEVE_END; finish adds num_tokens.
         tokens_if_succeeded: The num_tokens of a retrieve that succeeded.
@@ -219,7 +221,7 @@ class _RetrieveCompletion:
     cache_context: BaseCacheContext | None
     event_backend: EventIPCBackend
     event: object
-    read_completion: L1WriteCompletion | None
+    read_completion: dict[ObjectKey, L1ManagerId]
     event_bus: EventBus
     end_event: Event
     tokens_if_succeeded: int
@@ -271,12 +273,12 @@ class _RetrieveCompletion:
                         logger.exception("Cannot record the completion event")
                         failure = error
                     if (
-                        self.read_completion is not None
+                        self.read_completion
                         and outcome is not DMAFlushResult.UNCONFIRMED
                     ):
                         submit_callback_to_stream(
                             cache_context.cupy_stream,
-                            "finish_read_by_owner",
+                            "finish_read",
                             self.read_completion,
                         )
                     if succeeded and failure is None:
@@ -463,28 +465,23 @@ class LMCacheDrivenTransferModule(
         # empty_cache (leaf-lock invariant: no thread holds two locks).
         self._lock = threading.Lock()
 
-        # Route finish_write / finish_read_prefetched through a C++ host
+        # Route finish_write / finish_read through a C++ host
         # callback so the driver thread doesn't acquire the GIL.
         self._device_host_func_dispatcher = DeviceHostFuncDispatcher()
         self._device_host_func_dispatcher.register(
             "finish_write",
             self._finish_write,
-            payload_type=dict[ObjectKey, int],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
             "abort_write",
             self._abort_write,
-            payload_type=dict[ObjectKey, int],
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
-            "finish_read_prefetched",
-            self._ctx.storage_manager.finish_read_prefetched,
-            payload_type=list[ObjectKey],
-        )
-        self._device_host_func_dispatcher.register(
-            "finish_read_by_owner",
-            self._ctx.storage_manager.finish_read_by_owner,
-            payload_type=L1WriteCompletion,
+            "finish_read",
+            self._finish_read,
+            payload_type=dict[ObjectKey, L1ManagerId],
         )
         self._device_host_func_dispatcher.register(
             "release_imported_event",
@@ -525,7 +522,7 @@ class LMCacheDrivenTransferModule(
         if entry is not None:
             entry.cache_context.release_imported_event(import_token)
 
-    def _finish_write(self, l1_owners: dict[ObjectKey, int]) -> None:
+    def _finish_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Admit a store's reserved objects once their device copies landed.
 
         Args:
@@ -535,7 +532,17 @@ class LMCacheDrivenTransferModule(
             list(l1_owners.keys()), l1_owners=l1_owners
         )
 
-    def _abort_write(self, l1_owners: dict[ObjectKey, int]) -> None:
+    def _finish_read(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
+        """Release a retrieve's read locks once its device copies landed.
+
+        Args:
+            l1_owners: The L1 manager holding the read lock of each key.
+        """
+        self._ctx.storage_manager.finish_read(
+            list(l1_owners.keys()), l1_owners=l1_owners
+        )
+
+    def _abort_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Discard a failed store's reserved objects once their copies drained.
 
         Args:
@@ -705,7 +712,9 @@ class LMCacheDrivenTransferModule(
             ctx = entry.cache_context
             cache_context_meta[str(instance_id)] = {
                 "model_name": entry.model_name,
+                "engine_id": entry.engine_id,
                 "world_size": entry.world_size,
+                "chunk_size": entry.chunk_size,
                 "kv_cache_layout": ctx.report_status(),
             }
 
@@ -877,9 +886,7 @@ class LMCacheDrivenTransferModule(
         )
         with ExitStack() as rollback:
             rollback.callback(cache_context.close)
-            build_dma_contexts(
-                cache_context, self._ctx.storage_manager.get_l1_memory_tags
-            )
+            build_dma_contexts(cache_context, self._l1_memory_tags)
             rollback.pop_all()
         kv_groups_manager = cache_context.kv_layer_groups_manager
         num_object_groups = kv_groups_manager.num_object_groups
@@ -1050,13 +1057,12 @@ class LMCacheDrivenTransferModule(
         Notes:
             All-or-nothing. If ``gpu_block_ids`` do not fully cover every chunk
             ``key`` resolves to for every LMCache group (e.g. a caller/protocol
-            bug), a copy fails, or completion ownership is invalid, the whole
-            store is skipped and nothing is committed; a subsequent retrieve misses
-            and the engine recomputes. The boolean result reports whether the
-            store completed without such a failure.
-            On failure, reservations whose owners were captured are aborted
-            on the copy stream after queued GPU writes drain. If owner capture
-            fails, uncaptured reservations retain their write-TTL lifetime.
+            bug) or a copy fails, the whole store is skipped and nothing is
+            committed; a subsequent retrieve misses and the engine recomputes.
+            The boolean result reports whether the store completed without
+            such a failure.
+            On failure, the reservations are aborted on the copy stream after
+            queued GPU writes drain.
             A key addressing an unfull chunk (``key.has_unfull_chunk``) also
             stores that chunk in the same transaction; its block IDs follow
             the full chunks' in every group, and its mask entry comes last.
@@ -1209,7 +1215,7 @@ class LMCacheDrivenTransferModule(
             reserved_dict: dict[ObjectKey, MemoryObj] = {}
             all_dict: dict[ObjectKey, MemoryObj] = {}
             # Captured before any copy runs, so a failed store aborts per owner.
-            l1_owners: dict[ObjectKey, int] = {}
+            l1_owners: dict[ObjectKey, L1ManagerId] = {}
             total_bytes: int = 0
             store_succeeded = False
             try:
@@ -1229,11 +1235,14 @@ class LMCacheDrivenTransferModule(
                         chunk_size,
                         object_group_id=obj_group_id,
                     )
-                    reserved_dict = self._ctx.storage_manager.reserve_write(
+                    (
+                        reserved_dict,
+                        reserved_owners,
+                    ) = self._ctx.storage_manager.reserve_write(
                         keys_to_reserve, layout_desc
                     )
                     all_dict.update(reserved_dict)
-                    l1_owners.update(l1_owners_of(reserved_dict))
+                    l1_owners.update(reserved_owners)
                     if reserved_dict:
                         total_bytes += next(
                             iter(reserved_dict.values())
@@ -1607,11 +1616,14 @@ class LMCacheDrivenTransferModule(
                 if group not in skipped_groups
                 for obj_key in keys[group_skips[group] :]
             ] + unfull_retained_keys
-            # Capture every retained lock before enqueuing GPU work, including
-            # groups that a later transfer failure may leave unvisited.
-            read_completion = self._ctx.storage_manager.prepare_read_completion(
-                retained_keys, read_owners
-            )
+            # Release every retained lock, including groups that a later
+            # transfer failure may leave unvisited.
+            if read_owners is None:
+                # A single L1 holds every read lock.
+                (only_l1,) = self._l1_memory_tags
+                read_completion = dict.fromkeys(retained_keys, only_l1)
+            else:
+                read_completion = {k: read_owners[k] for k in retained_keys}
             total_bytes = 0
             handler_outcome = DMAFlushResult.OK
             try:
@@ -1682,7 +1694,7 @@ class LMCacheDrivenTransferModule(
                     cache_context=cache_context,
                     event_backend=event_backend,
                     event=event,
-                    read_completion=read_completion if retained_keys else None,
+                    read_completion=read_completion,
                     event_bus=self._ctx.event_bus,
                     end_event=Event(
                         event_type=EventType.MP_RETRIEVE_END,
@@ -1793,7 +1805,7 @@ class LMCacheDrivenTransferModule(
         key: IPCCacheServerKey,
         obj_keys: list[ObjectKey],
         block_ids: list[list[int]],
-        l1_owners: dict[ObjectKey, int],
+        l1_owners: dict[ObjectKey, L1ManagerId],
         chunk_size: int,
     ) -> tuple[dict[ObjectKey, MemoryObj], int]:
         """Reserve and copy out one object per object group for an unfull chunk.
@@ -1811,8 +1823,9 @@ class LMCacheDrivenTransferModule(
             key: The store key; it addresses the unfull chunk.
             obj_keys: The unfull chunk's object key per object group.
             block_ids: The unfull chunk's block IDs per kernel group.
-            l1_owners: Transaction owners, captured before each copy for abort
-                after the stream drains. Uncaptured reservations retain write TTL.
+            l1_owners: Receives the owner of each reserved key, recorded
+                before its copy so a failed store can abort it after the
+                stream drains.
             chunk_size: Effective logical tokens per registered chunk.
 
         Returns:
@@ -1859,13 +1872,13 @@ class LMCacheDrivenTransferModule(
         for obj_group_id, (obj_key, object_buffer) in enumerate(
             zip(obj_keys, object_buffers, strict=True)
         ):
-            group_reserved = self._ctx.storage_manager.reserve_write(
+            group_reserved, group_owners = self._ctx.storage_manager.reserve_write(
                 [obj_key],
                 get_unfull_chunk_layout_desc(cache_context, obj_group_id),
                 is_temporary=is_temporary,
             )
             reserved.update(group_reserved)
-            l1_owners.update(l1_owners_of(group_reserved))
+            l1_owners.update(group_owners)
             memory_obj = reserved.get(obj_key)
             # Unreserved: already resident or out of memory.
             if memory_obj is None:
@@ -1951,3 +1964,12 @@ class LMCacheDrivenTransferModule(
                 lmcache_native.TransferDirection.H2D,
             )
         return copied_bytes
+
+    @cached_property
+    def _l1_memory_tags(self) -> dict[L1ManagerId, MemoryTags]:
+        """The memory tags of each L1 by owner id, read once: they are fixed
+        for the storage manager's lifetime."""
+        return {
+            owner: info.memory_tags
+            for owner, info in self._ctx.storage_manager.describe_l1_memory().items()
+        }

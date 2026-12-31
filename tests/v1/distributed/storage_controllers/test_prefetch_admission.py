@@ -4,12 +4,13 @@
 # Standard
 from contextlib import ExitStack
 from unittest.mock import patch
+import time
 
 # Third Party
 import torch
 
 # First Party
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
+from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, PrefetchResult
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import (
@@ -28,6 +29,18 @@ from lmcache.v1.distributed.storage_controllers.utils import (
     L2AdapterDescriptor,
 )
 from tests.v1.distributed.utils import single_row_spec
+
+
+def wait_for_result(
+    controller: PrefetchController, request_id: int, timeout: float = 5.0
+) -> PrefetchResult | None:
+    """Poll query_prefetch_result until it returns the request's result."""
+    deadline = time.monotonic() + timeout
+    while (result := controller.query_prefetch_result(request_id)) is None:
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.01)
+    return result
 
 
 def test_lookup_budget_reads_are_linear_in_a_burst() -> None:
@@ -68,8 +81,7 @@ def test_lookup_budget_reads_are_linear_in_a_burst() -> None:
             controller.start()
             stack.callback(controller.stop)
             for request_id in ids:
-                assert controller.wait_prefetch_result(request_id, timeout=5)
-                result = controller.query_prefetch_result(request_id)
+                result = wait_for_result(controller, request_id)
                 assert result is not None
                 assert result.l1_hit_count == result.l2_hit_count == 0
             assert 0 < reads.call_count <= len(ids)
