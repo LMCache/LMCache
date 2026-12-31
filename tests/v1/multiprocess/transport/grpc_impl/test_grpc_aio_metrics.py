@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -53,6 +53,8 @@ _SYNC_UNARY = f"{_SYNC_SERVICE}/UnaryEcho"
 _SYNC_UNARY_STREAM = f"{_SYNC_SERVICE}/ServerStream"
 _SYNC_STREAM_UNARY = f"{_SYNC_SERVICE}/ClientStream"
 _SYNC_STREAM_STREAM = f"{_SYNC_SERVICE}/BidiStream"
+_CORO_WRITE_UNARY_STREAM = f"{_SYNC_SERVICE}/CoroWriteServerStream"
+_CORO_WRITE_STREAM_STREAM = f"{_SYNC_SERVICE}/CoroWriteBidiStream"
 
 
 class _TestModule:
@@ -131,6 +133,24 @@ class _TestModule:
             for item in request_iterator:
                 yield item.upper()
 
+        async def coro_write_unary_stream(
+            request: str, context: grpc.aio.ServicerContext
+        ) -> None:
+            if request == "abort":
+                await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "bad state")
+            await context.write(f"w0:{request}")
+            await context.write(f"w1:{request}")
+
+        async def coro_write_stream_stream(
+            request_iterator: AsyncIterator[str],
+            context: grpc.aio.ServicerContext,
+        ) -> None:
+            first = await context.read()
+            if first is not grpc.aio.EOF:
+                await context.write(f"r:{first}")
+            async for item in request_iterator:
+                await context.write(f"i:{item}")
+
         dec = lambda raw: raw.decode("utf-8")
         enc = lambda text: text.encode("utf-8")
         generic_handler = grpc.method_handlers_generic_handler(
@@ -153,6 +173,16 @@ class _TestModule:
                 ),
                 "BidiStream": grpc.stream_stream_rpc_method_handler(
                     sync_stream_stream,
+                    request_deserializer=dec,
+                    response_serializer=enc,
+                ),
+                "CoroWriteServerStream": grpc.unary_stream_rpc_method_handler(
+                    coro_write_unary_stream,
+                    request_deserializer=dec,
+                    response_serializer=enc,
+                ),
+                "CoroWriteBidiStream": grpc.stream_stream_rpc_method_handler(
+                    coro_write_stream_stream,
                     request_deserializer=dec,
                     response_serializer=enc,
                 ),
@@ -431,6 +461,24 @@ def test_aio_server_supports_sync_handlers_and_aggregates_unknown_methods(
         )
         assert list(stream_stream(iter(["x", "y"]), timeout=10)) == ["X", "Y"]
 
+        coro_us = channel.unary_stream(
+            f"/{_CORO_WRITE_UNARY_STREAM}",
+            request_serializer=enc,
+            response_deserializer=dec,
+        )
+        assert list(coro_us("ping", timeout=10)) == ["w0:ping", "w1:ping"]
+
+        with pytest.raises(grpc.RpcError) as coro_abort_exc:
+            list(coro_us("abort", timeout=10))
+        assert coro_abort_exc.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+
+        coro_ss = channel.stream_stream(
+            f"/{_CORO_WRITE_STREAM_STREAM}",
+            request_serializer=enc,
+            response_deserializer=dec,
+        )
+        assert list(coro_ss(iter(["m1", "m2"]), timeout=10)) == ["r:m1", "i:m2"]
+
         # Unregistered paths must report UNIMPLEMENTED under grpc.method="other"
         for bogus_path in (
             "/unknown.Service/MethodA",
@@ -461,6 +509,8 @@ def test_aio_server_supports_sync_handlers_and_aggregates_unknown_methods(
     assert started_pts[_SYNC_UNARY_STREAM] == 1
     assert started_pts[_SYNC_STREAM_UNARY] == 1
     assert started_pts[_SYNC_STREAM_STREAM] == 1
+    assert started_pts[_CORO_WRITE_UNARY_STREAM] == 2
+    assert started_pts[_CORO_WRITE_STREAM_STREAM] == 1
     assert started_pts["other"] == 3
     assert "unknown.Service/MethodA" not in started_pts
     assert "unknown.Service/MethodB" not in started_pts
@@ -476,6 +526,9 @@ def test_aio_server_supports_sync_handlers_and_aggregates_unknown_methods(
     assert duration_pts[(_SYNC_UNARY_STREAM, "OK")].count == 1
     assert duration_pts[(_SYNC_STREAM_UNARY, "OK")].count == 1
     assert duration_pts[(_SYNC_STREAM_STREAM, "OK")].count == 1
+    assert duration_pts[(_CORO_WRITE_UNARY_STREAM, "OK")].count == 1
+    assert duration_pts[(_CORO_WRITE_UNARY_STREAM, "FAILED_PRECONDITION")].count == 1
+    assert duration_pts[(_CORO_WRITE_STREAM_STREAM, "OK")].count == 1
     assert duration_pts[("other", "UNIMPLEMENTED")].count == 3
 
     sent_pts = {
@@ -495,5 +548,13 @@ def test_aio_server_supports_sync_handlers_and_aggregates_unknown_methods(
     assert sent_pts[(_SYNC_UNARY_STREAM, "OK")].sum == len(b"chunk:0") + len(b"chunk:1")
     assert rcvd_pts[(_SYNC_STREAM_UNARY, "OK")].sum == 3
     assert sent_pts[(_SYNC_STREAM_STREAM, "OK")].sum == 2
+    assert sent_pts[(_CORO_WRITE_UNARY_STREAM, "OK")].sum == (
+        len(b"w0:ping") + len(b"w1:ping")
+    )
+    assert rcvd_pts[(_CORO_WRITE_UNARY_STREAM, "OK")].sum == len(b"ping")
+    assert sent_pts[(_CORO_WRITE_STREAM_STREAM, "OK")].sum == (
+        len(b"r:m1") + len(b"i:m2")
+    )
+    assert rcvd_pts[(_CORO_WRITE_STREAM_STREAM, "OK")].sum == len(b"m1") + len(b"m2")
     assert sent_pts[("other", "UNIMPLEMENTED")].sum == 0
     assert rcvd_pts[("other", "UNIMPLEMENTED")].sum == 0

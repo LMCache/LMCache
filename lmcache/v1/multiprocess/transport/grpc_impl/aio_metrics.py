@@ -10,6 +10,10 @@ Under concurrent load the two threads deadlock and freeze the ``grpc-aio-loop``.
 This interceptor records the gRFC A66 ``grpc.server.call.*`` instruments
 directly into the active OpenTelemetry ``MeterProvider`` without registering
 ``grpcio-observability``'s global census plugin.
+
+TODO(grpc/grpc#43678): Remove ``GrpcAioServerMetricsInterceptor`` and re-enable
+``grpcio-observability``'s ``OpenTelemetryPlugin`` for ``grpc.aio`` once
+https://github.com/grpc/grpc/pull/43678 is released.
 """
 
 # Future
@@ -17,7 +21,7 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from typing import Any
+from typing import Any, cast
 import asyncio
 import functools
 import inspect
@@ -88,6 +92,31 @@ class _SyncContextProxy:
         return getattr(self._inner, name)
 
 
+class _AioWriteContextProxy:
+    """Serialize ``await context.write(...)`` payloads for streaming handlers.
+
+    Wrapped ``RpcMethodHandler`` instances set ``response_serializer=None`` so
+    serialized byte lengths can be recorded once per message; proxying
+    ``write`` ensures coroutine-style streaming handlers that push responses via
+    ``await context.write(msg)`` instead of ``yield msg`` serialize and count
+    each frame identically.
+    """
+
+    def __init__(
+        self,
+        inner: grpc.aio.ServicerContext,
+        serialize: Callable[[Any], Any],
+    ) -> None:
+        self._inner = inner
+        self._serialize = serialize
+
+    async def write(self, message: Any) -> None:
+        await self._inner.write(self._serialize(message))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 def _resolve_error_status(
     context: grpc.aio.ServicerContext,
     default: grpc.StatusCode,
@@ -122,6 +151,8 @@ def _resolve_sync_ok_status(proxy: _SyncContextProxy) -> grpc.StatusCode:
     return grpc.StatusCode.OK
 
 
+# TODO(grpc/grpc#43678): Remove GrpcAioServerMetricsInterceptor once
+# https://github.com/grpc/grpc/pull/43678 is released.
 class GrpcAioServerMetricsInterceptor(grpc.aio.ServerInterceptor):
     """Record ``grpc.server.call.*`` OpenTelemetry metrics on ``grpc.aio``."""
 
@@ -271,9 +302,10 @@ class GrpcAioServerMetricsInterceptor(grpc.aio.ServerInterceptor):
                 ) -> AsyncIterator[Any]:
                     started_at = time.perf_counter()
                     self._started.add(1, {"grpc.method": method})
+                    write_ctx = _AioWriteContextProxy(context, serialize_message)
                     status = grpc.StatusCode.OK
                     try:
-                        async for response in behavior(request, context):
+                        async for response in behavior(request, cast(Any, write_ctx)):
                             yield serialize_message(response)
                         status = _resolve_ok_status(context)
                     except grpc.aio.AbortError:
@@ -294,6 +326,40 @@ class GrpcAioServerMetricsInterceptor(grpc.aio.ServerInterceptor):
 
                 return grpc.unary_stream_rpc_method_handler(
                     unary_stream,
+                    request_deserializer=deserialize,
+                    response_serializer=None,
+                )
+
+            if _is_coroutine_callable(behavior):
+
+                async def coro_unary_stream(
+                    request: Any, context: grpc.aio.ServicerContext
+                ) -> None:
+                    started_at = time.perf_counter()
+                    self._started.add(1, {"grpc.method": method})
+                    write_ctx = _AioWriteContextProxy(context, serialize_message)
+                    status = grpc.StatusCode.OK
+                    try:
+                        await behavior(request, cast(Any, write_ctx))
+                        status = _resolve_ok_status(context)
+                    except grpc.aio.AbortError:
+                        status = _resolve_error_status(context, grpc.StatusCode.UNKNOWN)
+                        raise
+                    except asyncio.CancelledError:
+                        status = _resolve_error_status(
+                            context, grpc.StatusCode.CANCELLED
+                        )
+                        raise
+                    except BaseException:
+                        status = _resolve_error_status(context, grpc.StatusCode.UNKNOWN)
+                        raise
+                    finally:
+                        self._record_end(
+                            method, status, started_at, rcvd_bytes, sent_bytes
+                        )
+
+                return grpc.unary_stream_rpc_method_handler(
+                    coro_unary_stream,
                     request_deserializer=deserialize,
                     response_serializer=None,
                 )
@@ -397,9 +463,12 @@ class GrpcAioServerMetricsInterceptor(grpc.aio.ServerInterceptor):
             ) -> AsyncIterator[Any]:
                 started_at = time.perf_counter()
                 self._started.add(1, {"grpc.method": method})
+                write_ctx = _AioWriteContextProxy(context, serialize_message)
                 status = grpc.StatusCode.OK
                 try:
-                    async for response in behavior(request_iterator, context):
+                    async for response in behavior(
+                        request_iterator, cast(Any, write_ctx)
+                    ):
                         yield serialize_message(response)
                     status = _resolve_ok_status(context)
                 except grpc.aio.AbortError:
@@ -416,6 +485,37 @@ class GrpcAioServerMetricsInterceptor(grpc.aio.ServerInterceptor):
 
             return grpc.stream_stream_rpc_method_handler(
                 stream_stream,
+                request_deserializer=deserialize,
+                response_serializer=None,
+            )
+
+        if _is_coroutine_callable(behavior):
+
+            async def coro_stream_stream(
+                request_iterator: AsyncIterator[Any],
+                context: grpc.aio.ServicerContext,
+            ) -> None:
+                started_at = time.perf_counter()
+                self._started.add(1, {"grpc.method": method})
+                write_ctx = _AioWriteContextProxy(context, serialize_message)
+                status = grpc.StatusCode.OK
+                try:
+                    await behavior(request_iterator, cast(Any, write_ctx))
+                    status = _resolve_ok_status(context)
+                except grpc.aio.AbortError:
+                    status = _resolve_error_status(context, grpc.StatusCode.UNKNOWN)
+                    raise
+                except asyncio.CancelledError:
+                    status = _resolve_error_status(context, grpc.StatusCode.CANCELLED)
+                    raise
+                except BaseException:
+                    status = _resolve_error_status(context, grpc.StatusCode.UNKNOWN)
+                    raise
+                finally:
+                    self._record_end(method, status, started_at, rcvd_bytes, sent_bytes)
+
+            return grpc.stream_stream_rpc_method_handler(
+                coro_stream_stream,
                 request_deserializer=deserialize,
                 response_serializer=None,
             )

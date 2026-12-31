@@ -414,6 +414,9 @@ def _start_cache_server(
             mp_config.transport,
         )
 
+    # TODO(grpc/grpc#43678): Re-enable grpcio-observability for grpc.aio and
+    # remove GrpcAioServerMetricsInterceptor once
+    # https://github.com/grpc/grpc/pull/43678 is released.
     uses_grpc_aio = False
     if mp_config.transport == "grpc" or mp_config.p2p_config.enabled:
         # First Party

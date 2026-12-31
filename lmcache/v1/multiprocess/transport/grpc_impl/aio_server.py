@@ -110,6 +110,9 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
             rpc_client,
         )
         if grpc_otel_plugin_registered():
+            # TODO(grpc/grpc#43678): Remove GrpcAioServerMetricsInterceptor and
+            # re-enable grpcio-observability on grpc.aio once
+            # https://github.com/grpc/grpc/pull/43678 is released.
             # grpcio-observability deadlocks grpc.aio under concurrent load
             # (grpc/grpc#43522); deregister it and record grpc.server.call.*
             # via GrpcAioServerMetricsInterceptor instead.
@@ -269,6 +272,8 @@ class GrpcAioMultiprocessServer(GrpcMultiprocessServerBase):
     async def _create_server(self) -> grpc.aio.Server:
         interceptors: list[grpc.aio.ServerInterceptor] = []
         if grpc_metrics_enabled():
+            # TODO(grpc/grpc#43678): Remove GrpcAioServerMetricsInterceptor once
+            # https://github.com/grpc/grpc/pull/43678 is released.
             interceptors.append(GrpcAioServerMetricsInterceptor())
         interceptors.append(GrpcAioAuthenticationInterceptor(self._authentication))
         return grpc.aio.server(
