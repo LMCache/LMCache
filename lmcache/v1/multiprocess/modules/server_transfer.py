@@ -24,6 +24,10 @@ from lmcache.v1.common.transfer_context import (
     ShmSlotDescriptor,
 )
 from lmcache.v1.distributed.api import L1ManagerId, ObjectKey
+from lmcache.v1.distributed.storage_controllers.p2p_store_policy import (
+    get_store_destination,
+    store_destination,
+)
 from lmcache.v1.transport.tensor_wire import (
     decode_grouped_tensors,
     decode_tensors,
@@ -252,6 +256,7 @@ class InlineTransferStrategy(TransferStrategy):
         obj_keys: list[ObjectKey],
         chunks: list[torch.Tensor],
         layout_desc: Any,
+        store_to: str | None = None,
     ) -> bool:
         """Reserve ``obj_keys``, copy the matching validated ``chunks`` in.
 
@@ -303,10 +308,11 @@ class InlineTransferStrategy(TransferStrategy):
             # Complete by owner: with several L1 managers the reservations can
             # live in different ones.
             if written_keys:
-                self._storage_manager.finish_write(
-                    written_keys,
-                    l1_owners={k: owners[k] for k in written_keys},
-                )
+                with store_destination(store_to):
+                    self._storage_manager.finish_write(
+                        written_keys,
+                        l1_owners={k: owners[k] for k in written_keys},
+                    )
             # Abort reservations that were never written so their write
             # locks don't wedge later operations on the same keys and the
             # unwritten objects can never surface as cache hits.
@@ -391,7 +397,11 @@ class InlineTransferStrategy(TransferStrategy):
             ):
                 ok = (
                     self._write_chunks(
-                        instance_id, [g_keys[i] for i in g_indices], g_chunks, g_layout
+                        instance_id,
+                        [g_keys[i] for i in g_indices],
+                        g_chunks,
+                        g_layout,
+                        get_store_destination(key.request_configs),
                     )
                     and ok
                 )
@@ -406,7 +416,13 @@ class InlineTransferStrategy(TransferStrategy):
             expected_dtype=context.layout_desc.dtypes[0],
             expected_count=len(obj_keys),
         )
-        return self._write_chunks(instance_id, obj_keys, chunks, context.layout_desc)
+        return self._write_chunks(
+            instance_id,
+            obj_keys,
+            chunks,
+            context.layout_desc,
+            get_store_destination(key.request_configs),
+        )
 
     def prepare_retrieve(
         self,
@@ -650,7 +666,10 @@ class ShmTransferStrategy(TransferStrategy):
         if pending is None:
             return False
         if pending:
-            self._storage_manager.finish_write(list(pending.keys()), l1_owners=pending)
+            with store_destination(get_store_destination(key.request_configs)):
+                self._storage_manager.finish_write(
+                    list(pending.keys()), l1_owners=pending
+                )
         return True
 
     def prepare_retrieve(

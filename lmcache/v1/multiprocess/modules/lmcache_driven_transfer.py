@@ -29,6 +29,10 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     ShardReplicationDesc,
 )
+from lmcache.v1.distributed.storage_controllers.p2p_store_policy import (
+    get_store_destination,
+    store_destination,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.mp_observability.event_bus import EventBus
@@ -84,6 +88,11 @@ logger = init_logger(__name__)
 
 # How often closing a cache context logs while retrieve handlers still run.
 _CLOSE_WAIT_LOG_S = 30.0
+
+
+# Keep the unhinted completion payload compatible with other MP producers.
+_WriteOwners = dict[ObjectKey, L1ManagerId]
+_WriteCompletion = _WriteOwners | tuple[_WriteOwners, str]
 
 
 def get_layout_desc(
@@ -471,7 +480,7 @@ class LMCacheDrivenTransferModule(
         self._device_host_func_dispatcher.register(
             "finish_write",
             self._finish_write,
-            payload_type=dict[ObjectKey, L1ManagerId],
+            payload_type=_WriteCompletion,
         )
         self._device_host_func_dispatcher.register(
             "abort_write",
@@ -522,15 +531,17 @@ class LMCacheDrivenTransferModule(
         if entry is not None:
             entry.cache_context.release_imported_event(import_token)
 
-    def _finish_write(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
+    def _finish_write(self, payload: _WriteCompletion) -> None:
         """Admit a store's reserved objects once their device copies landed.
 
         Args:
-            l1_owners: The L1 manager that reserved each stored key.
+            payload: Owners and optional router hint passed across the stream callback.
         """
-        self._ctx.storage_manager.finish_write(
-            list(l1_owners.keys()), l1_owners=l1_owners
-        )
+        l1_owners, target = payload if isinstance(payload, tuple) else (payload, None)
+        with store_destination(target):
+            self._ctx.storage_manager.finish_write(
+                list(l1_owners.keys()), l1_owners=l1_owners
+            )
 
     def _finish_read(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
         """Release a retrieve's read locks once its device copies landed.
@@ -1296,10 +1307,13 @@ class LMCacheDrivenTransferModule(
                 # copied successfully; otherwise the whole store is skipped.
                 stored_count = len(all_dict) if store_succeeded else 0
                 if stored_count:
+                    target = get_store_destination(
+                        getattr(key, "request_configs", None)
+                    )
                     submit_callback_to_stream(
                         cache_context.cupy_stream,
                         "finish_write",
-                        l1_owners,
+                        (l1_owners, target) if target else l1_owners,
                     )
                 else:
                     total_bytes = 0

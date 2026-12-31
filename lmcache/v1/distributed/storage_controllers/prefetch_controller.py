@@ -25,6 +25,7 @@ import enum
 import itertools
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -45,7 +46,12 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.bitmap_ops.fold import fold_unfold_grouped
 from lmcache.v1.distributed.error import L1Error
-from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
+from lmcache.v1.distributed.internal_api import (
+    P2P_WRITER_TAG,
+    L1ManagerInterface,
+    L1ManagerListener,
+    PendingWriteProbe,
+)
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
@@ -79,6 +85,7 @@ logger = init_logger(__name__)
 
 # Poll timeout in milliseconds for the prefetch loop
 PREFETCH_LOOP_POLL_TIMEOUT_MS = 500
+_PEER_WRITE_GRACE_S = 0.5
 
 PrefetchRequestId = int
 
@@ -675,6 +682,12 @@ class PrefetchController(StorageControllerInterface):
 
         # In-flight request tracking (background thread only)
         self._in_flight_requests: dict[PrefetchRequestId, InFlightPrefetchRequest] = {}
+        # Optional capability: keep the frozen L1 interface and existing
+        # implementations without staged writers unchanged.
+        self._write_probes = [
+            mgr for mgr in l1_managers if isinstance(mgr, PendingWriteProbe)
+        ]
+        self._peer_waiters: dict[PrefetchRequestId, tuple[PrefetchTaskSpec, float]] = {}
         self._pending_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = deque()
         # HIGH-priority requests: none of the NORMAL ones starts while one waits.
         self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
@@ -864,6 +877,7 @@ class PrefetchController(StorageControllerInterface):
             "inflight_watermark": self._inflight_watermark,
             "submission_queue_size": submission_queue_size,
             "pending_queue_size": len(self._pending_queue),
+            "peer_waiters": len(self._peer_waiters),
             "high_priority_queue_size": len(self._high_priority_queue),
             "in_flight_request_count": len(in_flight),
             "lookup_phase_count": lookup_phase_count,
@@ -943,7 +957,7 @@ class PrefetchController(StorageControllerInterface):
     def _wake_pending_admission(self) -> None:
         # A blocked head stays in the queue until admitted. New requests wake
         # the loop themselves, so a release with empty queues needs no syscall.
-        if self._high_priority_queue or self._pending_queue:
+        if self._high_priority_queue or self._pending_queue or self._peer_waiters:
             self._submission_efd.notify()
 
     def start(self) -> None:
@@ -1055,7 +1069,9 @@ class PrefetchController(StorageControllerInterface):
             # First, apply runtime add/remove of the L2 adapters.
             self._apply_pending_adapter_ops(poller)
 
-            ready = poller.poll(PREFETCH_LOOP_POLL_TIMEOUT_MS)
+            ready = poller.poll(
+                10 if self._peer_waiters else PREFETCH_LOOP_POLL_TIMEOUT_MS
+            )
 
             signaled_adapters: dict[PrefetchPhase, set[int]] = {
                 phase: set() for phase in PrefetchPhase
@@ -1099,6 +1115,8 @@ class PrefetchController(StorageControllerInterface):
                         self._abort_request(request)
 
             try:
+                if self._peer_waiters:
+                    self._resume_peer_waiters()
                 self._start_pending_requests()
             except Exception:
                 logger.exception(
@@ -1222,10 +1240,44 @@ class PrefetchController(StorageControllerInterface):
             items = self._submission_queue
             self._submission_queue = []
         for item in items:
+            if self._peer_writing(item[1]):
+                self._peer_waiters[item[0]] = (
+                    item[1],
+                    time.monotonic() + _PEER_WRITE_GRACE_S,
+                )
+                continue
             if item[1].priority == PrefetchPriority.HIGH:
                 self._high_priority_queue.append(item)
             else:
                 self._pending_queue.append(item)
+
+    def _peer_writing(self, spec: PrefetchTaskSpec) -> bool:
+        """Only defer misses that an eligible local writer can satisfy."""
+        for mgr in self._write_probes:
+            if not mgr.has_staged_writes(P2P_WRITER_TAG):
+                continue
+            if not _tags_allowed(mgr.get_memory_tags(), spec.allowed_l1_memory_tags):
+                continue
+            if any(
+                mgr.has_unfinished_write(row.keys, P2P_WRITER_TAG, _PEER_WRITE_GRACE_S)
+                for row in spec.key_groups
+            ):
+                return True
+        return False
+
+    def _resume_peer_waiters(self) -> None:
+        """Recheck after completion notifications or timeout, without holding locks."""
+        now = time.monotonic()
+        for rid, (spec, deadline) in list(self._peer_waiters.items()):
+            if now < deadline and self._peer_writing(spec):
+                continue
+            queue = (
+                self._high_priority_queue
+                if spec.priority == PrefetchPriority.HIGH
+                else self._pending_queue
+            )
+            queue.append((rid, spec))
+            del self._peer_waiters[rid]
 
     def _start_pending_requests(self) -> None:
         """Start queued requests while L1 can admit them (see
@@ -2080,6 +2132,7 @@ class PrefetchController(StorageControllerInterface):
 
     def _cleanup_in_flight_requests(self) -> None:
         """Release resources for any in-flight requests during shutdown."""
+        self._peer_waiters.clear()
         for request in list(self._in_flight_requests.values()):
             logger.warning(
                 "Cleaning up in-flight prefetch request %d (%d keys).",

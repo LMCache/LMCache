@@ -31,6 +31,10 @@ from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
     RemoveAdapterOp,
 )
+from lmcache.v1.distributed.storage_controllers.p2p_store_policy import (
+    P2PStorePolicy,
+    current_destination,
+)
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     StorePolicy,
 )
@@ -81,6 +85,7 @@ class StoreListener(L1ManagerListener):
     """
 
     def __init__(self) -> None:
+        self._destinations: dict[ObjectKey, str] = {}
         self._pending_keys: list[ObjectKey] = []
         # Keys deleted from L1 since the last pop. A pending key deleted
         # before the pop leaves ``_pending_keys``.
@@ -102,18 +107,26 @@ class StoreListener(L1ManagerListener):
         """Signal the notifier to wake any blocked poll() waiter."""
         self._event_fd.notify()
 
-    def pop_pending_changes(self) -> tuple[list[ObjectKey], list[ObjectKey]]:
+    def pop_pending_changes(
+        self, destinations: dict[ObjectKey, str] | None = None
+    ) -> tuple[list[ObjectKey], list[ObjectKey]]:
         """
         Pop the keys written to and deleted from L1 since the last pop.
 
         This is non-blocking. Both lists are popped together, so the
         written keys are all newer than any deletion of the same key.
 
+        Args:
+            destinations: Optional output for the corresponding router hints.
+
         Returns:
             tuple[list[ObjectKey], list[ObjectKey]]: The written keys and
             the deleted keys.
         """
         with self._lock:
+            if destinations is not None:
+                destinations.update(self._destinations)
+            self._destinations.clear()
             written, deleted = self._pending_keys, self._deleted_keys
             self._pending_keys, self._deleted_keys = [], []
         return written, deleted
@@ -137,6 +150,9 @@ class StoreListener(L1ManagerListener):
         """
         with self._lock:
             self._pending_keys.extend(keys)
+            target = current_destination.get()
+            if target is not None:
+                self._destinations.update(dict.fromkeys(keys, target))
         self._event_fd.notify()
 
     def on_l1_keys_reserved_read(self, keys: list[ObjectKey]) -> None:
@@ -155,6 +171,8 @@ class StoreListener(L1ManagerListener):
         with self._lock:
             if self._pending_keys:
                 deleted = set(keys)
+                for key in deleted:
+                    self._destinations.pop(key, None)
                 self._pending_keys = [k for k in self._pending_keys if k not in deleted]
             self._deleted_keys.extend(keys)
 
@@ -196,6 +214,9 @@ class InFlightStoreTask:
     read_locked_keys: list[ObjectKey]
     """The subset of keys for which reserve_read succeeded
     (i.e., keys holding an L1 read lock that must be released)."""
+
+    retain_local: bool = False
+    """A directed push below the spill threshold keeps the local copy."""
 
     l2_store_result: bool | None = None
     """L2 outcome (True=success, False=failure, None=still in flight)."""
@@ -292,7 +313,7 @@ class StoreController(StorageControllerInterface):
         self._status_in_flight_count: int = 0
 
         # Same-shape key groups waiting for the budget.
-        self._queued: deque[list[ObjectKey]] = deque()
+        self._queued: deque[tuple[list[ObjectKey], str | None]] = deque()
         # The keys in ``_queued``, so deletions needn't scan the queue.
         self._queued_keys: set[ObjectKey] = set()
         # Read-locked keys still counted against the budget -> (stores holding
@@ -617,15 +638,16 @@ class StoreController(StorageControllerInterface):
     def _process_l1_changes(self) -> None:
         """Drop keys deleted from L1 from the queue, then queue the newly
         written keys, so the queue only holds keys still in L1."""
-        written, deleted = self._listener.pop_pending_changes()
+        destinations: dict[ObjectKey, str] = {}
+        written, deleted = self._listener.pop_pending_changes(destinations)
         gone = self._queued_keys.intersection(deleted)
         if gone:
             self._queued_keys -= gone
-            queued: deque[list[ObjectKey]] = deque()
-            for group in self._queued:
+            queued: deque[tuple[list[ObjectKey], str | None]] = deque()
+            for group, target in self._queued:
                 kept = [key for key in group if key not in gone]
                 if kept:
-                    queued.append(kept)
+                    queued.append((kept, target))
             self._queued = queued
             # These keys never reach L2. Report them as the reserve_read
             # failure they would have hit when submitted.
@@ -639,10 +661,18 @@ class StoreController(StorageControllerInterface):
                     },
                 )
             )
-        if written:
+        if destinations and isinstance(self._policy, P2PStorePolicy):
+            batches: dict[str | None, list[ObjectKey]] = defaultdict(list)
+            for key in written:
+                batches[destinations.get(key)].append(key)
+            for destination, group in batches.items():
+                self._process_new_keys(group, destination)
+        elif written:
             self._process_new_keys(written)
 
-    def _process_new_keys(self, keys: list[ObjectKey]) -> None:
+    def _process_new_keys(
+        self, keys: list[ObjectKey], store_to: str | None = None
+    ) -> None:
         """
         Queue a batch of newly written keys, one group per shape, then
         submit what the budget allows (see ``_submit_queued``). Keys marked
@@ -659,7 +689,7 @@ class StoreController(StorageControllerInterface):
         # never be read (#6747).
         keys = [key for key in keys if not is_l1_only(key)]
         for group in _group_keys_by_shape(keys).values():
-            self._queued.append(group)
+            self._queued.append((group, store_to))
             self._queued_keys.update(group)
         self._submit_queued()
 
@@ -668,9 +698,9 @@ class StoreController(StorageControllerInterface):
         deleted since the last round are skipped by ``reserve_read``."""
         self._release_lapsed_budget()
         while self._queued and not self._over_budget():
-            group = self._queued.popleft()
+            group, store_to = self._queued.popleft()
             self._queued_keys.difference_update(group)
-            self._submit_store_for_single_shape(group)
+            self._submit_store_for_single_shape(group, store_to)
 
     def _release_lapsed_budget(self) -> None:
         """Stop counting stores whose read locks have lapsed."""
@@ -701,7 +731,9 @@ class StoreController(StorageControllerInterface):
         budget = total_bytes * cfg.trigger_watermark * (1 - cfg.eviction_ratio)
         return self._in_flight_bytes >= budget
 
-    def _submit_store_for_single_shape(self, keys: list[ObjectKey]) -> None:
+    def _submit_store_for_single_shape(
+        self, keys: list[ObjectKey], store_to: str | None = None
+    ) -> None:
         """Submit ``keys`` (all same shape) to their target adapters."""
         # Only route to adapters that are live (not draining). Descriptors
         # for draining adapters are kept for in-flight completion handling
@@ -711,7 +743,12 @@ class StoreController(StorageControllerInterface):
             for adapter_id, desc in self._adapter_descriptors.items()
             if adapter_id not in self._draining
         ]
-        plan = self._policy.select_store_targets(keys, routing_descriptors)
+        if store_to is not None and isinstance(self._policy, P2PStorePolicy):
+            plan = self._policy.select_store_targets(
+                keys, routing_descriptors, store_to
+            )
+        else:
+            plan = self._policy.select_store_targets(keys, routing_descriptors)
 
         l1_mgr = self._l1_manager
 
@@ -727,6 +764,14 @@ class StoreController(StorageControllerInterface):
                 )
                 continue
 
+            retain_local = False
+            if store_to is not None and isinstance(self._policy, P2PStorePolicy):
+                desc = self._adapter_descriptors[adapter_index]
+                if self._policy.is_peer(desc):
+                    peer = self._l2_adapters[adapter_index]
+                    if peer.report_status().get("is_healthy") is False:
+                        continue
+                    retain_local = self._policy.retain_local(desc)
             # Reserve read to get MemoryObj references and hold read locks
             read_results = l1_mgr.reserve_read(target_keys)
 
@@ -799,6 +844,7 @@ class StoreController(StorageControllerInterface):
                 adapter_index=adapter_index,
                 keys=successful_keys,
                 read_locked_keys=list(successful_keys),
+                retain_local=retain_local,
             )
             self._budget_deadlines[(adapter_index, task_id)] = (
                 time.monotonic() + self._read_ttl_seconds
@@ -913,7 +959,7 @@ class StoreController(StorageControllerInterface):
             delete_keys = self._policy.select_l1_deletions(
                 task.keys, self._adapter_descriptors[adapter_index]
             )
-            if delete_keys:
+            if delete_keys and not task.retain_local:
                 self._delete_from_l1(delete_keys)
         else:
             self._event_bus.publish(
