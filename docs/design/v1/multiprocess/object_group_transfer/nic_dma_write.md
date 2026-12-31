@@ -1,0 +1,113 @@
+# NIC DMA write
+
+NIC DMA could only read: a peer's objects into GPU staging, then a scatter. This
+adds the other direction. `NicDmaContext` gathers KV from the paged cache into its
+GPU staging and writes the staging to host memory registered with the transfer
+channel, with one RDMA WRITE through the NIC.
+
+Two users sit on it:
+
+| User | State | Target of the write |
+|---|---|---|
+| Offload to the server's own DRAM L1 | In this change, opt-in with `--dram-l1-transfer-engine nic_dma` | The local L1, through the channel's local client |
+| GDR write to a peer | Not implemented, see [GDR write](#gdr-write-to-a-peer) | A peer's L1 |
+
+Why the local L1: a NIC registration of host memory costs no GPU memory, while
+pinning the L1 for CUDA costs about 2 MiB of GPU memory per pinned GiB on every
+GPU. NIC DMA is the transfer path that works without the pinning. The L1 is
+still pinned today; see [Not done](#not-done). It is also the user that lets the
+write be tested on a real NIC with one server.
+
+```mermaid
+flowchart LR
+  kv["Paged KV cache"] -- "gather kernels" --> staging["GPU staging<br/>(registered with the NIC)"]
+  staging -- "RDMA WRITE" --> l1["DRAM L1<br/>(registered with the NIC)"]
+  l1 -- "RDMA READ" --> staging
+  staging -- "scatter kernels" --> kv
+```
+
+## The write
+
+`NicDmaContext._store` runs one store step. It blocks, so `finish_write` and
+`abort_write` stay stream callbacks queued after the transfer returned:
+
+1. Take a free staging half.
+2. Queue the step's gather kernels into the half and wait for the stream.
+3. Call `_start_write(targets)` for the step's chunks, each with its staging
+   offset, and poll the transfer it returns until it stopped.
+
+Each step is written on its own. `_start_write` is the only target-specific
+part: it picks the channel client and the remote addresses, as `_start_read`
+does for a wave.
+
+| What fails | Result |
+|---|---|
+| A gather kernel launch, or the stream wait | The store raises; nothing is written. The half is reused once the stream passed the queued kernels. |
+| The write | `RuntimeError`; the handler queues `abort_write`. |
+| The write does not stop within 35 s (it cancels itself earlier) | `UnconfirmedDMAError`; the reservations are kept and the half is reused only once the write stopped. |
+| No half frees up in 35 s | `RuntimeError`. |
+
+## Local DRAM L1
+
+`LocalNicDmaContext` supplies `_start_read` and `_start_write` for objects of the
+server's own DRAM L1: one `submit_read` or `submit_write` between the staging
+region and the objects' L1 offsets, with no lease. A transfer is cancelled after
+30 s.
+
+### Transfer channel
+
+The server talks to itself through its transfer channel:
+
+- `TransferChannelContext.get_local_transfer_channel_client()` returns a client
+  whose remote side is the context's own L1. With `nixl` the agent names itself
+  as the remote agent: no second agent, no handshake, no server.
+- `submit_write` takes `local_region`, like `submit_read`, so the source can be
+  the GPU staging.
+- A context created with an empty `listen_url` starts no server. Without P2P the
+  server creates such a context for the L1 at startup. With P2P its
+  context, which registered the same L1, is used.
+
+On one host UCX still picks the NIC: measured on a B300 with a ConnectX-8, with
+the default `UCX_TLS`, both directions run as zero-copy `rc_mlx5` RMA between
+GPU memory and host memory at about 55 GiB/s per GPU. Set `UCX_NET_DEVICES` to
+the NIC next to the GPU.
+
+### Engine choice
+
+`ENGINE_BY_MEMORY_TAGS` still maps `(DRAM, LOCAL)` to `GPU_DMA`. With the flag, the
+server calls `use_nic_dma_for_dram_l1` once at startup, after P2P has created its
+transfer channel. It records `LOCAL_NIC_DMA` for one L1 id: the first local DRAM
+L1 with a registerable buffer. `build_dma_contexts` and `select_engine` look an
+L1's id up there before its memory tags, so the transfer modules are unchanged.
+The server forgets the choice at close. The
+unfull-chunk L1 has the same tags but is not registered with the channel, so it
+keeps `GPU_DMA`, as does an object no L1 owns.
+
+### Retrieve
+
+The waves, the two staging halves, failures and `close` are those of
+`NicDmaContext`. As for a peer's objects, a retrieve step must run inside
+`retrieve_dma_contexts`.
+
+## GDR write to a peer
+
+`NicDmaContext.run_step` still raises `NotImplementedError` for a store of a
+peer's objects. The write mechanics above are not what is missing; the protocol
+around them is:
+
+1. A store target on the peer. Today a store reserves in a local L1 only; the
+   shadow L1 has no writable placeholder.
+2. Reserve before the write: `p2p_reserve_write` on the peer returns the L1
+   addresses, as the DRAM P2P store in `p2p_l2_adapter.py` already does.
+3. `_start_write` for a peer: `submit_write` on that peer's client with
+   `local_region` set to the staging, one transfer per peer.
+4. Commit after the write: `p2p_finish_write` with the write's result, and the
+   same call to drop the reservation when the store fails or is unconfirmed.
+
+## Not done
+
+- The L1 is still pinned for CUDA, so no GPU memory is saved yet.
+- The unfull-chunk L1 is not registered and uses host/GPU copies.
+- A store writes one step at a time and waits for each write; it neither batches
+  steps into one write nor overlaps the next gather.
+- An L1 that grows lazily is registered whole, as P2P does.

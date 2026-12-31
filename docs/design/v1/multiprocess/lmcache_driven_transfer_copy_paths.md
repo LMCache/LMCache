@@ -85,7 +85,7 @@ class DMAContext:                    # the on-stream default
 | NVMe DMA with `io_concurrency` > 0 (off-stream) | Each read is checked on the host before its scatter is queued. | `NvmeDmaContext`: runs and steps are queued for its pipeline thread; `flush` reports once nothing of the retrieve is in flight. See [multi_l1_transfer.md](multi_l1_transfer.md#nvme-dma-overlapped-aligned-io). |
 | NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it keeps each step in `run_step`; `flush` reads them, one batched read per peer, and queues the kernels once the reads landed. `settle` does the same and waits. |
 | File DMA (off-stream) | As NIC DMA, with file reads. | `FileDmaContext`, see [file_dma.md](object_group_transfer/file_dma.md). |
-| Local NIC DMA (off-stream, opt-in) | As NIC DMA, from the server's own DRAM L1; a store waits for its gather kernels and its write. | `LocalNicDmaContext`, see [local_nic_dma.md](object_group_transfer/local_nic_dma.md). |
+| Local NIC DMA (off-stream, opt-in) | As NIC DMA, from the server's own DRAM L1; a store waits for its gather kernels and its write. | `LocalNicDmaContext`, see [nic_dma_write.md](object_group_transfer/nic_dma_write.md). |
 
 `engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to its context class;
 with `_ENGINES` it is the only place that pairs an engine with its behaviour.

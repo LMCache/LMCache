@@ -145,7 +145,7 @@ the context's own L1, so a region can be written into, or read from, the local
 L1 through the transport. `nixl` only: the agent names itself as the remote
 agent. A `nixl` context created with an empty `listen_url` starts no server and
 serves only this client. See
-[local_nic_dma.md](../../multiprocess/object_group_transfer/local_nic_dma.md).
+[nic_dma_write.md](../../multiprocess/object_group_transfer/nic_dma_write.md).
 
 ## How a read flows
 

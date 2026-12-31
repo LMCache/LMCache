@@ -188,7 +188,7 @@ def test_a_write_that_does_not_stop_is_unconfirmed_and_keeps_its_half(
     """The store reports that the write may still run; the next store takes
     the other half, since the write can still read the first."""
     monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
-    monkeypatch.setattr(nic_dma, "_UNCONFIRMED_AFTER_S", 0.01)
+    monkeypatch.setattr(nic_dma, "_STORE_WAIT_S", 0.02)
     first, second = local.channel.local_obj(0), local.channel.local_obj(1)
     done = local.store(gather_step([first], [1], local.log))
     local.channel.wait_for_tasks(1)
