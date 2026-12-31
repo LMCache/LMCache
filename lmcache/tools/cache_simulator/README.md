@@ -105,7 +105,7 @@ The server will write rotating JSONL files to that directory. Each line is one r
 
 | Field | Description |
 |---|---|
-| `timestamp` | Unix timestamp of the lookup |
+| `timestamp` | Finite numeric Unix timestamp of the lookup. A missing field sorts as zero. |
 | `request_id` | Unique request identifier |
 | `model_name` | Model being served |
 | `chunk_size` | Tokens per chunk |
@@ -113,6 +113,10 @@ The server will write rotating JSONL files to that directory. Each line is one r
 | `dtypes` | KV tensor data types |
 | `shapes` | KV tensor shapes (used to compute bytes/chunk) |
 | `chunk_hashes` | Ordered list of full-chunk hashes (hex strings) |
+
+After model filtering, `simulate`, `sweep`, and `gen-dataset` stop with the file
+and line number if a timestamp is nonnumeric or nonfinite. This also applies
+to rows beyond `--max-samples`, since later rows can have earlier timestamps.
 
 Note: `chunk_hashes` only covers **complete** chunks. The tail tokens (`seq_len mod chunk_size`) are not represented — they are implicitly always a miss.
 

@@ -4,6 +4,8 @@
 # Standard
 from pathlib import Path
 import json
+import subprocess
+import sys
 import tempfile
 
 # Third Party
@@ -19,6 +21,7 @@ from lmcache.tools.cache_simulator.simulator import (
     simulate,
     simulate_capacity_sweep,
 )
+from tests.import_utils import lmcache_subprocess_env
 
 # ---------------------------------------------------------------------------
 # LRUCacheFast
@@ -277,21 +280,161 @@ class TestLoadLookupEvents:
         assert events[0]["model_name"] == "A"
         path.unlink()
 
-    def test_max_samples(self):
-        path = self._write_jsonl(
-            [
-                {
-                    "timestamp": float(i),
-                    "chunk_hashes": [],
-                    "seq_len": 0,
-                    "chunk_size": 256,
-                }
-                for i in range(10)
-            ]
+    def test_small_sample_bounds_memory(self, tmp_path: Path) -> None:
+        """A small sample should not keep the entire decoded trace in memory."""
+        path = tmp_path / "events.jsonl"
+        hashes = ["ab" * 16] * 64
+        with path.open("w", encoding="utf-8") as stream:
+            for ts in range(1024, 0, -1):
+                row = {"timestamp": ts, "chunk_hashes": hashes}
+                stream.write(json.dumps(row) + "\n")
+
+        # tracemalloc also sees allocations from unrelated threads in this process.
+        measure = """
+from pathlib import Path
+import json
+import sys
+import tracemalloc
+
+from lmcache.tools.cache_simulator.simulator import load_lookup_events
+
+tracemalloc.start()
+tracemalloc.clear_traces()
+events = load_lookup_events([Path(sys.argv[1])], max_samples=8)
+peak = tracemalloc.get_traced_memory()[1]
+print(json.dumps([peak, [e["timestamp"] for e in events]]))
+"""
+        output = subprocess.check_output(
+            [sys.executable, "-c", measure, str(path)],
+            env=lmcache_subprocess_env(),
+            text=True,
+            timeout=60,
         )
-        events = load_lookup_events([path], max_samples=3)
-        assert len(events) == 3
-        path.unlink()
+        peak_bytes, timestamps = json.loads(output.splitlines()[-1])
+        assert timestamps == list(range(1, 9))
+        # The encoded file alone is over 2 MiB, well above eight decoded rows.
+        assert peak_bytes < path.stat().st_size
+
+    @pytest.mark.parametrize("limit", [None, 0, -1, 3, 10])
+    def test_max_samples_keeps_all(self, tmp_path: Path, limit: int | None) -> None:
+        """Disabled and non-binding limits still return every row in order."""
+        path = tmp_path / "events.jsonl"
+        path.write_text(
+            '{"timestamp": 2}\n{"timestamp": 1}\n{"timestamp": 3}\n',
+            encoding="utf-8",
+        )
+        events = load_lookup_events([path], max_samples=limit)
+        assert [e["timestamp"] for e in events] == [1, 2, 3]
+
+    def test_single_sample_after_malformed_line(self, tmp_path: Path) -> None:
+        """Keep scanning for earlier events and warn even after reaching the limit."""
+        path = tmp_path / "events.jsonl"
+        path.write_text(
+            '{"timestamp": 2}\n{"timestamp": 1}\nnot json\n{"request_id": "zero"}\n',
+            encoding="utf-8",
+        )
+        with pytest.warns(UserWarning, match=r":3: skipping malformed JSON"):
+            events = load_lookup_events([path], max_samples=1)
+        assert events == [{"request_id": "zero"}]
+
+    def test_max_samples_across_files(self, tmp_path: Path) -> None:
+        """Keep the earliest matching events, breaking ties in input order."""
+        first = tmp_path / "lookup_hashes_1.jsonl"
+        second = tmp_path / "lookup_hashes_2.jsonl"
+        first.write_text(
+            '{"timestamp": 0, "model_name": "B"}\n'
+            '{"timestamp": 8, "model_name": "A"}\n'
+            '{"timestamp": 2, "model_name": "A", "request_id": "first"}\n'
+            '{"timestamp": 4, "model_name": "A"}\n'
+            '{"timestamp": 5, "model_name": "A"}\n',
+            encoding="utf-8",
+        )
+        second.write_text(
+            '{"timestamp": 2, "model_name": "A", "request_id": "second"}\n'
+            '{"timestamp": 6, "model_name": "A"}\n'
+            '{"timestamp": 1, "model_name": "A", "request_id": "earliest"}\n',
+            encoding="utf-8",
+        )
+
+        full = load_lookup_events([tmp_path], model="A")
+        assert [e["request_id"] for e in full[:2]] == ["earliest", "first"]
+        for limit in (1, 2, 3, 4, 7, 8):
+            assert (
+                load_lookup_events([tmp_path], model="A", max_samples=limit)
+                == full[:limit]
+            )
+
+    @pytest.mark.parametrize(
+        "value, limit",
+        [
+            ("NaN", None),
+            ("NaN", 1),
+            ("1e999", 1),
+            ("null", None),
+            ("true", None),
+            ('"1"', None),
+        ],
+    )
+    def test_invalid_timestamp(
+        self, tmp_path: Path, value: str, limit: int | None
+    ) -> None:
+        """Report the physical line even if the sample is already full."""
+        path = tmp_path / "events.jsonl"
+        path.write_text(
+            f'{{"timestamp": 0}}\n\n{{"timestamp": 1}}\n{{"timestamp": {value}}}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=r"events\.jsonl:4: .*timestamp"):
+            load_lookup_events([path], max_samples=limit)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            ["simulate", "--cache-capacity-gib", "1"],
+            ["sweep"],
+            ["gen-dataset", "--tokenizer", "."],
+        ],
+    )
+    def test_cli_reports_invalid_timestamp(
+        self, tmp_path: Path, command: list[str]
+    ) -> None:
+        """Report the offending line without overwriting a previous run."""
+        path = tmp_path / "events.jsonl"
+        path.write_text('{"timestamp": 1}\n{"timestamp": NaN}\n', encoding="utf-8")
+        output = tmp_path / "report"
+        output.write_bytes(b"previous")
+        cli = [sys.executable, "-m", "lmcache.cli.main", "tool", "cache-simulator"]
+        result = subprocess.run(
+            [*cli, *command, "-i", str(path), "-n", "1", "-o", str(output)],
+            env=lmcache_subprocess_env(),
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 1, result.stderr
+        assert f"{path}:2:" in result.stderr and "timestamp" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert output.read_bytes() == b"previous"
+
+    def test_timestamp_after_model_filter(self, tmp_path: Path) -> None:
+        """Only validate timestamps of matching events and leave their fields intact."""
+        path = tmp_path / "events.jsonl"
+        events = [
+            {"model_name": "A", "timestamp": 10**400},
+            {"model_name": "A"},
+            {"model_name": "A", "timestamp": -0.0},
+        ]
+        path.write_text(
+            '{"model_name": "B", "timestamp": NaN}\n'
+            + "".join(json.dumps(row) + "\n" for row in events),
+            encoding="utf-8",
+        )
+        assert load_lookup_events([path], model="A") == [
+            events[1],
+            events[2],
+            events[0],
+        ]
 
     def test_skips_malformed_lines(self):
         f = tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, dir="/tmp")
