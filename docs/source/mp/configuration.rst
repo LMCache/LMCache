@@ -423,10 +423,15 @@ is set, which additionally requires a coordinator URL via
      - ``""``
      - Transfer-channel server ``host:port`` to bind. Defaults to
        ``--p2p-advertise-url``.
+   * - ``--p2p-rpc-host``
+     - ``""``
+     - Address the P2P gRPC control port binds to. Defaults to ``--host``.
+       Peers connect to ``--coordinator-advertise-ip``, so use that IP or
+       ``0.0.0.0``. Setting it lets the worker port stay on loopback.
    * - ``--p2p-rpc-port``
      - ``0``
-     - Independent P2P gRPC control port, bound on ``--host``. ``0`` lets the
-       OS choose a free port. Pin and allow this port when a firewall,
+     - Independent P2P gRPC control port, bound on ``--p2p-rpc-host``. ``0``
+       lets the OS choose a free port. Pin and allow this port when a firewall,
        Docker port mapping, or NetworkPolicy restricts reachable ports;
        allowing only the worker ``--port`` is insufficient.
    * - ``--p2p-lookup-timeout``

@@ -508,7 +508,11 @@ def _start_cache_server(
 
             p2p_server = build_grpc_request_server(
                 modules_for_service(components.modules, "p2p"),
-                replace(mp_config, port=mp_config.p2p_config.rpc_port),
+                replace(
+                    mp_config,
+                    host=mp_config.p2p_config.rpc_host or mp_config.host,
+                    port=mp_config.p2p_config.rpc_port,
+                ),
                 rpc_client=P2PClient,
             )
             engine.attach_p2p_server(p2p_server)

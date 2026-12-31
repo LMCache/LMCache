@@ -117,9 +117,13 @@ Commonly used flags include:
      - Address the transfer-channel server binds to. Defaults to
        ``--p2p-advertise-url``. Set it when the advertised address differs from
        the bind address (e.g. bind ``0.0.0.0`` while advertising a routable IP).
+   * - ``--p2p-rpc-host HOST``
+     - Address the P2P gRPC control port binds to. Defaults to ``--host``.
+       Peers connect to ``--coordinator-advertise-ip``, so use that IP or
+       ``0.0.0.0``.
    * - ``--p2p-rpc-port PORT``
-     - Independent P2P gRPC control port, bound on ``--host`` (default ``0``:
-       OS-assigned). Pin and allow this port when a firewall, Docker port
+     - Independent P2P gRPC control port, bound on ``--p2p-rpc-host`` (default
+       ``0``: OS-assigned). Pin and allow this port when a firewall, Docker port
        mapping, or NetworkPolicy restricts reachable ports; allowing only
        the worker ``--port`` is insufficient.
    * - ``--p2p-lookup-timeout SECONDS``

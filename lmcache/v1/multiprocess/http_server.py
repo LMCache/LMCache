@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
+import ipaddress
 
 # Third Party
 from fastapi import FastAPI
@@ -61,6 +62,7 @@ from lmcache.v1.multiprocess.mp_runtime_plugin_launcher import (
     MPRuntimePluginLauncher,
 )
 from lmcache.v1.multiprocess.server import run_cache_server
+from lmcache.v1.server_common.rpc_utils import get_ip
 
 logger = init_logger(__name__)
 
@@ -68,6 +70,16 @@ logger = init_logger(__name__)
 # Module-level config holders, set by run_http_server() before FastAPI startup.
 # Stored in a dict so the lifespan closure captures the mutable container.
 _configs: dict = {}
+
+
+def _is_loopback(host: str) -> bool:
+    """Return whether ``host`` is ``localhost`` or a loopback address."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 def _with_p2p_write_policies(
@@ -320,6 +332,23 @@ def run_http_server(
                 "can register; it is incompatible with GDS L1 (--gds-l1-path) "
                 "and Device-DAX L1 (--l1-devdax-path)."
             )
+        p2p_host = mp_config.p2p_config.rpc_host or mp_config.host
+        if _is_loopback(p2p_host):
+            # The address the coordinator hands to peers (see keep_registered).
+            peer_ip = coordinator_config.advertise_ip or get_ip()
+            if not _is_loopback(peer_ip):
+                logger.warning(
+                    "Peers send P2P requests to %s, but the P2P control port "
+                    "binds on %s and accepts only local connections: unless "
+                    "something forwards them, peers see this server as "
+                    "registered and miss every lookup on it. Set "
+                    "--p2p-rpc-host to %s (or 0.0.0.0 if that is not a local "
+                    "address), or --coordinator-advertise-ip to 127.0.0.1 if "
+                    "all peers share this machine's network namespace.",
+                    peer_ip,
+                    p2p_host,
+                    peer_ip,
+                )
     if mp_config.p2p_config.enable_write:
         if not mp_config.p2p_config.enabled:
             raise ValueError(
