@@ -14,6 +14,7 @@ import uuid
 import grpc
 
 # First Party
+from lmcache.v1.transport.errors import MPRequestError
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 from lmcache.v1.transport.grpc.auth import (
     GrpcClientAuthenticationInterceptor,
@@ -32,6 +33,11 @@ from lmcache.v1.transport.grpc.method_registry import (
 )
 from lmcache.v1.transport.grpc.utils import GRPC_CHANNEL_OPTIONS, request_error
 from lmcache.v1.transport.request_client import RequestClient
+
+
+def _client_closed_error() -> MPRequestError:
+    """Give each failed request its own exception and traceback."""
+    return MPRequestError("CLIENT_CLOSED", "gRPC client is closed")
 
 
 @dataclass(frozen=True)
@@ -56,6 +62,7 @@ class GrpcMultiprocessClient(RequestClient):
                 channel, GrpcClientAuthenticationInterceptor(api_key)
             )
         self._channel = channel
+        self._closed = False
         stubs: dict[str, Any] = {}
         self._rpc_methods: dict[str, _ClientRpc] = {}
         codec_registry = get_method_codec_registry()
@@ -109,7 +116,8 @@ class GrpcMultiprocessClient(RequestClient):
         return self.cb_retrieve_pre_computed(*args, **kwargs)
 
     def close(self) -> None:
-        """Close the underlying gRPC channel."""
+        """Close the underlying gRPC channel and reject subsequent calls."""
+        self._closed = True
         self._channel.close()
 
     def _call(
@@ -118,11 +126,18 @@ class GrpcMultiprocessClient(RequestClient):
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> MessagingFuture[Any] | MessagingStream[Any]:
+        if self._closed:
+            raise _client_closed_error()
         request = rpc.codec.request_encoder(args, kwargs)
         if isinstance(rpc.stub_method, grpc.UnaryStreamMultiCallable):
-            call = rpc.stub_method(
-                request, metadata=self._metadata, wait_for_ready=True
-            )
+            try:
+                call = rpc.stub_method(
+                    request, metadata=self._metadata, wait_for_ready=True
+                )
+            except ValueError as exc:
+                if self._closed:
+                    raise _client_closed_error() from exc
+                raise
 
             def read(closed: threading.Event) -> Any:
                 try:
@@ -131,12 +146,18 @@ class GrpcMultiprocessClient(RequestClient):
                     raise request_error(exc) from exc
 
             return MessagingStream(read, call.cancel)
+
         future: MessagingFuture[Any] = MessagingFuture()
-        call = rpc.stub_method.future(
-            request,
-            metadata=self._metadata,
-            wait_for_ready=True,
-        )
+        try:
+            call = rpc.stub_method.future(
+                request,
+                metadata=self._metadata,
+                wait_for_ready=True,
+            )
+        except ValueError as exc:
+            if self._closed:
+                raise _client_closed_error() from exc
+            raise
 
         def on_done(grpc_future: grpc.Future[Any]) -> None:
             try:

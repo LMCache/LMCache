@@ -27,11 +27,11 @@ class MPServerUnavailableError(TimeoutError, ConnectionError):
 
 
 class MPRequestError(RuntimeError):
-    """The server failed a request.
+    """A request failed locally or on the server.
 
     Args:
-        code: The failure's code, such as ``"INTERNAL"`` on gRPC.
-        details: The server's message.
+        code: The failure's code, such as ``"INTERNAL"`` or ``"CLIENT_CLOSED"``.
+        details: The reason for the failure.
     """
 
     def __init__(self, code: str, details: str) -> None:
@@ -43,6 +43,5 @@ class MPRequestError(RuntimeError):
         return type(self), (self.code, self.details)
 
 
-# What waiting on a request raises when it did not succeed: MPRequestError if the
-# server answered with a failure, a timeout if it never answered.
+# Request failures include client shutdown, server errors and timeouts.
 REQUEST_FAILURES = (TimeoutError, MPRequestError)
