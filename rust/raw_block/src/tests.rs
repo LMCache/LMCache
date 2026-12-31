@@ -7,7 +7,7 @@ use super::{
     MAX_FIXED_BUFFER_REGION_SIZE, SUBMISSION_RETRY_INITIAL_DELAY, SUBMISSION_RETRY_MAX_DELAY,
     SUBMISSION_STALL_TIMEOUT,
 };
-use crate::uring::{UringEngine, UringNotify};
+use crate::uring::{UringEngine, UringNotify, PANIC_WORKER_PATH};
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::VecDeque;
@@ -15,8 +15,8 @@ use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -717,4 +717,204 @@ fn real_io_uring_engine_constructs_and_drops() {
     };
     assert!(device.uring.is_some());
     drop(device);
+}
+
+#[test]
+fn wait_timeout_preserves_the_in_flight_batch() {
+    pyo3::prepare_freethreaded_python();
+    Python::with_gil(|py| {
+        let mut device = RawBlockDevice::new_internal(
+            "/dev/null".to_string(),
+            true,
+            false,
+            4096,
+            false,
+            false,
+            Some("posix".to_string()),
+            1,
+        )
+        .unwrap();
+        device.use_iouring = true;
+        device.uring = Some(UringEngine::test_stub(None, 0));
+        device
+            .uring()
+            .batch_in_flight
+            .lock()
+            .unwrap()
+            .insert(7, (Arc::new(AtomicU64::new(1)), Arc::new(Condvar::new())));
+
+        assert!(device.cancel_iouring(7));
+        assert!(device.uring().batch_cancelled.lock().unwrap().contains(&7));
+        let error = device.wait_iouring(py, 7, Some(0)).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(device
+            .uring()
+            .batch_in_flight
+            .lock()
+            .unwrap()
+            .contains_key(&7));
+
+        device.uring().batch_in_flight.lock().unwrap().remove(&7);
+    });
+}
+
+#[test]
+fn cancellation_ends_each_operation_once_and_keeps_buffers_until_wait() {
+    pyo3::prepare_freethreaded_python();
+    for depth in [1usize, 2, 4, 64, 256] {
+        let objects = 2048usize;
+        let path = std::env::temp_dir().join(format!(
+            "lmcache-rawblock-cancel-{}-{depth}.bin",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len((4096u64) * (objects as u64 + 1)).unwrap();
+        drop(file);
+        let device = match RawBlockDevice::new_internal(
+            path.to_string_lossy().into_owned(),
+            true,
+            false,
+            4096,
+            true,
+            false,
+            Some("io_uring".to_string()),
+            depth,
+        ) {
+            Ok(device) => device,
+            Err(_) => {
+                let _ = std::fs::remove_file(&path);
+                return;
+            }
+        };
+        Python::with_gil(|py| {
+            let payload = vec![0x5Au8; 4096];
+            let buffers: Vec<_> = (0..objects)
+                .map(|_| pyo3::types::PyBytes::new(py, &payload).into_any())
+                .collect();
+            let offsets: Vec<u64> = (0..objects).map(|i| (i as u64 + 1) * 4096).collect();
+            let lengths = vec![4096usize; objects];
+            let batch = device
+                .batched_write(py, offsets, buffers, lengths, None, None)
+                .unwrap();
+            assert!(device.cancel_iouring(batch));
+            let (success, errors) = device.wait_iouring(py, batch, Some(5000)).unwrap();
+            assert_eq!(success.len(), objects);
+            assert!(errors
+                .iter()
+                .any(|(_, error)| error.contains("io_uring batch cancelled")));
+            let mut seen = std::collections::BTreeSet::new();
+            for (index, _) in &errors {
+                assert!(seen.insert(*index), "operation reported twice: {index}");
+                assert!(!success[*index]);
+            }
+            assert_eq!(seen.len(), success.iter().filter(|ok| !**ok).count());
+        });
+        drop(device);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn wait_timeout_then_second_wait_preserves_real_buffers() {
+    pyo3::prepare_freethreaded_python();
+    let path = std::env::temp_dir().join(format!(
+        "lmcache-rawblock-timeout-{}.bin",
+        std::process::id()
+    ));
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(65536 * 65).unwrap();
+    drop(file);
+    let device = match RawBlockDevice::new_internal(
+        path.to_string_lossy().into_owned(),
+        true,
+        false,
+        4096,
+        true,
+        false,
+        Some("io_uring".to_string()),
+        1,
+    ) {
+        Ok(device) => device,
+        Err(_) => {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+    };
+    Python::with_gil(|py| {
+        let payload = vec![0x6Bu8; 4096];
+        let buffers: Vec<_> = (0..64)
+            .map(|_| pyo3::types::PyBytes::new(py, &payload).into_any())
+            .collect();
+        let offsets: Vec<u64> = (0..64).map(|i| (i as u64 + 1) * 4096).collect();
+        let lengths = vec![4096usize; 64];
+        let batch = device
+            .batched_write(py, offsets, buffers, lengths, None, None)
+            .unwrap();
+        let timeout = device.wait_iouring(py, batch, Some(0)).unwrap_err();
+        assert!(timeout.to_string().contains("timed out"));
+        assert!(device
+            .uring()
+            .batched_buffer_objs
+            .lock()
+            .unwrap()
+            .contains_key(&batch));
+        let (success, errors) = device.wait_iouring(py, batch, Some(5000)).unwrap();
+        assert_eq!(success.len(), 64);
+        assert!(errors.is_empty());
+        assert!(!device
+            .uring()
+            .batched_buffer_objs
+            .lock()
+            .unwrap()
+            .contains_key(&batch));
+    });
+    drop(device);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn injected_worker_panic_is_visible_and_unblocks_wait() {
+    pyo3::prepare_freethreaded_python();
+    let path =
+        std::env::temp_dir().join(format!("lmcache-rawblock-panic-{}.bin", std::process::id()));
+    std::fs::File::create(&path).unwrap();
+    *PANIC_WORKER_PATH.lock().unwrap() = Some(path.to_string_lossy().into_owned());
+    let device = match RawBlockDevice::new_internal(
+        path.to_string_lossy().into_owned(),
+        true,
+        false,
+        4096,
+        true,
+        false,
+        Some("io_uring".to_string()),
+        1,
+    ) {
+        Ok(device) => device,
+        Err(_) => {
+            *PANIC_WORKER_PATH.lock().unwrap() = None;
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while device.worker_error().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(device
+        .worker_error()
+        .as_deref()
+        .is_some_and(|e| e.contains("io_uring worker panicked")));
+    device
+        .uring()
+        .batch_in_flight
+        .lock()
+        .unwrap()
+        .insert(9, (Arc::new(AtomicU64::new(1)), Arc::new(Condvar::new())));
+    Python::with_gil(|py| {
+        let error = device.wait_iouring(py, 9, Some(5000)).unwrap_err();
+        assert!(error.to_string().contains("io_uring worker panicked"));
+    });
+    device.uring().batch_in_flight.lock().unwrap().remove(&9);
+    drop(device);
+    let _ = std::fs::remove_file(&path);
 }

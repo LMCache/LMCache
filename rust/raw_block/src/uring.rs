@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use std::collections::HashSet;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::sync::{Arc, Condvar, Mutex};
@@ -9,6 +10,11 @@ use std::time::Duration;
 use io_uring::cqueue::{Entry, Entry32};
 use io_uring::squeue::{Entry as SqueueEntry, Entry128};
 use io_uring::IoUring;
+
+const CANCEL_USER_DATA_TAG: u64 = 1 << 63;
+
+#[cfg(test)]
+pub(crate) static PANIC_WORKER_PATH: Mutex<Option<String>> = Mutex::new(None);
 
 // Wrapper enum to support both standard and big io_uring entries
 // This allows fallback to standard entries on kernels < 5.19
@@ -21,8 +27,16 @@ pub(crate) enum IoUringWrapper {
 impl IoUringWrapper {
     pub(crate) fn submit(&self) -> io::Result<usize> {
         match self {
-            Self::Standard(ring) => ring.lock().unwrap().submitter().submit(),
-            Self::Big(ring) => ring.lock().unwrap().submitter().submit(),
+            Self::Standard(ring) => ring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .submitter()
+                .submit(),
+            Self::Big(ring) => ring
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .submitter()
+                .submit(),
         }
     }
 
@@ -30,12 +44,12 @@ impl IoUringWrapper {
     pub(crate) fn submission_len(&self) -> usize {
         match self {
             IoUringWrapper::Standard(ring) => {
-                let mut ring = ring.lock().unwrap();
+                let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let len = ring.submission().len();
                 len
             }
             IoUringWrapper::Big(ring) => {
-                let mut ring = ring.lock().unwrap();
+                let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let len = ring.submission().len();
                 len
             }
@@ -46,11 +60,11 @@ impl IoUringWrapper {
     pub(crate) fn submission_sync(&self) {
         match self {
             IoUringWrapper::Standard(ring) => {
-                let mut ring = ring.lock().unwrap();
+                let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 ring.submission().sync();
             }
             IoUringWrapper::Big(ring) => {
-                let mut ring = ring.lock().unwrap();
+                let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 ring.submission().sync();
             }
         }
@@ -102,7 +116,7 @@ impl IoUringWrapper {
 /// - `result`: Stores the completion status (Ok or Err)
 /// - `cvar`: Condition variable for signaling when result is available
 pub(crate) struct IoCompletion {
-    result: Mutex<Option<PyResult<()>>>,
+    result: Mutex<Option<Result<(), DeviceError>>>,
     cvar: Condvar,
 }
 
@@ -113,7 +127,7 @@ impl IoCompletion {
             cvar: Condvar::new(),
         }
     }
-    pub(crate) fn set(&self, r: PyResult<()>) {
+    pub(crate) fn set(&self, r: Result<(), DeviceError>) {
         let mut guard = self
             .result
             .lock()
@@ -121,7 +135,7 @@ impl IoCompletion {
         *guard = Some(r);
         self.cvar.notify_one();
     }
-    pub(crate) fn wait(&self) -> PyResult<()> {
+    pub(crate) fn wait(&self) -> Result<(), DeviceError> {
         let mut guard = self
             .result
             .lock()
@@ -312,6 +326,7 @@ pub(crate) struct UringEngine {
     pub(crate) in_flight_count: Arc<AtomicU64>,
     pub(crate) in_flight_cvar: Arc<Condvar>,
     pub(crate) batch_in_flight: Arc<Mutex<HashMap<u64, BatchTracking>>>,
+    pub(crate) batch_cancelled: Arc<Mutex<HashSet<u64>>>,
     pub(crate) batched_buffer_objs: Arc<Mutex<HashMap<u64, Vec<Py<PyAny>>>>>,
     pub(crate) batched_completions: Arc<Mutex<HashMap<u64, Vec<Arc<IoCompletion>>>>>,
     pub(crate) next_batch_id: Arc<AtomicU64>,
@@ -389,6 +404,7 @@ impl UringEngine {
             Arc::new(Mutex::new(HashMap::<u64, Vec<Arc<IoCompletion>>>::new()));
         let next_batch_id = Arc::new(AtomicU64::new(1));
         let batch_in_flight = Arc::new(Mutex::new(HashMap::<u64, BatchTracking>::new()));
+        let batch_cancelled = Arc::new(Mutex::new(HashSet::<u64>::new()));
 
         let ring_clone = ring.clone();
         let queue_clone = Arc::clone(&queue);
@@ -398,6 +414,8 @@ impl UringEngine {
         let in_flight_count_clone = Arc::clone(&in_flight_count);
         let in_flight_cvar_clone = Arc::clone(&in_flight_cvar);
         let batch_in_flight_clone = Arc::clone(&batch_in_flight);
+        let panic_path = path.to_owned();
+        let batch_cancelled_clone = Arc::clone(&batch_cancelled);
         let ring_size = iouring_queue_depth;
 
         // Helper function to copy data from bounce buffer to original buffer
@@ -422,13 +440,13 @@ impl UringEngine {
             sub: &mut IoSubmission,
             cqe_result: i32,
             is_shutdown: bool,
-        ) -> PyResult<()> {
+        ) -> Result<(), DeviceError> {
             let is_uring_cmd = sub.nvme_cmd_data.is_some();
 
             if cqe_result < 0 {
                 let code = -cqe_result;
                 let _ = sub.bounce.take();
-                Err(PyOSError::new_err((code, "io_uring I/O error")))
+                Err(DeviceError::io(code, "io_uring I/O error"))
             } else if is_uring_cmd {
                 // Non-zero result indicates NVMe command error
                 if cqe_result != 0 {
@@ -455,15 +473,13 @@ impl UringEngine {
                     if is_shutdown {
                         // Short read/write during shutdown: fail the request
                         let _ = sub.bounce.take();
-                        Err(PyRuntimeError::new_err(
+                        Err(DeviceError::runtime(
                             "io_uring worker shutting down: short I/O during shutdown",
                         ))
                     } else {
                         // This should never happen
                         let _ = sub.bounce.take();
-                        Err(PyRuntimeError::new_err(
-                            "Unexpected short I/O: internal error",
-                        ))
+                        Err(DeviceError::runtime("Unexpected short I/O: internal error"))
                     }
                 } else {
                     // Full completion
@@ -495,7 +511,9 @@ impl UringEngine {
             }
             // Decrement per-batch in-flight count and notify if batch is complete
             if batch_id != 0 {
-                let batch_map = batch_in_flight.lock().unwrap();
+                let batch_map = batch_in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
                     let prev_batch = batch_count.fetch_sub(1, Ordering::Relaxed);
                     if prev_batch == 1 {
@@ -510,7 +528,7 @@ impl UringEngine {
             ring: &IoUringWrapper,
             sub: &IoSubmission,
             user_data: u64,
-        ) -> Result<(), PyErr> {
+        ) -> Result<(), DeviceError> {
             let ptr = sub.ptr_addr as *mut u8;
 
             // Check if this is an io_uring_cmd submission
@@ -546,15 +564,15 @@ impl UringEngine {
                 // Push the big SQE entry (128 bytes)
                 match ring {
                     IoUringWrapper::Big(ring) => {
-                        let mut ring = ring.lock().unwrap();
+                        let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         unsafe {
                             ring.submission()
                                 .push(&sqe128)
-                                .map_err(|_| PyRuntimeError::new_err("submission queue full"))?;
+                                .map_err(|_| DeviceError::runtime("submission queue full"))?;
                         }
                     }
                     IoUringWrapper::Standard(_) => {
-                        return Err(PyRuntimeError::new_err(
+                        return Err(DeviceError::runtime(
                             "io_uring_cmd requires big entries (kernel 5.19+)",
                         ));
                     }
@@ -584,20 +602,20 @@ impl UringEngine {
                 // Convert to appropriate entry type based on ring type
                 match ring {
                     IoUringWrapper::Big(ring) => {
-                        let mut ring = ring.lock().unwrap();
+                        let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         let sqe128: Entry128 = sqe.into();
                         unsafe {
                             ring.submission()
                                 .push(&sqe128)
-                                .map_err(|_| PyRuntimeError::new_err("submission queue full"))?;
+                                .map_err(|_| DeviceError::runtime("submission queue full"))?;
                         }
                     }
                     IoUringWrapper::Standard(ring) => {
-                        let mut ring = ring.lock().unwrap();
+                        let mut ring = ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         unsafe {
                             ring.submission()
                                 .push(&sqe)
-                                .map_err(|_| PyRuntimeError::new_err("submission queue full"))?;
+                                .map_err(|_| DeviceError::runtime("submission queue full"))?;
                         }
                     }
                 }
@@ -629,290 +647,441 @@ impl UringEngine {
                 let mut pending = VecDeque::with_capacity(ring_size);
                 let mut next_user_data: u64 = 1;
                 let mut submission_retry = SubmissionRetry::default();
+                let mut cancel_requests: HashMap<u64, u64> = HashMap::new();
+                let mut cancel_sent: HashSet<u64> = HashSet::new();
+                let mut next_cancel_user_data = CANCEL_USER_DATA_TAG | 1;
 
-                while !shutdown_clone.load(Ordering::Relaxed) {
-                    // This drains all completed I/O operations from the completion queue (CQ).
-                    // For each completion:
-                    //   - Remove the request from our in_flight tracking HashMap
-                    //   - Signal the waiting Python thread via IoCompletion
-                    //   - Decrement the in_flight_count atomic
-                    //   - Wake up any threads waiting for all I/O to complete
+                let worker_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
                     {
-                        // Process completions for standard ring
-                        if let IoUringWrapper::Standard(ring) = &ring_clone {
-                            let completions: Vec<_> = {
-                                let mut ring = ring.lock().unwrap();
-                                ring.completion().collect()
-                            };
-                            for cqe in completions {
-                                let user_data = cqe.user_data();
-                                if let Some(mut sub) = in_flight.remove(&user_data) {
-                                    submission_retry.reset();
-                                    let batch_id = sub.batch_id;
-                                    let cqe_result = cqe.result();
+                        let mut hook = PANIC_WORKER_PATH
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if hook.as_deref() == Some(panic_path.as_str()) {
+                            *hook = None;
+                            panic!("injected worker panic");
+                        }
+                    }
+                    while !shutdown_clone.load(Ordering::Relaxed) {
+                        // This drains all completed I/O operations from the completion queue (CQ).
+                        // For each completion:
+                        //   - Remove the request from our in_flight tracking HashMap
+                        //   - Signal the waiting Python thread via IoCompletion
+                        //   - Decrement the in_flight_count atomic
+                        //   - Wake up any threads waiting for all I/O to complete
+                        {
+                            // Process completions for standard ring
+                            if let IoUringWrapper::Standard(ring) = &ring_clone {
+                                let completions: Vec<_> = {
+                                    let mut ring = ring
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    ring.completion().collect()
+                                };
+                                for cqe in completions {
+                                    let user_data = cqe.user_data();
+                                    if user_data & CANCEL_USER_DATA_TAG != 0 {
+                                        cancel_requests.remove(&user_data);
+                                        continue;
+                                    }
+                                    if let Some(mut sub) = in_flight.remove(&user_data) {
+                                        cancel_sent.remove(&user_data);
+                                        cancel_requests.retain(|_, target| *target != user_data);
+                                        submission_retry.reset();
+                                        let batch_id = sub.batch_id;
+                                        if batch_cancelled_clone
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .contains(&batch_id)
+                                        {
+                                            sub.completion.set(Err(DeviceError::runtime(
+                                                "io_uring batch cancelled",
+                                            )));
+                                            decrement_in_flight(
+                                                &in_flight_count_clone,
+                                                &in_flight_cvar_clone,
+                                                &batch_in_flight_clone,
+                                                batch_id,
+                                            );
+                                            continue;
+                                        }
+                                        let cqe_result = cqe.result();
 
-                                    // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
-                                    if cqe_result > 0
-                                        && (cqe_result as usize) < sub.len
-                                        && sub.nvme_cmd_data.is_none()
-                                    {
-                                        let bytes_transferred = cqe_result as usize;
-                                        // Update offset and length for resubmission
-                                        sub.offset += bytes_transferred as u64;
-                                        sub.len -= bytes_transferred;
-                                        // Update buffer pointer for writes and direct reads
-                                        if sub.is_write || sub.bounce.is_none() {
-                                            sub.ptr_addr += bytes_transferred;
-                                        }
-                                        // For read with bounce buffer, copy partial data back
-                                        if !sub.is_write {
-                                            if let (
-                                                Some(bounce),
-                                                Some(orig_ptr),
-                                                Some(payload_len),
-                                            ) = (
-                                                sub.bounce.as_ref(),
-                                                sub.original_ptr,
-                                                sub.payload_len,
-                                            ) {
-                                                copy_from_bounce_buffer(
-                                                    bounce,
-                                                    orig_ptr,
-                                                    bytes_transferred.min(payload_len),
-                                                );
-                                                sub.original_ptr =
-                                                    Some(orig_ptr + bytes_transferred);
-                                                sub.payload_len = Some(
-                                                    payload_len.saturating_sub(bytes_transferred),
-                                                );
+                                        // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
+                                        if cqe_result > 0
+                                            && (cqe_result as usize) < sub.len
+                                            && sub.nvme_cmd_data.is_none()
+                                        {
+                                            let bytes_transferred = cqe_result as usize;
+                                            // Update offset and length for resubmission
+                                            sub.offset += bytes_transferred as u64;
+                                            sub.len -= bytes_transferred;
+                                            // Update buffer pointer for writes and direct reads
+                                            if sub.is_write || sub.bounce.is_none() {
+                                                sub.ptr_addr += bytes_transferred;
                                             }
-                                        }
-                                        // Re-insert into in_flight with updated values
-                                        // Don't decrement in_flight_count since we're resubmitting
-                                        in_flight.insert(user_data, sub.clone());
-                                        // Push a new SQE for the remaining data
-                                        if ring_clone.submission_len() < ring_size {
-                                            match build_and_submit_sqe(&ring_clone, &sub, user_data)
-                                            {
-                                                Ok(()) => pending.push_back(user_data),
-                                                Err(error) => {
-                                                    in_flight.remove(&user_data);
-                                                    sub.completion.set(Err(error));
-                                                    decrement_in_flight(
-                                                        &in_flight_count_clone,
-                                                        &in_flight_cvar_clone,
-                                                        &batch_in_flight_clone,
-                                                        batch_id,
+                                            // For read with bounce buffer, copy partial data back
+                                            if !sub.is_write {
+                                                if let (
+                                                    Some(bounce),
+                                                    Some(orig_ptr),
+                                                    Some(payload_len),
+                                                ) = (
+                                                    sub.bounce.as_ref(),
+                                                    sub.original_ptr,
+                                                    sub.payload_len,
+                                                ) {
+                                                    copy_from_bounce_buffer(
+                                                        bounce,
+                                                        orig_ptr,
+                                                        bytes_transferred.min(payload_len),
+                                                    );
+                                                    sub.original_ptr =
+                                                        Some(orig_ptr + bytes_transferred);
+                                                    sub.payload_len = Some(
+                                                        payload_len
+                                                            .saturating_sub(bytes_transferred),
                                                     );
                                                 }
                                             }
-                                        } else {
-                                            in_flight.remove(&user_data);
-                                            let mut queue = queue_clone.lock().unwrap();
-                                            queue.push(sub);
+                                            // Re-insert into in_flight with updated values
+                                            // Don't decrement in_flight_count since we're resubmitting
+                                            in_flight.insert(user_data, sub.clone());
+                                            // Push a new SQE for the remaining data
+                                            if ring_clone.submission_len() < ring_size {
+                                                match build_and_submit_sqe(
+                                                    &ring_clone,
+                                                    &sub,
+                                                    user_data,
+                                                ) {
+                                                    Ok(()) => pending.push_back(user_data),
+                                                    Err(error) => {
+                                                        in_flight.remove(&user_data);
+                                                        sub.completion.set(Err(error));
+                                                        decrement_in_flight(
+                                                            &in_flight_count_clone,
+                                                            &in_flight_cvar_clone,
+                                                            &batch_in_flight_clone,
+                                                            batch_id,
+                                                        );
+                                                    }
+                                                }
+                                            } else {
+                                                in_flight.remove(&user_data);
+                                                let mut queue =
+                                                    queue_clone.lock().unwrap_or_else(|poisoned| {
+                                                        poisoned.into_inner()
+                                                    });
+                                                queue.push(sub);
+                                            }
+                                            continue;
                                         }
+
+                                        // Handle completion result
+                                        let result =
+                                            handle_completion_result(&mut sub, cqe_result, false);
+                                        sub.completion.set(result);
+
+                                        // Decrement in-flight counts and notify
+                                        decrement_in_flight(
+                                            &in_flight_count_clone,
+                                            &in_flight_cvar_clone,
+                                            &batch_in_flight_clone,
+                                            batch_id,
+                                        );
+                                    }
+                                }
+                            } else if let IoUringWrapper::Big(ring) = &ring_clone {
+                                let completions: Vec<_> = {
+                                    let mut ring = ring
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    ring.completion().collect()
+                                };
+                                for cqe in completions {
+                                    let user_data = cqe.user_data();
+                                    if user_data & CANCEL_USER_DATA_TAG != 0 {
+                                        cancel_requests.remove(&user_data);
                                         continue;
                                     }
-
-                                    // Handle completion result
-                                    let result =
-                                        handle_completion_result(&mut sub, cqe_result, false);
-                                    sub.completion.set(result);
-
-                                    // Decrement in-flight counts and notify
-                                    decrement_in_flight(
-                                        &in_flight_count_clone,
-                                        &in_flight_cvar_clone,
-                                        &batch_in_flight_clone,
-                                        batch_id,
-                                    );
-                                }
-                            }
-                        } else if let IoUringWrapper::Big(ring) = &ring_clone {
-                            let completions: Vec<_> = {
-                                let mut ring = ring.lock().unwrap();
-                                ring.completion().collect()
-                            };
-                            for cqe in completions {
-                                let user_data = cqe.user_data();
-                                if let Some(mut sub) = in_flight.remove(&user_data) {
-                                    submission_retry.reset();
-                                    let batch_id = sub.batch_id;
-                                    let cqe_result = cqe.result();
-
-                                    // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
-                                    if cqe_result > 0
-                                        && (cqe_result as usize) < sub.len
-                                        && sub.nvme_cmd_data.is_none()
-                                    {
-                                        let bytes_transferred = cqe_result as usize;
-                                        // Update offset and length for resubmission
-                                        sub.offset += bytes_transferred as u64;
-                                        sub.len -= bytes_transferred;
-                                        // Update buffer pointer for writes and direct reads
-                                        if sub.is_write || sub.bounce.is_none() {
-                                            sub.ptr_addr += bytes_transferred;
+                                    if let Some(mut sub) = in_flight.remove(&user_data) {
+                                        cancel_sent.remove(&user_data);
+                                        cancel_requests.retain(|_, target| *target != user_data);
+                                        submission_retry.reset();
+                                        let batch_id = sub.batch_id;
+                                        if batch_cancelled_clone
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .contains(&batch_id)
+                                        {
+                                            sub.completion.set(Err(DeviceError::runtime(
+                                                "io_uring batch cancelled",
+                                            )));
+                                            decrement_in_flight(
+                                                &in_flight_count_clone,
+                                                &in_flight_cvar_clone,
+                                                &batch_in_flight_clone,
+                                                batch_id,
+                                            );
+                                            continue;
                                         }
-                                        // For read with bounce buffer, copy partial data back
-                                        if !sub.is_write {
-                                            if let (
-                                                Some(bounce),
-                                                Some(orig_ptr),
-                                                Some(payload_len),
-                                            ) = (
-                                                sub.bounce.as_ref(),
-                                                sub.original_ptr,
-                                                sub.payload_len,
-                                            ) {
-                                                copy_from_bounce_buffer(
-                                                    bounce,
-                                                    orig_ptr,
-                                                    bytes_transferred.min(payload_len),
-                                                );
-                                                sub.original_ptr =
-                                                    Some(orig_ptr + bytes_transferred);
-                                                sub.payload_len = Some(
-                                                    payload_len.saturating_sub(bytes_transferred),
-                                                );
+                                        let cqe_result = cqe.result();
+
+                                        // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
+                                        if cqe_result > 0
+                                            && (cqe_result as usize) < sub.len
+                                            && sub.nvme_cmd_data.is_none()
+                                        {
+                                            let bytes_transferred = cqe_result as usize;
+                                            // Update offset and length for resubmission
+                                            sub.offset += bytes_transferred as u64;
+                                            sub.len -= bytes_transferred;
+                                            // Update buffer pointer for writes and direct reads
+                                            if sub.is_write || sub.bounce.is_none() {
+                                                sub.ptr_addr += bytes_transferred;
                                             }
-                                        }
-                                        // Re-insert into in_flight with updated values
-                                        // Don't decrement in_flight_count since we're resubmitting
-                                        in_flight.insert(user_data, sub.clone());
-                                        // Push a new SQE for the remaining data
-                                        if ring_clone.submission_len() < ring_size {
-                                            match build_and_submit_sqe(&ring_clone, &sub, user_data)
-                                            {
-                                                Ok(()) => pending.push_back(user_data),
-                                                Err(error) => {
-                                                    in_flight.remove(&user_data);
-                                                    sub.completion.set(Err(error));
-                                                    decrement_in_flight(
-                                                        &in_flight_count_clone,
-                                                        &in_flight_cvar_clone,
-                                                        &batch_in_flight_clone,
-                                                        batch_id,
+                                            // For read with bounce buffer, copy partial data back
+                                            if !sub.is_write {
+                                                if let (
+                                                    Some(bounce),
+                                                    Some(orig_ptr),
+                                                    Some(payload_len),
+                                                ) = (
+                                                    sub.bounce.as_ref(),
+                                                    sub.original_ptr,
+                                                    sub.payload_len,
+                                                ) {
+                                                    copy_from_bounce_buffer(
+                                                        bounce,
+                                                        orig_ptr,
+                                                        bytes_transferred.min(payload_len),
+                                                    );
+                                                    sub.original_ptr =
+                                                        Some(orig_ptr + bytes_transferred);
+                                                    sub.payload_len = Some(
+                                                        payload_len
+                                                            .saturating_sub(bytes_transferred),
                                                     );
                                                 }
                                             }
-                                        } else {
-                                            in_flight.remove(&user_data);
-                                            let mut queue = queue_clone.lock().unwrap();
-                                            queue.push(sub);
+                                            // Re-insert into in_flight with updated values
+                                            // Don't decrement in_flight_count since we're resubmitting
+                                            in_flight.insert(user_data, sub.clone());
+                                            // Push a new SQE for the remaining data
+                                            if ring_clone.submission_len() < ring_size {
+                                                match build_and_submit_sqe(
+                                                    &ring_clone,
+                                                    &sub,
+                                                    user_data,
+                                                ) {
+                                                    Ok(()) => pending.push_back(user_data),
+                                                    Err(error) => {
+                                                        in_flight.remove(&user_data);
+                                                        sub.completion.set(Err(error));
+                                                        decrement_in_flight(
+                                                            &in_flight_count_clone,
+                                                            &in_flight_cvar_clone,
+                                                            &batch_in_flight_clone,
+                                                            batch_id,
+                                                        );
+                                                    }
+                                                }
+                                            } else {
+                                                in_flight.remove(&user_data);
+                                                let mut queue =
+                                                    queue_clone.lock().unwrap_or_else(|poisoned| {
+                                                        poisoned.into_inner()
+                                                    });
+                                                queue.push(sub);
+                                            }
+                                            continue;
                                         }
-                                        continue;
+
+                                        // Handle completion result
+                                        let result =
+                                            handle_completion_result(&mut sub, cqe_result, false);
+                                        sub.completion.set(result);
+
+                                        // Decrement in-flight counts and notify
+                                        decrement_in_flight(
+                                            &in_flight_count_clone,
+                                            &in_flight_cvar_clone,
+                                            &batch_in_flight_clone,
+                                            batch_id,
+                                        );
                                     }
-
-                                    // Handle completion result
-                                    let result =
-                                        handle_completion_result(&mut sub, cqe_result, false);
-                                    sub.completion.set(result);
-
-                                    // Decrement in-flight counts and notify
-                                    decrement_in_flight(
-                                        &in_flight_count_clone,
-                                        &in_flight_cvar_clone,
-                                        &batch_in_flight_clone,
-                                        batch_id,
-                                    );
                                 }
                             }
+                            ring_clone.submission_sync();
                         }
-                        ring_clone.submission_sync();
-                    }
 
-                    if let Some(delay) = submission_retry.remaining_delay(Instant::now()) {
-                        let _ = ring_clone.reap_without_submitting();
-                        batch_ready_clone.wait(Some(delay));
-                        continue;
-                    }
-
-                    // Block on epoll only if there's truly nothing pending. The empty +
-                    // shutdown checks short-circuit so we don't sleep when a producer or
-                    // do_close() already left work for us. Race-free against a late
-                    // signal_producer(): eventfd is a counter, so a wake-up between the
-                    // check and wait() is buffered, not lost.
-                    if pending.is_empty() && !in_flight.is_empty() {
-                        let _ = ring_clone.submit();
-                    }
-                    if !shutdown_clone.load(Ordering::Relaxed)
-                        && pending.is_empty()
-                        && queue_clone.lock().unwrap().is_empty()
-                    {
-                        batch_ready_clone.wait(None);
-                    }
-
-                    let mut q = queue_clone.lock().unwrap();
-                    if !q.is_empty() {
-                        // Take all pending requests from our queue and submit them to io_uring.
-                        //
-                        // - Remove all pending requests from queue
-                        // - Check how much space is available in the ring (max 256 entries)
-                        // - If batch is larger than available space, put excess back in queue
-                        // - Increment in_flight_count for each request we're about to submit
-                        // - Build SQE (Submission Queue Entry) for each request
-                        // - Push SQEs to the ring
-                        // - Call submit() to send them to the kernel
-                        //
-                        // Fixed Buffer Support:
-                        // - If the buffer was pre-registered with register_fixed_buffers(),
-                        //   we use ReadFixed/WriteFixed for true zero-copy I/O
-                        // - Otherwise we use regular Read/Write with user-space pointers
-                        let batch: Vec<IoSubmission> = std::mem::take(&mut *q);
-                        let batch_len = batch.len();
-
-                        // Submitted SQEs disappear from the SQ before completing.
-                        // Keep their CQ capacity reserved until they are reaped.
-                        ring_clone.submission_sync();
-                        let available = submission_capacity(
-                            ring_size,
-                            in_flight.len(),
-                            ring_clone.submission_len(),
-                        );
-                        let to_submit_count = std::cmp::min(available, batch_len);
-
-                        if to_submit_count < batch_len {
-                            let remaining: Vec<_> = batch[to_submit_count..].to_vec();
-                            if !remaining.is_empty() {
-                                q.extend(remaining);
+                        // Ask the kernel to cancel submitted SQEs of cancelled batches.
+                        let cancelled_batches: Vec<u64> = batch_cancelled_clone
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .copied()
+                            .collect();
+                        for (target, sub) in in_flight.iter() {
+                            if !cancelled_batches.contains(&sub.batch_id)
+                                || !cancel_sent.insert(*target)
+                            {
+                                continue;
+                            }
+                            let cqe_ud = next_cancel_user_data;
+                            next_cancel_user_data = next_cancel_user_data.wrapping_add(1);
+                            let sqe = io_uring::opcode::AsyncCancel::new(*target)
+                                .build()
+                                .user_data(cqe_ud);
+                            let pushed = match &ring_clone {
+                                IoUringWrapper::Standard(ring) => unsafe {
+                                    ring.lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                        .submission()
+                                        .push(&sqe)
+                                        .is_ok()
+                                },
+                                IoUringWrapper::Big(ring) => {
+                                    let sqe128: io_uring::squeue::Entry128 = sqe.into();
+                                    unsafe {
+                                        ring.lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .submission()
+                                            .push(&sqe128)
+                                            .is_ok()
+                                    }
+                                }
+                            };
+                            if pushed {
+                                cancel_requests.insert(cqe_ud, *target);
+                                pending.push_back(cqe_ud);
+                            } else {
+                                cancel_sent.remove(target);
                             }
                         }
 
-                        drop(q);
+                        if let Some(delay) = submission_retry.remaining_delay(Instant::now()) {
+                            let _ = ring_clone.reap_without_submitting();
+                            batch_ready_clone.wait(Some(delay));
+                            continue;
+                        }
 
-                        for sub in batch.iter().take(to_submit_count) {
-                            let user_data = next_user_data;
-                            next_user_data = next_user_data.wrapping_add(1);
-                            match build_and_submit_sqe(&ring_clone, sub, user_data) {
-                                Ok(()) => {
-                                    pending.push_back(user_data);
-                                    in_flight.insert(user_data, sub.clone());
+                        // Block on epoll only if there's truly nothing pending. The empty +
+                        // shutdown checks short-circuit so we don't sleep when a producer or
+                        // do_close() already left work for us. Race-free against a late
+                        // signal_producer(): eventfd is a counter, so a wake-up between the
+                        // check and wait() is buffered, not lost.
+                        if pending.is_empty() && !in_flight.is_empty() {
+                            let _ = ring_clone.submit();
+                        }
+                        if !shutdown_clone.load(Ordering::Relaxed)
+                            && pending.is_empty()
+                            && queue_clone
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .is_empty()
+                        {
+                            batch_ready_clone.wait(None);
+                        }
+
+                        let mut q = queue_clone
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if !q.is_empty() {
+                            // Take all pending requests from our queue and submit them to io_uring.
+                            //
+                            // - Remove all pending requests from queue
+                            // - Check how much space is available in the ring (max 256 entries)
+                            // - If batch is larger than available space, put excess back in queue
+                            // - Increment in_flight_count for each request we're about to submit
+                            // - Build SQE (Submission Queue Entry) for each request
+                            // - Push SQEs to the ring
+                            // - Call submit() to send them to the kernel
+                            //
+                            // Fixed Buffer Support:
+                            // - If the buffer was pre-registered with register_fixed_buffers(),
+                            //   we use ReadFixed/WriteFixed for true zero-copy I/O
+                            // - Otherwise we use regular Read/Write with user-space pointers
+                            let batch: Vec<IoSubmission> = std::mem::take(&mut *q);
+                            let batch_len = batch.len();
+
+                            // Submitted SQEs disappear from the SQ before completing.
+                            // Keep their CQ capacity reserved until they are reaped.
+                            ring_clone.submission_sync();
+                            let available = submission_capacity(
+                                ring_size,
+                                in_flight.len(),
+                                ring_clone.submission_len(),
+                            );
+                            let to_submit_count = std::cmp::min(available, batch_len);
+
+                            if to_submit_count < batch_len {
+                                let remaining: Vec<_> = batch[to_submit_count..].to_vec();
+                                if !remaining.is_empty() {
+                                    q.extend(remaining);
                                 }
-                                Err(error) => {
-                                    sub.completion.set(Err(error));
+                            }
+
+                            drop(q);
+
+                            for sub in batch.iter().take(to_submit_count) {
+                                if batch_cancelled_clone
+                                    .lock()
+                                    .unwrap()
+                                    .contains(&sub.batch_id)
+                                {
+                                    sub.completion
+                                        .set(Err(DeviceError::runtime("io_uring batch cancelled")));
                                     decrement_in_flight(
                                         &in_flight_count_clone,
                                         &in_flight_cvar_clone,
                                         &batch_in_flight_clone,
                                         sub.batch_id,
                                     );
+                                    continue;
+                                }
+                                let user_data = next_user_data;
+                                next_user_data = next_user_data.wrapping_add(1);
+                                match build_and_submit_sqe(&ring_clone, sub, user_data) {
+                                    Ok(()) => {
+                                        pending.push_back(user_data);
+                                        in_flight.insert(user_data, sub.clone());
+                                    }
+                                    Err(error) => {
+                                        sub.completion.set(Err(error));
+                                        decrement_in_flight(
+                                            &in_flight_count_clone,
+                                            &in_flight_cvar_clone,
+                                            &batch_in_flight_clone,
+                                            sub.batch_id,
+                                        );
+                                    }
                                 }
                             }
+                        } else {
+                            drop(q);
                         }
-                    } else {
-                        drop(q);
-                    }
-                    if !pending.is_empty() {
-                        let result = submit_pending(&ring_clone, &mut pending);
-                        if let Err(error) = submission_retry.record_result(result, Instant::now()) {
-                            fail_submissions(
-                                &queue_clone,
-                                &shutdown_clone,
-                                &worker_error_clone,
-                                error,
-                            );
+                        if !pending.is_empty() {
+                            let result = submit_pending(&ring_clone, &mut pending);
+                            if let Err(error) =
+                                submission_retry.record_result(result, Instant::now())
+                            {
+                                fail_submissions(
+                                    &queue_clone,
+                                    &shutdown_clone,
+                                    &worker_error_clone,
+                                    error,
+                                );
+                            }
                         }
                     }
+                }));
+                if worker_result.is_err() {
+                    *worker_error_clone
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some("io_uring worker panicked".to_string());
+                    shutdown_clone.store(true, Ordering::Relaxed);
                 }
 
                 // SHUTDOWN: Wake up all waiting Python threads
@@ -920,13 +1089,12 @@ impl UringEngine {
                 {
                     let mut q = queue_clone
                         .lock()
-                        .expect("Worker: queue mutex poisoned during shutdown");
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     while let Some(mut sub) = q.pop() {
                         let batch_id = sub.batch_id;
                         let _ = sub.bounce.take();
-                        sub.completion.set(Err(PyRuntimeError::new_err(
-                            "io_uring worker shutting down",
-                        )));
+                        sub.completion
+                            .set(Err(DeviceError::runtime("io_uring worker shutting down")));
                         decrement_in_flight(
                             &in_flight_count_clone,
                             &in_flight_cvar_clone,
@@ -938,9 +1106,11 @@ impl UringEngine {
 
                 for user_data in pending.drain(..) {
                     if let Some(mut sub) = in_flight.remove(&user_data) {
+                        cancel_sent.remove(&user_data);
+                        cancel_requests.retain(|_, target| *target != user_data);
                         let batch_id = sub.batch_id;
                         let _ = sub.bounce.take();
-                        sub.completion.set(Err(PyRuntimeError::new_err(
+                        sub.completion.set(Err(DeviceError::runtime(
                             "io_uring worker stopped before submission",
                         )));
                         decrement_in_flight(
@@ -959,13 +1129,35 @@ impl UringEngine {
                     // Process completions for standard ring
                     if let IoUringWrapper::Standard(ring) = &ring_clone {
                         let completions: Vec<_> = {
-                            let mut ring = ring.lock().unwrap();
+                            let mut ring =
+                                ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                             ring.completion().collect()
                         };
                         for cqe in completions {
                             let user_data = cqe.user_data();
+                            if user_data & CANCEL_USER_DATA_TAG != 0 {
+                                cancel_requests.remove(&user_data);
+                                continue;
+                            }
                             if let Some(mut sub) = in_flight.remove(&user_data) {
+                                cancel_sent.remove(&user_data);
+                                cancel_requests.retain(|_, target| *target != user_data);
                                 let batch_id = sub.batch_id;
+                                if batch_cancelled_clone
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .contains(&batch_id)
+                                {
+                                    sub.completion
+                                        .set(Err(DeviceError::runtime("io_uring batch cancelled")));
+                                    decrement_in_flight(
+                                        &in_flight_count_clone,
+                                        &in_flight_cvar_clone,
+                                        &batch_in_flight_clone,
+                                        batch_id,
+                                    );
+                                    continue;
+                                }
                                 let result = handle_completion_result(&mut sub, cqe.result(), true);
                                 sub.completion.set(result);
                                 decrement_in_flight(
@@ -978,13 +1170,35 @@ impl UringEngine {
                         }
                     } else if let IoUringWrapper::Big(ring) = &ring_clone {
                         let completions: Vec<_> = {
-                            let mut ring = ring.lock().unwrap();
+                            let mut ring =
+                                ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                             ring.completion().collect()
                         };
                         for cqe in completions {
                             let user_data = cqe.user_data();
+                            if user_data & CANCEL_USER_DATA_TAG != 0 {
+                                cancel_requests.remove(&user_data);
+                                continue;
+                            }
                             if let Some(mut sub) = in_flight.remove(&user_data) {
+                                cancel_sent.remove(&user_data);
+                                cancel_requests.retain(|_, target| *target != user_data);
                                 let batch_id = sub.batch_id;
+                                if batch_cancelled_clone
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .contains(&batch_id)
+                                {
+                                    sub.completion
+                                        .set(Err(DeviceError::runtime("io_uring batch cancelled")));
+                                    decrement_in_flight(
+                                        &in_flight_count_clone,
+                                        &in_flight_cvar_clone,
+                                        &batch_in_flight_clone,
+                                        batch_id,
+                                    );
+                                    continue;
+                                }
                                 let result = handle_completion_result(&mut sub, cqe.result(), true);
                                 sub.completion.set(result);
                                 decrement_in_flight(
@@ -1015,6 +1229,7 @@ impl UringEngine {
             in_flight_count,
             in_flight_cvar,
             batch_in_flight,
+            batch_cancelled,
             batched_buffer_objs,
             batched_completions,
             next_batch_id,
@@ -1037,6 +1252,7 @@ impl UringEngine {
             in_flight_count: Arc::new(AtomicU64::new(in_flight)),
             in_flight_cvar: Arc::new(Condvar::new()),
             batch_in_flight: Arc::new(Mutex::new(HashMap::new())),
+            batch_cancelled: Arc::new(Mutex::new(HashSet::new())),
             batched_buffer_objs: Arc::new(Mutex::new(HashMap::new())),
             batched_completions: Arc::new(Mutex::new(HashMap::new())),
             next_batch_id: Arc::new(AtomicU64::new(1)),
