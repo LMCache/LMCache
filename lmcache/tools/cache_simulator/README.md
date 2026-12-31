@@ -33,7 +33,7 @@ token_hit_rate = total_hit_tokens / total_tokens
 
 Where:
 
-- `total_tokens` is the sum of `seq_len` across all requests — this includes **tail tokens** (the partial chunk at the end of each sequence that does not fill a complete chunk). Tail tokens are always a miss because LMCache only caches complete chunks.
+- `total_tokens` is the sum of `seq_len` across all requests. It includes **tail tokens** not covered by the logged chunk hashes. The simulator counts these as misses.
 - `total_hit_tokens` is the number of tokens covered by a **continuous hit prefix** at the start of each request: if the first *k* chunks are all cache hits, that contributes `k × chunk_size` hit tokens.
 
 This is the same definition used by the LMCache server itself.
@@ -114,7 +114,7 @@ The server will write rotating JSONL files to that directory. Each line is one r
 | `shapes` | KV tensor shapes (used to compute bytes/chunk) |
 | `chunk_hashes` | Ordered list of full-chunk hashes (hex strings) |
 
-Note: `chunk_hashes` only covers **complete** chunks. The tail tokens (`seq_len mod chunk_size`) are not represented — they are implicitly always a miss.
+Note: Each logged hash covers one **complete** chunk. The remaining `seq_len - len(chunk_hashes) * chunk_size` tokens form the tail.
 
 ---
 
@@ -297,10 +297,20 @@ lmcache tool cache-simulator gen-dataset [OPTIONS]
 
 ### How token generation works
 
-1. A *safe vocabulary* is built from the tokenizer: token IDs that decode to printable text and round-trip stably through `encode(decode([id])) == [id]`. Tokens with a leading space are preferred to prevent BPE merges at chunk boundaries.
-2. Each unique chunk hash is mapped deterministically to `chunk_size` token IDs by seeding a PRNG with `SHA-256(hash)`. The same hash always produces the same tokens.
-3. Tail tokens (`seq_len mod chunk_size`) use a per-request seed so they are never accidentally shared across requests (matching LMCache's behaviour of never caching partial chunks).
-4. The full token list is decoded to text and written as the `"prompt"` field. `"output_tokens"` is set to `--output-len`.
+The generator approximates the lookup log's prefix sharing by reusing
+synthetic token sequences for shared chunks. Re-tokenizing the decoded
+prompts can change their lengths and shared prefixes, even with the same
+tokenizer. Before interpreting prefix-cache results, check token counts and
+shared full chunks with the benchmark's tokenizer and settings.
+
+1. Build a *safe vocabulary* of IDs that decode to printable text and
+   re-encode to the same ID with special tokens disabled. Space-prefixed
+   entries come first. Sampling is uniform over the full list.
+2. Seed a PRNG from `SHA-256(hash)` and sample `chunk_size` IDs for each unique
+   chunk hash. Reuse the resulting sequence across requests.
+3. Use a per-request seed to sample any tokens not covered by the logged hashes.
+4. Decode the full token list into `"prompt"` and set `"output_tokens"`
+   to `--output-len`.
 
 ---
 
