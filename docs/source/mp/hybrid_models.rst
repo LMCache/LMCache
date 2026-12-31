@@ -74,6 +74,9 @@ Recipe pages for the validated hybrid-attention architectures:
    * - Inkling 2
      - Short convolution + sliding-window + full (DSpark drafter layers)
      - :doc:`/recipes/inkling2`
+   * - Step-5-Preview
+     - Sliding-window + sparse GQA with per-region summaries (tail ring)
+     - :doc:`/recipes/step5_preview`
 
 .. toctree::
    :hidden:
@@ -95,6 +98,7 @@ Recipe pages for the validated hybrid-attention architectures:
    /recipes/glm5_4
    /recipes/minimax_m3
    /recipes/inkling2
+   /recipes/step5_preview
 
 What Works
 ----------
