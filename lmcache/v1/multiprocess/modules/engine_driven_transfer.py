@@ -338,7 +338,7 @@ class EngineDrivenTransferModule(
                 )
         for obj_keys in read_obj_keys:
             if obj_keys:
-                self._ctx.storage_manager.finish_read_prefetched(obj_keys)
+                self._ctx.storage_manager.finish_read(obj_keys)
 
         self._ctx.layout_desc_registry.unregister(
             entry.model_name, entry.world_size, entry.engine_id
@@ -988,7 +988,7 @@ class EngineDrivenTransferModule(
                 for obj_key in g_keys[max(end, first) - first :]
             ]
         if remaining:
-            self._ctx.storage_manager.finish_read_prefetched(
+            self._ctx.storage_manager.finish_read(
                 remaining, l1_owners=self._ctx.get_read_owners(key.request_id)
             )
 

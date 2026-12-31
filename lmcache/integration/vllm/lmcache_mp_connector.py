@@ -920,9 +920,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "(enable_prefix_caching=True)"
             )
 
-        engine_id = None
-        if not self.transfer_intermediate_tensors:
-            engine_id = getattr(vllm_config.kv_transfer_config, "engine_id", None)
+        engine_id = getattr(vllm_config.kv_transfer_config, "engine_id", None)
 
         if self.role == KVConnectorRole.SCHEDULER:
             # Banner from the scheduler role only, so tensor-parallel

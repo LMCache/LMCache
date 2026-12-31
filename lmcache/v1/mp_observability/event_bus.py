@@ -9,7 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Collection
 import collections
 import threading
 import time
@@ -296,6 +296,25 @@ class EventBus:
         holding the bus lock.
         """
         return len(self._queue)
+
+    def queue_depth_of(self, event_types: Collection[EventType]) -> int:
+        """Number of queued events whose type is in *event_types*.
+
+        A subscriber recovering from a drop needs to know whether anything it
+        will actually receive is still queued; plain ``queue_depth`` also counts
+        events that no subscriber of its own is listening for.
+
+        Args:
+            event_types: Types to count, normally a subscriber's own.
+
+        Returns:
+            Count of matching events queued for dispatch.
+
+        Notes:
+            Snapshots the deque with a single C-level copy, as ``queue_depth``
+            reads ``len``, so no bus lock is held and publishers are not blocked.
+        """
+        return sum(event.event_type in event_types for event in tuple(self._queue))
 
     def oldest_event_lag_seconds(self) -> float:
         """Wall-clock age of the oldest queued event, or 0.0 when empty.

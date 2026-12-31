@@ -265,6 +265,27 @@ def _get_kv_device(kv_caches: dict[str, torch.Tensor]) -> torch.device:
     return get_device(next(iter(kv_caches.values())))
 
 
+def _move_to_kv_device(kv_caches: dict[str, torch.Tensor]) -> None:
+    """Move the calling thread to the KV caches' device and leave it there.
+
+    The thread is switched only if it is on another device, such as the
+    heartbeat thread during recovery. It stays on the KV device, so the
+    register() and close() calls that follow on the same thread also
+    run there. If the switch fails, the error is raised and no context is
+    created, so no copy stream is created on another device.
+
+    Args:
+        kv_caches: Worker KV cache tensors keyed by layer name.
+    """
+    device = _get_kv_device(kv_caches)
+    if (
+        device.type != "cpu"
+        and device.index is not None
+        and device.index != torch_dev.current_device()
+    ):
+        torch_dev.set_device(device.index)
+
+
 class TransferContext(ABC):
     """Abstract transport layer for worker-side KV transfer.
 
@@ -399,6 +420,7 @@ class TransferContext(ABC):
         mq_timeout: float,
         layout_hints: LayoutHints | None = None,
         engine_group_infos: Sequence[EngineGroupInfo] = (),
+        engine_id: str | None = None,
     ) -> None:
         """Register the paged Q ring with the server under the same worker
         instance ID but different model_name (model_name##query).
@@ -411,6 +433,7 @@ class TransferContext(ABC):
             mq_timeout: Timeout in seconds for synchronous request wait.
             layout_hints: Optional inference-engine-provided layout hints.
             engine_group_infos: LMCache-owned engine KV cache group metadata.
+            engine_id: Registration ID shared with this worker's KV cache.
 
         Raises:
             NotImplementedError: If the concrete transport does not support the
@@ -702,6 +725,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         mq_timeout: float,
         layout_hints: LayoutHints | None = None,
         engine_group_infos: Sequence[EngineGroupInfo] = (),
+        engine_id: str | None = None,
     ) -> None:
         wrappers = wrap_kv_caches(q_caches)
         with kv_wrapper_fds_delivered(wrappers, self._fd_channel_path, mq_timeout):
@@ -714,6 +738,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                 layout_hints or {},
                 list(engine_group_infos),
                 self._chunk_size,
+                engine_id,
             )
             future.result(timeout=mq_timeout)
 
@@ -1787,4 +1812,5 @@ def create_transfer_context(
         return _build_lmcache_driven_context(
             device_type, instance_id, req_client, fd_channel_path, worker_set_id
         )
+    _move_to_kv_device(kv_caches)
     return _build_engine_driven_context(instance_id, req_client, worker_set_id)

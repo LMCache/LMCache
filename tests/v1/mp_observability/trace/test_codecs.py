@@ -160,6 +160,19 @@ class TestPrefetchTaskSpec:
         assert out.fetching_policy == "full"
         assert out.lock_mode is PrefetchLockMode.NO_LOCK
 
+    def test_completion_callbacks_are_not_recorded(self):
+        """Callables cannot be serialized: a recorded spec replays without
+        its completion callbacks."""
+        spec = PrefetchTaskSpec(
+            key_groups=[_grouped_object_keys(0)],
+            on_lookup_finished=lambda found: None,
+            on_prefetch_finished=lambda hits, l1_owners: None,
+        )
+        out = _roundtrip(spec)
+        assert out == PrefetchTaskSpec(key_groups=spec.key_groups)
+        assert out.on_lookup_finished is None
+        assert out.on_prefetch_finished is None
+
     @pytest.mark.parametrize(
         "allowed",
         [
@@ -216,6 +229,21 @@ class TestSet:
         out = _roundtrip(keys)
         assert out == keys
         assert isinstance(out, set)
+
+
+class TestFrozenset:
+    def test_roundtrip_is_order_independent(self):
+        tags = [
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+            MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
+        ]
+        out = _roundtrip(frozenset(tags))
+        assert out == frozenset(tags)
+        assert isinstance(out, frozenset)
+        # The same set always encodes to the same record.
+        assert codecs.encode_value(frozenset(tags)) == codecs.encode_value(
+            frozenset(reversed(tags))
+        )
 
 
 class TestTorchTypes:

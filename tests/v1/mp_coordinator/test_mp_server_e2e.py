@@ -145,7 +145,7 @@ def test_a_delete_is_reported_for_the_tier_and_backend_it_left(
                     json={"keys": encoded([key]), "tier": tier, "adapter": adapter},
                     timeout=5,
                 )
-                assert response.json() == {"deleted": 1, "skipped": 0, "ok": True}
+                assert response.json() == {"accepted": 1, "ok": True}
 
             gone = {
                 Placement("mp-1", *L1, first, size),
@@ -350,7 +350,7 @@ def test_a_prefetch_through_the_coordinator_warms_l1(tmp_path: pathlib.Path) -> 
                     json={"keys": encoded(keys), "tier": "l1"},
                     timeout=5,
                 )
-                assert response.json()["deleted"] == 2
+                assert response.json()["accepted"] == 2
                 assert settle(lambda: directory(url), l2) == l2
 
                 response = httpx.post(
@@ -405,7 +405,7 @@ def test_a_prefetch_by_key_through_the_coordinator_loads_past_a_missing_chunk(
                         json={"keys": encoded(keys), "tier": tier},
                         timeout=5,
                     )
-                    assert response.json()["deleted"] == len(keys)
+                    assert response.json()["accepted"] == len(keys)
                 l2 = {Placement("mp-1", *LOCAL_L2, second, size)}
                 assert settle(lambda: directory(url), l2) == l2
 

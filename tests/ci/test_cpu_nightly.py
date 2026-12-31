@@ -94,7 +94,7 @@ def test_cpu_pin_retains_build_provenance(status: str) -> None:
             "PIN_BACKEND": "cpu",
             "PIN_VLLM_DRY_RUN": "1",
             "PIN_VLLM_STATUS": status,
-            "OS_PLATFORM": "ubuntu-22.04",
+            "OS_PLATFORM": "ubuntu-24.04",
             "VLLM_VERSION": "1.0.dev202611190900",
             "VLLM_SOURCE_SHA": "a" * 40,
             "VLLM_BUILT_AT": NOW.isoformat(),

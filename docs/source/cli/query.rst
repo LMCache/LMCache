@@ -28,6 +28,9 @@ estimate. The cached-token count comes from
 ``usage.prompt_tokens_details.cached_tokens``; engines that do not report
 prompt-token details show ``N/A`` next to the flag that enables them.
 
+TPOT and throughput cover the tokens after the first, because the first token
+belongs to TTFT. Both are ``0.00`` when the response has only one token.
+
 .. code-block:: bash
 
    lmcache query engine --url http://localhost:8000/v1 \
@@ -44,9 +47,9 @@ prompt-token details show ``N/A`` next to the flag that enables them.
    --------------- Latency Metrics ----------------
    Output tokens:                                 9
    TTFT (ms):                                 26.88
-   TPOT (ms/token):                            0.91
+   TPOT (ms/token):                            1.02
    Total latency (ms):                        35.05
-   Throughput (tokens/s):                   1100.64
+   Throughput (tokens/s):                    979.19
    ================================================
 
 Options

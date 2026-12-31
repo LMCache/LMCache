@@ -60,7 +60,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureErro
 from lmcache.v1.distributed.memory_manager.devdax_l1_memory_manager import (
     DevDaxL1MemoryManager,
 )
-from lmcache.v1.distributed.storage_manager import StorageManager, l1_owners_of
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.config import add_mp_server_args
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
@@ -68,6 +68,7 @@ from lmcache.v1.server_common.memory.allocators.devdax_memory_allocator import (
     DevDaxMemoryAllocator,
     DevDaxRemoveMode,
 )
+from tests.v1.distributed.utils import delete_l1_keys, record_l1_managers
 import lmcache.v1.distributed.utils as lmcache_utils
 import lmcache.v1.memory_management as memory_management
 
@@ -513,6 +514,11 @@ class _WarningCapture(logging.Handler):
         self.messages.append(record.getMessage())
 
 
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
+
+
 @pytest.fixture
 def devdax_warnings() -> Iterator[list[str]]:
     """Warnings from the Device-DAX L1 manager, whose logger does not propagate."""
@@ -833,8 +839,8 @@ def test_runtime_arenas_register_primary_region_only_with_a_warning(
         removed = storage_manager.remove_l1_devdax_device(extra, DevDaxRemoveMode.DRAIN)
         assert removed.state == DevDaxArenaState.REMOVED
         devdax_warnings.clear()
-        desc = storage_manager.l1_managers()[0].get_l1_memory_desc()
-        assert desc is not None and desc.size == 4096
+        (only_l1,) = storage_manager.describe_l1_memory().values()
+        assert only_l1.memory_desc is not None and only_l1.memory_desc.size == 4096
         assert not any("memory regions" in m for m in devdax_warnings)
     finally:
         storage_manager.close()
@@ -871,14 +877,14 @@ def test_draining_arena_still_counts_as_a_region(
     try:
         key_a, key_b = _key(1), _key(2)
         # A fills the primary arena.
-        reserved_a = storage_manager.reserve_write([key_a], _layout())
+        reserved_a, owners_a = storage_manager.reserve_write([key_a], _layout())
         assert set(reserved_a) == {key_a}
-        storage_manager.finish_write(list(reserved_a), l1_owners_of(reserved_a))
+        storage_manager.finish_write(list(reserved_a), owners_a)
         del reserved_a
         storage_manager.add_l1_devdax_device(extra, 4096)
         # B lands on the extra arena and stays write-reserved, so it can be
         # neither evicted nor freed while the arena drains.
-        pending = storage_manager.reserve_write([key_b], _layout())
+        pending, pending_owners = storage_manager.reserve_write([key_b], _layout())
         assert set(pending) == {key_b}
         draining = storage_manager.remove_l1_devdax_device(
             extra, DevDaxRemoveMode.DRAIN
@@ -886,17 +892,17 @@ def test_draining_arena_still_counts_as_a_region(
         assert draining.state == DevDaxArenaState.DRAINING
         assert draining.active_allocations == 1
 
-        storage_manager.l1_managers()[0].get_l1_memory_desc()
+        storage_manager.describe_l1_memory()
         assert any("spans 2 memory regions" in m for m in devdax_warnings)
 
-        storage_manager.finish_write(list(pending), l1_owners_of(pending))
+        storage_manager.finish_write(list(pending), pending_owners)
         del pending
-        storage_manager.delete_l1_keys([key_b])
+        delete_l1_keys(storage_manager, [key_b])
         gc.collect()
         statuses = storage_manager.get_l1_devdax_arena_statuses()
         assert [s.device_path for s in statuses] == [primary]
         devdax_warnings.clear()
-        storage_manager.l1_managers()[0].get_l1_memory_desc()
+        storage_manager.describe_l1_memory()
         assert not any("memory regions" in m for m in devdax_warnings)
     finally:
         storage_manager.close()
