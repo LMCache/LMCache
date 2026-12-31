@@ -192,7 +192,8 @@ listener plumbing or a dedicated flush task:
 
 L1 media are a closed set, hence the `L1BackendType` enum
 (`distributed/api.py`: `DRAM`, `DEVDAX`, `GDS`, one per `BaseL1Manager`
-subclass, the same vocabulary as the capacity declarations); L2 backends
+subclass that owns memory, and `STORAGE` for a shadow of files, the same
+vocabulary as the capacity declarations); L2 backends
 stay strings because adapter types are an open registry (plugins register
 new type names).
 

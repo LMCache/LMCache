@@ -129,9 +129,9 @@ def _storage_roundtrip(tmp_path: Path, dax_l1: bool) -> None:
         assert result is not None
         assert result.hit_cells[0].count_leading_ones() == 1
         assert result.l2_hit_cells[0].count_leading_ones() == 1
-        with manager.read_prefetched_results([key]) as objects:
-            assert objects is not None and len(objects) == 1
-            _check(objects[0], slot, 73)
+        _, objects = manager.unsafe_read([key])
+        assert len(objects) == 1
+        _check(objects[0], slot, 73)
         del objects
         manager.finish_read([key])
     finally:

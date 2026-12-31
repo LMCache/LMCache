@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Callable, Protocol
@@ -442,6 +442,7 @@ def test_auto_non_cuda_context_does_not_require_event_ipc(
 
     class MusaDevice:
         type = "musa"
+        index = None
 
     monkeypatch.setattr(worker_transfer, "get_device", lambda _tensor: MusaDevice())
     monkeypatch.setattr(worker_transfer, "_supports_async_primitives", lambda: False)
@@ -1786,11 +1787,10 @@ def test_server_store_and_retrieve_cpu_chunks(
     mock_memory_obj.tensor = target_tensor
     mock_storage.reserve_write.return_value = ({"obj": mock_memory_obj}, {"obj": 0})
 
-    @contextmanager
-    def _read_prefetched_results(_keys: Any, l1_owners: Any = None) -> Any:
-        yield [mock_memory_obj]
-
-    mock_storage.read_prefetched_results.side_effect = _read_prefetched_results
+    mock_storage.unsafe_read.side_effect = lambda keys, l1_owners=None: (
+        list(keys),
+        [mock_memory_obj],
+    )
     mock_session = MagicMock()
     mock_session.get_hashes.return_value = [b"h"]
     module, _, _, _ = server_module_factory(
@@ -1842,14 +1842,6 @@ def test_server_publishes_transfer_events(
         dict.fromkeys(keys, 0),
     )
     storage.unsafe_read.return_value = (keys, objects)
-
-    @contextmanager
-    def read_prefetched(
-        _keys: object, l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield objects
-
-    storage.read_prefetched_results.side_effect = read_prefetched
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(
             shm_name="events" if use_shm else "", pool_size=8192
@@ -1906,13 +1898,10 @@ def test_server_pages_inline_store_and_retrieve(
         dict.fromkeys(obj_keys, 0),
     )
 
-    @contextmanager
-    def read_prefetched(
-        obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [objects[k] for k in obj_keys]
-
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = lambda obj_keys, l1_owners=None: (
+        list(obj_keys),
+        [objects[k] for k in obj_keys],
+    )
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -1983,9 +1972,10 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     """The chunks alias L1 memory, so their read locks outlive the encoding."""
     obj_key = _group_obj_key(0, 0)
     storage = MagicMock()
-    storage.read_prefetched_results.return_value.__enter__.return_value = [
-        MagicMock(tensor=torch.zeros(2, 2))
-    ]
+    storage.unsafe_read.side_effect = lambda keys, l1_owners=None: (
+        list(keys),
+        [MagicMock(tensor=torch.zeros(2, 2))],
+    )
     strategy = server_transfer.InlineTransferStrategy(storage)
 
     def encode(_tensors: list[torch.Tensor]) -> bytes:
@@ -2003,27 +1993,39 @@ def test_inline_retrieve_holds_read_locks_while_encoding(fails: bool) -> None:
     storage.finish_read.assert_called_once_with([obj_key], l1_owners=None)
 
 
-@pytest.mark.parametrize("failure", ["miss", "raise"])
+@pytest.mark.parametrize(
+    ("failure", "expected_released"),
+    [
+        ("miss", [["obj0"], ["obj2"]]),
+        ("raise", [["obj0"], ["obj2"]]),
+        # The failing page covers obj1 and obj2 but only obj1 is still
+        # readable: exactly the read subset is released.
+        ("partial", [["obj0"], ["obj1"]]),
+    ],
+)
 def test_server_failed_retrieve_page_releases_later_pages(
-    server_module_factory: ServerModuleFactory, failure: str
+    server_module_factory: ServerModuleFactory,
+    failure: str,
+    expected_released: list[list[str]],
 ) -> None:
-    """A failed page ends the retrieve and releases the pages the worker skips."""
+    """A failed page ends the retrieve and releases the pages the worker
+    skips, plus the keys of the failed page that were read."""
     keys = ["obj0", "obj1", "obj2"]
     objects = {k: MagicMock(tensor=torch.zeros(2, 2, 8, 16)) for k in keys}
     storage = MagicMock()
 
-    @contextmanager
-    def read_prefetched(
+    def read(
         obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock] | None]:
+    ) -> tuple[list[str], list[MagicMock]]:
         if obj_keys == ["obj1"]:
             if failure == "raise":
                 raise RuntimeError("read failed")
-            yield None
-            return
-        yield [objects[k] for k in obj_keys]
+            return [], []
+        if obj_keys == ["obj1", "obj2"]:
+            return ["obj1"], [objects["obj1"]]
+        return list(obj_keys), [objects[k] for k in obj_keys]
 
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = read
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -2040,9 +2042,10 @@ def test_server_failed_retrieve_page_releases_later_pages(
             with pytest.raises(RuntimeError):
                 module.prepare_retrieve(key, 2, 1, 1)
         else:
-            assert not module.prepare_retrieve(key, 2, 1, 1).success
+            count = 2 if failure == "partial" else 1
+            assert not module.prepare_retrieve(key, 2, 1, count).success
     released = [c.args[0] for c in storage.finish_read.call_args_list]
-    assert released == [["obj0"], ["obj2"]]
+    assert released == expected_released
     assert [event.event_type for event in events] == [
         EventType.MP_RETRIEVE_SUBMITTED,
         EventType.MP_RETRIEVE_START,
@@ -2083,13 +2086,10 @@ def test_server_commit_after_failed_retrieve_records_failure(
     objects = {k: MagicMock(tensor=torch.zeros(2, 2, 8, 16)) for k in keys}
     storage = MagicMock()
 
-    @contextmanager
-    def read_prefetched(
-        obj_keys: list[str], l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [objects[k] for k in obj_keys]
-
-    storage.read_prefetched_results.side_effect = read_prefetched
+    storage.unsafe_read.side_effect = lambda obj_keys, l1_owners=None: (
+        list(obj_keys),
+        [objects[k] for k in obj_keys],
+    )
     module, _, _, ctx = server_module_factory(
         storage_manager_config=_make_storage_manager_config(),
         object_keys=keys,
@@ -2164,12 +2164,6 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
     tensor = torch.ones(2, 2, 8, 16)
     memory_obj = MagicMock(tensor=tensor, shm_offset=0, shm_byte_length=tensor.nbytes)
 
-    @contextmanager
-    def read_prefetched(
-        _keys: object, l1_owners: object = None
-    ) -> Iterator[list[MagicMock]]:
-        yield [memory_obj]
-
     key = _default_key()
     with (
         ExitStack() as patches,
@@ -2194,7 +2188,6 @@ def test_transfer_observations_expire_independently_of_worker_reaping(
         )
         storage.reserve_write.return_value = ({"obj": memory_obj}, {"obj": 0})
         storage.unsafe_read.return_value = (["obj"], [memory_obj])
-        storage.read_prefetched_results.side_effect = read_prefetched
         clock.monotonic.return_value = 1000.0
         module.register_kv_cache_engine_driven_context(_default_register_payload())
         management = ManagementModule(
@@ -2767,6 +2760,64 @@ def test_engine_driven_context_shm_close_defers_release_past_drain_timeout() -> 
         worker.join(timeout=5.0)
         assert released.wait(timeout=5.0)
         assert context._shm is None
+    finally:
+        shm_munmap(addr, 4096)
+        shm_unlink(shm_name)
+
+
+def test_engine_driven_context_shm_deferred_release_uses_closing_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deferred release thread unpins on the closing thread's device."""
+    # First Party
+    from lmcache.v1.client.transfer_context import shm as shm_module
+
+    shm_name = f"lmcache_test_defer_dev_{os.getpid()}"
+    addr = _create_shm_segment(shm_name, 4096)
+    try:
+        context = EngineDrivenContextShm(
+            metadata=EngineDrivenContextMetadata(
+                layout_desc=MemoryLayoutDesc(
+                    shapes=[torch.Size([2, 4])],
+                    dtypes=[torch.float32],
+                ),
+                block_size=1,
+                use_mla=False,
+            ),
+            req_client=MagicMock(),
+            mq_timeout=1.0,
+            shm_name=shm_name,
+            pool_size=4096,
+        )
+        context.drain_timeout_s = 0.1
+        context._pinned = True  # _pinned_ptr stays 0, so unpinning is a no-op
+        fake_torch_dev = MagicMock()
+        fake_torch_dev.current_device.return_value = 1
+        monkeypatch.setattr(shm_module, "torch_dev", fake_torch_dev)
+        release_threads: list[str] = []
+        fake_torch_dev.set_device.side_effect = lambda _d: release_threads.append(
+            threading.current_thread().name
+        )
+        entered = threading.Event()
+        finish = threading.Event()
+
+        def _transfer() -> None:
+            with context.transfer_guard():
+                entered.set()
+                finish.wait(timeout=10.0)
+
+        worker = threading.Thread(target=_transfer)
+        worker.start()
+        assert entered.wait(timeout=5.0)
+        context.close()
+        finish.set()
+        worker.join(timeout=5.0)
+        deadline = time.monotonic() + 5.0
+        while context._shm is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert context._shm is None
+        fake_torch_dev.set_device.assert_called_once_with(1)
+        assert release_threads == [f"lmcache-shm-release-{shm_name}"]
     finally:
         shm_munmap(addr, 4096)
         shm_unlink(shm_name)
