@@ -601,8 +601,8 @@ def _split_by_request(entries: list[CacheEventEntry]) -> list[list[ObjectKey]]:
             unplaced.append(key)
             continue
         before = unplaced or requests[-1]
-        parent = entry.parent_hash_hex.lower() if before else ""
-        extends_before = bool(parent) and parent == before[-1].chunk_hash.hex()
+        parent = bytes.fromhex(entry.parent_hash_hex) if before else b""
+        extends_before = bool(parent) and parent == before[-1].chunk_hash
         if offset == 0 or (parent and not extends_before):
             requests[-1].extend(unplaced)
             requests.append([])

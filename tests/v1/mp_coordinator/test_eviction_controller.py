@@ -824,6 +824,32 @@ def test_consume_keeps_a_continuation_with_the_prompt_it_extends():
     assert ctrl.compute_eviction_plan()["a"] == chunks[::-1]
 
 
+@pytest.mark.parametrize(
+    "write",
+    [lambda h: h.hex().upper(), lambda h: h.hex(" ")],
+    ids=["upper_case", "spaced"],
+)
+def test_consume_reads_a_parent_hash_in_any_hex_form(write: Callable[[bytes], str]):
+    """``POST /events`` accepts every form that ``bytes.fromhex`` reads, so a
+    continuation stays with its prompt however its parent is written."""
+    ctrl, qs, kd = _setup(eviction_ratio=1.0)
+    qs.set_quota("a", 100)
+    chunks = [_make_key("a", h=f"ab0{i}") for i in range(3)]
+    batch = _prompt_batch(
+        CacheEventType.STORE,
+        chunks,
+        100,
+        offsets=[0, 256, 512],
+        parents=[None, *chunks[:-1]],
+    )
+    batch.entries[1:] = [
+        replace(entry, parent_hash_hex=write(parent.chunk_hash))
+        for entry, parent in zip(batch.entries[1:], chunks[:-1], strict=True)
+    ]
+    _broadcast(ctrl, kd, batch)
+    assert ctrl.compute_eviction_plan()["a"] == chunks[::-1]
+
+
 def test_consume_keeps_key_in_lru_while_another_placement_remains():
     """Deleting one of a key's L2 placements must not drop it from the
     LRU: the remaining copy's bytes still count against quota, so the
