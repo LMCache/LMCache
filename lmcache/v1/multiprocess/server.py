@@ -432,6 +432,8 @@ def _start_cache_server(
     ):
         mem_cfg = storage_manager_config.l1_manager_config.memory_config
         if mp_config.shm_name is not None:
+            if mp_config.shm_name and mem_cfg.use_uvm:
+                raise ValueError("l1-use-uvm is incompatible with --shm-name")
             mem_cfg.shm_name = mp_config.shm_name
         if mem_cfg.shm_name and (mem_cfg.use_lazy or mem_cfg.devdax_path):
             # _compute_shm_pool_info advertises an empty pool for these

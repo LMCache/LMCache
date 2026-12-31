@@ -2,10 +2,11 @@
 
 """Tests for L1FailureMetricsSubscriber.
 
-Verifies that ``L1_ALLOCATION_FAILED`` and ``L1_READ_FAILED`` events
-produce the expected OTel counters with correct ``during``, ``reason``,
-and ``model_name`` attributes. Uses the shared ``InMemoryMetricReader``
-to assert on counter deltas keyed by (metric_name, attributes).
+Verifies that ``L1_ALLOCATION_FAILED``, ``L1_READ_FAILED`` and
+``SM_READ_FAILED`` events produce the expected OTel counters with correct
+``during``, ``reason``, and ``model_name`` attributes. Uses the shared
+``InMemoryMetricReader`` to assert on counter deltas keyed by
+(metric_name, attributes).
 """
 
 # Standard
@@ -224,6 +225,32 @@ class TestL1ReadFailure:
             == 3
         )
 
+    def test_storage_manager_read_failure_counts_as_l1_retrieve(
+        self, bus, subscriber, snapshot
+    ):
+        bus.start()
+        keys = [make_key("llama-7b", i) for i in range(2)]
+        bus.publish(
+            Event(
+                event_type=EventType.SM_READ_FAILED,
+                metadata={"reason": "not_found", "keys": keys},
+            )
+        )
+        time.sleep(_DRAIN_WAIT)
+        bus.stop()
+
+        delta = snapshot()
+        assert (
+            counter_value(
+                delta,
+                "lmcache_mp.l1_read_failure",
+                during="l1_retrieve",
+                reason="not_found",
+                model_name="llama-7b",
+            )
+            == 2
+        )
+
     def test_different_reasons_counted_separately(self, bus, subscriber, snapshot):
         bus.start()
         bus.publish(
@@ -277,7 +304,8 @@ class TestL1FailureSubscriptions:
         subs = subscriber.get_subscriptions()
         assert EventType.L1_ALLOCATION_FAILED in subs
         assert EventType.L1_READ_FAILED in subs
-        assert len(subs) == 2
+        assert EventType.SM_READ_FAILED in subs
+        assert len(subs) == 3
 
     def test_no_subscription_for_normal_l1_events(self, subscriber):
         subs = subscriber.get_subscriptions()

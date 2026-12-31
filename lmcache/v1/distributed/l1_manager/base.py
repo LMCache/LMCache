@@ -809,15 +809,18 @@ class BaseL1Manager(L1ManagerInterface):
 
         for key in keys:
             entry = self._objects.get(key, None)
-            if entry is None and key not in self._staging:
+            # Key hashing is Python code: skip the lookup when nothing is staged.
+            staged = bool(self._staging) and key in self._staging
+            if entry is None and not staged:
                 ret[key] = L1Error.KEY_NOT_EXIST
                 continue
 
-            self._reclaim_staging(key, force)
-            if key in self._staging:
-                # A live reservation still pins the key.
-                ret[key] = L1Error.KEY_IS_LOCKED
-                continue
+            if staged:
+                self._reclaim_staging(key, force)
+                if key in self._staging:
+                    # A live reservation still pins the key.
+                    ret[key] = L1Error.KEY_IS_LOCKED
+                    continue
             if entry is None:
                 # Only expired reservations existed; they are gone now.
                 ret[key] = L1Error.SUCCESS
@@ -1337,7 +1340,14 @@ class BaseL1Manager(L1ManagerInterface):
     ) -> None:
         """Free ``objs`` and report ``keys`` as deleted to listeners and
         the event bus."""
-        freed_meta = [self._object_meta(obj) for obj in objs]
+        # Most objects share a few sizes and the metadata is immutable, so
+        # share one instance per size instead of building one per key.
+        sizes = [obj.get_size() for obj in objs]
+        meta_by_size = {
+            size: L1ObjectMeta(size_bytes=size, backend=self.backend_type)
+            for size in set(sizes)
+        }
+        freed_meta = [meta_by_size[size] for size in sizes]
         self._memory_manager.free(objs)
 
         for listener in self._registered_listeners:

@@ -432,7 +432,7 @@ def test_turboquant_storage_manager_roundtrip(
     reserve_write -> finish_write -> StoreController
     -> SerdeL2AdapterWrapper serialize -> MockL2Adapter store
     -> clear L1 -> prefetch -> MockL2Adapter load
-    -> SerdeL2AdapterWrapper deserialize -> read_prefetched_results.
+    -> SerdeL2AdapterWrapper deserialize -> unsafe_read.
     """
     sm = _make_turboquant_storage_manager(preset)
     layout = _make_turboquant_layout()
@@ -489,27 +489,26 @@ def test_turboquant_storage_manager_roundtrip(
         hits = hit_bitmap[0].count_leading_ones()
         assert hits == len(keys), f"Expected {len(keys)} hits, got {hits}"
 
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == len(keys)
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == len(keys)
 
-            for key, obj in zip(keys, objs, strict=True):
-                assert obj.tensor is not None
+        for key, obj in zip(keys, objs, strict=True):
+            assert obj.tensor is not None
 
-                recovered = obj.tensor
-                original = original_by_key[key]
+            recovered = obj.tensor
+            original = original_by_key[key]
 
-                orig_f = original.float().flatten()
-                rec_f = recovered.float().flatten()
+            orig_f = original.float().flatten()
+            rec_f = recovered.float().flatten()
 
-                corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
-                mae = torch.mean(torch.abs(orig_f - rec_f)).item()
-                mse = torch.mean((orig_f - rec_f) ** 2).item()
+            corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
+            mae = torch.mean(torch.abs(orig_f - rec_f)).item()
+            mse = torch.mean((orig_f - rec_f) ** 2).item()
 
-                assert corr > corr_lower_bound, (
-                    f"low corr for preset={preset}, key={key}: "
-                    f"corr={corr}, mae={mae}, mse={mse}"
-                )
+            assert corr > corr_lower_bound, (
+                f"low corr for preset={preset}, key={key}: "
+                f"corr={corr}, mae={mae}, mse={mse}"
+            )
 
         _finish_read_until_clean(sm, keys)
     finally:
@@ -724,27 +723,26 @@ def test_turboquant_fs_storage_manager_roundtrip(
         hits = hit_bitmap[0].count_leading_ones()
         assert hits == len(keys), f"Expected {len(keys)} hits, got {hits}"
 
-        with sm.read_prefetched_results(keys) as objs:
-            assert objs is not None
-            assert len(objs) == len(keys)
+        _, objs = sm.unsafe_read(keys)
+        assert len(objs) == len(keys)
 
-            for key, obj in zip(keys, objs, strict=True):
-                assert obj.tensor is not None
+        for key, obj in zip(keys, objs, strict=True):
+            assert obj.tensor is not None
 
-                recovered = obj.tensor
-                original = original_by_key[key]
+            recovered = obj.tensor
+            original = original_by_key[key]
 
-                orig_f = original.float().flatten()
-                rec_f = recovered.float().flatten()
+            orig_f = original.float().flatten()
+            rec_f = recovered.float().flatten()
 
-                corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
-                mae = torch.mean(torch.abs(orig_f - rec_f)).item()
-                mse = torch.mean((orig_f - rec_f) ** 2).item()
+            corr = torch.corrcoef(torch.stack([orig_f, rec_f]))[0, 1].item()
+            mae = torch.mean(torch.abs(orig_f - rec_f)).item()
+            mse = torch.mean((orig_f - rec_f) ** 2).item()
 
-                assert corr > corr_lower_bound, (
-                    f"low corr for preset={preset}, key={key}: "
-                    f"corr={corr}, mae={mae}, mse={mse}"
-                )
+            assert corr > corr_lower_bound, (
+                f"low corr for preset={preset}, key={key}: "
+                f"corr={corr}, mae={mae}, mse={mse}"
+            )
 
         _finish_read_until_clean(sm, keys)
 

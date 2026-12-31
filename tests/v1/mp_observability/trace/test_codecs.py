@@ -231,6 +231,21 @@ class TestSet:
         assert isinstance(out, set)
 
 
+class TestFrozenset:
+    def test_roundtrip_is_order_independent(self):
+        tags = [
+            MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+            MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL),
+        ]
+        out = _roundtrip(frozenset(tags))
+        assert out == frozenset(tags)
+        assert isinstance(out, frozenset)
+        # The same set always encodes to the same record.
+        assert codecs.encode_value(frozenset(tags)) == codecs.encode_value(
+            frozenset(reversed(tags))
+        )
+
+
 class TestTorchTypes:
     def test_torch_size(self):
         s = torch.Size([1, 2, 3])

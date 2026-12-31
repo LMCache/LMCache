@@ -30,7 +30,16 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import EventType
 from lmcache.v1.multiprocess import native_completion
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
-from tests.v1.distributed.utils import ROUND_ROBIN_WRITE_POLICY
+from tests.v1.distributed.utils import (
+    ROUND_ROBIN_WRITE_POLICY,
+    l1_managers_of,
+    record_l1_managers,
+)
+
+
+@pytest.fixture(autouse=True)
+def _record_l1_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    record_l1_managers(monkeypatch)
 
 
 @pytest.mark.parametrize("owner_count", [1, 2])
@@ -76,7 +85,7 @@ def test_store_owner_callback_round_trip(
             write_policy=ROUND_ROBIN_WRITE_POLICY,
         )
     )
-    managers = tuple(cast(BaseL1Manager, m) for m in storage.l1_managers())
+    managers = tuple(cast(BaseL1Manager, m) for m in l1_managers_of(storage))
     queued: list[tuple[str, bytes]] = []
     order: list[str] = []
 
@@ -257,7 +266,7 @@ def test_read_release_callback_round_trip(
             write_policy=ROUND_ROBIN_WRITE_POLICY,
         )
     )
-    managers = tuple(cast(BaseL1Manager, m) for m in storage.l1_managers())
+    managers = tuple(cast(BaseL1Manager, m) for m in l1_managers_of(storage))
     queued: list[tuple[str, bytes]] = []
 
     def drain() -> list[tuple[str, bytes]]:
