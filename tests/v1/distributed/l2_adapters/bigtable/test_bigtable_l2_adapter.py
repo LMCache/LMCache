@@ -486,6 +486,50 @@ class TestBigtableL2Adapter:
 
         adapter.close()
 
+    def test_sharder_keeps_unaligned_payload_whole(self):
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.bigtable_sharder import (
+            BigtablePayloadSharder,
+        )
+
+        sharder = BigtablePayloadSharder(
+            num_layers=4, layer_group_size=2, kv_size=2, unsharded_qualifier="data"
+        )
+        payload = b"K0K0K1K1K2K2K3K3V0V0V1V1V2V2V3V3" + b"tag"
+        shards = sharder.shard(payload)
+
+        assert shards == {"data": payload}
+        assert sharder.reassemble(shards) == payload
+
+    def test_store_and_load_aesgcm_sized_payload_with_sharding(self):
+        """An AES-GCM frame is not a multiple of kv_size * num_layers bytes."""
+        # First Party
+        from lmcache.v1.distributed.serde.aesgcm import _FRAME_OVERHEAD
+
+        cfg = create_test_config()
+        assert cfg.layer_group_size > 0
+        size = 4096 + _FRAME_OVERHEAD
+        assert size % (cfg.kv_size * cfg.num_layers) != 0
+
+        adapter = BigtableL2Adapter(cfg)
+        try:
+            key = create_test_key(1)
+            obj = create_test_memory_obj(42, size)
+            task_id = adapter.submit_store_task([key], [obj])
+            assert wait_for_event(adapter.get_store_event_fd())
+            result = adapter.pop_completed_store_tasks()[task_id]
+            assert result.is_successful()
+            assert result.bytes_transferred() == size
+
+            dest = create_test_memory_obj(0, size)
+            load_id = adapter.submit_load_task([key], [dest])
+            assert wait_for_event(adapter.get_load_event_fd())
+            loaded = adapter.query_load_result(load_id)
+            assert loaded is not None and loaded.test(0)
+            assert torch.equal(dest.tensor, obj.tensor)
+        finally:
+            adapter.close()
+
     @pytest.mark.parametrize("layer_group_size", [0, 10])
     @pytest.mark.parametrize("include_valid_key", [False, True])
     def test_rejected_store_reports_failure(
