@@ -419,6 +419,7 @@ class BaseL1Manager(L1ManagerInterface):
         total = validate_read_locks(read_locks)
         need_to_free: list[MemoryObj] = []
         need_to_free_keys: list[ObjectKey] = []
+        gone_keys: list[ObjectKey] = []
         ret: dict[ObjectKey, L1Error] = {}
         successful_keys: list[ObjectKey] = []
 
@@ -454,6 +455,9 @@ class BaseL1Manager(L1ManagerInterface):
                 need_to_free.append(entry.memory_obj)
                 need_to_free_keys.append(key)
                 del self._objects[key]
+                # Eviction must still track any other writer's staging allocation.
+                if key not in self._staging:
+                    gone_keys.append(key)
 
             ret[key] = L1Error.SUCCESS
             successful_keys.append(key)
@@ -463,7 +467,7 @@ class BaseL1Manager(L1ManagerInterface):
 
         for listener in self._registered_listeners:
             listener.on_l1_keys_read_finished(successful_keys)
-            listener.on_l1_keys_deleted_by_manager(need_to_free_keys)
+            listener.on_l1_keys_deleted_by_manager(gone_keys)
         self._event_bus.publish(
             Event(
                 event_type=EventType.L1_READ_FINISHED,
