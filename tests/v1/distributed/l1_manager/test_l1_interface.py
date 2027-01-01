@@ -15,7 +15,7 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L1ManagerInterface, L1ManagerListener
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager
+from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, DramL1Manager, base
 import lmcache.v1.memory_management as memory_management
 
 ALIGN = 4096
@@ -260,3 +260,49 @@ def test_prefetch_locked_ends_with_the_prefetch_read(l1: L1ManagerInterface) -> 
     assert l1.reserve_read([key(5)])[key(5)][0] is L1Error.SUCCESS
     assert l1.get_prefetch_locked_bytes() == 0
     l1.finish_read([key(5)])
+
+
+def _store(l1: L1ManagerInterface, *keys: ObjectKey) -> None:
+    for obj_key in keys:
+        l1.reserve_write([obj_key], [False], LAYOUT)
+        assert l1.finish_write([obj_key]) == {obj_key: L1Error.SUCCESS}
+
+
+def test_a_pin_blocks_eviction_and_delete_until_expiry_or_unpin(
+    l1: L1ManagerInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(base.time, "monotonic", lambda: now)
+    leased, held = key(6), key(7)
+    _store(l1, leased, held)
+
+    l1.set_cache_pins([leased], 5)
+    l1.set_cache_pins([held])
+    with pytest.raises(ValueError):
+        l1.set_cache_pins([held], 0)
+    assert not l1.is_key_evictable(leased) and not l1.is_key_evictable(held)
+    locked = L1Error.KEY_IS_LOCKED
+    assert l1.delete([leased, held]) == {leased: locked, held: locked}
+
+    now = 105.0
+    assert l1.is_key_evictable(leased) and not l1.is_key_evictable(held)
+    l1.clear()
+    assert l1.delete([leased, held]) == {leased: L1Error.KEY_NOT_EXIST, held: locked}
+
+    l1.unset_cache_pins([held])
+    assert l1.is_key_evictable(held)
+    assert l1.delete([held]) == {held: L1Error.SUCCESS}
+
+
+def test_a_pin_belongs_to_the_resident_object(l1: L1ManagerInterface) -> None:
+    """Dropping a buffer that was never filled must work for any key, so a pin
+    neither waits for an absent key nor outlives a forced delete."""
+    obj_key = key(8)
+    l1.set_cache_pins([obj_key])
+    _store(l1, obj_key)
+    assert l1.is_key_evictable(obj_key)
+
+    l1.set_cache_pins([obj_key])
+    assert l1.delete([obj_key], force=True) == {obj_key: L1Error.SUCCESS}
+    _store(l1, obj_key)
+    assert l1.delete([obj_key]) == {obj_key: L1Error.SUCCESS}

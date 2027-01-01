@@ -200,7 +200,7 @@ server.
      - ``/cache/objects``
      - Delete a caller-supplied list of object keys from L1, L2, or both (body:
        ``keys``, ``tier``, ``force``, ``adapter``). ``force`` deletes L1 keys
-       even if locked.
+       even if locked or pinned.
    * - POST
      - ``/cache/prefetches``
      - Warm a node's L1 by loading a token sequence from L2 ahead of traffic;
@@ -618,7 +618,7 @@ Cache Management
 ~~~~~~~~~~~~~~~~~~~~~~
 
 Clears KV cache data currently held in a tier (today ``l1``). Set
-``force=true`` to clear locked objects too.
+``force=true`` to clear locked and pinned objects too.
 
 .. warning::
 
@@ -774,9 +774,10 @@ usage is reserved for ad-hoc operator actions and debugging.
 Delete a caller-supplied list of keys from L1, L2, or both (``tier``).
 Idempotent: absent keys are skipped silently. L2 deletes skip keys locked by
 in-flight store/load tasks so an active transfer is never corrupted; L1 deletes
-skip read/write-locked keys unless ``force`` is set. Blocking adapter I/O is run
-off the event loop. When the tier includes L2 the primary (or selected) L2
-adapter must be configured, else ``503``; a pure ``l1`` delete needs no adapter.
+skip read/write-locked and pinned keys unless ``force`` is set. Blocking adapter
+I/O is run off the event loop. When the tier includes L2 the primary (or
+selected) L2 adapter must be configured, else ``503``; a pure ``l1`` delete
+needs no adapter.
 
 An L1 delete covers every L1 manager. An L2 delete is addressed by the memory
 tags (segment and residency, for example local storage or remote storage) of
@@ -822,7 +823,7 @@ that event flow, not from the response of this call.
    * - ``force``
      - bool
      - Optional (default ``false``). When ``true``, delete an L1 key even if it
-       is read/write-locked (no effect on L2).
+       is read/write-locked or pinned (no effect on L2).
    * - ``adapter``
      - string
      - Optional (default: primary, first-configured adapter). The ``type_name``
@@ -858,7 +859,7 @@ values must be strings.
 
 ``accepted`` is the number of keys handed to the storage for deletion. It is
 not a count of removed keys: a key that is absent, or kept because it is
-locked, is still counted. If the delete raises, the response is still ``200``
+locked or pinned, is still counted. If the delete raises, the response is still ``200``
 with ``ok=false``, ``accepted`` ``0`` and an ``error`` field carrying the
 reason.
 

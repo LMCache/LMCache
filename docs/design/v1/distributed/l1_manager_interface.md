@@ -20,6 +20,8 @@ concrete classes in `lmcache/v1/distributed/l1_manager/` (see
   (`L1BackendType`) properties.
   An implementation that cannot honour a call answers with the documented
   `L1Error` codes instead of raising, so the callers keep one code path.
+- `set_cache_pins` and `unset_cache_pins` keeps server's eviction respects
+  the coordinator's `Pin` cache action (see [Cache pins](#cache-pins)).
 - **Not** members: Device-DAX hot-plug (`add_devdax_device`,
   `remove_devdax_device`, `get_devdax_arena_status(es)`), device ownership
   (`owns_range`) and `memory_region_count`. They belong to `DevDaxL1Manager`.
@@ -64,10 +66,23 @@ registers and the owner id of peer reads and writes. The Device-DAX
 reconfigure routes reach the `(CXL, LOCAL)` L1 through the storage manager's
 own methods.
 
+## Cache pins
+
+A cache pin keeps server from deleting the object that the coordinator's cache
+policy (or operator) wants to pin in L1. Non-forced `delete` and `clear`
+returns `KEY_IS_LOCKED` until `ttl_s` passes or `unset_cache_pins`.
+The pin is stored on the object. Every deletion path checks if the object is
+pinned. This design also prevents `ExternalActionController` from calling other
+controllers (`EvictionController`). A non-resident key  is ignored, and the pin
+ends when its object leaves L1. `force` deletes and clears remove pins. Pinned
+objects take space from stores and prefetches, so pin should have `ttl_s`.
+
 ## Tests
 
 `tests/v1/distributed/l1_manager/test_l1_interface.py` runs the contract against
 `DramL1Manager`: write, commit, read and release with listener notifications;
 an aborted write is never readable; `finish_write_and_reserve_read` hands back
-a locked object; tags are independent writers; the medium-specific names are
-absent from the interface.
+a locked object; tags are independent writers; a cache pin keeps an object
+through eviction, delete and clear until it expires or is unset, and belongs
+to the resident object; the medium-specific names are absent from the
+interface.
