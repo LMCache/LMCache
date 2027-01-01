@@ -4,13 +4,15 @@
 ``_execute_store`` hands a bounded batch to one executor job instead of
 submitting every open/write/replace separately. These tests pin the
 behaviour that must not change: every key is persisted, a failing key does
-not hide the others, and an existing file is never overwritten.
+not hide the others, and an existing file is not overwritten unless it is empty.
 """
 
 # Standard
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
+import errno
+import mmap
 import os
 import time
 
@@ -30,7 +32,9 @@ class _Buf:
     """Minimal MemoryObj stand-in exposing ``get_size`` and ``byte_array``."""
 
     def __init__(self, data: bytes, *, fail_on_byte_array: bool = False) -> None:
-        self._data = bytearray(data)
+        # Page-aligned, so use_odirect takes the O_DIRECT path where it can.
+        self._data = mmap.mmap(-1, len(data))
+        self._data[: len(data)] = data
         self._fail_on_byte_array = fail_on_byte_array
 
     def get_size(self) -> int:
@@ -79,6 +83,19 @@ def _store(adp: FSL2Adapter, keys: list[ObjectKey], payloads: list[bytes]) -> bo
             return int(done[task_id]) >= 0
         time.sleep(0.005)
     raise AssertionError("store task did not complete within 10s")
+
+
+def _load(adp: FSL2Adapter, key: ObjectKey, size: int) -> bytes | None:
+    """Return the *size* bytes loaded for *key*, or None on a miss."""
+    buf = _Buf(bytes(size))
+    task_id = adp.submit_load_task([key], cast("list[MemoryObj]", [buf]))
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        bitmap = adp.query_load_result(task_id)
+        if bitmap is not None:
+            return bytes(buf.byte_array) if bitmap.test(0) else None
+        time.sleep(0.005)
+    raise AssertionError("load task did not complete within 10s")
 
 
 @pytest.fixture
@@ -184,3 +201,56 @@ def test_store_batch_skips_an_existing_file(
 
     assert final.read_bytes() == b"already here"
     assert listener.stored == []
+
+
+@pytest.mark.parametrize("checksum", ["none", "crc32"])
+@pytest.mark.parametrize("use_odirect", [False, True])
+def test_store_replaces_an_empty_file(
+    tmp_path: Path, use_odirect: bool, checksum: str
+) -> None:
+    """A host crash can leave an empty file. The key misses until the next
+    store, which writes the object and counts it once."""
+    adp = FSL2Adapter(
+        FSL2AdapterConfig(
+            base_path=str(tmp_path), use_odirect=use_odirect, checksum=checksum
+        )
+    )
+    listener = _Listener()
+    adp.register_listener(listener)  # type: ignore[arg-type]
+    key, payload = _key(0), bytes(range(256)) * 32
+    final = adp._key_to_file_and_tmp_path(key)[0]
+    final.touch()
+
+    try:
+        assert _load(adp, key, len(payload)) is None
+        assert _store(adp, [key], [payload])
+        assert _load(adp, key, len(payload)) == payload
+        size = final.stat().st_size
+        assert listener.stored == [(key, size)]
+        assert adp.get_usage().total_bytes_used == size
+    finally:
+        adp.close()
+
+
+def test_store_batch_survives_a_failed_size_check(
+    adapter: tuple[FSL2Adapter, _Listener],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A file whose size cannot be read is skipped like any existing file, and
+    the other keys of the batch are stored and reported."""
+    adp, listener = adapter
+    keys = [_key(i) for i in range(3)]
+    unreadable = adp._key_to_file_and_tmp_path(keys[1])[0]
+    unreadable.write_bytes(b"already here")
+    real_getsize = os.path.getsize
+
+    def getsize(path: str | Path) -> int:
+        if Path(path) == unreadable:
+            raise OSError(errno.ESTALE, "Stale file handle")
+        return real_getsize(path)
+
+    monkeypatch.setattr(os.path, "getsize", getsize)
+
+    assert _store(adp, keys, [b"new"] * 3)
+    assert listener.stored == [(keys[0], 3), (keys[2], 3)]
+    assert unreadable.read_bytes() == b"already here"

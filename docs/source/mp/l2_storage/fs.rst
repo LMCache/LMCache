@@ -5,6 +5,10 @@ A pure file-system L2 adapter using async I/O (``aiofiles``).  Each KV cache
 object is stored as a raw ``.data`` file whose name encodes the full
 ``ObjectKey``.  Does **not** require NIXL -- works on any POSIX file system.
 
+A store skips a key whose file already exists, unless that file is empty. A
+host crash can leave empty files behind; they load as a miss, and the next
+store of the key replaces them. Other short files also miss, but stay in place.
+
 **Required fields:**
 
 - ``base_path``: Directory for storing KV cache files.
