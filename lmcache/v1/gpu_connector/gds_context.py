@@ -191,7 +191,7 @@ class GDSContext:
         self._buffers: list[torch.Tensor] = []
         self._base_ptrs: list[int] = []
         self._nbytes: list[int] = []
-        self._registered_streams: set[int] = set()  # maintained for close()
+        self._registered_streams: dict[int, int] = {}  # raw_stream -> buffer refcount
         # Aligned streams: raw handle -> the stream object that owns it.
         self._aligned_streams: dict[int, object] = {}
         self._io_concurrency = 0
@@ -285,12 +285,13 @@ class GDSContext:
             try:
                 if raw_stream not in self._registered_streams:
                     self.backend.register_stream(raw_stream)
-                    self._registered_streams.add(raw_stream)
+                    self._registered_streams[raw_stream] = 0
                     stream_registered = True
                 for start in range(0, nbytes, _MAX_GDS_REGION):
                     region = buf[start : min(start + _MAX_GDS_REGION, nbytes)]
                     self._register_region_locked(region)
                     registered_regions.append(region)
+                self._registered_streams[raw_stream] += 1
             except BaseException:
                 for region in reversed(registered_regions):
                     try:
@@ -306,7 +307,7 @@ class GDSContext:
                         logger.exception(
                             "GDSContext: failed to roll back stream registration"
                         )
-                    self._registered_streams.discard(raw_stream)
+                    self._registered_streams.pop(raw_stream, None)
                 raise
 
     def deregister_gpu_buffer(self, buffer: torch.Tensor) -> None:
@@ -323,22 +324,28 @@ class GDSContext:
         platform_stream.synchronize_stream(buffer.device, stream)
         buf = buffer.view(torch.uint8)
         nbytes = buf.numel()
+        last_on_stream = False
         with self._registry_lock:
             for start in range(0, nbytes, _MAX_GDS_REGION):
                 self._deregister_region_locked(
                     buf[start : min(start + _MAX_GDS_REGION, nbytes)]
                 )
-            if raw_stream in self._registered_streams:
+            remaining = self._registered_streams.get(raw_stream, 0) - 1
+            if remaining > 0:
+                self._registered_streams[raw_stream] = remaining
+            elif raw_stream in self._registered_streams:
+                last_on_stream = True
                 try:
                     self.backend.deregister_stream(raw_stream)
                 except Exception as e:
                     logger.warning(
                         "GDSContext.deregister_gpu_buffer: deregister_stream: %s", e
                     )
-                self._registered_streams.discard(raw_stream)
-        # Stream is synced above, so its submissions' DMAs are done -- drop them.
-        with self._submissions_lock:
-            self._submissions.pop(raw_stream, None)
+                del self._registered_streams[raw_stream]
+        # Drop submissions once no registered buffer remains on this stream.
+        if last_on_stream:
+            with self._submissions_lock:
+                self._submissions.pop(raw_stream, None)
 
     def register_aligned_stream(self, device: object, stream: object) -> None:
         """Register stream, its only owner, for transfer_aligned_async.
