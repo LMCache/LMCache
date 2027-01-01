@@ -755,7 +755,9 @@ def run_engine_bench(command: "BaseCommand", args: argparse.Namespace) -> None:
 
     # 1a. A max output length can only be set for workloads that have a
     # max-output-length parameter; reject it for any other workload.
-    if args.ldqa_max_output_length != _LDQA_MAX_OUTPUT_LENGTH_DEFAULT:
+    # Namespaces built from --config or the interactive flow carry None,
+    # not the argparse default, when the length was never set.
+    if args.ldqa_max_output_length not in (None, _LDQA_MAX_OUTPUT_LENGTH_DEFAULT):
         validate_max_output_length_supported(config.workload)
 
     # 1b. --export-config: save resolved config and exit
