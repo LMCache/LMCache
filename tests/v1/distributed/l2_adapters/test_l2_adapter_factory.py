@@ -6,8 +6,16 @@ PluginL2AdapterConfig.
 
 # Standard
 from unittest.mock import Mock
+import argparse
 import importlib
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import logging
 import os
+import pathlib
+import pkgutil
+import sys
 import tempfile
 import types
 
@@ -484,13 +492,21 @@ class TestLazyLoading:
 
         orig_reg = fmod._L2_ADAPTER_FACTORY_REGISTRY.copy()
         orig_pending = list(fmod._PENDING_MODULES)
+        orig_skipped = dict(fmod._SKIPPED_IMPORTS)
+        orig_declared = dict(fmod._DECLARED_TYPES_CACHE)
         # Start each test with a clean slate
         fmod._PENDING_MODULES.clear()
+        fmod._SKIPPED_IMPORTS.clear()
+        fmod._DECLARED_TYPES_CACHE.clear()
         yield
         fmod._L2_ADAPTER_FACTORY_REGISTRY.clear()
         fmod._L2_ADAPTER_FACTORY_REGISTRY.update(orig_reg)
         fmod._PENDING_MODULES.clear()
         fmod._PENDING_MODULES.extend(orig_pending)
+        fmod._SKIPPED_IMPORTS.clear()
+        fmod._SKIPPED_IMPORTS.update(orig_skipped)
+        fmod._DECLARED_TYPES_CACHE.clear()
+        fmod._DECLARED_TYPES_CACHE.update(orig_declared)
 
     # -- add_pending_module --
 
@@ -1196,3 +1212,586 @@ def _patched_fs_factory(config, l1_memory_desc=None):
         config.read_ahead_size or 0,
     )
     return NativeConnectorL2Adapter(client, _MEMORY_TAGS)
+
+
+# =========================================================
+# Tests: missing-dependency diagnostics
+# (silent enumeration + unavailable_dependency_note)
+# =========================================================
+
+_ADAPTER_PKG = "lmcache.v1.distributed.l2_adapters"
+_FS_MOD = _ADAPTER_PKG + ".fs_l2_adapter"
+_S3_MOD = _ADAPTER_PKG + ".s3_l2_adapter"
+_GDR_MOD = _ADAPTER_PKG + ".gdr_peer_l2_adapter"
+_SAGEMAKER_MOD = _ADAPTER_PKG + ".sagemaker_hyperpod_l2_adapter"
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+
+
+class _BlockDeps(importlib.abc.MetaPathFinder):
+    """Pretend the given import roots are not installed."""
+
+    def __init__(self, *roots: str) -> None:
+        self._roots = roots
+
+    def find_spec(self, fullname, path=None, target=None):
+        for root in self._roots:
+            if fullname == root or fullname.startswith(root + "."):
+                raise ModuleNotFoundError(
+                    "No module named %r" % fullname, name=fullname
+                )
+        return None
+
+
+def _block_deps(monkeypatch, *roots: str) -> None:
+    """Hide *roots* from the import system, cached modules included."""
+    for root in roots:
+        for cached in [m for m in sys.modules if m == root or m.startswith(root + ".")]:
+            monkeypatch.delitem(sys.modules, cached)
+    monkeypatch.setattr(sys, "meta_path", [_BlockDeps(*roots), *sys.meta_path])
+
+
+def _rediscover_pending() -> None:
+    """Re-run the package's pkgutil discovery (fills _PENDING_MODULES)."""
+    # First Party
+    from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+    pkg = importlib.import_module(_ADAPTER_PKG)
+    for _finder, name, _ispkg in pkgutil.iter_modules(pkg.__path__):
+        if name.endswith("_l2_adapter"):
+            fmod.add_pending_module("%s.%s" % (_ADAPTER_PKG, name))
+
+
+def _warning_records(caplog) -> list:
+    return [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def _capture_factory_logs(monkeypatch, caplog, fmod) -> None:
+    # The lmcache logger does not propagate, so caplog would see nothing.
+    monkeypatch.setattr(fmod.logger, "handlers", [caplog.handler])
+    caplog.set_level(logging.DEBUG, logger=fmod.logger.name)
+
+
+def _missing(dep: str) -> ModuleNotFoundError:
+    return ModuleNotFoundError("No module named %r" % dep, name=dep)
+
+
+class TestUnavailableDependencyDiagnostics:
+    """A skipped adapter import must explain itself on every CLI path,
+    stay quiet during routine enumeration, and never misdiagnose a
+    genuine typo as a missing dependency."""
+
+    @pytest.fixture(autouse=True)
+    def _isolate_diagnostics(self):
+        """Snapshot/restore registries, pending list and both diagnostic
+        globals around each test."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import config as cmod
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        orig_reg = fmod._L2_ADAPTER_FACTORY_REGISTRY.copy()
+        orig_cfg = cmod._L2_ADAPTER_CONFIG_REGISTRY.copy()
+        orig_pending = list(fmod._PENDING_MODULES)
+        orig_skipped = dict(fmod._SKIPPED_IMPORTS)
+        orig_declared = dict(fmod._DECLARED_TYPES_CACHE)
+        fmod._PENDING_MODULES.clear()
+        fmod._SKIPPED_IMPORTS.clear()
+        fmod._DECLARED_TYPES_CACHE.clear()
+        yield
+        fmod._L2_ADAPTER_FACTORY_REGISTRY.clear()
+        fmod._L2_ADAPTER_FACTORY_REGISTRY.update(orig_reg)
+        cmod._L2_ADAPTER_CONFIG_REGISTRY.clear()
+        cmod._L2_ADAPTER_CONFIG_REGISTRY.update(orig_cfg)
+        fmod._PENDING_MODULES.clear()
+        fmod._PENDING_MODULES.extend(orig_pending)
+        fmod._SKIPPED_IMPORTS.clear()
+        fmod._SKIPPED_IMPORTS.update(orig_skipped)
+        fmod._DECLARED_TYPES_CACHE.clear()
+        fmod._DECLARED_TYPES_CACHE.update(orig_declared)
+
+    @staticmethod
+    def _forget(monkeypatch, basename: str, type_name: str) -> None:
+        """Make the next import of *basename* really re-execute."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import config as cmod
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        monkeypatch.delitem(
+            sys.modules, "%s.%s" % (_ADAPTER_PKG, basename), raising=False
+        )
+        monkeypatch.delitem(fmod._L2_ADAPTER_FACTORY_REGISTRY, type_name, raising=False)
+        monkeypatch.delitem(cmod._L2_ADAPTER_CONFIG_REGISTRY, type_name, raising=False)
+
+    # -- T1: enumeration (--help / parser construction) is silent --
+
+    def test_bulk_load_is_silent_for_missing_dep_and_typeerror(
+        self, monkeypatch, caplog
+    ):
+        """Neither a missing dependency nor an incompatible module warns
+        during bulk enumeration; TypeError stays pending."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        _capture_factory_logs(monkeypatch, caplog, fmod)
+        # An already imported root is not a missing package: make sure the
+        # dependency really looks absent, whatever earlier tests imported.
+        monkeypatch.delitem(sys.modules, "aiofiles", raising=False)
+
+        def _import(path):
+            if path == "missing_dep_adapter":
+                raise _missing("aiofiles")
+            if path == "incompatible_adapter":
+                raise TypeError("Descriptors cannot be created directly")
+            return types.ModuleType(path)
+
+        monkeypatch.setattr(importlib, "import_module", _import)
+        fmod._PENDING_MODULES.extend(["missing_dep_adapter", "incompatible_adapter"])
+
+        fmod.load_all_adapters()
+
+        assert _warning_records(caplog) == []
+        # re-append semantics preserved: explicit loading still raises it
+        assert "incompatible_adapter" in fmod._PENDING_MODULES
+        assert "missing_dep_adapter" in fmod._SKIPPED_IMPORTS
+        assert "incompatible_adapter" not in fmod._SKIPPED_IMPORTS
+        assert "pip install aiofiles" in fmod._SKIPPED_IMPORTS["missing_dep_adapter"]
+
+    def test_parser_construction_with_missing_dep_emits_no_warning(
+        self, monkeypatch, caplog
+    ):
+        """Real ``add_l2_adapters_args`` (what ``--help`` renders) stays
+        quiet when an optional backend's dependency is absent."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+        from lmcache.v1.distributed.l2_adapters.config import add_l2_adapters_args
+
+        _capture_factory_logs(monkeypatch, caplog, fmod)
+        self._forget(monkeypatch, "fs_l2_adapter", "fs")
+        _block_deps(monkeypatch, "aiofiles")
+        _rediscover_pending()
+
+        parser = argparse.ArgumentParser(prog="lmcache_server")
+        add_l2_adapters_args(parser)
+        help_text = parser.format_help()
+
+        assert "Supported adapters are:" in help_text
+        assert _warning_records(caplog) == []
+        assert _FS_MOD in fmod._SKIPPED_IMPORTS
+        assert "fs" not in fmod._L2_ADAPTER_FACTORY_REGISTRY
+
+    # -- T2: a genuine typo gets no note, text unchanged --
+
+    def test_typo_gets_no_note_and_cli_text_is_unchanged(self):
+        """An unrelated skipped module must not 'explain' a typo."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import config as cmod
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        fmod._record_skip(_FS_MOD, _missing("aiofiles"))
+        args = argparse.Namespace(l2_adapter=['{"type": "fsss"}'])
+
+        with pytest.raises(ValueError) as excinfo:
+            cmod.parse_args_to_l2_adapters_config(args)
+
+        known = ", ".join(sorted(cmod._L2_ADAPTER_CONFIG_REGISTRY)) or "(none)"
+        assert str(excinfo.value) == (
+            "--l2-adapter #1: unknown adapter type 'fsss'. Known: %s" % known
+        )
+        assert "Note:" not in str(excinfo.value)
+        assert "aiofiles" not in str(excinfo.value)
+
+    # -- T3: server path (pending drained) -> ValueError carries note --
+
+    def test_server_path_valueerror_names_type_and_dependency(
+        self, monkeypatch, caplog
+    ):
+        """``add_l2_adapters_args`` drains pending, so the note must ride
+        on the ValueError the CLI raises afterwards."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import config as cmod
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+        from lmcache.v1.distributed.l2_adapters.config import add_l2_adapters_args
+
+        _capture_factory_logs(monkeypatch, caplog, fmod)
+        self._forget(monkeypatch, "fs_l2_adapter", "fs")
+        _block_deps(monkeypatch, "aiofiles")
+        _rediscover_pending()
+
+        parser = argparse.ArgumentParser(prog="lmcache_server")
+        add_l2_adapters_args(parser)
+        args = parser.parse_args(
+            ["--l2-adapter", '{"type":"fs","base_path":"/tmp/n8-l2"}']
+        )
+
+        with pytest.raises(ValueError) as excinfo:
+            cmod.parse_args_to_l2_adapters_config(args)
+
+        msg = str(excinfo.value)
+        assert msg.startswith("--l2-adapter #1: unknown adapter type 'fs'. Known: ")
+        assert "'fs'" in msg
+        assert "fs_l2_adapter" in msg
+        assert "aiofiles" in msg
+        assert "pip install aiofiles" in msg
+        assert "restart the process" in msg
+        # only the associated module is listed, not every skipped module
+        assert msg.count("failed to import") == 1
+        assert msg.count(": No module named") == 1
+        assert _warning_records(caplog) == []
+
+    # -- T4: bench path (bare Namespace) -> ImportError enriched in place --
+
+    def test_bench_path_importerror_is_enriched_in_place(self, monkeypatch):
+        """``lmcache bench`` builds a bare Namespace, so pending is not
+        drained and ``raise last_err`` is the exit: the note must be on
+        that very exception, whose type/identity/.name are unchanged."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import config as cmod
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        self._forget(monkeypatch, "fs_l2_adapter", "fs")
+        self._forget(monkeypatch, "s3_l2_adapter", "s3")
+        _block_deps(monkeypatch, "aiofiles", "awscrt")
+        # fs first, s3 last: last_err comes from an *unrelated* module
+        fmod.add_pending_module(_FS_MOD)
+        fmod.add_pending_module(_S3_MOD)
+
+        ns = argparse.Namespace(l2_adapter=['{"type":"fs","base_path":"/tmp/n8-l2"}'])
+
+        with pytest.raises(ImportError) as excinfo:
+            cmod.parse_args_to_l2_adapters_config(ns)
+
+        exc = excinfo.value
+        assert not isinstance(exc, ValueError)
+        # same object semantics: original message kept as prefix, .name kept
+        assert exc.name == "awscrt"
+        assert str(exc).startswith("No module named 'awscrt'")
+        # CPython renders ImportError.msg when .name is set: both must agree,
+        # otherwise the enriched text would never reach the user.
+        assert exc.msg == exc.args[0]
+        assert "'fs'" in str(exc)
+        assert "fs_l2_adapter" in str(exc)
+        assert "aiofiles" in str(exc)
+        assert "restart the process" in str(exc)
+        assert "s3_l2_adapter" not in str(exc)
+        assert str(exc).count("Note: L2 adapter type") == 1
+
+    # -- T5: at most one note per raise, no WARNING spam --
+
+    def test_note_attached_once_per_raise_without_warning_spam(
+        self, monkeypatch, caplog
+    ):
+        """Repeated lookups neither duplicate the note nor warn."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        _capture_factory_logs(monkeypatch, caplog, fmod)
+        self._forget(monkeypatch, "fs_l2_adapter", "fs")
+        _block_deps(monkeypatch, "aiofiles")
+        fmod.add_pending_module(_FS_MOD)
+
+        with pytest.raises(ImportError) as first:
+            fmod.ensure_adapter_loaded("fs")
+        assert str(first.value).count("Note: L2 adapter type") == 1
+
+        # pending is drained now: no raise, no warning
+        fmod.ensure_adapter_loaded("fs")
+
+        # a re-added pending module (plugin / reconfiguration) raises again
+        fmod.add_pending_module(_FS_MOD)
+        with pytest.raises(ImportError) as second:
+            fmod.ensure_adapter_loaded("fs")
+        assert second.value is not first.value
+        assert str(second.value).count("Note: L2 adapter type") == 1
+        assert _warning_records(caplog) == []
+
+    # -- T6: state hygiene, pop-on-success --
+
+    def test_skip_record_dropped_when_module_later_imports(self, monkeypatch):
+        """A module that failed and later imports must not keep reporting
+        a stale missing dependency."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        attempts = []
+
+        def _import(path):
+            attempts.append(path)
+            if len(attempts) == 1:
+                raise _missing("aiofiles")
+            fmod._L2_ADAPTER_FACTORY_REGISTRY["late"] = lambda c, d: None
+            return types.ModuleType(path)
+
+        monkeypatch.setattr(importlib, "import_module", _import)
+        fmod.add_pending_module("late_adapter")
+
+        with pytest.raises(ImportError):
+            fmod.ensure_adapter_loaded("late")
+        assert "late_adapter" in fmod._SKIPPED_IMPORTS
+
+        fmod.add_pending_module("late_adapter")
+        fmod.ensure_adapter_loaded("late")
+        assert "late_adapter" not in fmod._SKIPPED_IMPORTS
+
+    def test_bulk_success_drops_stale_skip(self, monkeypatch):
+        """``load_all_adapters`` clears the record of a module that now
+        imports successfully."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        fmod._SKIPPED_IMPORTS["ok_adapter"] = "No module named 'x'."
+        monkeypatch.setattr(importlib, "import_module", lambda p: types.ModuleType(p))
+        fmod.add_pending_module("ok_adapter")
+
+        fmod.load_all_adapters()
+
+        assert "ok_adapter" not in fmod._SKIPPED_IMPORTS
+
+    # -- T7: non-str names are guarded --
+
+    @pytest.mark.parametrize("bad", [5, True, 5.0, None, ["fs"], {"a": 1}])
+    def test_non_str_name_yields_empty_note(self, bad):
+        """The CLI only rejects None, so other non-str types reach the
+        note helper and must not raise AttributeError."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        fmod._record_skip(_FS_MOD, _missing("aiofiles"))
+        assert fmod.unavailable_dependency_note(bad) == ""
+
+    def test_non_str_type_still_raises_plain_valueerror(self):
+        """A non-str 'type' keeps the original ValueError, without note."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import config as cmod
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        fmod._record_skip(_FS_MOD, _missing("aiofiles"))
+        args = argparse.Namespace(l2_adapter=['{"type": 5}'])
+
+        with pytest.raises(ValueError) as excinfo:
+            cmod.parse_args_to_l2_adapters_config(args)
+
+        assert "unknown adapter type 5" in str(excinfo.value)
+        assert "Note:" not in str(excinfo.value)
+
+    # -- T8: install hints use repo facts, never invented pip targets --
+
+    @pytest.mark.parametrize(
+        "name,expected,forbidden",
+        [
+            (
+                "google.cloud.bigtable",
+                "google-cloud-bigtable",
+                "pip install google",
+            ),
+            ("google", "google-cloud-bigtable", "pip install google"),
+            ("nixl", "pip install lmcache[nixl]", "lmcache[valkey]"),
+            (
+                "glide_sync",
+                "Install the distribution providing 'glide_sync'",
+                "pip install glide_sync",
+            ),
+            (
+                "lmcache.lmcache_native",
+                "rebuild/reinstall LMCache",
+                "pip install lmcache.lmcache_native",
+            ),
+            ("aiofiles", "pip install aiofiles", ""),
+            ("awscrt", "core LMCache requirement", ""),
+        ],
+    )
+    def test_install_hint_uses_repo_facts(self, monkeypatch, name, expected, forbidden):
+        """Hints name real distributions/extras; a namespace package is
+        never turned into ``pip install google``."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        # "already imported" would mean "not a missing package"
+        monkeypatch.delitem(sys.modules, name.split(".")[0], raising=False)
+        hint = fmod._classify_and_hint(_missing(name))
+        assert expected in hint
+        if forbidden:
+            assert forbidden not in hint
+
+    def test_hint_tables_match_repo_requirements(self):
+        """Drift watchdog: every named distribution/extra really exists in
+        this repository's requirements."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        common = (_REPO_ROOT / "requirements" / "common.txt").read_text()
+        core_lines = {
+            line.split("#")[0].strip() for line in common.splitlines() if line.strip()
+        }
+        for dist in fmod._CORE_DEP_ROOTS.values():
+            assert dist in core_lines
+        for root, extra in fmod._EXTRA_ROOTS.items():
+            assert extra.startswith("lmcache[") and extra.endswith("]")
+            extra_name = extra[len("lmcache[") : -1]
+            req = _REPO_ROOT / "requirements" / ("%s.txt" % extra_name)
+            assert req.is_file(), "invented extra: %s" % extra
+            assert root in req.read_text()
+
+    # -- T9: not every ImportError is a missing package --
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            ImportError("cannot import name 'X' from 'json'", name="json"),
+            ImportError("backend explicitly disabled"),
+            ModuleNotFoundError("No module named 'pytest'", name="pytest"),
+        ],
+    )
+    def test_non_missing_importerror_gets_no_install_hint(self, exc):
+        """Circular/from-import failures, explicit raises and already
+        imported roots are not 'missing package' cases."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        assert "json" in sys.modules and "pytest" in sys.modules
+        assert fmod._classify_and_hint(exc) == ""
+
+    def test_recorded_skip_claims_nothing_for_import_failure(self):
+        """The recorded text of a non-missing ImportError carries no pip
+        advice and no 'missing dependency' claim."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        fmod._record_skip(
+            "circular_adapter",
+            ImportError("cannot import name 'X' from 'json'", name="json"),
+        )
+        text = fmod._SKIPPED_IMPORTS["circular_adapter"]
+        assert text.startswith("cannot import name 'X' from 'json'")
+        assert "pip install" not in text
+        assert "missing dependency" not in text
+
+    # -- T10: AST association is exact (no basename false positives) --
+
+    @pytest.mark.parametrize(
+        "name,has_note",
+        [
+            ("fs", True),
+            ("p2p_gdr", True),
+            ("sagemaker-hyperpod", True),
+            ("gdr_peer", False),
+            ("sagemaker_hyperpod", False),
+            ("fsss", False),
+            ("FSS", False),
+            ("disk", False),
+            ("redis", False),
+        ],
+    )
+    def test_note_only_for_declared_type_names(self, name, has_note):
+        """Module basenames (``gdr_peer``, ``sagemaker_hyperpod``) are not
+        type names and must not be 'explained' by a missing dependency."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        for mod, dep in (
+            (_FS_MOD, "aiofiles"),
+            (_GDR_MOD, "nixl"),
+            (_SAGEMAKER_MOD, "boto3"),
+        ):
+            fmod._record_skip(mod, _missing(dep))
+
+        note = fmod.unavailable_dependency_note(name)
+
+        assert bool(note) is has_note
+        if has_note:
+            assert repr(name) in note
+            assert "restart the process" in note
+            assert note.count("failed to import") == 1
+
+    def test_ast_extracts_literal_declarations(self):
+        """The declared names come from the source, not from the module
+        basename (``gdr_peer_l2_adapter`` registers ``p2p_gdr``)."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        assert fmod._declared_types(_FS_MOD) == ("fs",)
+        assert fmod._declared_types(_GDR_MOD) == ("p2p_gdr",)
+        assert fmod._declared_types(_SAGEMAKER_MOD) == ("sagemaker-hyperpod",)
+
+    @pytest.mark.parametrize(
+        "basename,type_name",
+        [
+            ("mock_l2_adapter", "mock"),
+            ("plugin_l2_adapter", "plugin"),
+            ("native_plugin_l2_adapter", "native_plugin"),
+        ],
+    )
+    def test_ast_matches_real_registrations(self, monkeypatch, basename, type_name):
+        """Drift watchdog: for importable built-ins the AST-extracted names
+        must match what the module really registers.  A move to dynamic
+        registration turns this red instead of silently losing notes."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        mod_path = "%s.%s" % (_ADAPTER_PKG, basename)
+        # Drop the cached module and its registrations so the import really
+        # re-executes (register_* rejects duplicate names).
+        self._forget(monkeypatch, basename, type_name)
+        importlib.import_module(mod_path)
+
+        declared = fmod._declared_types(mod_path)
+        assert type_name in declared
+        assert type_name in fmod._L2_ADAPTER_FACTORY_REGISTRY
+
+    # -- T11: unknowable source -> no note, no new exception --
+
+    def test_unknowable_source_yields_no_note(self, monkeypatch, tmp_path):
+        """No .py origin, failing find_spec, unparsable source or dynamic
+        registration all yield an empty note (never a guess)."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        fmod._record_skip(_FS_MOD, _missing("aiofiles"))
+
+        # (a) frozen / zipapp / .pyc-only module: no source origin
+        no_origin = importlib.machinery.ModuleSpec(_FS_MOD, None, origin=None)
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: no_origin)
+        assert fmod.unavailable_dependency_note("fs") == ""
+        fmod._DECLARED_TYPES_CACHE.clear()
+
+        # (b) find_spec itself fails
+        def _boom(name):
+            raise _missing("parent_pkg")
+
+        monkeypatch.setattr(importlib.util, "find_spec", _boom)
+        assert fmod.unavailable_dependency_note("fs") == ""
+        fmod._DECLARED_TYPES_CACHE.clear()
+
+        # (c) source exists but does not parse
+        bad = tmp_path / "bad_l2_adapter.py"
+        bad.write_text("def broken(:\n")
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name: importlib.util.spec_from_file_location(name, str(bad)),
+        )
+        assert fmod.unavailable_dependency_note("fs") == ""
+        fmod._DECLARED_TYPES_CACHE.clear()
+
+        # (d) registration with a non-literal name (dynamic/plugin style)
+        dyn = tmp_path / "dyn_l2_adapter.py"
+        dyn.write_text("name = 'fs'\nregister_l2_adapter_type(name, object)\n")
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name: importlib.util.spec_from_file_location(name, str(dyn)),
+        )
+        assert fmod.unavailable_dependency_note("fs") == ""
+
+    def test_note_is_diagnostics_only(self):
+        """The helper never logs and never touches the registries."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import factory as fmod
+
+        fmod._record_skip(_FS_MOD, _missing("aiofiles"))
+        reg_before = dict(fmod._L2_ADAPTER_FACTORY_REGISTRY)
+        pending_before = list(fmod._PENDING_MODULES)
+
+        note = fmod.unavailable_dependency_note("fs")
+
+        assert note
+        assert dict(fmod._L2_ADAPTER_FACTORY_REGISTRY) == reg_before
+        assert list(fmod._PENDING_MODULES) == pending_before

@@ -18,7 +18,11 @@ from __future__ import annotations
 
 # Standard
 from typing import TYPE_CHECKING, Callable, Optional
+import ast
 import importlib
+import importlib.util
+import pathlib
+import sys
 
 if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import (
@@ -57,6 +61,131 @@ _L2_ADAPTER_FACTORY_REGISTRY: dict[str, L2AdapterFactory] = {}
 # -----------------------------------------------------------------
 
 _PENDING_MODULES: list[str] = []
+
+# -----------------------------------------------------------------
+# Diagnostics only: module path -> rendered "ImportError text +
+# install hint".  Never read for control flow.  Bulk enumeration
+# drains _PENDING_MODULES, so the reason must outlive it; the note
+# is attached to the raised exception (see
+# unavailable_dependency_note), not logged at WARNING.
+# -----------------------------------------------------------------
+
+_SKIPPED_IMPORTS: dict[str, str] = {}
+
+# Cache of AST-extracted literal type names per module.  Only the
+# failure path consults it, so enumeration stays cheap.
+_DECLARED_TYPES_CACHE: dict[str, tuple[str, ...]] = {}
+
+# Import root -> distribution, verified against requirements/common.txt
+# (aiofiles, awscrt, google-api-core, google-cloud-bigtable are core).
+_CORE_DEP_ROOTS = {
+    "aiofiles": "aiofiles",
+    "awscrt": "awscrt",
+    # "google" is a namespace package, not a distribution name.
+    "google": "google-cloud-bigtable",
+}
+
+# Import root -> optional extra that really exists (requirements/nixl.txt).
+_EXTRA_ROOTS = {"nixl": "lmcache[nixl]"}
+
+
+def _classify_and_hint(exc: ImportError) -> str:
+    """Repo-facts install hint; "" when not a missing third-party package."""
+    name = getattr(exc, "name", None)
+    if not name:
+        # Explicitly raised ImportError: there is no missing module to name.
+        return ""
+    root = name.split(".")[0]
+    if root == "lmcache":
+        # First-party compiled extension: pip cannot provide it.
+        return (
+            " LMCache native extension is missing; rebuild/reinstall LMCache"
+            " (e.g. pip install -e .)."
+        )
+    if not isinstance(exc, ModuleNotFoundError) or root in sys.modules:
+        # Circular import, ABI mismatch or too-old version of an already
+        # imported package: not a missing distribution, so suggest nothing.
+        return ""
+    if root in _CORE_DEP_ROOTS:
+        dist = _CORE_DEP_ROOTS[root]
+        if root == "google":
+            return (
+                " google-cloud-bigtable / google-api-core are core LMCache"
+                " requirements; your install is incomplete -- reinstall"
+                " LMCache."
+            )
+        return (
+            " %s is a core LMCache requirement; reinstall LMCache or run:"
+            " pip install %s." % (dist, dist)
+        )
+    if root in _EXTRA_ROOTS:
+        return " Install the optional extra: pip install %s." % _EXTRA_ROOTS[root]
+    # Unknown root: never guess a pip target or an extra that may not exist.
+    return " Install the distribution providing %r." % name
+
+
+def _record_skip(mod_path: str, exc: ImportError) -> None:
+    """Remember why *mod_path* could not be imported (diagnostics only)."""
+    _SKIPPED_IMPORTS[mod_path] = "%s.%s" % (exc, _classify_and_hint(exc))
+
+
+def _declared_types(mod_path: str) -> tuple[str, ...]:
+    """Literal type names a module registers, via AST (never imports it).
+
+    Returns () when the source is unknowable (no .py origin, unreadable or
+    unparsable): such a module must not contribute a note, so a typo is never
+    reported as a missing dependency.
+    """
+    if mod_path in _DECLARED_TYPES_CACHE:
+        return _DECLARED_TYPES_CACHE[mod_path]
+    names: list[str] = []
+    try:
+        # The parent package is already imported; this does not import the
+        # failing module itself.
+        spec = importlib.util.find_spec(mod_path)
+        if spec and spec.origin and spec.origin.endswith(".py"):
+            tree = ast.parse(pathlib.Path(spec.origin).read_text())
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id
+                    in ("register_l2_adapter_type", "register_l2_adapter_factory")
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                ):
+                    names.append(node.args[0].value)
+    except (OSError, SyntaxError, ValueError, ImportError, AttributeError):
+        names = []
+    result = tuple(dict.fromkeys(names))
+    _DECLARED_TYPES_CACHE[mod_path] = result
+    return result
+
+
+def unavailable_dependency_note(name: str) -> str:
+    """Soft, factual note iff a skipped module declares *name*; else "".
+
+    Pure diagnostics: no logging, no control-flow effect.  Appended to the
+    raised exception message by config.py / ensure_adapter_loaded so the real
+    cause is visible on every CLI path regardless of log level.  Never claims
+    the name is valid: a typo, an unknown or non-str name, or an unknowable
+    module source all yield "".
+    """
+    if not isinstance(name, str):
+        return ""
+    # Snapshot the keys: another thread may record a skip while we format.
+    mods = sorted(m for m in list(_SKIPPED_IMPORTS) if name in _declared_types(m))
+    if not mods:
+        return ""
+    detail = "; ".join(
+        "%s: %s" % (m.rsplit(".", 1)[-1], _SKIPPED_IMPORTS[m]) for m in mods
+    )
+    return (
+        " Note: L2 adapter type %r is provided by %s, which failed to import"
+        " (%s). Fix the dependency and restart the process."
+        % (name, ", ".join(m.rsplit(".", 1)[-1] for m in mods), detail)
+    )
 
 
 def register_l2_adapter_factory(
@@ -106,7 +235,9 @@ def ensure_adapter_loaded(name: str) -> None:
     Raises:
         ImportError: If a module fails to import due to
             a missing third-party dependency **and** it
-            was the last candidate.
+            was the last candidate.  When a skipped module
+            declares *name*, the message also carries
+            :func:`unavailable_dependency_note`.
     """
     if name in _L2_ADAPTER_FACTORY_REGISTRY:
         return
@@ -117,6 +248,7 @@ def ensure_adapter_loaded(name: str) -> None:
         try:
             importlib.import_module(mod_path)
         except ImportError as exc:
+            _record_skip(mod_path, exc)
             logger.debug(
                 "Skipping module %s (import failed: %s)",
                 mod_path,
@@ -126,21 +258,38 @@ def ensure_adapter_loaded(name: str) -> None:
             continue
         # Check if the name is now registered
         if name in _L2_ADAPTER_FACTORY_REGISTRY:
+            _SKIPPED_IMPORTS.pop(mod_path, None)
             return
 
     # If we exhausted all pending modules and still
     # didn't find the name, the last ImportError (if
     # any) might be the root cause.
     if last_err is not None and name not in _L2_ADAPTER_FACTORY_REGISTRY:
+        note = unavailable_dependency_note(name)
+        if note:
+            # Enrich the very same exception object in place: its type,
+            # identity, .name/.path and traceback are unchanged.  This
+            # raise is the exit shared by both CLI paths when pending
+            # modules were not drained yet.  Both args[0] and .msg must
+            # be updated: CPython's ImportError.__str__ renders .msg (not
+            # args[0]) whenever .name is set, i.e. for the usual
+            # ModuleNotFoundError case.
+            message = str(last_err) + note
+            last_err.args = (message,) + tuple(last_err.args[1:])
+            last_err.msg = message
         raise last_err
 
 
 def load_all_adapters() -> None:
     """Attempt each currently pending adapter module for CLI enumeration.
 
-    Missing dependencies are skipped. Import-time ``TypeError`` failures,
-    such as incompatible protobuf descriptors, are logged and left pending
-    so explicit adapter loading still raises the original error.
+    Missing dependencies and import-time ``TypeError`` failures are skipped
+    quietly (DEBUG) during enumeration -- which also runs for ``--help``,
+    where uninstalled optional backends must not warn.  Skips are recorded so
+    a later explicit lookup can attach the real cause to the raised exception
+    (:func:`unavailable_dependency_note`).  ``TypeError`` modules are left
+    pending so explicit loading still raises the original error.  Other
+    exceptions propagate.
 
     Returns:
         None. Successfully imported modules populate the registries.
@@ -149,16 +298,22 @@ def load_all_adapters() -> None:
         mod_path = _PENDING_MODULES.pop(0)
         try:
             importlib.import_module(mod_path)
-        except ImportError:
+        except ImportError as exc:
+            _record_skip(mod_path, exc)
             logger.debug(
-                "Skipping module %s during bulk load",
+                "Skipping module %s during bulk load: %s",
                 mod_path,
+                exc,
             )
         except TypeError:
-            logger.exception(
-                "Skipping incompatible module %s during bulk load", mod_path
+            logger.debug(
+                "Skipping incompatible module %s during bulk load",
+                mod_path,
+                exc_info=True,
             )
             _PENDING_MODULES.append(mod_path)
+        else:
+            _SKIPPED_IMPORTS.pop(mod_path, None)
 
 
 def get_all_registered_names() -> list[str]:
