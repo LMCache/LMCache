@@ -9,6 +9,7 @@ Tests are written against the StorePolicy contract defined in store_policy.py.
 from typing import cast
 
 # Third Party
+from prometheus_client import REGISTRY
 import pytest
 
 # First Party
@@ -21,6 +22,7 @@ from lmcache.v1.distributed.api import (
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
+from lmcache.v1.distributed.storage_controllers.p2p_store_policy import P2PStorePolicy
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     DefaultStorePolicy,
     create_store_policy,
@@ -262,3 +264,58 @@ class TestP2PStorePolicyDeletions:
         result = policy.select_l1_deletions(keys, adapter)
 
         assert result == (keys if deleted else [])
+
+
+@pytest.mark.parametrize(
+    ("hint", "expected"),
+    [
+        ("decode-b", 1),
+        ("10.0.0.2", 2),
+        ("10.0.0.1", None),
+        ("gone", None),
+        ("10.0.0.3", 0),
+    ],
+)
+def test_p2p_store_to(hint: str, expected: int | None) -> None:
+    """IDs win over IPs. Ambiguous and stale hints never spill to another peer."""
+    peers = [
+        L2AdapterDescriptor(
+            index=i,
+            config=P2PL2AdapterConfig(
+                peer_mq_server_url=f"grpc://10.0.0.{ip}:{5000 + i}",
+                peer_transfer_channel_server_url=f"peer{i}:7600",
+                write_enabled=True,
+                peer_instance_id=name,
+            ),
+        )
+        for i, (name, ip) in enumerate(
+            [("10.0.0.3", 1), ("decode-b", 1), ("c", 2), ("d", 3)]
+        )
+    ]
+    policy = make_p2p_policy(900)
+    assert isinstance(policy, P2PStorePolicy)
+    keys = [make_object_key(i) for i in range(2)]
+
+    def count() -> float:
+        return (
+            REGISTRY.get_sample_value(
+                "lmcache_mp_p2p_store_to_unmatched_chunks_total",
+                {"model": "test_model"},
+            )
+            or 0
+        )
+
+    before = count()
+    targets = policy.select_store_targets(keys, peers, store_to=hint)
+    assert targets == ({} if expected is None else {expected: keys})
+    assert count() - before == (2 if expected is None else 0)
+    assert policy.select_store_targets(keys, peers) == {0: keys}
+
+
+def test_p2p_store_to_disabled() -> None:
+    """A read-only peer cannot receive a hinted store."""
+    policy = make_p2p_policy(1000)
+    assert isinstance(policy, P2PStorePolicy)
+    assert not policy.select_store_targets(
+        [make_object_key(0)], [make_peer_descriptor(0, False)], store_to="peer0"
+    )

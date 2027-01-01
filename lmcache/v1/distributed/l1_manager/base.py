@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import count
 import threading
+import time
 import weakref
 
 # First Party
@@ -94,6 +95,9 @@ class L1ObjectState:
 
     is_temporary: bool
     """ Whether the object is temporary (need to be deleted after read). """
+
+    reserved_at: float = 0.0
+    """Monotonic time of the current write reservation."""
 
     staging_charge: int = 0
     """ Bytes added to the staging counter while the object is staged.
@@ -220,6 +224,7 @@ class BaseL1Manager(L1ManagerInterface):
         self._staging: dict[ObjectKey, dict[str, L1ObjectState]] = {}
         # Bytes held by staging objects (kept in sync with ``_staging``).
         self._staging_bytes: int = 0
+        self._staged_by_tag: dict[str, int] = {}
         # Objects a prefetch read-locked for a request that has not consumed
         # them yet.
         self._prefetch_locked: dict[ObjectKey, L1ObjectState] = {}
@@ -554,6 +559,7 @@ class BaseL1Manager(L1ManagerInterface):
                     tag,
                 )
                 staged.write_lock.lock()
+                staged.reserved_at = time.monotonic()
                 staged.is_temporary = is_temp
                 ret[key] = (L1Error.SUCCESS, staged.memory_obj)
                 successful_keys.append(key)
@@ -606,6 +612,30 @@ class BaseL1Manager(L1ManagerInterface):
             )
         )
         return ret
+
+    def has_staged_writes(self, tag: str) -> bool:
+        """Check for staged writes without taking the L1 lock."""
+        return tag in self._staged_by_tag
+
+    def has_unfinished_write(
+        self, keys: list[ObjectKey], tag: str, max_age_s: float
+    ) -> bool:
+        """Check for a recent live reservation on a missing key without waiting.
+
+        The unlocked fast negative is advisory, like a lookup immediately
+        before a new reservation. Confirm positives under the manager lock.
+        """
+        if tag not in self._staged_by_tag:
+            return False
+        with self._lock:
+            cutoff = time.monotonic() - max_age_s
+            return any(
+                key not in self._objects
+                and (entry := self._get_staging(key, tag)) is not None
+                and entry.reserved_at > cutoff
+                and entry.write_lock.is_locked()
+                for key in keys
+            )
 
     @l1_mgr_synchronized
     def finish_write(
@@ -1109,6 +1139,7 @@ class BaseL1Manager(L1ManagerInterface):
             self._memory_manager.free(all_memory_objs)
             self._objects.clear()
             self._staging.clear()
+            self._staged_by_tag.clear()
             self._staging_bytes = 0
             self._prefetch_locked.clear()
 
@@ -1215,6 +1246,8 @@ class BaseL1Manager(L1ManagerInterface):
     def _put_staging(self, key: ObjectKey, tag: str, entry: L1ObjectState) -> None:
         """Store ``entry`` as ``tag``'s staging object for ``key``."""
         self._staging.setdefault(key, {})[tag] = entry
+        entry.reserved_at = time.monotonic()
+        self._staged_by_tag[tag] = self._staged_by_tag.get(tag, 0) + 1
         entry.staging_charge = entry.memory_obj.get_size()
         self._staging_bytes += entry.staging_charge
 
@@ -1225,6 +1258,9 @@ class BaseL1Manager(L1ManagerInterface):
         """
         per_tag = self._staging[key]
         entry = per_tag.pop(tag)
+        self._staged_by_tag[tag] -= 1
+        if not self._staged_by_tag[tag]:
+            del self._staged_by_tag[tag]
         if not per_tag:
             del self._staging[key]
         self._staging_bytes -= entry.staging_charge

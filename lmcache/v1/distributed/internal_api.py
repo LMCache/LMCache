@@ -271,6 +271,27 @@ class QuotaEntry:
     limit_bytes: int
 
 
+# Keeps peer writes apart from this server's own stores. A peer's commit can
+# arrive after its reservation expired, and must not act on a local store that
+# reserved the key since.
+P2P_WRITER_TAG = "p2p"
+
+
+@runtime_checkable
+class PendingWriteProbe(Protocol):
+    """Optional staging visibility for controllers coordinating peer pushes."""
+
+    def has_staged_writes(self, tag: str) -> bool:
+        """Cheap negative check before walking a request's rows."""
+        ...
+
+    def has_unfinished_write(
+        self, keys: list[ObjectKey], tag: str, max_age_s: float
+    ) -> bool:
+        """Whether a missing key has a live reservation younger than max_age_s."""
+        ...
+
+
 @frozen_interface
 @runtime_checkable
 class L1ManagerInterface(Protocol):

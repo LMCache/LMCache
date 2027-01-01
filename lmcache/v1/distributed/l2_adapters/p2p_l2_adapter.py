@@ -36,6 +36,7 @@ from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, cast
+from urllib.parse import urlsplit
 import functools
 import itertools
 import threading
@@ -136,6 +137,7 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
     - peer_transfer_channel_server_url: the peer's transfer-channel server url.
     - lookup_timeout_s: deadline for a lookup result before it counts as a miss.
     - load_timeout_s: deadline for a load before it counts as a failure.
+    - peer_instance_id: optional exact destination for router-directed stores.
     - write_enabled: store objects into the peer's L1; off makes stores no-ops.
     - store_timeout_s: deadline for a store before it counts as a failure.
     - write_l1_usage_threshold: used fraction of the local DRAM L1 at which
@@ -155,8 +157,16 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
         store_timeout_s: float = 10.0,
         write_l1_usage_threshold: float = 0.7,
         read_ttl_s: float = 300.0,
+        peer_instance_id: str | None = None,
     ) -> None:
         super().__init__(peer_mq_server_url, lookup_timeout_s)
+        self.peer_instance_id = peer_instance_id
+        endpoint = (
+            peer_mq_server_url
+            if "://" in peer_mq_server_url
+            else "//" + peer_mq_server_url
+        )
+        self.peer_host = urlsplit(endpoint).hostname
         self.read_ttl_s = read_ttl_s
         self.peer_transfer_channel_server_url = peer_transfer_channel_server_url
         self.load_timeout_s = load_timeout_s
@@ -196,6 +206,9 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
         if not isinstance(load_timeout_s, (int, float)) or load_timeout_s <= 0:
             raise ValueError("load_timeout_s must be a positive number")
 
+        peer_instance_id = d.get("peer_instance_id")
+        if peer_instance_id is not None and not isinstance(peer_instance_id, str):
+            raise ValueError("peer_instance_id must be a string")
         write_enabled = d.get("write_enabled", False)
         if not isinstance(write_enabled, bool):
             raise ValueError("write_enabled must be a boolean")
@@ -216,6 +229,7 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
             lookup_timeout_s=float(lookup_timeout_s),
             load_timeout_s=float(load_timeout_s),
             write_enabled=write_enabled,
+            peer_instance_id=peer_instance_id,
             store_timeout_s=float(store_timeout_s),
             write_l1_usage_threshold=float(write_l1_usage_threshold),
         )
@@ -231,6 +245,7 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
             "(optional, default 10)\n"
             "- load_timeout_s (float): load deadline in seconds "
             "(optional, default 10)\n"
+            "- peer_instance_id (str): optional router destination ID\n"
             "- write_enabled (bool): store objects into the peer's L1 "
             "(optional, default false)\n"
             "- store_timeout_s (float): store deadline in seconds "
