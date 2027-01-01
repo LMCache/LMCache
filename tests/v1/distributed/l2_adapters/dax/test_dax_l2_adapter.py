@@ -7,6 +7,7 @@ Tests for the DAX MP L2 adapter.
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, cast
+import ctypes
 import mmap
 import os
 import select
@@ -1469,3 +1470,123 @@ def test_storage_manager_dax_adapter_uses_global_l2_eviction(tmp_path):
         assert adapter.get_usage().usage_fraction == pytest.approx(1.0)
     finally:
         sm.close()
+
+
+def test_dax_core_put_rejects_force_canceled_inflight_write(tmp_path: Path) -> None:
+    """A concurrent put over a force-canceled in-flight write must return False
+    instead of reporting a false no-op success while the canceled write drains."""
+    path = tmp_path / "dax-cancel.bin"
+    path.write_bytes(bytes(4096))
+    core = DaxCore[str](device_path=str(path), max_dax_size_bytes=4096, slot_bytes=64)
+    entered = threading.Event()
+    release = threading.Event()
+    obj1 = create_memory_obj(shape=torch.Size([8]), dtype=torch.uint8, fill_value=1)
+    obj2 = create_memory_obj(shape=torch.Size([8]), dtype=torch.uint8, fill_value=2)
+
+    def slow_writer(_offset: int, memory_obj, size: int) -> None:
+        entered.set()
+        assert release.wait(5)
+        ctypes.memmove(
+            ctypes.c_void_p(core.base_ptr + _offset),
+            ctypes.c_void_p(memory_obj.data_ptr),
+            size,
+        )
+
+    first_result: list[bool] = []
+    try:
+        thread = threading.Thread(
+            target=lambda: first_result.append(
+                core.put_one("k1", obj1, writer=slow_writer)
+            )
+        )
+        thread.start()
+        assert entered.wait(5)
+
+        assert core.delete_many(["k1"], force=True) == [True]
+        assert core.put_many(["k1"], [obj2]) == [False]
+        assert not core.put_one("k1", obj2)
+
+        release.set()
+        thread.join(timeout=5)
+        assert first_result == [False]
+        assert core.exists_many(["k1"]) == [False]
+
+        # Once the canceled write finishes and reclaims its slot, a retry succeeds.
+        assert core.put_one("k1", obj2)
+        assert core.exists_many(["k1"]) == [True]
+        dst = create_memory_obj(shape=torch.Size([8]), dtype=torch.uint8, fill_value=0)
+        try:
+            assert core.load_many_into(["k1"], [dst]) == [True]
+            assert dst.tensor is not None and obj2.tensor is not None
+            assert torch.equal(dst.tensor, obj2.tensor)
+        finally:
+            dst.ref_count_down()
+    finally:
+        release.set()
+        obj1.ref_count_down()
+        obj2.ref_count_down()
+        core.close()
+
+
+def test_dax_core_put_reserved_from_ptr_reports_copy_failed_on_canceled_inflight(
+    tmp_path: Path,
+) -> None:
+    """put_reserved_from_ptr must not report INFLIGHT when the in-flight entry
+    was force-canceled; after the slot is reclaimed a retry succeeds."""
+    path = tmp_path / "dax-cancel-ptr.bin"
+    path.write_bytes(bytes(4096))
+    core = DaxCore[str](device_path=str(path), max_dax_size_bytes=4096, slot_bytes=64)
+    entered = threading.Event()
+    release = threading.Event()
+    obj1 = create_memory_obj(shape=torch.Size([8]), dtype=torch.uint8, fill_value=3)
+    src = torch.full((64,), 7, dtype=torch.uint8)
+
+    def slow_writer(_offset: int, memory_obj, size: int) -> None:
+        entered.set()
+        assert release.wait(5)
+        ctypes.memmove(
+            ctypes.c_void_p(core.base_ptr + _offset),
+            ctypes.c_void_p(memory_obj.data_ptr),
+            size,
+        )
+
+    try:
+        thread = threading.Thread(
+            target=lambda: core.put_one("k1", obj1, writer=slow_writer)
+        )
+        thread.start()
+        assert entered.wait(5)
+
+        assert core.delete_many(["k1"], force=True) == [True]
+        assert (
+            core.put_reserved_from_ptr(
+                "k1",
+                src.data_ptr(),
+                64,
+                torch.Size([64]),
+                torch.uint8,
+                MemoryFormat.KV_2LTD,
+                None,
+            )
+            is DaxPutFromPtrResult.COPY_FAILED
+        )
+
+        release.set()
+        thread.join(timeout=5)
+        assert (
+            core.put_reserved_from_ptr(
+                "k1",
+                src.data_ptr(),
+                64,
+                torch.Size([64]),
+                torch.uint8,
+                MemoryFormat.KV_2LTD,
+                None,
+            )
+            is DaxPutFromPtrResult.INSERTED
+        )
+        assert core.exists_many(["k1"]) == [True]
+    finally:
+        release.set()
+        obj1.ref_count_down()
+        core.close()

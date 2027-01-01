@@ -446,7 +446,10 @@ class DaxCore(Generic[KeyT]):
                 return DaxPutFromPtrResult.CLOSED
             if key in self._index:
                 return DaxPutFromPtrResult.ALREADY_EXISTS
-            if key in self._inflight:
+            inflight = self._inflight.get(key)
+            if inflight is not None:
+                if inflight.canceled:
+                    return DaxPutFromPtrResult.COPY_FAILED
                 return DaxPutFromPtrResult.INFLIGHT
 
             try:
@@ -925,7 +928,12 @@ class DaxCore(Generic[KeyT]):
             if self._closing or self._closed:
                 return None
 
-            if key in self._index or key in self._inflight:
+            if key in self._index:
+                return True
+            inflight = self._inflight.get(key)
+            if inflight is not None:
+                if inflight.canceled:
+                    return None
                 return True
 
             try:
