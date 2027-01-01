@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in periodic INFO logging of L0<->L1 transfer stats, grouped by device.
+"""Opt-in transfer stats and L2 lookup coverage logging.
 
 Enabled via ``--enable-extra-logging``.  Accumulates per-device window and
 cumulative stats from ``MP_STORE_*`` / ``MP_RETRIEVE_*`` events and emits a
@@ -81,6 +81,7 @@ class ExtraStatsLoggingSubscriber(EventSubscriber):
             EventType.MP_STORE_END: self._on_store_end,
             EventType.MP_RETRIEVE_START: self._on_retrieve_start,
             EventType.MP_RETRIEVE_END: self._on_retrieve_end,
+            EventType.L2_PREFETCH_LOOKUP_COMPLETED: self._on_l2_lookup_completed,
             EventType.L1_EVICTION_LOOP_TICK: self._on_tick,
         }
 
@@ -110,6 +111,13 @@ class ExtraStatsLoggingSubscriber(EventSubscriber):
 
     def _on_tick(self, event: Event) -> None:
         self._maybe_flush()
+
+    def _on_l2_lookup_completed(self, event: Event) -> None:
+        logger.debug(
+            "L2 prefetch lookup completed: request %d, coverage_lead_ms=%s",
+            event.metadata["request_id"],
+            event.metadata["coverage_lead_ms"],
+        )
 
     @staticmethod
     def _correlation_key(event: Event) -> tuple[str, str] | None:

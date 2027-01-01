@@ -25,6 +25,7 @@ import enum
 import itertools
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -418,26 +419,23 @@ def _build_request(
     )
 
 
-def _needs_l2_lookup(
+def _has_full_lookup_coverage(
     key_groups: list[GroupedObjectKeys],
-    l1_locked_keys: MapState,
+    found: Bitmap2D,
     fetching_policy: FetchingPolicy,
 ) -> bool:
-    """Return whether to look up L2, i.e. L1 alone does not serve the whole request.
+    """Return whether lookup results cover the whole request.
 
-    Under ``"prefix"``, L1 alone serves it when the cells L1 holds fold to a
-    hit over every chunk; under ``"full"`` and ``"whole_chunk"``, when L1
-    holds every cell. L1 hits are always planned from L1, so L2 cannot add to
-    such a request.
+    A prefix can cover every chunk even when an older cell in a
+    sliding-window group is absent. Other policies require every cell.
     """
-    l1_found = _merged_or_zeros(l1_locked_keys, key_groups)
     num_chunks = len(key_groups[0].keys)
     if fetching_policy == "full" or fetching_policy == "whole_chunk":
-        return l1_found.popcount() < len(key_groups) * num_chunks
+        return found.popcount() == len(key_groups) * num_chunks
     hit_length, _retain = fold_unfold_grouped(
-        l1_found.to_list(), [group.sliding_window_size for group in key_groups]
+        found.to_list(), [group.sliding_window_size for group in key_groups]
     )
-    return hit_length < num_chunks
+    return hit_length == num_chunks
 
 
 # Class definitions
@@ -512,6 +510,7 @@ class InFlightPrefetchRequest:
     # Every cell an allowed L1 held or an L2 lookup pinned, recorded before
     # the plan trims anything; reported as found_cells at finish.
     found_cells: Bitmap2D = field(init=False)
+    full_lookup_coverage_ns: int | None = None
 
     # private fields
     _flattened_keys: list[ObjectKey] = field(init=False, repr=False)
@@ -1124,7 +1123,13 @@ class PrefetchController(StorageControllerInterface):
             self._abort_request(request)
             return
         if request.phase == PrefetchPhase.LOOKUP:
+            track_coverage = self._event_bus.has_subscribers(
+                EventType.L2_PREFETCH_LOOKUP_COMPLETED
+            )
+            pending = len(request.inflight_lookup_tasks)
             self._poll_lookup_results(request, phase_adapters)
+            if track_coverage and pending != len(request.inflight_lookup_tasks):
+                self._observe_lookup_coverage(request)
             if request.all_lookups_done():
                 self._report_lookup_finished(request)
                 self._transition_to_load_phase(request)
@@ -1335,9 +1340,9 @@ class PrefetchController(StorageControllerInterface):
         # from L1 alone, on this thread. The request was registered before
         # locking so a failed start can be aborted; retire it here like
         # _advance_request does.
-        if not active_adapters or not _needs_l2_lookup(
+        if not active_adapters or _has_full_lookup_coverage(
             request.key_groups,
-            request.key_states.l1_locked_keys,
+            request.found_cells,
             request.fetching_policy,
         ):
             self._report_lookup_finished(request)
@@ -1494,6 +1499,26 @@ class PrefetchController(StorageControllerInterface):
 
             # Remove the completed lookup task from inflight_lookup_tasks
             del request.inflight_lookup_tasks[adapter_idx]
+
+    def _observe_lookup_coverage(self, request: InFlightPrefetchRequest) -> None:
+        observed_ns = time.monotonic_ns()
+        if request.full_lookup_coverage_ns is None and _has_full_lookup_coverage(
+            request.key_groups, request.found_cells, request.fetching_policy
+        ):
+            request.full_lookup_coverage_ns = observed_ns
+        if request.all_lookups_done():
+            ready_ns = request.full_lookup_coverage_ns
+            self._event_bus.publish(
+                Event(
+                    event_type=EventType.L2_PREFETCH_LOOKUP_COMPLETED,
+                    metadata={
+                        "request_id": request.request_id,
+                        "coverage_lead_ms": (observed_ns - ready_ns) / 1e6
+                        if ready_ns is not None
+                        else None,
+                    },
+                )
+            )
 
     # =========================================================================
     # Load phase
