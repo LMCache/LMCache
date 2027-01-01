@@ -431,7 +431,6 @@ class ConnectorBase : public IStorageConnector {
         next_future_id_.fetch_add(1, std::memory_order_relaxed);
     auto batch_state = std::make_shared<BatchState>();
     batch_state->remaining_tiles.store(num_tiles, std::memory_order_relaxed);
-    batch_state->batch_op = op;
 
     return {batch_future_id, batch_state, num_tiles};
   }
@@ -623,9 +622,10 @@ class ConnectorBase : public IStorageConnector {
       }
     }
 
-    // check if this is the last tile to complete
+    // check if this is the last tile to complete; acq_rel, so that the last
+    // tile sees the per-key results of the others
     uint32_t tiles_left =
-        req.batch->remaining_tiles.fetch_sub(1, std::memory_order_relaxed) - 1;
+        req.batch->remaining_tiles.fetch_sub(1, std::memory_order_acq_rel) - 1;
 
     if (tiles_left == 0) {
       // last tile to finish - emit single completion for entire batch
@@ -636,12 +636,8 @@ class ConnectorBase : public IStorageConnector {
         std::lock_guard<std::mutex> lk(req.batch->err_mu);
         batch_comp.error = req.batch->first_error;
       }
-      // for batch exists and batch get, move per-key results
-      if (req.batch->batch_op == Op::BATCH_TILE_EXISTS ||
-          req.batch->batch_op == Op::BATCH_TILE_GET ||
-          req.batch->batch_op == Op::BATCH_TILE_DELETE) {
-        batch_comp.result_bytes = std::move(req.batch->per_key_results);
-      }
+      // empty for a SET, unless the connector reports what it wrote
+      batch_comp.result_bytes = std::move(req.batch->per_key_results);
       push_completion(std::move(batch_comp));
     }
   }
