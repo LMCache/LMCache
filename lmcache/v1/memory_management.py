@@ -2,7 +2,7 @@
 # Standard
 from dataclasses import dataclass
 from functools import cache, wraps
-from typing import Any, Callable, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Optional, Sequence, Tuple
 import ctypes
 import os
 import threading
@@ -21,6 +21,7 @@ from lmcache.v1.common.memory_management import (
 from lmcache.v1.common.memory_management import MemoryFormat as MemoryFormat
 from lmcache.v1.common.memory_management import MemoryObj as MemoryObj
 from lmcache.v1.common.memory_management import MemoryObjMetadata as MemoryObjMetadata
+from lmcache.v1.common.memory_management import PendingRead as PendingRead
 from lmcache.v1.common.system_detection import NUMAMapping
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.platform import current_device_spec as current_device_spec  # noqa: F401
@@ -829,18 +830,6 @@ Lease = tuple[Callable[[], bool], Callable[[], None]]
 holds, and the idempotent, nonblocking call that ends it. ``on_release`` runs
 under the L1 manager's lock on whichever thread frees the object, so it must
 never call back into an L1 manager and may only submit the owner's unlock."""
-
-
-class PendingRead(Protocol):
-    """A read a borrower started into a local device region."""
-
-    def is_finished(self) -> bool:
-        """Return whether the read stopped, successfully or not."""
-        ...
-
-    def succeeded(self) -> bool:
-        """Return whether the bytes arrived; only meaningful once finished."""
-        ...
 
 
 # A borrower's read of several objects it bound: (region_id, targets).

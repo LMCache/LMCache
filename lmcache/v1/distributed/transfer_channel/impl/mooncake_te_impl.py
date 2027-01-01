@@ -171,16 +171,23 @@ class MooncakeTeTransferChannelClient(TransferChannelClient):
         self,
         local_addresses: list[TransferChannelAddress],
         remote_addresses: list[TransferChannelAddress],
+        local_region: int | None = None,
     ) -> int:
         """Submit a write transfer from the local addresses to the remote addresses.
 
         Args:
             local_addresses: The local addresses to send from.
             remote_addresses: The remote addresses to write into.
+            local_region: Must be None (L1).
 
         Returns:
             A unique task ID for this transfer.
+
+        Raises:
+            ValueError: If local_region is not None.
         """
+        if local_region is not None:
+            raise ValueError("mooncake_te only writes from the L1 buffer")
         return self._submit_transfer("WRITE", local_addresses, remote_addresses)
 
     def _apply_polled_statuses(

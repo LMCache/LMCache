@@ -142,17 +142,21 @@ class NixlTransferChannelClient(TransferChannelClient):
         self,
         local_addresses: list[TransferChannelAddress],
         remote_addresses: list[TransferChannelAddress],
+        local_region: int | None = None,
     ) -> int:
         """Submit a write transfer from the local addresses to the remote addresses.
 
         Args:
             local_addresses: The local addresses to send from.
             remote_addresses: The remote addresses to write into.
+            local_region: Region to write from; None means L1.
 
         Returns:
             A unique task ID for this transfer.
         """
-        return self._submit_transfer("WRITE", local_addresses, remote_addresses)
+        return self._submit_transfer(
+            "WRITE", local_addresses, remote_addresses, local_region
+        )
 
     def query_status(self, task_id: int) -> TransferChannelTransferResult:
         """Query the status of a previously submitted read or write.
@@ -398,7 +402,9 @@ class NixlTransferChannelContext(TransferChannelContext):
 
         Args:
             l1_memory_desc: The description of the local L1 memory buffer to register.
-            listen_url: The URL to listen on for incoming connections.
+            listen_url: The URL to listen on for incoming connections. Empty
+                starts no server: the context then serves only its local
+                client.
             advertise_url: The URL to advertise to peers for them to connect to us.
             backends: Optional list of nixl backends to use (e.g., ["UCX"])
         """
@@ -430,13 +436,18 @@ class NixlTransferChannelContext(TransferChannelContext):
         self._clients: dict[str, NixlTransferChannelClient] = {}
         self._lock = threading.Lock()
 
-        # Exactly one server per context, bound eagerly at construction.
-        self._server = NixlTransferChannelServer(
-            listen_url=listen_url,
-            advertise_url=advertise_url,
-            l1_memory_desc=l1_memory_desc,
-            context=self,
-        )
+        # The client whose remote side is this context's own L1.
+        self._local_client: NixlTransferChannelClient | None = None
+
+        # At most one server per context, bound eagerly at construction.
+        self._server: NixlTransferChannelServer | None = None
+        if listen_url:
+            self._server = NixlTransferChannelServer(
+                listen_url=listen_url,
+                advertise_url=advertise_url,
+                l1_memory_desc=l1_memory_desc,
+                context=self,
+            )
 
     ############################################################
     # Address translation
@@ -548,7 +559,35 @@ class NixlTransferChannelContext(TransferChannelContext):
     # Server / client management
     ############################################################
     def get_transfer_channel_server(self) -> NixlTransferChannelServer:
+        """Return the server.
+
+        Raises:
+            RuntimeError: If the context was created without a listen url.
+        """
+        if self._server is None:
+            raise RuntimeError("This transfer channel context has no server")
         return self._server
+
+    def get_local_transfer_channel_client(self) -> NixlTransferChannelClient:
+        """Return the client whose remote side is this context's own L1.
+
+        The agent names itself as the remote agent, so the bytes take the
+        same transport as a transfer with a peer.
+
+        Returns:
+            The client, created on the first call.
+        """
+        with self._lock:
+            if self._local_client is None:
+                l1_descs = self.agent.deserialize_descs(self.serialized_xfer_descs)
+                self._local_client = NixlTransferChannelClient(
+                    context=self,
+                    remote_agent_name=self.agent_name,
+                    remote_dlist_handle=self.agent.prep_xfer_dlist(
+                        self.agent_name, l1_descs
+                    ),
+                )
+            return self._local_client
 
     def get_transfer_channel_client(
         self,
@@ -635,6 +674,9 @@ class NixlTransferChannelContext(TransferChannelContext):
             server = self._server
             clients = list(self._clients.values())
             self._clients.clear()
+            if self._local_client is not None:
+                clients.append(self._local_client)
+                self._local_client = None
 
         if server is not None:
             server.close()

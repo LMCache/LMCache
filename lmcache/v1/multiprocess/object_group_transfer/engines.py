@@ -14,12 +14,14 @@ import enum
 import torch
 
 # First Party
+from lmcache.v1.common.memory_management import clear_l1_region_transfers
 from lmcache.v1.distributed.api import (
     L1ManagerId,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
 )
+from lmcache.v1.distributed.internal_api import L1MemoryInfo
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -40,6 +42,7 @@ from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
     NicDmaContext,
     NicDmaEngine,
+    open_local_l1_channel,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,
@@ -59,7 +62,8 @@ class TransferEngine(enum.Enum):
     FILE_DMA = "file_dma"
     """Borrowed file, on any file system: a read into staging, then a scatter."""
     NIC_DMA = "nic_dma"
-    """Object a peer owns: a transfer-channel read into GPU memory."""
+    """Object a peer owns: a transfer-channel read into GPU memory. By
+    choice also the server's own DRAM L1, which it can write too."""
 
 
 # Where an L1's bytes are decides the engine, not the object's class.
@@ -72,6 +76,10 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
     MemoryTags(MemorySegment.CXL, MemoryResidency.SHADOW): TransferEngine.GPU_DMA,
     MemoryTags(MemorySegment.STORAGE, MemoryResidency.SHADOW): TransferEngine.FILE_DMA,
 }
+
+
+# The L1s the server gave another engine than that of their memory tags.
+_l1_engine_choices: dict[L1ManagerId, TransferEngine] = {}
 
 
 class _L1TagLookup(AttachedDMA):
@@ -90,7 +98,8 @@ _L1_TAG_LOOKUP = "l1_tag_lookup"
 def select_engine(
     cache_context: BaseCacheContext, memory_obj: MemoryObj
 ) -> TransferEngine:
-    """Return the engine for the memory tags of the object's L1.
+    """Return the engine chosen for the object's L1, else the engine for
+    the L1's memory tags.
 
     Args:
         cache_context: The transfer's cache context.
@@ -107,6 +116,9 @@ def select_engine(
     l1_manager_id = memory_obj.get_l1_manager()
     if l1_manager_id is None:
         return TransferEngine.GPU_DMA
+    chosen = _l1_engine_choices.get(l1_manager_id)
+    if chosen is not None:
+        return chosen
     lookup = cast(_L1TagLookup, cache_context.dma_context(_L1_TAG_LOOKUP))
     return ENGINE_BY_MEMORY_TAGS[lookup.l1_memory_tags[l1_manager_id]]
 
@@ -173,9 +185,9 @@ def build_dma_contexts(
             built is closed.
     """
     engines = {TransferEngine.GPU_DMA} | {
-        ENGINE_BY_MEMORY_TAGS[tags]
-        for tags in l1_memory_tags.values()
-        if tags in ENGINE_BY_MEMORY_TAGS
+        _l1_engine_choices.get(owner) or ENGINE_BY_MEMORY_TAGS[tags]
+        for owner, tags in l1_memory_tags.items()
+        if owner in _l1_engine_choices or tags in ENGINE_BY_MEMORY_TAGS
     }
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
@@ -189,6 +201,33 @@ def build_dma_contexts(
             rollback.callback(context.close)
         cache_context.attach_dma_contexts(contexts)
         rollback.pop_all()
+
+
+def use_nic_dma_for_dram_l1(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> None:
+    """Choose NIC DMA for the server's DRAM L1, for the cache contexts
+    built from now on.
+
+    The L1 is registered with a nixl transfer channel, created here unless
+    P2P already created one. Only the first local DRAM L1 with a registerable
+    buffer is chosen; other L1s keep the engine of their memory tags.
+
+    Args:
+        l1_memory: The server's L1s, in write-placement order.
+
+    Raises:
+        ValueError: If no local DRAM L1 has a registerable buffer.
+        NotImplementedError: If the existing transfer channel cannot
+            target its own L1.
+        RuntimeError: If nixl is not available.
+    """
+    owner = open_local_l1_channel(l1_memory)
+    _l1_engine_choices[owner] = TransferEngine.NIC_DMA
+
+
+def reset_l1_engine_choices() -> None:
+    """Forget the engines chosen for single L1s; a server calls it at close."""
+    _l1_engine_choices.clear()
+    clear_l1_region_transfers()
 
 
 def get_dma_context(
@@ -258,7 +297,8 @@ def run_step(
         ValueError: If an object and its region differ in size.
         NotImplementedError: If a store has an object a peer owns.
         RuntimeError: Outside retrieve_dma_contexts, if the kernels are not
-            queued on return.
+            queued on return; or if a store's write failed.
+        UnconfirmedDMAError: If a store's write may still be running.
     """
     context = get_dma_context(cache_context, engine)
     contexts = current_dma_contexts()

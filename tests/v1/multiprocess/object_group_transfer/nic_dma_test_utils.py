@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fakes for NIC DMA tests: a peer and its transfer channel, a cache
-context with real staging slots, and steps that log their kernels."""
+"""Fakes for NIC DMA tests: a peer and its transfer channel, a channel
+whose local client targets a host buffer, a cache context with real staging
+slots, and steps that log their kernels."""
 
 # Standard
+from functools import partialmethod
 from types import SimpleNamespace
 from typing import Any, Callable, Sequence
 import ctypes
@@ -14,16 +16,23 @@ import time
 import torch
 
 # First Party
+from lmcache.v1.common.transfer_channel.api import (
+    TransferChannelAddress,
+    TransferChannelTransferResult,
+)
 from lmcache.v1.distributed.api import (
     L1ManagerId,
     MemoryResidency,
     MemorySegment,
     MemoryTags,
 )
+from lmcache.v1.distributed.internal_api import L1MemoryDesc, L1MemoryInfo
 from lmcache.v1.memory_management import (
     BorrowedMemoryObj,
+    MemoryObj,
     MemoryObjMetadata,
     PendingRead,
+    TensorMemoryObj,
 )
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     StagingBuffer,
@@ -34,6 +43,8 @@ import lmcache.lmcache_native as lmcache_native
 
 CHUNK_BYTES = 64
 SHADOW_L1 = L1ManagerId(3)
+LOCAL_L1 = L1ManagerId(1)
+UNFULL_CHUNK_L1 = L1ManagerId(2)
 H2D = lmcache_native.TransferDirection.H2D
 D2H = lmcache_native.TransferDirection.D2H
 _TIMEOUT_S = 5.0
@@ -41,6 +52,21 @@ _TIMEOUT_S = 5.0
 
 # The L1 tags of a server whose only L1 is the DRAM shadow.
 SHADOW_L1_TAGS = {SHADOW_L1: MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW)}
+
+
+# A server with a DRAM L1 and an unfull-chunk L1, both local DRAM.
+LOCAL_L1_TAGS = {
+    LOCAL_L1: MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+    UNFULL_CHUNK_L1: MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+}
+# What describe_l1_memory reports for LOCAL_L1.
+LOCAL_L1_MEMORY = {
+    LOCAL_L1: L1MemoryInfo(
+        memory_tags=MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL),
+        memory_desc=L1MemoryDesc(ptr=4096, size=8192, align_bytes=64),
+        read_ttl_seconds=1,
+    )
+}
 
 
 def wait_until(condition: Callable[[], bool]) -> None:
@@ -165,6 +191,89 @@ class FakeTransport:
         return read
 
 
+class FakeLocalChannel(FakeTransport):
+    """A transfer channel and its local client: reads and writes between a
+    registered region and a host buffer that stands for the L1. The test
+    finishes each task by hand; success moves the bytes."""
+
+    def __init__(self, log: list[Any]) -> None:
+        super().__init__(log)
+        self.l1 = torch.zeros(16 * CHUNK_BYTES, dtype=torch.uint8)
+        # Per task: (kind, region, [(staging offset, L1 offset, size)]).
+        self.tasks: list[tuple[str, int, list[tuple[int, int, int]]]] = []
+        self._results: dict[int, bool] = {}
+        # Set to have query_status raise.
+        self.status_raises = False
+
+    def get_local_transfer_channel_client(self) -> "FakeLocalChannel":
+        return self
+
+    def local_obj(self, chunk: int, owner: L1ManagerId = LOCAL_L1) -> MemoryObj:
+        """An object at L1 chunk number chunk, owned by owner."""
+        offset = chunk * CHUNK_BYTES
+        meta = MemoryObjMetadata(
+            torch.Size([CHUNK_BYTES]), torch.uint8, offset, CHUNK_BYTES, 1
+        )
+        obj = TensorMemoryObj(self.l1[offset : offset + CHUNK_BYTES], meta, None)
+        obj.set_l1_manager(owner)
+        return obj
+
+    def _submit(
+        self,
+        kind: str,
+        local_addresses: list[TransferChannelAddress],
+        remote_addresses: list[TransferChannelAddress],
+        local_region: int,
+    ) -> int:
+        spans = [
+            (local.offset, remote.offset, remote.size)
+            for local, remote in zip(local_addresses, remote_addresses, strict=True)
+        ]
+        with self._lock:
+            self.tasks.append((kind, local_region, spans))
+        self._log.append(kind)
+        return len(self.tasks) - 1
+
+    submit_read = partialmethod(_submit, "read")
+    submit_write = partialmethod(_submit, "write")
+
+    def query_status(self, task_id: int) -> TransferChannelTransferResult:
+        if self.status_raises:
+            raise OSError("transport error")
+        with self._lock:
+            if task_id not in self._results:
+                return TransferChannelTransferResult(finished=False)
+            count = len(self.tasks[task_id][2])
+            return TransferChannelTransferResult(
+                finished=True, succeeded_mask=[self._results[task_id]] * count
+            )
+
+    def cancel(self, task_id: int) -> bool:
+        return False
+
+    def finish(self, task_id: int, succeeded: bool) -> None:
+        """Stop a task; on success its bytes moved."""
+        kind, region, spans = self.tasks[task_id]
+        # A deregistered region's memory may be gone.
+        if succeeded and region in self.regions:
+            base = self.regions[region][0]
+            for staging_offset, l1_offset, nbytes in spans:
+                staging, l1 = base + staging_offset, self.l1.data_ptr() + l1_offset
+                if kind == "read":
+                    ctypes.memmove(staging, l1, nbytes)
+                else:
+                    ctypes.memmove(l1, staging, nbytes)
+        self._log.append("landed")
+        with self._lock:
+            self._results.setdefault(task_id, succeeded)
+
+    def wait_for_tasks(self, count: int) -> list[int]:
+        """Return the task ids once count were submitted."""
+        wait_until(lambda: len(self.tasks) >= count)
+        assert len(self.tasks) == count
+        return list(range(count))
+
+
 class FakeKernelEvent:
     """A completion event the test completes by hand."""
 
@@ -230,7 +339,7 @@ class FakeCacheContext:
 
 
 def chunk_step(
-    objs: Sequence[BorrowedMemoryObj],
+    objs: Sequence[MemoryObj],
     log: list[Any],
     block_ids: list[torch.Tensor] | None = None,
     skipped: int = 0,
@@ -269,6 +378,23 @@ def chunk_step(
         staging_regions,
         launch_kernels,
         direction,
+    )
+
+
+def gather_step(obj: MemoryObj, fill: int, log: list[Any]) -> StepTransfer:
+    """A store step of one full chunk: its kernels fill the chunk's staging
+    with the byte fill and log "gathered"."""
+
+    def launch_kernels(staging: StagingBuffer, ids: list[torch.Tensor]) -> None:
+        staging.get_temp_kernel_group_buffer(0, 0).fill_(fill)
+        log.append("gathered")
+
+    return StepTransfer(
+        [obj],
+        [torch.arange(1)],
+        lambda staging: [staging.get_temp_object_group_buffer(0, 0)],
+        launch_kernels,
+        D2H,
     )
 
 

@@ -3,13 +3,18 @@
 
 No stream waits for the reads: a wave's kernels are queued once the host
 sees its reads finish. See docs/design/v1/distributed/l2_adapters/.
+
+A store gathers a step into staging and writes it to its objects, waiting
+for both. The context moves any object through its read_many and
+write_many; open_local_l1_channel gives them to the server's DRAM L1. See
+docs/design/v1/multiprocess/object_group_transfer/nic_dma_write.md.
 """
 
 # Standard
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Callable, Sequence, cast
+from typing import Callable, Mapping, Sequence
 import threading
 import time
 
@@ -19,8 +24,21 @@ import torch
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
-from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj, PendingRead
+from lmcache.v1.common.memory_management import set_l1_region_transfers
+from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryResidency,
+    MemorySegment,
+    MemoryTags,
+)
+from lmcache.v1.distributed.internal_api import L1MemoryInfo
+from lmcache.v1.distributed.transfer_channel import (
+    get_transfer_channel_context,
+    initialize_transfer_channel_context,
+)
+from lmcache.v1.distributed.transfer_channel.abstract import TransferChannelClient
+from lmcache.v1.memory_management import MemoryObj, PendingRead
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
@@ -29,11 +47,16 @@ from lmcache.v1.multiprocess.object_group_transfer.base_dma import DMAEngine
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
     DMAContext,
     DMAFlushResult,
+    UnconfirmedDMAError,
     current_dma_contexts,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 from lmcache.v1.platform.base.dma_resources import SlotStaging
-from lmcache.v1.platform.stream import CompletionEvent, record_completion_event
+from lmcache.v1.platform.stream import (
+    CompletionEvent,
+    record_completion_event,
+    synchronize_stream,
+)
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
@@ -46,6 +69,14 @@ _POLL_MAX_S = 200e-6
 # Staging that a closed context could not release: a read or kernel may still
 # use it, so it is never freed.
 _UNRELEASED_STAGING: list[SlotStaging] = []
+# A local read or write is cancelled after this long.
+LOCAL_TRANSFER_TIMEOUT_S = 30.0
+# A store waits this long for a free staging half and for its write, which
+# is cancelled earlier: past it the write is unconfirmed.
+_STORE_WAIT_S = 35.0
+# Pause between a store's polls of its write or of a busy staging half.
+_STORE_POLL_S = 20e-6
+_LOCAL_DRAM = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 
 
 class NicDmaEngine(DMAEngine):
@@ -183,8 +214,8 @@ class _Wave:
         steps: Each step with its slot view.
         reads: (read, objects), one per source.
         event: Recorded after its kernels; None if none were queued.
-        abandoned: A read outlived its lease and has not stopped, or the
-            wave failed on the watcher thread.
+        abandoned: A read outlived its lease and has not stopped, the wave
+            failed on the watcher thread, or it is a store that failed.
         retired: Its reads or kernels are in an unknown state: the half is
             never reused and the staging stays registered.
     """
@@ -192,9 +223,7 @@ class _Wave:
     retrieve: _Retrieve
     half: int
     steps: list[tuple[StepTransfer, _SlotView]]
-    reads: list[tuple[PendingRead, list[BorrowedMemoryObj]]] = field(
-        default_factory=list
-    )
+    reads: list[tuple[PendingRead, list[MemoryObj]]] = field(default_factory=list)
     event: CompletionEvent | None = None
     abandoned: bool = False
     retired: bool = False
@@ -223,6 +252,9 @@ class NicDmaContext(DMAContext):
     overlap the other half's kernels. run_step and flush run on the cache
     context's affinity worker; a wave's kernels are queued on the engine's
     watcher thread.
+
+    A store is the other direction: _store gathers a step into a free half
+    and writes it from there with the objects' write_many.
     """
 
     def __init__(self, engine: "NicDmaEngine", cache_context: BaseCacheContext) -> None:
@@ -265,21 +297,28 @@ class NicDmaContext(DMAContext):
         return False
 
     def run_step(self, step: StepTransfer) -> None:
-        """Keep a retrieve step, with a copy of its block ids, for flush.
+        """Keep a retrieve step, with a copy of its block ids, for flush;
+        store a step and wait for it.
 
         Args:
-            step: A step of bound borrowed objects.
+            step: A step of objects that have read_many, or write_many for
+                a store.
 
         Raises:
-            NotImplementedError: If the step is a store.
-            RuntimeError: Outside retrieve_dma_contexts, or after close.
+            NotImplementedError: If a store's objects have no write_many.
+            RuntimeError: Outside retrieve_dma_contexts, or after close; or
+                if a store's write failed or no staging half frees up.
             ValueError: If an object and its region differ in size, or the
                 step does not fit half the slots.
+            UnconfirmedDMAError: If a store's write may still be running.
         """
         if step.direction != lmcache_native.TransferDirection.H2D:
-            raise NotImplementedError(
-                "This engine does not store: borrowed objects are read only"
-            )
+            if not all(obj.can_write_many for obj in step.memory_objs):
+                raise NotImplementedError(
+                    "These objects cannot be written from a device region"
+                )
+            self._store(step)
+            return
         if current_dma_contexts() is None:
             raise RuntimeError(
                 "A step of borrowed objects is queued after its transfer "
@@ -418,9 +457,7 @@ class NicDmaContext(DMAContext):
         """Undo the registration; no read may be running."""
         self._transfer_channel.deregister_memory_region(self._region_id)
 
-    def _start_read(
-        self, targets: Sequence[tuple[BorrowedMemoryObj, int]]
-    ) -> PendingRead:
+    def _start_read(self, targets: Sequence[tuple[MemoryObj, int]]) -> PendingRead:
         """Start reading objects of one source to their staging offsets."""
         # Any object of a source reads for all of them.
         return targets[0][0].read_many(self._region_id, targets)
@@ -461,7 +498,7 @@ class NicDmaContext(DMAContext):
         wave = _Wave(retrieve, half, [])
         slots = self._slots
         base = slots.buffer.data_ptr()
-        per_source: dict[str, list[tuple[BorrowedMemoryObj, int]]] = {}
+        per_source: dict[str, list[tuple[MemoryObj, int]]] = {}
         slot = half * self._half_slots
         for kept in retrieve.waiting.popleft():
             view = _SlotView(slots, slot)
@@ -469,9 +506,8 @@ class NicDmaContext(DMAContext):
             wave.steps.append((kept.step, view))
             regions = kept.step.staging_regions(view)
             for memory_obj, region in zip(kept.step.memory_objs, regions, strict=True):
-                obj = cast(BorrowedMemoryObj, memory_obj)
-                per_source.setdefault(obj.source, []).append(
-                    (obj, region.data_ptr() - base)
+                per_source.setdefault(memory_obj.source, []).append(
+                    (memory_obj, region.data_ptr() - base)
                 )
         started = False
         # Under the lock, so close sees either no wave or all its reads.
@@ -618,3 +654,199 @@ class NicDmaContext(DMAContext):
                     self._retire(wave)
 
         self._watcher.watch(check, locked)
+
+    def _store(self, step: StepTransfer) -> None:
+        """Gather the step into a free half, write the half to the objects
+        and wait for the write."""
+        store = self._take_half()
+        # Until the gather ended, so close does not release the staging
+        # under its kernels.
+        gather = _Gather()
+        store.reads.append((gather, []))
+        cache_context = self._cache_context
+        try:
+            view = _SlotView(self._slots, store.half * self._half_slots)
+            base = self._slots.buffer.data_ptr()
+            targets: list[tuple[MemoryObj, int]] = []
+            # Regions first: they assign the step's chunks their slots.
+            regions = step.staging_regions(view)
+            for memory_obj, region in zip(step.memory_objs, regions, strict=True):
+                if memory_obj.get_size() != region.nbytes:
+                    raise ValueError(
+                        f"Object of {memory_obj.get_size()} bytes, staging "
+                        f"region of {region.nbytes}"
+                    )
+                targets.append((memory_obj, region.data_ptr() - base))
+            step.launch_kernels(view, step.block_ids)
+            synchronize_stream(cache_context.device, cache_context.stream)
+            gather.ended = True
+            # Under the lock, so close sees either no write or a started one.
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("The NIC DMA context is closed")
+                # One L1 holds a step: any object writes for all of them.
+                write = targets[0][0].write_many(self._region_id, targets)
+                store.reads.append((write, []))
+            give_up = time.monotonic() + _STORE_WAIT_S
+            while not write.is_finished():
+                if time.monotonic() > give_up:
+                    raise UnconfirmedDMAError(
+                        "A write from staging may still be running"
+                    )
+                time.sleep(_STORE_POLL_S)
+            if not write.succeeded():
+                raise RuntimeError("Cannot write the staged chunks to their objects")
+        except Exception:
+            # The half is reused once the write stopped and the stream
+            # passed the gather kernels; until then no retrieve waits for it.
+            gather.ended = True
+            store.abandoned = True
+            self._retire(store)
+            raise
+        with self._lock:
+            self._free_half(store)
+
+    def _take_half(self) -> _Wave:
+        """Take a free staging half, waiting for a retrieve to leave one."""
+        # A store reports through exceptions, not through a flush.
+        store = _Wave(_Retrieve(lambda result: None, deque(), 0), 0, [])
+        deadline = time.monotonic() + _STORE_WAIT_S
+        while True:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("The NIC DMA context is closed")
+                if None in self._halves:
+                    store.half = self._halves.index(None)
+                    self._halves[store.half] = store
+                    return store
+                stuck = all(
+                    wave is not None and wave.abandoned for wave in self._halves
+                )
+            if stuck or time.monotonic() > deadline:
+                raise RuntimeError("No NIC staging half is free for a store")
+            time.sleep(_STORE_POLL_S)
+
+
+def _start_local(
+    write: bool, region_id: int, targets: Sequence[tuple[MemoryObj, int]]
+) -> PendingRead:
+    """Start a read from, or a write to, objects of the server's own L1 and
+    a registered region, through the channel's local client."""
+    client = get_transfer_channel_context().get_local_transfer_channel_client()
+    staging, l1 = [], []
+    for obj, offset in targets:
+        staging.append(TransferChannelAddress(offset, obj.get_size()))
+        l1.append(TransferChannelAddress(obj.shm_offset, obj.get_size()))
+    submit = client.submit_write if write else client.submit_read
+    task_id = submit(staging, l1, local_region=region_id)
+    return _LocalTransfer(client, task_id)
+
+
+def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1ManagerId:
+    """Make sure a transfer channel has the server's DRAM L1 registered, and
+    give that L1's objects their read_many and write_many through it.
+
+    P2P registers the same L1 when it is enabled; otherwise a nixl channel
+    without a server is created here. The server deletes it at shutdown.
+
+    Args:
+        l1_memory: The server's L1s, in write-placement order.
+
+    Returns:
+        The id of the registered L1: the first local DRAM L1 with a buffer.
+
+    Raises:
+        ValueError: If no local DRAM L1 has a registerable buffer.
+        NotImplementedError: If the existing channel has no local client.
+    """
+    for owner, info in l1_memory.items():
+        memory_desc = info.memory_desc
+        if info.memory_tags != _LOCAL_DRAM or memory_desc is None:
+            continue
+        try:
+            get_transfer_channel_context()
+        except RuntimeError:
+            initialize_transfer_channel_context(
+                "nixl", memory_desc, listen_url="", advertise_url=""
+            )
+        # Fail at startup, not at the first transfer, on a channel that
+        # cannot target its own L1.
+        get_transfer_channel_context().get_local_transfer_channel_client()
+        set_l1_region_transfers(
+            owner,
+            partial(_start_local, False),
+            partial(_start_local, True),
+        )
+        return owner
+    raise ValueError("NIC DMA needs a local DRAM L1 with a registerable buffer")
+
+
+class _Gather:
+    """A store's gather, as a transfer that stops when the stream passed
+    its kernels or the store gave up."""
+
+    ended = False
+
+    def is_finished(self) -> bool:
+        """Return whether the gather ended."""
+        return self.ended
+
+    def succeeded(self) -> bool:
+        """Return whether the gather ended."""
+        return self.ended
+
+
+class _LocalTransfer:
+    """One submitted read or write of the local L1.
+
+    Past its deadline it is cancelled, and it is finished only once the
+    transport confirms it stopped: one still running could land in staging
+    that is reused.
+    """
+
+    def __init__(self, client: TransferChannelClient, task_id: int) -> None:
+        self._client = client
+        self._task_id = task_id
+        self._deadline = time.monotonic() + LOCAL_TRANSFER_TIMEOUT_S
+        self._succeeded: bool | None = None
+        self._query_failed = False
+        # A finished task can be queried only once: one poller at a time.
+        self._lock = threading.Lock()
+
+    def is_finished(self) -> bool:
+        """Return whether the transfer stopped; any thread may call it."""
+        with self._lock:
+            if self._succeeded is not None:
+                return True
+            try:
+                result = self._client.query_status(self._task_id)
+            except KeyError:
+                # The client was closed, which released the transfer.
+                self._succeeded = False
+                return True
+            except Exception:
+                # Transport errors vary. The transfer may still run, so it
+                # is finished only if the transport can cancel it.
+                if not self._query_failed:
+                    self._query_failed = True
+                    logger.exception("Cannot query a local NIC transfer")
+                return self._cancel()
+            if result.is_finished():
+                self._succeeded = all(result.succeeded_mask)
+                return True
+            return time.monotonic() > self._deadline and self._cancel()
+
+    def succeeded(self) -> bool:
+        """Return whether every byte arrived; only meaningful once finished."""
+        return self._succeeded is True
+
+    def _cancel(self) -> bool:
+        """Cancel the transfer; return whether the transport stopped it."""
+        try:
+            cancelled = self._client.cancel(self._task_id)
+        except Exception:
+            # Polled again; the failed query was logged.
+            return False
+        if cancelled:
+            self._succeeded = False
+        return cancelled

@@ -87,16 +87,18 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
         self,
         local_addresses: list[TransferChannelAddress],
         remote_addresses: list[TransferChannelAddress],
+        local_region: int | None = None,
     ) -> int:
         """Write data from the local addresses into the remote addresses.
 
         Args:
-            local_addresses: addresses in the local L1 buffer holding the
+            local_addresses: addresses in ``local_region`` holding the
                 bytes to send.
             remote_addresses: addresses in the remote peer's L1 buffer to
                 overwrite. Must have the same length as ``local_addresses``,
                 and element ``i`` must have the same size as
                 ``local_addresses[i]``.
+            local_region: Region to write from; None means L1.
 
         Returns:
             A task id, to be passed to ``query_status``.
@@ -174,6 +176,20 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    def get_local_transfer_channel_client(self) -> TransferChannelClient:
+        """Return the client whose remote side is this context's own L1.
+
+        It moves bytes between a region from register_memory_region and the
+        local L1 through the channel, with no peer and no server.
+
+        Returns:
+            The client, the same on every call; the context closes it.
+
+        Raises:
+            NotImplementedError: If the channel cannot target its own L1.
+        """
+        raise NotImplementedError("This transfer channel has no local client")
+
     @abc.abstractmethod
     def remove_transfer_channel_client(self, peer_advertise_url: str) -> None:
         """Discard the client for ``peer_advertise_url`` and free its resources.
@@ -228,7 +244,8 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
     def register_memory_region(
         self, ptr: int, size: int, device_id: int | None = None
     ) -> int:
-        """Register a local memory region (e.g. GPU memory) to read into.
+        """Register a local memory region (e.g. GPU memory) to read into or
+        write from.
 
         Peers never see it; only L1 is advertised.
 
@@ -247,7 +264,7 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
         raise NotImplementedError
 
     def deregister_memory_region(self, region: int) -> None:
-        """Remove a region. No read into it may be in flight.
+        """Remove a region. No transfer that uses it may be in flight.
 
         Args:
             region: The id from ``register_memory_region``.

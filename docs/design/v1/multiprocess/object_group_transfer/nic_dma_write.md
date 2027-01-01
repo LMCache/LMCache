@@ -1,0 +1,134 @@
+# NIC DMA write
+
+NIC DMA could only read: a peer's objects into GPU staging, then a scatter. This
+adds the other direction. `NicDmaContext` gathers KV from the paged cache into its
+GPU staging and writes the staging to host memory registered with the transfer
+channel, with one RDMA WRITE through the NIC.
+
+Two users sit on it:
+
+| User | State | Target of the write |
+|---|---|---|
+| Offload to the server's own DRAM L1 | In this change, opt-in with `--dram-l1-transfer-engine nic_dma` | The local L1, through the channel's local client |
+| GDR write to a peer | Not implemented, see [GDR write](#gdr-write-to-a-peer) | A peer's L1 |
+
+Why the local L1: a NIC registration of host memory costs no GPU memory, while
+pinning the L1 for CUDA costs about 2 MiB of GPU memory per pinned GiB on every
+GPU. NIC DMA is the transfer path that works without the pinning. The L1 is
+still pinned today; see [Not done](#not-done). It is also the user that lets the
+write be tested on a real NIC with one server.
+
+```mermaid
+flowchart LR
+  kv["Paged KV cache"] -- "gather kernels" --> staging["GPU staging<br/>(registered with the NIC)"]
+  staging -- "RDMA WRITE" --> l1["DRAM L1<br/>(registered with the NIC)"]
+  l1 -- "RDMA READ" --> staging
+  staging -- "scatter kernels" --> kv
+```
+
+## The write
+
+`NicDmaContext._store` runs one store step. It blocks, so `finish_write` and
+`abort_write` stay stream callbacks queued after the transfer returned:
+
+1. Take a free staging half.
+2. Queue the step's gather kernels into the half and wait for the stream.
+3. Start one write for the step's chunks, each from its staging offset, and
+   poll the transfer until it stopped.
+
+Each step is written on its own. The context does not know what kind of object
+it moves: it calls `write_many` on a store's objects and `read_many` on a
+retrieve's, grouped by `source`. A store step whose objects report
+`can_write_many` False raises `NotImplementedError` before anything is gathered.
+
+| What fails | Result |
+|---|---|
+| A gather kernel launch, or the stream wait | The store raises; nothing is written. The half is reused once the stream passed the queued kernels. |
+| The write | `RuntimeError`; the handler queues `abort_write`. |
+| The write does not stop within 35 s (it cancels itself earlier) | `UnconfirmedDMAError`; the reservations are kept and the half is reused only once the write stopped. |
+| The transport cannot report the write's state | The write is cancelled; if the transport does not confirm the cancel, as above: `UnconfirmedDMAError`. |
+| No half frees up in 35 s, or both halves are held by stores that failed | `RuntimeError`, in the second case at once. A retrieve is then reported failed and its blocks are recomputed. |
+
+`close` waits for a store's gather before it releases the staging.
+
+## Local DRAM L1
+
+There is no separate engine or context for it: the transfer is the same whether
+the registered DRAM is a peer's or the server's own. `MemoryObj` carries the
+entry for both:
+
+| Member of `MemoryObj` | Default | `BorrowedMemoryObj` (a peer's object) |
+|---|---|---|
+| `source` | `""`, this server | The peer it was bound to |
+| `read_many(region_id, targets)` | The read registered for the object's L1, else `NotImplementedError` | The adapter's read, under the lease |
+| `write_many(region_id, targets)` | The write registered for the object's L1, else `NotImplementedError` | Not registered: a peer's objects cannot be written yet |
+| `can_write_many` | Whether the object's L1 has a write registered | False |
+
+`open_local_l1_channel` registers both transfers for the DRAM L1 with
+`set_l1_region_transfers`: one `submit_read` or `submit_write` on the channel's
+local client between the region and the objects' L1 offsets, with no lease. Such
+a transfer is cancelled after 30 s.
+
+### Transfer channel
+
+The server talks to itself through its transfer channel:
+
+- `TransferChannelContext.get_local_transfer_channel_client()` returns a client
+  whose remote side is the context's own L1. With `nixl` the agent names itself
+  as the remote agent: no second agent, no handshake, no server.
+- `submit_write` takes `local_region`, like `submit_read`, so the source can be
+  the GPU staging.
+- A channel without a local client (`mooncake`) is refused at server startup.
+- A context created with an empty `listen_url` starts no server. Without P2P the
+  server creates such a context for the L1 at startup. With P2P its
+  context, which registered the same L1, is used.
+
+On one host UCX still picks the NIC: measured on a B300 with a ConnectX-8, with
+the default `UCX_TLS`, both directions run as zero-copy `rc_mlx5` RMA between
+GPU memory and host memory at about 55 GiB/s per GPU. Set `UCX_NET_DEVICES` to
+the NIC next to the GPU.
+
+### Engine choice
+
+`ENGINE_BY_MEMORY_TAGS` still maps `(DRAM, LOCAL)` to `GPU_DMA`. With the flag, the
+server calls `use_nic_dma_for_dram_l1` once at startup, after P2P has created its
+transfer channel. It records `NIC_DMA` for one L1 id: the first local DRAM
+L1 with a registerable buffer. `build_dma_contexts` and `select_engine` look an
+L1's id up there before its memory tags, so the transfer modules are unchanged.
+The server forgets the choice at close. The
+unfull-chunk L1 has the same tags but is not registered with the channel, so it
+keeps `GPU_DMA`, as does an object no L1 owns.
+
+### Retrieve
+
+The waves, the two staging halves, failures and `close` are those of
+`NicDmaContext`. As for a peer's objects, a retrieve step must run inside
+`retrieve_dma_contexts`.
+
+## GDR write to a peer
+
+`NicDmaContext.run_step` still raises `NotImplementedError` for a store of a
+peer's objects. The write mechanics above are not what is missing; the protocol
+around them is:
+
+1. A store target on the peer. Today a store reserves in a local L1 only; the
+   shadow L1 has no writable placeholder.
+2. Reserve before the write: `p2p_reserve_write` on the peer returns the L1
+   addresses, as the DRAM P2P store in `p2p_l2_adapter.py` already does.
+3. `write_many` for a peer's object, bound by the adapter like its `read_many`:
+   `submit_write` on that peer's client with `local_region` set to the staging.
+4. Commit after the write: `p2p_finish_write` with the write's result, and the
+   same call to drop the reservation when the store fails or is unconfirmed.
+
+## Not done
+
+- The L1 is still pinned for CUDA, so no GPU memory is saved yet.
+- The unfull-chunk L1 is not registered and uses host/GPU copies.
+- A store writes one step at a time and waits for each write; it neither batches
+  steps into one write nor overlaps the next gather.
+  Each chunk costs a stream wait, a write and a blocking poll on the instance's
+  worker. Store throughput has not been compared with `GPU_DMA`; the 55 GiB/s
+  above is the raw transfer, measured outside the server.
+- Each cache context allocates and registers its own 512 MiB of GPU staging
+  (`NIC_STAGING_BYTES`), in addition to the `GPU_DMA` staging.
+- An L1 that grows lazily is registered whole, as P2P does.

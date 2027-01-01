@@ -56,6 +56,7 @@ def initialize_transfer_channel_context(
             ``"nixl"`` or ``"mooncake"``.
         l1_memory_desc: Describes the L1 memory region to register.
         listen_url: ``host:port`` this peer's singleton server binds to.
+            Empty starts no server where the implementation allows it (nixl).
         advertise_url: ``host:port`` this peer advertises as its identity (the
             key peers store its reverse client under).
         **kwargs: Implementation-specific keyword arguments forwarded to the
