@@ -313,12 +313,16 @@ class MultiRoundChatWorkload(BaseWorkload):
         request_id: str,
         messages: list[dict[str, str]],
     ) -> None:
-        """Send a single benchmark request."""
-        await self._request_sender.send_request(
+        """Send a request and release the session on failure without recording it."""
+        result = await self._request_sender.send_request(
             request_id,
             messages,
             max_tokens=self._config.output_length,
         )
+        if not result.successful:
+            # Remove the turn before the loop drains its queued completion.
+            session_id, _ = self._pending_info.pop(request_id)
+            self._sessions[session_id].in_flight = False
 
     def _on_task_done(self, task: asyncio.Task) -> None:
         """Clean up completed tasks and log unexpected errors."""
