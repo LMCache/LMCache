@@ -175,14 +175,17 @@ PYBIND11_MODULE(lmcache_native, m) {
            "Construct a TTLLock with the specified TTL duration in "
            "seconds. Default is 300 seconds.")
       .def("lock", &TTLLock::lock,
-           "Increment the lock counter by 1 and update the TTL. "
-           "If the previous TTL has expired, reset counter to 1.")
-      .def("unlock", &TTLLock::unlock,
-           "Decrement the lock counter by 1 (minimum 0).")
+           "Increment the lock counter by 1, update the TTL, and return the "
+           "active generation token. If unlocked or expired, bumps generation "
+           "and resets counter to 1.")
+      .def("unlock", &TTLLock::unlock, py::arg("generation") = std::nullopt,
+           "Decrement the lock counter by 1 (minimum 0). When generation is "
+           "provided, ignores stale or expired generations and returns False.")
       .def("is_locked", &TTLLock::is_locked,
            "Check if the lock is held (counter > 0 and TTL not expired).")
       .def("reset", &TTLLock::reset,
-           "Reset the lock to initial state (counter = 0, TTL expired).");
+           "Reset the lock to initial state (counter = 0, TTL expired) and "
+           "bump generation.");
 
   py::class_<Bitmap>(m, "Bitmap")
       .def(py::init<size_t>(), py::arg("size"),

@@ -105,15 +105,21 @@ class TTLLock:
         """
         ...
 
-    def lock(self) -> None:
+    def lock(self) -> int:
         """
-        Increment the lock counter by 1 and update the TTL.
-        If the previous TTL has expired, reset counter to 1.
+        Increment the lock counter by 1, update the TTL, and return the active
+        generation token. If unlocked or expired, bumps generation and resets
+        counter to 1.
         """
         ...
 
-    def unlock(self) -> None:
-        """Decrement the lock counter by 1 (minimum 0)."""
+    def unlock(self, generation: int | None = None) -> bool:
+        """
+        Decrement the lock counter by 1 (minimum 0).
+
+        When ``generation`` is provided, ignores stale or expired generations
+        and returns ``False`` without modifying a newer holder's lock.
+        """
         ...
 
     def is_locked(self) -> bool:
