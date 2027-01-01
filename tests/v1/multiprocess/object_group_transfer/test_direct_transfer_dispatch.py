@@ -192,3 +192,20 @@ def test_dispatch_skips_direct_without_native_support(monkeypatch, native):
     direct.assert_not_called()
     staged.assert_called_once()
     native.direct_copy_format_supported.assert_not_called()
+
+
+def test_nhd_span_keeps_plane_pitch_and_validates_every_block():
+    shape = direct_copy.lmcache_native.PageBufferShapeDesc()
+    shape.kv_size, shape.nl, shape.nb = 2, 4, 65
+    shape.bs, shape.nh, shape.hs = 16, 8, 128
+    shape.element_size = 2
+    shape.block_stride_elems = 0
+    ids = [63, 64, 1, 2]
+    span, starts = direct_copy._coalesce_nhd_blocks(shape, 32, ids)
+    assert starts == [63, 1]
+    assert span.bs == 32 and shape.bs == 16
+    assert span.nb == 65 and span.block_stride_elems == 16 * 8 * 128
+    for invalid in ([64, 65], [-1, 0], [1, 3], [63, 64, 1], [1, 2, 5, 4]):
+        assert direct_copy._coalesce_nhd_blocks(shape, 32, invalid) == (shape, invalid)
+    shape.block_stride_elems = 16 * 8 * 128 + 32
+    assert direct_copy._coalesce_nhd_blocks(shape, 32, ids) == (shape, ids)

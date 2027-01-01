@@ -123,6 +123,45 @@ def direct_transfer_supported(
     return True
 
 
+def _coalesce_nhd_blocks(
+    shape: lmcache_native.PageBufferShapeDesc, slots: int, ids: list[int]
+) -> tuple[lmcache_native.PageBufferShapeDesc, list[int]]:
+    """Represent each contiguous NHD chunk by its first physical block ID.
+
+    The direct copy planner uses bs for copy width and block_stride_elems
+    for address calculation (including the distance between K and V).
+    Keep the physical stride and nb unchanged. Check the *whole* span here
+    because the planner will only see the first ID.
+    """
+    if shape.bs <= 0:
+        return shape, ids
+    stride = shape.bs * shape.nh * shape.hs
+    count, tail = divmod(slots, shape.bs)
+    if (
+        tail
+        or count <= 1
+        or not ids
+        or len(ids) % count
+        or shape.block_stride_elems not in (0, stride)
+    ):
+        return shape, ids
+    starts = ids[::count]
+    for i, start in enumerate(starts):
+        if (
+            start < 0
+            or start + count > shape.nb
+            or ids[i * count : (i + 1) * count] != list(range(start, start + count))
+        ):
+            return shape, ids
+
+    span = lmcache_native.PageBufferShapeDesc()
+    span.kv_size, span.nl, span.nb = shape.kv_size, shape.nl, shape.nb
+    span.bs, span.nh, span.hs = slots, shape.nh, shape.hs
+    span.element_size = shape.element_size
+    span.block_stride_elems = stride
+    return span, starts
+
+
 def run_direct_transfer(
     cache_context: BaseCacheContext,
     block_ids_host: Sequence[Sequence[int]],
@@ -144,6 +183,7 @@ def run_direct_transfer(
     the kernel group's layers sit at a constant pitch (vLLM's block-outermost
     layouts), else one ``cudaMemcpyBatchAsync`` entry per layer.
 
+    Contiguous full NHD chunks can use one copy per plane and layer on H2D.
     The caller must have checked :func:`batch_memcpy_available` and
     :func:`direct_transfer_supported`.
 
@@ -184,16 +224,28 @@ def run_direct_transfer(
         )
         blocks_per_chunk_by_kg.append(blocks_per_chunk)
         blocks_per_window_by_kg.append(blocks_per_window)
+        shape = cache_context.get_shape_desc(kernel_group_id)
+        layout = cache_context.get_engine_kv_format(kernel_group_id)
+        slots = cache_context.get_slots_per_chunk_in_sw(kernel_group_id)
+        ids = list(block_ids_host[kernel_group_id])
+        if (
+            is_h2d
+            and not skip_first_n_tokens
+            and layout == lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS
+            and tokens_per_window == slots == lmcache_chunk_size
+            and len(ids) == len(memory_objs) * blocks_per_chunk
+        ):
+            shape, ids = _coalesce_nhd_blocks(shape, slots, ids)
         group_specs.append(
             device_ops.DirectCopyGroupSpec(
                 cache_context.get_kernel_group_kv_pointer_list(kernel_group_id),
-                cache_context.get_shape_desc(kernel_group_id),
-                cache_context.get_engine_kv_format(kernel_group_id),
-                cache_context.get_slots_per_chunk_in_sw(kernel_group_id),
+                shape,
+                layout,
+                slots,
                 cache_context.get_kernel_group_offset_in_object(
                     object_group_id, kernel_group_id
                 ),
-                list(block_ids_host[kernel_group_id]),
+                ids,
             )
         )
 
