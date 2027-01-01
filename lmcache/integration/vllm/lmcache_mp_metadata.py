@@ -110,6 +110,8 @@ class LMCacheMPRequestTracker:
     # Staging load operation -- save vllm and lmcache hit tokens during lookup
     num_vllm_hit_tokens: int = 0
     num_lmcache_hit_tokens: int = 0
+    # The local hit was rounded down, so the load also writes shared blocks.
+    load_rewrites_local_hit: bool = False
 
     # Boundaries (token counts) of the unfull chunks LMCache holds for this
     # request's prompt (stored by it, or found by its lookup), so none is
@@ -171,6 +173,7 @@ class LMCacheMPRequestTracker:
         self.store_scheduled = False
         self.num_vllm_hit_tokens = 0
         self.num_lmcache_hit_tokens = 0
+        self.load_rewrites_local_hit = False
         self.unfull_chunk_boundaries = set()
         # Pooling requests carry no sampling params and never decode.
         sampling_params = getattr(request, "sampling_params", None)
@@ -706,6 +709,9 @@ class LMCacheMPConnectorMetadata(KVConnectorMetadata):
         self.requests: list[LMCacheMPRequestMetadata] = []
         self.q_requests: list[LMCacheMPQRequestMetadata] = []
         self.need_flush_before_forward: bool = False
+        # Whether this step's loads must follow the work already on the
+        # engine's stream.
+        self.loads_follow_engine: bool = True
         # Requests whose request_finished returned True since the last step.
         self.delay_free_req_ids: set[str] = set()
 

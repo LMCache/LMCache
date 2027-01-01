@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ContextManager
+import contextlib
 import math
 import sys
 import time
@@ -49,6 +50,7 @@ except ImportError:
 
 
 # Third Party
+from vllm.config import KVTransferConfig
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -57,6 +59,7 @@ from vllm.v1.request import RequestStatus
 import torch
 
 # First Party
+from lmcache import torch_dev
 from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata, dispatch
 from lmcache.integration.vllm.kv_cache_group_edits import (
     apply_kv_cache_group_edits,
@@ -139,7 +142,6 @@ except ImportError:
 
 if TYPE_CHECKING:
     # Third Party
-    from vllm.config import KVTransferConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
         KVConnectorStats,
@@ -234,6 +236,32 @@ def _convert_kv_event_hash(block_hash: bytes | int | None) -> bytes | int | None
 
 
 # Helper functions
+def _vllm_protects_unordered_loads(kv_transfer_config: KVTransferConfig) -> bool:
+    """Return whether a load may run beside the steps that are still running.
+
+    With overlapping steps vLLM keeps a block out of its pool until every step
+    that may write it has finished, because a connector's load may not be
+    ordered after them (``Scheduler.defer_block_free``). It does so only when
+    it sees a consumer, and before 0.34 it overlooks one inside a
+    ``MultiConnector`` whose own role is producer. A connector cannot tell
+    whether it is nested, so such a vLLM never qualifies.
+
+    Args:
+        kv_transfer_config: This connector's own transfer config.
+
+    Returns:
+        True if this connector is a consumer and vLLM sees nested consumers.
+    """
+    nested_consumer = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both"}]
+        },
+    )
+    return kv_transfer_config.is_kv_consumer and nested_consumer.is_kv_consumer
+
+
 def _has_preemption_reqs(scheduler_output: SchedulerOutput) -> bool:
     """Return whether the scheduler output contains preemption-related requests.
 
@@ -753,6 +781,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._num_speculative_tokens = (
             spec_config.num_speculative_tokens or 0 if spec_config is not None else 0
         )
+        # vLLM takes a step as finished before its draft forward has run, so it
+        # may reuse a block that the drafter still writes.
+        self._unordered_loads_are_safe = (
+            self._num_speculative_tokens == 0
+            and _vllm_protects_unordered_loads(vllm_config.kv_transfer_config)
+        )
         if (
             self._save_unfull_chunk
             and self._num_speculative_tokens > 0
@@ -980,6 +1014,8 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             # The ordering event recorded when the current step's metadata was
             # bound, until the step's load takes it (bind_connector_metadata).
             self._bound_load_event: Any = None
+            # Gets no work; created for the first load with nothing to wait for.
+            self._idle_stream: Any = None
             if self.transfer_intermediate_tensors:
                 # First Party
                 from lmcache.integration.vllm.experimental import (
@@ -1108,7 +1144,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """Bind the step's metadata and record the step's load event.
 
         Customize this function to record the event before LLM forward so
-        that the load can happen before that.
+        that the load can happen before that. If the metadata says that the
+        loads need not follow the engine, the event is recorded on an idle
+        stream and does not wait for the steps still running either.
 
         Args:
             connector_metadata: The step's metadata from the scheduler.
@@ -1125,8 +1163,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             meta.direction == "RETRIEVE" for meta in connector_metadata.requests
         ):
             return
+        # Some engine-driven backends (RBLN) have no streams.
+        if connector_metadata.loads_follow_engine or not hasattr(torch_dev, "Stream"):
+            on_stream: ContextManager[Any] = contextlib.nullcontext()
+        else:
+            # Nothing is queued on this stream, so its events complete at once.
+            self._idle_stream = self._idle_stream or torch_dev.Stream()
+            on_stream = torch_dev.stream(self._idle_stream)
         try:
-            self._bound_load_event = worker_adapter.create_recorded_event()
+            with on_stream:
+                self._bound_load_event = worker_adapter.create_recorded_event()
         except RuntimeError:
             # Not registered: start_load_kv creates the event, and raises
             # there as it did before this event existed.
@@ -1634,6 +1680,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             // self._hit_alignment_tokens
             * self._hit_alignment_tokens
         )
+        tracker.load_rewrites_local_hit = (
+            tracker.num_vllm_hit_tokens < num_computed_tokens
+        )
 
         # APC shrank below the frozen boundary: stop skipping (sticky),
         # remember the abandoned lookup's locked range for the next FREE,
@@ -1868,6 +1917,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         metadata = LMCacheMPConnectorMetadata()
         metadata.need_flush_before_forward = _has_preemption_reqs(scheduler_output)
+        # A load must still follow the step's own zeroing and block copies.
+        metadata.loads_follow_engine = not self._unordered_loads_are_safe or bool(
+            scheduler_output.new_block_ids_to_zero
+            or scheduler_output.kv_cache_block_copies
+        )
         metadata.delay_free_req_ids = self._delay_free_req_ids
         self._delay_free_req_ids = set()
 
@@ -2210,6 +2264,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             if r_metadata is not None:
                 metadata.add_request_metadata(r_metadata)
+                if request_tracker.load_rewrites_local_hit:
+                    # A running step may still compute those shared blocks.
+                    metadata.loads_follow_engine = True
             request_tracker.state = LMCacheMPRequestState.READY
 
     def _process_new_requests(
