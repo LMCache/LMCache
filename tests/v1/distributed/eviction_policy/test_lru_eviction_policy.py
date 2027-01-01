@@ -10,7 +10,12 @@ These tests verify the basic functionality of the LRUEvictionPolicy:
 5. Eviction destinations
 """
 
+# Standard
+from concurrent.futures import ThreadPoolExecutor
+import threading
+
 # Third Party
+import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
@@ -401,3 +406,45 @@ class TestLRUEvictionPolicyKeyEligibleFilter:
         assert len(actions[0].keys) == 2
         for k in actions[0].keys:
             assert ObjectKey.Bytes2IntHash(k.chunk_hash) % 5 == 0
+
+
+def test_eligibility_does_not_block_foreground_touch():
+    """A slow L1 check must not serialize independent read hits."""
+    policy = LRUEvictionPolicy()
+    keys = [make_key(i) for i in range(6)]
+    policy.on_keys_created(keys)
+    scanning = threading.Event()
+    proceed = threading.Event()
+
+    def eligible(key):
+        scanning.set()
+        assert proceed.wait(timeout=10)
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        scan = pool.submit(policy.get_eviction_actions, 0.5, eligible)
+        try:
+            assert scanning.wait(timeout=5)
+            for batch in ([keys[1], keys[0]], [keys[2]], [keys[0], make_key(99)]):
+                pool.submit(policy.on_keys_touched, batch).result(timeout=2)
+        finally:
+            proceed.set()
+        assert scan.result(timeout=5)[0].keys == keys[:2:-1]
+    assert policy.get_eviction_candidates(6) == [keys[i] for i in (5, 4, 3, 1, 2, 0)]
+
+
+def test_failed_filter_flushes_touches():
+    """An interrupted scan must not leave subsequent hits buffered."""
+    policy = LRUEvictionPolicy()
+    keys = [make_key(i) for i in range(4)]
+    policy.on_keys_created(keys)
+
+    def fail(key):
+        pool.submit(policy.on_keys_touched, [keys[3]]).result(timeout=2)
+        raise ValueError("abandoned scan")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(ValueError, match="abandoned scan"):
+            policy.get_eviction_actions(0.5, fail)
+    policy.on_keys_touched([keys[1]])
+    assert policy.get_eviction_candidates(4) == [keys[i] for i in (2, 0, 3, 1)]
