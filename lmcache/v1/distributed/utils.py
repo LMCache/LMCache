@@ -338,8 +338,9 @@ def convert_tokens_to_list(
 class DiskCacheMetadata:
     path: str
     size: int  # in bytes
-    shape: Optional[torch.Size] = None
-    dtype: Optional[torch.dtype] = None
+    # A list holds one entry per KV group of a multi-group chunk.
+    shape: Optional[Union[torch.Size, list[torch.Size]]] = None
+    dtype: Optional[Union[torch.dtype, list[torch.dtype]]] = None
     cached_positions: Optional[torch.Tensor] = None
     fmt: Optional[MemoryFormat] = None
     pin_count: int = 0

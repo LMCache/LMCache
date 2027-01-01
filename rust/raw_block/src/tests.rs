@@ -3,10 +3,11 @@
 use super::{
     build_fixed_buffer_regions, check_nvme_ioctl_result, fail_submissions, placement_id_to_u16,
     prepare_iouring_write_buffer, record_submission_result, resolve_fixed_buffer_idx,
-    submission_capacity, FixedBufferRegion, RawBlockDevice, SubmissionRetry, UringNotify,
+    submission_capacity, FixedBufferRegion, RawBlockDevice, SubmissionRetry,
     MAX_FIXED_BUFFER_REGION_SIZE, SUBMISSION_RETRY_INITIAL_DELAY, SUBMISSION_RETRY_MAX_DELAY,
     SUBMISSION_STALL_TIMEOUT,
 };
+use crate::uring::{UringEngine, UringNotify};
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::VecDeque;
@@ -70,22 +71,17 @@ fn assert_shutdown_releases_gil(method: ShutdownMethod, wait: ShutdownWait) {
         )
         .unwrap();
         device.use_iouring = true;
-        device.queue = Some(Arc::default());
-        device.shutdown = Some(Arc::new(AtomicBool::new(false)));
-        device.in_flight_count.store(
-            match wait {
-                ShutdownWait::Drain => 1,
-                ShutdownWait::Join => 0,
-            },
-            Ordering::Relaxed,
-        );
-
-        let in_flight_count = Arc::clone(&device.in_flight_count);
-        let in_flight_cvar = Arc::clone(&device.in_flight_cvar);
+        let in_flight = match wait {
+            ShutdownWait::Drain => 1,
+            ShutdownWait::Join => 0,
+        };
+        let mut engine = UringEngine::test_stub(None, in_flight);
+        let in_flight_count = Arc::clone(&engine.in_flight_count);
+        let in_flight_cvar = Arc::clone(&engine.in_flight_cvar);
         let python_progress = Arc::new(AtomicBool::new(false));
         let worker_progress = Arc::clone(&python_progress);
         let (progress_sender, progress_receiver) = mpsc::channel();
-        device.worker = Some(thread::spawn(move || {
+        engine.worker = Some(thread::spawn(move || {
             let progressed = progress_receiver
                 .recv_timeout(Duration::from_secs(5))
                 .is_ok();
@@ -93,6 +89,7 @@ fn assert_shutdown_releases_gil(method: ShutdownMethod, wait: ShutdownWait) {
             in_flight_count.store(0, Ordering::Relaxed);
             in_flight_cvar.notify_all();
         }));
+        device.uring = Some(engine);
 
         let device = Bound::new(py, device).unwrap();
         let python_thread = thread::spawn(move || {
@@ -346,17 +343,15 @@ fn terminal_worker_failure_is_visible_to_python_before_cleanup() {
         )
         .unwrap();
         assert!(device.worker_error().is_none());
-        let queue = Arc::new(Mutex::new(Vec::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let engine = UringEngine::test_stub(None, 0);
         fail_submissions(
-            &queue,
-            &shutdown,
-            &device.worker_error,
+            &engine.queue,
+            &engine.shutdown,
+            &engine.worker_error,
             io::Error::from_raw_os_error(libc::EIO),
         );
         device.use_iouring = true;
-        device.queue = Some(queue);
-        device.shutdown = Some(shutdown);
+        device.uring = Some(engine);
         let device = Bound::new(py, device).unwrap();
         let error = device
             .call_method0("worker_error")
@@ -676,4 +671,50 @@ fn device_rejects_offset_above_i64_max() {
     );
     device.close().unwrap();
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn uring_engine_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<UringEngine>();
+}
+
+#[test]
+fn posix_device_has_no_engine_and_reports_empty_uring_state() {
+    pyo3::prepare_freethreaded_python();
+    let device = RawBlockDevice::new_internal(
+        "/dev/null".to_string(),
+        true,
+        false,
+        4096,
+        false,
+        false,
+        Some("posix".to_string()),
+        1,
+    )
+    .unwrap();
+    assert!(device.uring.is_none());
+    assert!(device.worker_error().is_none());
+    assert_eq!(device.fixed_buffer_status(), (false, 0));
+}
+
+#[test]
+fn real_io_uring_engine_constructs_and_drops() {
+    // Skip on runners where io_uring is unavailable (container seccomp, old kernel).
+    pyo3::prepare_freethreaded_python();
+    let device = match RawBlockDevice::new_internal(
+        "/dev/null".to_string(),
+        true,
+        false,
+        4096,
+        true,
+        false,
+        Some("io_uring".to_string()),
+        1,
+    ) {
+        Ok(device) => device,
+        Err(_) => return,
+    };
+    assert!(device.uring.is_some());
+    drop(device);
 }

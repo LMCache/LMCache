@@ -360,10 +360,12 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         num_physical_slots: Number of physical KV slots gathered into one
             LMCache chunk.
         worker_set_id: Optional opaque lifecycle identity shared by workers.
+        engine_id: Optional registration ID shared with the worker's KV cache.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
             describe the sole group.
+        inline_only: Use inline KV transfer even if the server has a SHM pool.
     """
 
     instance_id: int
@@ -379,6 +381,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
     engine_id: str | None = None
+    inline_only: bool = False
 
 
 @dataclass
