@@ -11,7 +11,7 @@ the full integration without mocking internals.
 """
 
 # Standard
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
 from unittest.mock import MagicMock, patch
@@ -2927,13 +2927,45 @@ class TestBorrowing:
 # =============================================================================
 
 
+class _ReplyGate:
+    """Holds the callbacks of the replies it guards until ``open`` is called,
+    so a test decides when a peer's answer lands."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._is_open = False
+        self._held: list[Callable[[], None]] = []
+
+    def call_when_open(self, fn: Callable[[], None]) -> None:
+        """Run ``fn`` now if the gate is open, else when it opens."""
+        with self._lock:
+            if not self._is_open:
+                self._held.append(fn)
+                return
+        fn()
+
+    def open(self) -> None:
+        """Open the gate and run every held callback, outside the lock."""
+        with self._lock:
+            self._is_open = True
+            held, self._held = self._held, []
+        for fn in held:
+            fn()
+
+
 class _PeerFuture:
-    """A peer RPC reply: resolved with a value or error, or never (``pending``)."""
+    """A peer RPC reply: resolved with a value or error, or never (``pending``).
+    With a ``gate`` it resolves only once the gate opens."""
 
     def __init__(
-        self, value: object = None, exc: Exception | None = None, pending: bool = False
+        self,
+        value: object = None,
+        exc: Exception | None = None,
+        pending: bool = False,
+        gate: _ReplyGate | None = None,
     ) -> None:
         self._value, self._exc, self._pending = value, exc, pending
+        self._gate = gate
 
     def result(self, timeout: float | None = None) -> object:
         if self._exc is not None:
@@ -2941,12 +2973,19 @@ class _PeerFuture:
         return self._value
 
     def add_done_callback(self, fn) -> None:
-        if not self._pending:
+        if self._pending:
+            return
+        if self._gate is None:
             fn(self)
+        else:
+            self._gate.call_when_open(lambda: fn(self))
 
 
-def _peer_client(behavior: str, num_keys: int) -> MagicMock:
-    """A peer request client that ``holds`` the keys, or fails in one way."""
+def _peer_client(
+    behavior: str, num_keys: int, lookup_gate: _ReplyGate | None = None
+) -> MagicMock:
+    """A peer request client that ``holds`` the keys, or fails in one way.
+    ``lookup_gate`` holds back its ``p2p_lookup_and_lock`` acks."""
     client = MagicMock()
     failure = RuntimeError("peer failed")
     if behavior == "never_acks":
@@ -2954,7 +2993,7 @@ def _peer_client(behavior: str, num_keys: int) -> MagicMock:
     elif behavior == "ack_fails":
         client.p2p_lookup_and_lock.return_value = _PeerFuture(exc=failure)
     else:
-        client.p2p_lookup_and_lock.return_value = _PeerFuture(value=7)
+        client.p2p_lookup_and_lock.return_value = _PeerFuture(value=7, gate=lookup_gate)
     if behavior == "query_fails":
         client.p2p_query_lookup_results.return_value = _PeerFuture(exc=failure)
     else:
@@ -2967,12 +3006,12 @@ def _peer_client(behavior: str, num_keys: int) -> MagicMock:
 
 @contextmanager
 def _p2p_peers(
-    behaviors: list[str], num_keys: int
+    behaviors: list[str], num_keys: int, lookup_gate: _ReplyGate | None = None
 ) -> Iterator[tuple[list[P2PL2Adapter], list[MagicMock]]]:
     """P2P adapters over fake peers, with the peers' request clients; the
     real periodic notifier pulses their fds, as in a server. Reads complete
-    at once and succeed."""
-    clients = [_peer_client(b, num_keys) for b in behaviors]
+    at once and succeed. ``lookup_gate`` holds back the peers' lookup acks."""
+    clients = [_peer_client(b, num_keys, lookup_gate) for b in behaviors]
     tc_client = MagicMock()
     tc_client.submit_read.return_value = 1
     tc_client.query_status.return_value = MagicMock(
@@ -3036,7 +3075,13 @@ class TestP2PPeerFailures:
         the read locks its lookups took, whether it was read from or not."""
         keys = [make_object_key(i) for i in range(4)]
         num_requests = 3
-        with _p2p_peers(["holds", "holds", "holds"], len(keys)) as (adapters, clients):
+        # A request that starts once L1 holds the keys skips the peers, so
+        # no peer may answer until every request has sent its lookups.
+        gate = _ReplyGate()
+        with _p2p_peers(["holds", "holds", "holds"], len(keys), lookup_gate=gate) as (
+            adapters,
+            clients,
+        ):
             ctrl = make_controller(l1_manager, adapters, DefaultPrefetchPolicy())
             ctrl.start()
             try:
@@ -3044,6 +3089,13 @@ class TestP2PPeerFailures:
                     ctrl.submit_prefetch_request(single_row_spec(keys))
                     for _ in range(num_requests)
                 ]
+                deadline = time.monotonic() + 5.0
+                while any(
+                    c.p2p_lookup_and_lock.call_count < num_requests for c in clients
+                ):
+                    assert time.monotonic() < deadline, "lookups were not all sent"
+                    time.sleep(0.005)
+                gate.open()
                 results = [wait_for_result(ctrl, r, timeout=5.0) for r in req_ids]
             finally:
                 ctrl.stop()
