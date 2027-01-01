@@ -89,6 +89,8 @@ class SMLifecycleSubscriber(EventSubscriber):
         self._salt_chunk_counter: dict[str, int] = {}
         # (cache_salt, chunk_hash) -> (last_access_time, counter_at_last_access).
         self._reuse_track: dict[tuple[str, bytes], tuple[float, int]] = {}
+        # One slot per tracked key lets us pick a uniform victim without a scan.
+        self._reuse_keys: list[tuple[str, bytes]] = []
 
     def get_subscriptions(self) -> dict[EventType, EventCallback]:
         return {
@@ -108,13 +110,13 @@ class SMLifecycleSubscriber(EventSubscriber):
         when: float,
         counter: int,
     ) -> None:
-        """Admit a newly-sampled entry; random-evict on overflow."""
-        if (
-            len(self._reuse_track) >= _REUSE_TRACK_CAP
-            and track_key not in self._reuse_track
-        ):
-            victim = random.choice(list(self._reuse_track))
-            self._reuse_track.pop(victim, None)
+        """Admit an untracked sample, replacing a random slot at capacity."""
+        if len(self._reuse_keys) < _REUSE_TRACK_CAP:
+            self._reuse_keys.append(track_key)
+        else:
+            slot = random.randrange(len(self._reuse_keys))
+            del self._reuse_track[self._reuse_keys[slot]]
+            self._reuse_keys[slot] = track_key
         self._reuse_track[track_key] = (when, counter)
 
     def _should_sample(self, key: tuple[str, bytes]) -> bool:
