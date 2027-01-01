@@ -4,16 +4,23 @@
 ``lmcache server --trace-level events`` writes one file per server process
 holding the cache-event stream in wire form (see
 :mod:`lmcache.v1.mp_coordinator.cache_events`). A fleet is a set of such
-files. :meth:`EventsTrace.load` merges them into one stream ordered by
-wall-clock time, and :func:`replay` feeds that stream to a
-:class:`CoordinatorTarget`, which registers and reports over HTTP the way a
-live server does, so a recorded fleet can be replayed into a coordinator
-that never saw it.
+files. :meth:`EventsTrace.load` merges them into one stream, and
+:func:`replay` feeds that stream to a :class:`CoordinatorTarget`, which
+registers and reports over HTTP the way a live server does, so a recorded
+fleet can be replayed into a coordinator that never saw it.
+
+A record's time is its file's ``t_wall_start`` plus its ``t_mono``: the
+host's wall clock when the file was opened, advanced by the monotonic clock,
+which never steps. The merge and the pacing both use that time, so a step of
+a host's wall clock mid-recording neither reorders its batches nor changes
+the gaps between them. A run that would then end after the server's next run
+began moves back as a whole, so that its ``stop`` comes before that ``start``.
 
 Batches are handed over exactly as recorded, so a file has the same
 compatibility with a newer coordinator that a live server would have. Only
-``seq`` order within a server matters to the coordinator; the merge across
-servers is by each host's wall clock and carries that clock's skew.
+``seq`` order within a server matters to the coordinator; across servers
+the merge carries the skew each host's wall clock had when its file was
+opened.
 """
 
 # Future
@@ -25,6 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any
 import asyncio
 import contextlib
+import heapq
 import time
 
 # Third Party
@@ -113,19 +121,28 @@ class Ingested:
 
 @dataclass
 class EventsTrace:
-    """A fleet's cache-event stream, one record after another in time order.
+    """A fleet's cache-event stream, its files merged into one timeline.
 
     Attributes:
-        records: Batches and lifecycle marks, ascending by ``t_wall``.
-            Records with equal timestamps keep file order, so no server's
-            sequence is reordered.
+        records: Batches and lifecycle marks, merged by ``times``. Each
+            file's records keep their file order, even where its wall
+            clock stepped, so no server's sequence is reordered.
+        times: Each record's place on that timeline: its file's
+            ``t_wall_start`` plus its ``t_mono``, less for a run that would
+            overlap the server's next one. Records given without times are
+            placed by their ``t_wall``.
         meta: The ``level_meta`` of the first file loaded.
         files: The files the records came from.
     """
 
     records: list[Record] = field(default_factory=list)
+    times: list[float] = field(default_factory=list)
     meta: dict[str, Any] = field(default_factory=dict)
     files: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.times:
+            self.times = [record.t_wall for record in self.records]
 
     @classmethod
     def load(cls, paths: Sequence[str]) -> EventsTrace:
@@ -135,13 +152,13 @@ class EventsTrace:
             paths: The files, typically one per recorded server.
 
         Returns:
-            Their records merged by wall-clock time.
+            Their records merged by :attr:`times`.
 
         Raises:
             ValueError: If a file is not an ``events``-level trace, or its
                 batches use a cache-event schema this build does not speak.
         """
-        records: list[Record] = []
+        runs: list[tuple[float, list[Record]]] = []
         meta: dict[str, Any] = {}
         for path in paths:
             with TraceReader(path) as reader:
@@ -159,9 +176,16 @@ class EventsTrace:
                     )
                 if not meta:
                     meta = dict(header.level_meta)
-                records.extend(reader.records())
-        records.sort(key=lambda record: record.t_wall)
-        return cls(records=records, meta=meta, files=list(paths))
+                runs.append((header.t_wall_start, list(reader.records())))
+        # A merge, not a sort, keeps each file's order as written; the
+        # coordinator drops any batch that arrives behind a later seq.
+        merged = list(heapq.merge(*_place_runs(runs), key=lambda timed: timed[0]))
+        return cls(
+            records=[record for _, record in merged],
+            times=[t for t, _ in merged],
+            meta=meta,
+            files=list(paths),
+        )
 
     @property
     def instances(self) -> list[str]:
@@ -383,9 +407,9 @@ async def replay(
     Args:
         trace: The stream.
         target: Where to deliver it.
-        speed: Pacing relative to the recording's wall clock: ``1.0``
-            replays at the recorded rate, ``2.0`` twice as fast, ``0``
-            (the default) as fast as the target takes records. The
+        speed: Pacing relative to the recording's :attr:`EventsTrace.times`:
+            ``1.0`` replays at the recorded rate, ``2.0`` twice as fast,
+            ``0`` (the default) as fast as the target takes records. The
             coordinator orders by ``seq``, so collapsing the gaps is safe.
 
     Returns:
@@ -398,12 +422,12 @@ async def replay(
         raise ValueError(f"speed must be >= 0 (got {speed})")
     result = EventsReplayResult()
     started = time.monotonic()
-    origin = trace.records[0].t_wall if trace.records else 0.0
+    origin = trace.times[0] if trace.times else 0.0
     last_record = _last_record_per_instance(trace.records)
     total = len(trace.records)
     for index, record in enumerate(trace.records):
         if speed > 0:
-            due = started + (record.t_wall - origin) / speed
+            due = started + (trace.times[index] - origin) / speed
             delay = due - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -454,6 +478,40 @@ async def _deliver(
         result.skipped += 1
         logger.warning("events replay: skipping unknown lifecycle phase %r", phase)
     return None
+
+
+def _place_runs(
+    runs: Sequence[tuple[float, list[Record]]],
+) -> list[list[tuple[float, Record]]]:
+    """Place each file's records on the merged timeline.
+
+    Files that name the same server are its successive runs. A wall clock
+    that was set back during a run puts the end of that run after the start
+    of the next one, where its ``stop`` would deregister the restarted
+    server. Such a run moves back as a whole until it ends when the next one
+    starts, which keeps the gaps between its records.
+
+    Args:
+        runs: Each file's ``t_wall_start`` and its records.
+
+    Returns:
+        Each file's records with their times, earliest start first, so that
+        a merge takes an earlier run's record first when times are equal.
+    """
+    placed: list[list[tuple[float, Record]]] = []
+    next_start: dict[str, float] = {}
+    for start, records in sorted(runs, key=lambda run: run[0], reverse=True):
+        instance_id = next(
+            (name for r in records if (name := r.args.get("instance_id"))), None
+        )
+        if instance_id is not None:
+            if instance_id in next_start:
+                length = max(record.t_mono for record in records)
+                start = min(start, next_start[instance_id] - length)
+            next_start[instance_id] = start
+        placed.append([(start + record.t_mono, record) for record in records])
+    placed.reverse()
+    return placed
 
 
 def _last_record_per_instance(records: Sequence[Record]) -> dict[str, int]:
