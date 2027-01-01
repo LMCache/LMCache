@@ -186,6 +186,104 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
 
 
+def test_pipeline_workers_use_stage_local_ranks(
+    mock_io: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each server holds one complete TP group and a distinct set of layers."""
+    urls = ["grpc://node0:5555", "grpc://node1:5555"]
+    connect = MagicMock()
+    monkeypatch.setattr(adapter_mod.RequestClientFactory, "create", connect)
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.server_urls": urls},
+        )
+    )
+    pc = config.parallel_config
+    pc.world_size, pc.tensor_parallel_size, pc.pipeline_parallel_size = 4, 2, 2
+    names = []
+    for rank in range(4):
+        pc.rank = rank
+        worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+        try:
+            adapter = worker.worker_adapter
+            assert connect.call_args.args[0] == urls[rank // 2]
+            assert adapter.world_size == adapter.parallel_strategy.kv_tp_size == 2
+            assert adapter.parallel_strategy.kv_worker_id == rank % 2
+            names.append(adapter.model_name)
+        finally:
+            worker.shutdown()
+    assert names[0] == names[1] != names[2] == names[3]
+    assert "test-model" not in names
+
+
+@pytest.mark.parametrize(
+    "urls",
+    [
+        ["node0:5555", "grpc://node0:5555"],
+        [f"node{i}:5555" for i in range(3)],
+        [f"node{i}:5555" for i in range(4)],
+    ],
+)
+def test_pipeline_rejects_incomplete_or_aliased_stages(
+    mock_io: SimpleNamespace, urls: list[str]
+) -> None:
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.server_urls": urls},
+        )
+    )
+    pc = config.parallel_config
+    pc.world_size, pc.tensor_parallel_size, pc.pipeline_parallel_size = 4, 2, 2
+    with pytest.raises(ValueError, match="one distinct server per pipeline stage"):
+        LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+
+
+@pytest.mark.parametrize(
+    "urls", [[" ", ""], ["node0:5555", "node1:5555", "node2:5555"]]
+)
+def test_rejects_invalid_tensor_shard_count(
+    mock_io: SimpleNamespace, urls: list[str]
+) -> None:
+    """Each server needs a whole number of local TP readers, even under -O."""
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.server_urls": urls},
+        )
+    )
+    pc = config.parallel_config
+    pc.world_size, pc.tensor_parallel_size, pc.pipeline_parallel_size = 4, 4, 1
+    with pytest.raises(ValueError, match="n_servers"):
+        LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+
+
+@pytest.mark.parametrize(
+    "field", ["prefill_context_parallel_size", "decode_context_parallel_size"]
+)
+def test_pipeline_rejects_context_parallel_shards(
+    mock_io: SimpleNamespace, field: str
+) -> None:
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "lmcache.mp.server_urls": ["node0:5555", "node1:5555"]
+            },
+        )
+    )
+    pc = config.parallel_config
+    pc.world_size, pc.tensor_parallel_size, pc.pipeline_parallel_size = 8, 4, 2
+    setattr(pc, field, 2)
+    with pytest.raises(ValueError, match="context parallelism"):
+        LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+
+
 @pytest.fixture
 def connectors(
     kv_role: str, lazy_offload: bool, mock_io: SimpleNamespace

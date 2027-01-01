@@ -4,6 +4,7 @@
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Any
 import enum
 import functools
 import threading
@@ -38,6 +39,9 @@ class _Phase(enum.Enum):
     RESOLVED = enum.auto()
     """The server reported its final hit."""
 
+    RELEASING = enum.auto()
+    """Awaiting lock release before retrying a shorter pipeline prefix."""
+
     TIMED_OUT = enum.auto()
     """An RPC to the server passed its deadline."""
 
@@ -47,12 +51,12 @@ class _Server:
     """One server's progress through a lookup."""
 
     client: RequestClient
+    key: IPCCacheServerKey
 
     phase: _Phase = _Phase.LOOKUP_IN_FLIGHT
 
     future: _RpcFuture | None = None
-    """The RPC in flight, set only in LOOKUP_IN_FLIGHT and
-    QUERY_PREFETCH_STATUS_IN_FLIGHT."""
+    """The outstanding lookup, status or lock release RPC."""
 
     deadline: float = 0.0
     """``time.monotonic()`` deadline of the RPC in flight, counted from when it
@@ -75,9 +79,10 @@ class LookupState:
 
     Each server runs its own chain: LOOKUP, then QUERY_PREFETCH_STATUS as soon
     as that server acknowledges the LOOKUP, re-queried while prefetch is
-    pending. Once every server reports a hit (in tokens; it may end with an
-    unfull chunk), the result is the minimum across servers; servers that
-    reported more get their excess tail locks released.
+    pending. TP shards reuse the common prefix and release excess tail locks.
+    Pipeline stages may drop separately locked tails, but must agree on
+    the full chunks that hold their window and recurrent state. If the
+    counts differ, the scheduler can recheck one shorter whole prefix.
 
     RPC completions advance the state through ``on_lookup_finished`` and
     ``on_query_prefetch_status_finished``, which run as future done-callbacks.
@@ -99,6 +104,8 @@ class LookupState:
         - RPC operations are thread-safe because they may happen in different
           threads.
     """
+
+    _pipeline_stages = False
 
     def __init__(
         self,
@@ -130,10 +137,11 @@ class LookupState:
         self._blocking_lookup = blocking_lookup
 
         # Progress of every server, keyed by URL.
-        self._servers = {url: _Server(client) for url, client in clients.items()}
+        self._servers = {url: _Server(client, key) for url, client in clients.items()}
 
         # Matched token count; None until final, then never changes.
         self._result: int | None = None
+        self._retry_end = 0
 
         # FULL coverage common to all servers; 0 until every server resolved.
         self._full_hit_tokens = 0
@@ -147,7 +155,9 @@ class LookupState:
         sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
         with self._lock:
             for url, server in self._servers.items():
-                future = server.client.lookup(self._key, self._tp_size, self._engine_id)
+                future = server.client.lookup(
+                    server.key, self._tp_size, self._engine_id
+                )
                 server.future = future
                 server.deadline = deadline
                 sent_lookups.append((url, future))
@@ -156,14 +166,13 @@ class LookupState:
             future.add_done_callback(functools.partial(self.on_lookup_finished, url))
 
     def close(self) -> None:
-        """Stop sending RPCs; an unresolved result becomes 0."""
+        """Stop lookup, releasing confirmed pipeline reads if still pending."""
         with self._lock:
             if self._result is None:
-                self._result = 0
+                self._stop_incomplete_lookup()
 
     def drain(self) -> str | None:
-        """Close, then wait for the LOOKUP and QUERY_PREFETCH_STATUS RPCs
-        still in flight.
+        """Close and wait for in-flight lookup, status and retry release RPCs.
 
         Each RPC is waited on until its own deadline.
 
@@ -284,7 +293,7 @@ class LookupState:
                 self._servers[url].phase = _Phase.TIMED_OUT
                 self._servers[url].future = None
             if expired_urls:
-                self._result = 0
+                self._stop_incomplete_lookup()
 
         self._add_query_prefetch_status_callbacks(sent_queries)
         return expired_urls
@@ -313,6 +322,8 @@ class LookupState:
 
     def _handle_completed_rpcs(self) -> list[tuple[str, _QueryPrefetchStatusFuture]]:
         """Handle every in-flight RPC that has completed; caller holds the lock."""
+        if self._retry_end:
+            self._resume_prefix_retry()
         sent_queries: list[tuple[str, _QueryPrefetchStatusFuture]] = []
         for url, server in self._servers.items():
             if self._result is not None:
@@ -324,11 +335,62 @@ class LookupState:
 
             if server.phase is _Phase.LOOKUP_IN_FLIGHT:
                 sent_queries += self._handle_lookup_reply(url, server, future)
-            else:
+            elif server.phase is _Phase.QUERY_PREFETCH_STATUS_IN_FLIGHT:
                 sent_queries += self._handle_query_prefetch_status_reply(
                     url, server, future
                 )
         return sent_queries
+
+    def _stop_incomplete_lookup(self) -> None:
+        """Release confirmed pipeline reads on cancellation or timeout."""
+        self._result = 0
+        if not self._pipeline_stages:
+            return
+        for server in self._servers.values():
+            end = server.hit_tokens if server.phase is _Phase.RESOLVED else 0
+            if server.phase is _Phase.QUERY_PREFETCH_STATUS_IN_FLIGHT:
+                # The reply can be ready before its callback acquires our lock.
+                future = server.future
+                assert future is not None
+                if future.query() and future.exception_ is None:
+                    reply = future.result(timeout=0)
+                    if reply is not None:
+                        end = reply.restorable_hit_tokens or 0
+            if end > server.key.start:
+                key = replace(server.key, end=end)
+                server.future = server.client.free_lookup_locks(key, self._tp_size)
+                server.deadline = time.monotonic() + self._timeout
+                server.phase = _Phase.RELEASING
+
+    def _resume_prefix_retry(self) -> None:
+        """Wait for the stages changing boundaries to return their old reads."""
+        failed = False
+        for server in self._servers.values():
+            if server.phase is _Phase.RESOLVED:
+                continue
+            if server.phase is not _Phase.RELEASING:
+                return
+            assert server.future is not None
+            if not server.future.query():
+                return
+            failed |= server.future.exception_ is not None
+        if failed:
+            self._stop_incomplete_lookup()
+            return
+
+        # Keep the original prompt bytes for the session. Only the lookup
+        # range changes. The normal scheduler poll advances these futures.
+        for server in self._servers.values():
+            if server.phase is _Phase.RESOLVED:
+                continue
+            server.key = replace(server.key, end=self._retry_end)
+            server.phase = _Phase.LOOKUP_IN_FLIGHT
+            server.hit_tokens = server.full_hit_tokens = 0
+            server.scheduler_checked = False
+            server.future = server.client.lookup(
+                server.key, self._tp_size, self._engine_id
+            )
+            server.deadline = time.monotonic() + self._timeout
 
     def _handle_lookup_reply(
         self, url: str, server: _Server, future: _RpcFuture
@@ -393,39 +455,64 @@ class LookupState:
 
         hit_tokens = {url: server.hit_tokens for url, server in self._servers.items()}
         common_tokens = min(hit_tokens.values())
-        if common_tokens != max(hit_tokens.values()):
-            # Servers that hit different unfull chunks share only the full
-            # chunks below them.
-            common_tokens -= common_tokens % self._tokens_per_chunk
+        longest = max(hit_tokens.values())
+        if common_tokens != longest or (
+            self._retry_end and common_tokens != self._retry_end
+        ):
+            chunk = self._tokens_per_chunk
+            retry_end = 0
+            if self._retry_end:
+                common_tokens = 0
+            elif self._pipeline_stages and common_tokens // chunk != longest // chunk:
+                # The longer stage may not hold state at the shorter
+                # boundary. Recheck it once, only for a full token lookup.
+                if self._key.start == 0 and not self._key.chunk_hashes:
+                    retry_end = common_tokens // chunk * chunk
+                common_tokens = 0
+            else:
+                # The server locks a tail separately after the full prefix.
+                common_tokens -= common_tokens % chunk
             logger.warning(
-                "[req=%s] LMCache hit mismatch across servers: %s → take %d tokens",
+                "[req=%s] LMCache hit mismatch across servers: %s → %s %d tokens",
                 self._key.request_id,
                 hit_tokens,
-                common_tokens,
+                "recheck" if retry_end else "take",
+                retry_end or common_tokens,
             )
 
             # Chunks (and an unfull chunk) past the common hit stay locked on
             # the servers that reported them but will never be retrieved.
             for url, server in self._servers.items():
-                if server.hit_tokens <= common_tokens:
+                if retry_end and server.hit_tokens == retry_end:
+                    # This read already pins state at the exact retry boundary.
+                    continue
+                # The prefix covered by the engine did not acquire read locks.
+                start = max(common_tokens, server.key.start)
+                if server.hit_tokens <= start:
                     continue
 
                 tail_key = replace(
-                    self._key,
-                    start=common_tokens,
+                    server.key,
+                    start=start,
                     end=min(
                         server.hit_tokens, num_packed_tokens(self._key.token_bytes)
                     ),
                 )
-                server.client.free_lookup_locks(tail_key, self._tp_size)
+                release = server.client.free_lookup_locks(tail_key, self._tp_size)
+                if retry_end:
+                    server.future = release
+                    server.phase = _Phase.RELEASING
+                    server.deadline = time.monotonic() + self._timeout
+            if retry_end:
+                self._retry_end = retry_end
+                return
 
         full_tokens = min(s.full_hit_tokens for s in self._servers.values())
         self._full_hit_tokens = full_tokens - full_tokens % self._tokens_per_chunk
         self._result = common_tokens
 
     def _get_expired_servers(self, now: float) -> list[str]:
-        """Return the servers whose LOOKUP or QUERY_PREFETCH_STATUS is still
-        unanswered at its deadline; caller holds the lock."""
+        """Return the servers with an overdue RPC. Caller holds the lock."""
         return [
             url
             for url, server in self._servers.items()
@@ -443,3 +530,21 @@ class LookupState:
             future.add_done_callback(
                 functools.partial(self.on_query_prefetch_status_finished, url)
             )
+
+
+class _PipelineLookupState(LookupState):
+    """Each server owns a different layer range and its own cache keys."""
+
+    _pipeline_stages = True
+
+    def __init__(
+        self,
+        key: IPCCacheServerKey,
+        clients: Mapping[str, RequestClient],
+        *,
+        stage_models: Mapping[str, str],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(key, clients, **kwargs)
+        for url, server in self._servers.items():
+            server.key = replace(key, model_name=stage_models[url])
