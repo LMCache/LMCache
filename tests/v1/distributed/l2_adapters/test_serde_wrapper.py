@@ -5,6 +5,8 @@ The wrapper runs against a real CPU ``DramL1Manager`` (its temp buffers come fro
 L1, so leaks are visible through the public usage counters) and two
 scriptable fakes: an inner L2 adapter and a ``SerdeProcessor``. Each fake can
 make a stage succeed, report failure, raise on submit, or stay pending.
+The zero-copy tests at the end use a real ``DramL2Adapter`` and the
+accelerated compression serde over zlib.
 
 Happy-path round trips through ``StorageManager`` live in
 ``tests/v1/distributed/serde/test_serde_e2e.py``.
@@ -12,9 +14,11 @@ Happy-path round trips through ``StorageManager`` live in
 
 # Standard
 from collections.abc import Iterator
+import contextlib
 import select
 import threading
 import time
+import zlib
 
 # Third Party
 import pytest
@@ -31,11 +35,21 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
+from lmcache.v1.distributed.compress_adapters.backend import AccelCompressBackend
+from lmcache.v1.distributed.compress_adapters.serde import (
+    AccelCompressDeserializer,
+    AccelCompressSerdeProcessor,
+    AccelCompressSerializer,
+)
 from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
 from lmcache.v1.distributed.error import L1Error
 from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
+from lmcache.v1.distributed.l2_adapters.dram_l2_adapter import (
+    DramL2Adapter,
+    DramL2AdapterConfig,
+)
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
 from lmcache.v1.distributed.serde import SerdeProcessor, SerdeTaskId
 from lmcache.v1.memory_management import MemoryObj
@@ -546,6 +560,15 @@ def test_load_failure_at_any_stage_reports_no_hits_and_releases_temps(
     assert l1_usage(l1) == baseline
 
 
+def wait_for_l1_usage(l1: DramL1Manager, expected: tuple[int, int]) -> None:
+    """Wait for the wrapper's background thread to release its temps."""
+    deadline = time.monotonic() + WAIT_TIMEOUT_S
+    while l1_usage(l1) != expected:
+        if time.monotonic() > deadline:
+            pytest.fail(f"L1 usage {l1_usage(l1)} never returned to {expected}")
+        time.sleep(0.01)
+
+
 # =============================================================================
 # Shutdown with work in flight
 # =============================================================================
@@ -710,3 +733,150 @@ def test_event_fds_are_pairwise_distinct(wrapper: SerdeL2AdapterWrapper) -> None
         wrapper.get_load_event_fd(),
     }
     assert len(fds) == 3
+
+
+# =============================================================================
+# Zero-copy with a dram inner adapter
+# =============================================================================
+
+
+class ZlibBackend(AccelCompressBackend):
+    """zlib stand-in for an accelerated codec."""
+
+    codec = "zlib"
+
+    def __init__(self, fail_compress: bool = False) -> None:
+        self.fail_compress = fail_compress
+
+    def compress(self, src: memoryview, dst: memoryview) -> int:
+        if self.fail_compress:
+            raise RuntimeError("compress failed")
+        out = zlib.compress(bytes(src), level=1)
+        dst[: len(out)] = out
+        return len(out)
+
+    def decompress(self, src: memoryview, dst: memoryview) -> int:
+        out = zlib.decompress(bytes(src))
+        dst[: len(out)] = out
+        return len(out)
+
+    def max_compressed_length(self, src_size: int) -> int:
+        return src_size + (src_size // 100) + 64
+
+    def close(self) -> None:
+        pass
+
+
+def make_accel_serde(fail_compress: bool = False) -> AccelCompressSerdeProcessor:
+    backend = ZlibBackend(fail_compress)
+    return AccelCompressSerdeProcessor(
+        AccelCompressSerializer(backend=backend, num_groups=4),
+        AccelCompressDeserializer(backend),
+    )
+
+
+@contextlib.contextmanager
+def dram_wrapper(
+    l1: DramL1Manager, serde: SerdeProcessor
+) -> Iterator[tuple[SerdeL2AdapterWrapper, DramL2Adapter]]:
+    dram = DramL2Adapter(DramL2AdapterConfig(max_size_gb=0.001))
+    wrapper = SerdeL2AdapterWrapper(dram, serde, l1)
+    try:
+        yield wrapper, dram
+    finally:
+        wrapper.close()
+
+
+def fill_compressible(objs: list[MemoryObj]) -> list[bytes]:
+    """Write distinct compressible bytes into ``objs`` and return them."""
+    contents = []
+    for i, obj in enumerate(objs):
+        gen = torch.Generator().manual_seed(i)
+        data = torch.randint(
+            0, 4, (SERIALIZED_BYTES,), dtype=torch.uint8, generator=gen
+        )
+        tensor = obj.tensor
+        assert tensor is not None
+        tensor.view(torch.uint8).copy_(data)
+        contents.append(bytes(obj.byte_array))
+    return contents
+
+
+def test_zero_copy_round_trip_needs_no_room_in_l1(l1: DramL1Manager) -> None:
+    with dram_wrapper(l1, make_accel_serde()) as (wrapper, dram):
+        # Every slot is taken, so the temp-buffer path could not run.
+        keys, objs = commit_objects(l1, L1_SLOTS)
+        contents = fill_compressible(objs)
+
+        result = wait_for_store_result(
+            wrapper, wrapper.submit_store_task(keys[:3], objs[:3])
+        )
+
+        stored = dram.load_bytes(keys[:3])
+        assert result.is_successful()
+        assert result.bytes_transferred() == sum(len(p or b"") for p in stored)
+        assert all(p is not None and len(p) < SERIALIZED_BYTES for p in stored)
+
+        for obj in objs[:4]:
+            tensor = obj.tensor
+            assert tensor is not None
+            tensor.zero_()
+        task_id = wrapper.submit_load_task(keys[:4], objs[:4])
+
+        hits = wait_for_load_result(wrapper, task_id).get_indices_list()
+        assert hits == [0, 1, 2]
+        assert [bytes(o.byte_array) for o in objs[:3]] == contents[:3]
+        assert bytes(objs[3].byte_array) == bytes(SERIALIZED_BYTES)
+
+
+def test_zero_copy_load_of_absent_keys_reports_no_hits(l1: DramL1Manager) -> None:
+    with dram_wrapper(l1, make_accel_serde()) as (wrapper, _):
+        keys, objs = commit_objects(l1, 2)
+
+        task_id = wrapper.submit_load_task(keys, objs)
+
+        assert wait_for_load_result(wrapper, task_id).get_indices_list() == []
+
+
+def test_zero_copy_store_reports_a_failed_serialize(l1: DramL1Manager) -> None:
+    with dram_wrapper(l1, make_accel_serde(fail_compress=True)) as (wrapper, dram):
+        keys, objs = commit_objects(l1, 2)
+
+        result = wait_for_store_result(wrapper, wrapper.submit_store_task(keys, objs))
+
+        assert not result.is_successful()
+        assert dram.load_bytes(keys) == [None, None]
+
+
+def test_zero_copy_load_of_a_corrupt_payload_reports_no_hits(
+    l1: DramL1Manager,
+) -> None:
+    with dram_wrapper(l1, make_accel_serde()) as (wrapper, dram):
+        keys, objs = commit_objects(l1, 1)
+        dram.submit_store_bytes(keys, [b"not a compressed object" * 8])
+
+        task_id = wrapper.submit_load_task(keys, objs)
+
+        assert wait_for_load_result(wrapper, task_id).get_indices_list() == []
+
+
+@pytest.mark.parametrize("dram_inner", [False, True])
+def test_temp_buffers_are_used_unless_both_sides_support_zero_copy(
+    l1: DramL1Manager, inner: FakeInnerAdapter, serde: FakeSerde, dram_inner: bool
+) -> None:
+    """A dram inner with a plain serde, or a bytes-capable serde over another
+    inner adapter, still stages through L1 temps."""
+    if dram_inner:
+        adapter = SerdeL2AdapterWrapper(
+            DramL2Adapter(DramL2AdapterConfig(max_size_gb=0.001)), serde, l1
+        )
+    else:
+        adapter = SerdeL2AdapterWrapper(inner, make_accel_serde(), l1)
+    try:
+        keys, objs = commit_objects(l1, L1_SLOTS)
+
+        result = wait_for_store_result(adapter, adapter.submit_store_task(keys, objs))
+
+        assert not result.is_successful()
+    finally:
+        adapter.close()
