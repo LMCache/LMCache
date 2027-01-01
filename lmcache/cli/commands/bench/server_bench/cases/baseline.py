@@ -220,6 +220,12 @@ class BaselineBenchCase(BenchCase):
             return
 
         result.record_check("checksum_available", True)
+        # The cold pass hashed only the chunks it stored, so leave out the ones
+        # that were already cached.
+        first_chunk = cold_outcome.lookup.hit_chunks if cold_outcome else 0
+        warm_checksums = {
+            rank: digests[first_chunk:] for rank, digests in warm_checksums.items()
+        }
         matched = cold_checksums == warm_checksums
         result.record_check("checksum_match", matched)
         if matched:
@@ -229,7 +235,8 @@ class BaselineBenchCase(BenchCase):
         log("  [seq %d] CHECKSUM MISMATCH!" % sequence_id)
         for rank, reference in cold_checksums.items():
             for index, (cold_checksum, warm_checksum) in enumerate(
-                zip(reference, warm_checksums[rank], strict=False)
+                zip(reference, warm_checksums[rank], strict=False),
+                start=first_chunk,
             ):
                 log(
                     "    rank %d chunk %d: cold=%s warm=%s %s"

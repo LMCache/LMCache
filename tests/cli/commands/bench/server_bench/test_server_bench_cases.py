@@ -3,6 +3,7 @@
 
 # Standard
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call
 import threading
@@ -730,3 +731,47 @@ def test_baseline_partial_hit_that_outlasts_the_budget_is_not_called_visible(
     assert not any(
         "until the cold STORE was visible" in message for message in messages
     )
+
+
+@pytest.mark.parametrize(
+    ("last_warm_digest", "expected_log"),
+    [
+        ("d", ["  [seq 0] CHECKSUM MATCH OK"]),
+        (
+            "x",
+            [
+                "  [seq 0] CHECKSUM MISMATCH!",
+                "    rank 0 chunk 2: cold=c warm=c OK",
+                "    rank 0 chunk 3: cold=d warm=x FAIL",
+            ],
+        ),
+    ],
+)
+def test_baseline_partial_cold_hit_checks_only_the_stored_chunks(
+    last_warm_digest: str, expected_log: list[str]
+) -> None:
+    """Chunks 0 and 1 were cached before the run; it stores chunks 2 and 3."""
+    client = _client("unused", "unused")
+    client.create_request.side_effect = [
+        replace(_request(kind), num_full_tokens=8, total_chunks=4)
+        for kind in ("cold", "warm")
+    ]
+    client.lookup.side_effect = [LookupResult(2, 4, 1.0), LookupResult(4, 4, 1.5)]
+
+    def compute_checksums(
+        request: RequestContext, start_token: int, token_count: int, *, operation: str
+    ) -> dict[int, list[str]]:
+        digests = ["a", "b", "c", "d" if operation == "store" else last_warm_digest]
+        first_chunk = start_token // request.chunk_size
+        chunk_count = token_count // request.chunk_size
+        return {0: digests[first_chunk : first_chunk + chunk_count]}
+
+    client.compute_checksums.side_effect = compute_checksums
+    messages: list[str] = []
+
+    result = BaselineBenchCase(sequence_count=1, interval_seconds=0, num_tokens=7).run(
+        client, messages.append
+    )
+
+    assert result.checks["checksum_match"] == [last_warm_digest == "d"]
+    assert messages[1:-1] == expected_log
