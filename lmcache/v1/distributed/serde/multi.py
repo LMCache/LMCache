@@ -130,6 +130,7 @@ class MultiSerializer(abc.ABC):
     def estimate_serialized_size(
         self,
         layout_descs: LayoutDescGroup,
+        key: ObjectKey | None = None,
     ) -> int:
         """Upper bound on bytes produced by :meth:`serialize`.
 
@@ -210,6 +211,7 @@ class _SingleAsMultiSerializer(MultiSerializer):
     def estimate_serialized_size(
         self,
         layout_descs: LayoutDescGroup,
+        key: ObjectKey | None = None,
     ) -> int:
         if len(layout_descs) != 1:
             raise ValueError(
@@ -222,7 +224,7 @@ class _SingleAsMultiSerializer(MultiSerializer):
                 "_SingleAsMultiSerializer: single-tensor serializer "
                 "requires a non-None layout descriptor"
             )
-        return self._inner.estimate_serialized_size(single)
+        return self._inner.estimate_serialized_size(single, key)
 
 
 class _SingleAsMultiDeserializer(MultiDeserializer):

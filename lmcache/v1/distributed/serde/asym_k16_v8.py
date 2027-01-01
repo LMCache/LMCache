@@ -139,6 +139,7 @@ class AsymK16V8MultiSerializer(MultiSerializer):
     def estimate_serialized_size(
         self,
         layout_descs: LayoutDescGroup,
+        key: ObjectKey | None = None,
     ) -> int:
         validate_group_size(layout_descs, _GROUP_SIZE_STORAGE_ONLY, role="layout")
         k_layout, v_layout = layout_descs
@@ -402,6 +403,7 @@ class AsymK16V8VOnlyMultiSerializer(MultiSerializer):
     def estimate_serialized_size(
         self,
         layout_descs: LayoutDescGroup,
+        key: ObjectKey | None = None,
     ) -> int:
         validate_group_size(layout_descs, _GROUP_SIZE_V_ONLY, role="layout")
         k_layout, v_layout = layout_descs

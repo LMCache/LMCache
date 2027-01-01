@@ -53,7 +53,9 @@ class Fp8QuantizationSerializer(Serializer):
         dst_tensor.flatten()[:n_bytes].copy_(fp8_as_bytes)
         return n_bytes
 
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
+    ) -> int:
         """Return buffer size for fp8 output: exactly 1 byte per element.
 
         fp8 has a fixed 1:1 element-to-byte mapping, so the size is

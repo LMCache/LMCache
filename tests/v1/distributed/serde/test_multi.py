@@ -160,6 +160,7 @@ class ConcatMultiSerializer(MultiSerializer):
     def estimate_serialized_size(
         self,
         layout_descs: LayoutDescGroup,
+        key=None,  # type: ignore[no-untyped-def]
     ) -> int:
         validate_group_size(layout_descs, self._group_size, role="layout")
         total = _header_size(self._group_size)
@@ -375,7 +376,7 @@ class _IdentitySerializer(Serializer):
         )
         return len(blob)
 
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc, key=None) -> int:  # type: ignore[no-untyped-def]
         total = 0
         for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True):
             numel = 1

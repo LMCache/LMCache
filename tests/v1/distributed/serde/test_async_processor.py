@@ -39,7 +39,7 @@ class _FakeSerializer(Serializer):
         self.calls += 1
         return 1
 
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc, key=None) -> int:  # type: ignore[no-untyped-def]
         return 1
 
 
@@ -161,7 +161,7 @@ class _RecordingSerializer(Serializer):
     def serialize(self, src, dst, key) -> int:  # type: ignore[no-untyped-def]
         return self._n_bytes
 
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc, key=None) -> int:  # type: ignore[no-untyped-def]
         return self._n_bytes
 
 
@@ -203,7 +203,9 @@ def test_serialize_failure_does_not_narrow_dst() -> None:
         def serialize(self, src, dst, key) -> int:  # type: ignore[no-untyped-def]
             raise RuntimeError("serialize failed")
 
-        def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+        def estimate_serialized_size(
+            self, layout_desc: MemoryLayoutDesc, key=None
+        ) -> int:  # type: ignore[no-untyped-def]
             return 1
 
     processor = AsyncSerdeProcessor(_BoomSerializer(), _FakeDeserializer())
@@ -243,7 +245,9 @@ def test_serialize_skips_narrowing_when_serializer_returns_non_int() -> None:
         def serialize(self, src, dst, key):  # type: ignore[no-untyped-def]
             return None  # type: ignore[return-value]
 
-        def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+        def estimate_serialized_size(
+            self, layout_desc: MemoryLayoutDesc, key=None
+        ) -> int:  # type: ignore[no-untyped-def]
             return 1
 
     processor = AsyncSerdeProcessor(_NoneReturningSerializer(), _FakeDeserializer())

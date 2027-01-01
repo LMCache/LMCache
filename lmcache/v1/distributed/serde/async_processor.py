@@ -141,9 +141,11 @@ class AsyncSerdeProcessor(SerdeProcessor):
 
     # ----- Size estimation (delegates to sync serializer) -----
 
-    def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
+    def estimate_serialized_size(
+        self, layout_desc: MemoryLayoutDesc, key: ObjectKey | None = None
+    ) -> int:
         """Delegate to the sync serializer's estimate (includes margin)."""
-        return self._serializer.estimate_serialized_size(layout_desc)
+        return self._serializer.estimate_serialized_size(layout_desc, key)
 
     # ----- Lifecycle -----
 
