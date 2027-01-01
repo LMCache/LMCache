@@ -599,15 +599,17 @@ def test_use_hugepages_rejects_lazy_allocation():
     "conflict",
     [{"use_lazy": True}, {"shm_name": "lmcache_l1_pool_test"}, {"use_hugepages": True}],
 )
-def test_an_l1_not_pinned_for_the_device_rejects_other_backings(conflict):
+def test_an_l1_not_registered_with_the_device_rejects_other_backings(conflict):
     options = {"use_lazy": False, "shm_name": "", **conflict}
-    with pytest.raises(ValueError, match="not pinned for the device cannot"):
-        L1MemoryManagerConfig(size_in_bytes=1 << 30, pin_for_device=False, **options)
+    with pytest.raises(ValueError, match="not registered with the device cannot"):
+        L1MemoryManagerConfig(
+            size_in_bytes=1 << 30, register_with_device=False, **options
+        )
 
 
-def test_an_l1_not_pinned_for_the_device_allocates_and_keeps_bytes(basic_layout):
+def test_an_l1_not_registered_with_the_device_allocates_and_keeps_bytes(basic_layout):
     config = L1MemoryManagerConfig(
-        size_in_bytes=64 << 20, use_lazy=False, shm_name="", pin_for_device=False
+        size_in_bytes=64 << 20, use_lazy=False, shm_name="", register_with_device=False
     )
     manager = L1MemoryManager(config)
     try:

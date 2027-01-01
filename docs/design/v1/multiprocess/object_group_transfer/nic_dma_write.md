@@ -104,12 +104,12 @@ the key, and only the first L1 may name an engine.
 The server and the config do not know the engines. Each engine an L1 can name
 has an `L1Registration` in `engines.py`:
 
-| Engine | `pins_for_device` | `register(l1 id, l1 description)` |
+| Engine | `registers_with_device` | `register(l1 id, l1 description)` |
 |---|---|---|
 | `GPU_DMA` | True: the pinned allocation is the GPU's registration | Nothing more to do |
 | `NIC_DMA` | False | `register_local_l1`: registers the L1 with the transfer channel and gives its objects `read_many` and `write_many` |
 
-At startup the server asks `l1_registration(name).pins_for_device` before the L1
+At startup the server asks `l1_registration(name).registers_with_device` before the L1
 is allocated, and after P2P has created its transfer channel calls
 `choose_l1_engine(name, id, description)`, which runs the engine's `register`
 and records the engine for that L1's id. A name without a registration is
@@ -142,7 +142,7 @@ around them is:
 4. Commit after the write: `p2p_finish_write` with the write's result, and the
    same call to drop the reservation when the store fails or is unconfirmed.
 
-## L1 not pinned for the device
+## L1 not registered with the device
 
 Why the local L1 uses this path at all. The L1's host pages are pinned either
 way; what differs is who holds their page table:
@@ -157,8 +157,8 @@ KV cache. With `nic_dma` it does not: the registration counts only against the
 host's locked-memory limit and the NIC's translation entries.
 
 So a `nic_dma` L1 is not registered with the GPU; there is no separate flag.
-Because its registration says `pins_for_device = False`, the server sets
-`L1MemoryManagerConfig.pin_for_device = False` and turns lazy allocation off:
+Because its registration says `registers_with_device = False`, the server sets
+`L1MemoryManagerConfig.register_with_device = False` and turns lazy allocation off:
 the arena is plain anonymous memory, allocated at once. SHM and hugepages are
 rejected for it.
 
@@ -166,9 +166,9 @@ Measured on one B300, L1 allocated in full, server alone:
 
 | L1 | Engine | GPU memory used | Start-up |
 |---|---|---|---|
-| 256 GiB, pinned | `gpu_dma` | 1,140 MiB | 93 s |
-| 32 GiB, pinned | `gpu_dma` | 690 MiB | 17 s |
-| 256 GiB, not pinned | `nic_dma` | 4 MiB | 120 s |
+| 256 GiB, registered with the GPU | `gpu_dma` | 1,140 MiB | 93 s |
+| 32 GiB, registered with the GPU | `gpu_dma` | 690 MiB | 17 s |
+| 256 GiB, registered with the NIC only | `nic_dma` | 4 MiB | 120 s |
 
 So pinning costs about 2 MiB of GPU memory per GiB of L1. Against that, each
 cache context of `nic_dma` holds 512 MiB of GPU staging. With one engine the two
@@ -176,15 +176,15 @@ cancel at about 256 GiB: a full run had the same total GPU memory either way.
 The saving only shows above that size, which has not been measured.
 
 Start-up is not faster yet: registering with the NIC faults in and pins every
-4 KiB page. Hugepages would cut that, but a hugepage L1 is not unpinned for the
-device yet.
+4 KiB page. Hugepages would cut that, but a hugepage L1 cannot skip the
+device registration yet.
 
 ## Not done
 
-- No measurement with an L1 larger than 256 GiB, where the unpinned L1 should
+- No measurement with an L1 larger than 256 GiB, where the L1 without GPU registration should
   free GPU memory, and none of the engine running with a larger KV cache.
 
-- The unfull-chunk L1 is not registered, stays pinned and uses host/GPU copies.
+- The unfull-chunk L1 is not registered, stays registered with the GPU and uses host/GPU copies.
 - A store writes one step at a time and waits for each write; it neither batches
   steps into one write nor overlaps the next gather.
   Each chunk costs a stream wait, a write and a blocking poll on the instance's

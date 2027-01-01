@@ -211,13 +211,14 @@ class L1Registration:
     """How an engine gets at the memory of an L1 the server chose it for.
 
     Attributes:
-        pins_for_device: Whether the L1 must be allocated pinned for
-            host/device copies. False: register pins it for the engine.
+        registers_with_device: Whether the L1 must be allocated as
+            device-registered (pinned) memory, for host/device copies.
+            False: register locks and registers it for the engine.
         register: Registers one L1 (its id and description) with the
             engine, at server startup.
     """
 
-    pins_for_device: bool
+    registers_with_device: bool
     register: Callable[[L1ManagerId, L1MemoryInfo], None]
 
 

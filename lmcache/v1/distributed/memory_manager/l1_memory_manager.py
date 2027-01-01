@@ -98,7 +98,7 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
             config.size_in_bytes,
             align_bytes=config.align_bytes,
             use_hugepages=config.use_hugepages,
-            pinned=config.pin_for_device,
+            register_with_device=config.register_with_device,
         )
 
 

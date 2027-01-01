@@ -474,11 +474,11 @@ def _start_cache_server(
 
     first_l1 = storage_manager_config.l1_manager_config
     if first_l1.transfer_engine and not (
-        l1_registration(first_l1.transfer_engine).pins_for_device
+        l1_registration(first_l1.transfer_engine).registers_with_device
     ):
         # The engine registers the whole L1 itself, at startup.
         first_l1.memory_config = replace(
-            first_l1.memory_config, use_lazy=False, pin_for_device=False
+            first_l1.memory_config, use_lazy=False, register_with_device=False
         )
 
     if mp_config.p2p_config.is_borrowing:

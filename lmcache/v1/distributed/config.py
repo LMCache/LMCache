@@ -361,19 +361,20 @@ class L1MemoryManagerConfig:
     mlock: bool = False
     """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
-    pin_for_device: bool = True
-    """ Pin the L1 buffer for host/device copies. False leaves it pageable,
-    for an L1 whose transfer engine registers the memory itself. """
+    register_with_device: bool = True
+    """ Allocate the L1 buffer as device-registered (pinned) memory, which
+    host/device copies need. False allocates plain memory, for an L1 whose
+    transfer engine registers and locks the memory itself. """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
 
-        if not self.pin_for_device and (
+        if not self.register_with_device and (
             self.use_lazy or self.shm_name or self.use_hugepages or self.devdax_path
         ):
             raise ValueError(
-                "An L1 that is not pinned for the device cannot use lazy "
-                "allocation, SHM, hugepages or Device-DAX"
+                "An L1 that is not registered with the device cannot use "
+                "lazy allocation, SHM, hugepages or Device-DAX"
             )
 
         if self.devdax_path is not None:

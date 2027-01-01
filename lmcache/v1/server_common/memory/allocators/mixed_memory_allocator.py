@@ -59,11 +59,13 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             self.shm_name = kwargs.get("shm_name", None)
 
         self.size = size
-        # False: a pageable arena that no device pins.
-        self.pinned = kwargs.get("pinned", True)
+        # False: plain memory, which the device never registers.
+        self.register_with_device = kwargs.get("register_with_device", True)
 
         segment_bytes = (
-            memory_management.pinned_pool_segment_bytes(size) if self.pinned else None
+            memory_management.pinned_pool_segment_bytes(size)
+            if self.register_with_device
+            else None
         )
         if use_paging and segment_bytes is not None:
             # Pages are laid out back to back, so one could lie across a
@@ -73,7 +75,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 "registered in more than one range"
             )
 
-        if self.pinned:
+        if self.register_with_device:
             self.buffer = memory_management._allocate_cpu_memory(
                 size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
             )
@@ -271,7 +273,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         if not self._unregistered:
             if torch_dev.is_available():
                 torch_dev.synchronize()
-            if self.buffer.numel() == 0 or not self.pinned:
+            if self.buffer.numel() == 0 or not self.register_with_device:
                 return
             memory_management._free_cpu_memory(
                 self.buffer,
