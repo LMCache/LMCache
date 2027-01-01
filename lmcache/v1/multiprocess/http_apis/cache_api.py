@@ -85,8 +85,9 @@ async def delete_cache_objects(
     """Delete a caller-supplied list of object keys from L1, L2, or both.
 
     ``tier`` selects the tier(s) (``l1`` / ``l2`` / ``all``); ``force`` deletes
-    L1 keys even if locked. The reply says the keys were accepted, not which
-    were removed: outcomes are reported by the key-deleted events.
+    L1 keys even if locked; ``adapter`` and ``shared`` select the L2 adapter.
+    The reply says the keys were accepted, not which were removed: outcomes are
+    reported by the key-deleted events.
 
     Responses:
         200: ``{"accepted", "ok"[, "error"]}``.
@@ -96,7 +97,7 @@ async def delete_cache_objects(
             includes L2).
     """
     return await get_context(request).object_service.delete_objects(
-        body.tier, body.adapter, body.keys, body.force
+        body.tier, body.adapter, body.keys, body.force, shared=body.shared
     )
 
 

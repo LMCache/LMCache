@@ -26,13 +26,16 @@ class DeleteObjectsRequest:
     enforced by the service. ``tier`` selects the tier(s) -- ``l1`` / ``l2`` /
     ``all`` (default ``l2`` for backward compatibility with the eviction loop).
     ``force`` deletes L1 keys even if read/write-locked. ``adapter`` selects an
-    L2 adapter, else the primary (ignored when ``tier`` is ``l1``).
+    L2 adapter, else the primary (ignored when ``tier`` is ``l1``). ``shared``
+    narrows ``adapter`` to the adapter with that fleet-shared flag (ignored
+    without ``adapter``).
     """
 
     keys: list[EncodedObjectKey]
     tier: Tier = Tier.L2
     force: bool = False
     adapter: str | None = None
+    shared: bool | None = None
 
 
 @dataclass(frozen=True)

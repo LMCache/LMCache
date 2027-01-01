@@ -42,6 +42,7 @@ from lmcache.v1.mp_coordinator.persistence.durable_component import (
 )
 from lmcache.v1.mp_coordinator.utils.http import instance_url
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
+from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 from lmcache.v1.multiprocess.cache_control.object_service import (
     MAX_DELETE_BATCH,
@@ -90,6 +91,8 @@ class FleetEvictionController(
             :meth:`consume` reads sizes from it.
         registry: The fleet membership view; supplies the address a
             victim's DELETE is sent to.
+        key_directory: The fleet key directory; names the L2 adapters a
+            victim's copies are in, so its DELETE can name them.
         eviction_ratio: Fraction of tracked keys to evict per cycle.
         trigger_watermark: Eviction fires when usage reaches this
             fraction of the quota.
@@ -101,6 +104,7 @@ class FleetEvictionController(
         self,
         usage_manager: CacheUsageManager,
         registry: InstanceRegistry,
+        key_directory: KeyDirectory,
         eviction_ratio: float = 0.5,
         trigger_watermark: float = 1.0,
         check_interval: float = 0.0,
@@ -110,6 +114,7 @@ class FleetEvictionController(
         self._quota_manager = QuotaManager()
         self._usage_manager = usage_manager
         self._registry = registry
+        self._key_directory = key_directory
         self._eviction_ratio = max(0.0, min(1.0, eviction_ratio))
         self._trigger_watermark = trigger_watermark
         self._check_interval = check_interval
@@ -231,6 +236,7 @@ class FleetEvictionController(
         return cls(
             usage_manager=views.get(CacheUsageManager),
             registry=views.get(InstanceRegistry),
+            key_directory=views.get(KeyDirectory),
             eviction_ratio=config.eviction_ratio,
             trigger_watermark=config.trigger_watermark,
             check_interval=config.eviction_check_interval,
@@ -465,6 +471,9 @@ class FleetEvictionController(
         matching ``delete`` event comes back on the cache-event stream.
         At-least-once, safe because the delete is idempotent.
 
+        Each chunk is sent as one request per L2 adapter its keys are in
+        (see :meth:`_group_by_l2_adapter`).
+
         Args:
             http_client: Client for the outbound DELETE requests.
 
@@ -490,19 +499,24 @@ class FleetEvictionController(
 
         for start in range(0, len(all_keys), MAX_DELETE_BATCH):
             chunk = all_keys[start : start + MAX_DELETE_BATCH]
-            body = {"keys": [asdict(k.to_encoded_object_key()) for k in chunk]}
-            task = asyncio.create_task(
-                self._dispatch_eviction(
-                    http_client=http_client,
-                    url=url,
-                    body=body,
-                    instance_id=target.instance_id,
-                    key_count=len(chunk),
-                    salt_count=len({k.cache_salt for k in chunk}),
+            for adapter, keys in self._group_by_l2_adapter(chunk).items():
+                body: dict[str, object] = {
+                    "keys": [asdict(k.to_encoded_object_key()) for k in keys]
+                }
+                if adapter is not None:
+                    body["adapter"], body["shared"] = adapter
+                task = asyncio.create_task(
+                    self._dispatch_eviction(
+                        http_client=http_client,
+                        url=url,
+                        body=body,
+                        instance_id=target.instance_id,
+                        key_count=len(keys),
+                        salt_count=len({k.cache_salt for k in keys}),
+                    )
                 )
-            )
-            self._in_flight_dispatches.add(task)
-            task.add_done_callback(self._in_flight_dispatches.discard)
+                self._in_flight_dispatches.add(task)
+                task.add_done_callback(self._in_flight_dispatches.discard)
         return plan
 
     async def wait_for_in_flight_dispatches(self) -> None:
@@ -526,18 +540,46 @@ class FleetEvictionController(
             resp.raise_for_status()
         except (httpx.HTTPError, ValueError) as e:
             logger.warning(
-                "Eviction dispatch to %s (%d keys) failed: %s",
+                "Eviction dispatch to %s (%d keys, adapter=%s, shared=%s) failed: %s",
                 instance_id,
                 key_count,
+                body.get("adapter"),
+                body.get("shared"),
                 e,
             )
             return
         logger.info(
-            "Eviction dispatched to %s: %d keys across %d salts",
+            "Eviction dispatched to %s: %d keys across %d salts "
+            "(adapter=%s, shared=%s)",
             instance_id,
             key_count,
             salt_count,
+            body.get("adapter"),
+            body.get("shared"),
         )
+
+    def _group_by_l2_adapter(
+        self, keys: list[ObjectKey]
+    ) -> dict[tuple[str, bool] | None, list[ObjectKey]]:
+        """Group ``keys`` by the ``(backend, shared)`` of their L2 placements.
+
+        The MP server matches ``backend`` against an adapter's ``type_name``,
+        and ``shared`` tells a node-local and a fleet-shared adapter of the
+        same type apart. A key held in one adapter by several servers is
+        grouped once for it, and a key with no L2 placement goes under
+        ``None``, whose request names no adapter. ``keys`` is one
+        ``MAX_DELETE_BATCH`` chunk, because the lookup holds the directory
+        lock for all of them.
+        """
+        groups: dict[tuple[str, bool] | None, list[ObjectKey]] = {}
+        placements = self._key_directory.lookup(keys)
+        for key, key_placements in zip(keys, placements, strict=True):
+            adapters = dict.fromkeys(
+                (p.backend, p.shared) for p in key_placements if p.tier == Tier.L2
+            )
+            for adapter in adapters or [None]:
+                groups.setdefault(adapter, []).append(key)
+        return groups
 
 
 def _decode_pin(entry: Mapping[str, object]) -> tuple[ObjectKey, int]:

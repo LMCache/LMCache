@@ -760,9 +760,11 @@ detected.
 **Active eviction loop.** Every ``--eviction-check-interval`` seconds, the
 coordinator inspects per-salt usage against the registered quotas and,
 for any salt over the trigger watermark, picks LRU victims and
-dispatches a single ``DELETE /cache/objects`` to a uniformly random registered MP
-server. Because all MP servers share the same backing L2 (e.g. one S3
-bucket), one dispatch evicts the keys for the whole fleet. The MP
+dispatches ``DELETE /cache/objects`` to a uniformly random registered MP
+server, one request per L2 adapter the victims are stored in. For an
+adapter that all MP servers share (e.g. one S3 bucket), that server evicts
+the keys for the whole fleet. A copy in a node-local adapter is evicted
+only when the picked server holds it. The MP
 server's L2 adapter fires ``on_l2_keys_deleted`` listeners after the
 delete completes; those listeners ship ``delete`` events back through
 ``POST /events``, which is what updates the coordinator's LRU +
