@@ -112,6 +112,10 @@ kv_format/
   spec layer never sees `EngineType`. Adding an engine = just drop a new
   detector file.
 
+  For vLLM per-layer K/V pairs of 4-D tensors, format 16 requires tokens
+  before heads. The detector rejects heads-first `HND` and `BLHNC` hints
+  for this structure because there is no matching pair format.
+
 ## Adding a new format
 
 1. Add the enum value in `csrc/kv_transfer_types.h` (the single

@@ -45,6 +45,15 @@ Prerequisites
 - **vLLM** latest version is recommended for best compatibility
 - **LMCache** latest dev branch
 
+.. note::
+
+   LMCache MP rejects ordinary vLLM attention caches with separate 4-D K
+   and V tensors in a heads-first layout (``HND`` or ``BLHNC``) at registration.
+   Supported MLA/DSA plane layouts and supported HND layouts such as stacked
+   5-D tensors remain available. If your backend can allocate these K/V pairs
+   in ``NHD``, use that layout. Otherwise, use a backend with a supported layout
+   or run without LMCache MP.
+
 Server Variants
 ---------------
 
