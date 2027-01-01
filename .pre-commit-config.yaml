@@ -7,6 +7,12 @@ repos:
     entry: python tools/check_spdx_header.py
     language: python
     types: [python]
+  - id: ban-production-assert
+    name: Ban new assertions in production Python code
+    entry: python tools/check_production_asserts.py
+    language: python
+    types: [python]
+    files: ^lmcache/.*\.py$
   - id: ban-direct-torch-device
     name: Ban direct torch device usage
     entry: python3 tools/check_direct_torch_device.py
