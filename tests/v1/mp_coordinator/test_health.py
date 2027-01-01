@@ -4,6 +4,7 @@ instance takes down with it."""
 
 # Standard
 from types import SimpleNamespace
+import threading
 import time
 
 # Third Party
@@ -13,6 +14,7 @@ import pytest
 # First Party
 from lmcache.v1.mp_coordinator.app import create_app
 from lmcache.v1.mp_coordinator.config import MPCoordinatorConfig
+from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 
 
 def _register(client: TestClient, instance_id: str = "node-a") -> None:
@@ -241,4 +243,133 @@ def test_restored_instance_that_re_registers_keeps_its_l1(tmp_path):
         client.put("/instances/node-a/heartbeat")
         time.sleep(0.7)
 
+        assert _total_gb(client, "l1") > 0.0
+
+
+# -- The event loop during a fence ---------------------------------------------
+#
+# A fence of a large instance lasts seconds. These tests make it last until
+# they end it, and ask for ``/healthz`` meanwhile: the coordinator must
+# answer, or it sees the other instances as dead and Kubernetes restarts it.
+
+
+class _FenceInProgress:
+    """Makes the key directory's fence last until the test ends it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.started = threading.Event()
+        self._end = threading.Event()
+        self._ended = threading.Event()
+        self._ended_by_the_test = False
+        fence_instance = KeyDirectory.fence_instance
+
+        def slow_fence(directory: KeyDirectory, instance_id: str) -> None:
+            self.started.set()
+            # Not forever: a coordinator that fences on its event loop
+            # answers nothing until this returns.
+            if not self._ended.is_set():
+                self._ended_by_the_test = self._end.wait(timeout=3)
+                self._ended.set()
+            fence_instance(directory, instance_id)
+
+        monkeypatch.setattr(KeyDirectory, "fence_instance", slow_fence)
+
+    def end(self) -> bool:
+        """End the fence; return whether it lasted until now."""
+        self._end.set()
+        assert self._ended.wait(timeout=10)
+        return self._ended_by_the_test
+
+
+def test_the_coordinator_answers_while_the_health_loop_fences_an_instance(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fence = _FenceInProgress(monkeypatch)
+    config = MPCoordinatorConfig(
+        health_check_interval=0.05,
+        instance_timeout=0.1,
+        eviction_check_interval=0.0,
+    )
+    with TestClient(create_app(config)) as client:
+        _register(client, "node-a")
+        client.post(
+            "/events", json={"batches": [_store_batch("node-a", 1, "l1", "dram", "aa")]}
+        )
+        assert fence.started.wait(timeout=10), "the health loop fenced node-a"
+
+        assert client.get("/healthz").status_code == 200
+        _register(client, "node-b")
+        assert client.put("/instances/node-b/heartbeat").status_code == 200
+
+        assert fence.end(), "the coordinator answered during the fence"
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and _total_gb(client, "l1") > 0.0:
+            time.sleep(0.05)
+        assert _total_gb(client, "l1") == 0.0
+
+
+def test_the_coordinator_answers_while_a_deregistration_fences_an_instance(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    fence = _FenceInProgress(monkeypatch)
+    config = MPCoordinatorConfig(health_check_interval=0.0, eviction_check_interval=0.0)
+    with TestClient(create_app(config)) as client:
+        _register(client, "node-a")
+        client.post(
+            "/events", json={"batches": [_store_batch("node-a", 1, "l1", "dram", "aa")]}
+        )
+        responses: list[int] = []
+        deregistering = threading.Thread(
+            target=lambda: responses.append(
+                client.delete("/instances/node-a").status_code
+            ),
+            daemon=True,
+        )
+        deregistering.start()
+        assert fence.started.wait(timeout=10)
+
+        assert client.get("/healthz").status_code == 200
+        assert responses == [], "the deregistration answers after the fence"
+        assert fence.end(), "the coordinator answered during the fence"
+        deregistering.join(timeout=10)
+
+        assert responses == [204]
+        assert _total_gb(client, "l1") == 0.0
+
+
+def test_an_instance_that_registers_during_its_fence_is_taken_back(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A slow instance is dropped, and registers again before the fence of
+    its old state has ended. The registration answers after the fence, and
+    the L1 batches the instance then sends are applied."""
+    fence = _FenceInProgress(monkeypatch)
+    config = MPCoordinatorConfig(health_check_interval=0.0, eviction_check_interval=0.0)
+    with TestClient(create_app(config)) as client:
+        _register(client, "node-a")
+        client.post(
+            "/events", json={"batches": [_store_batch("node-a", 1, "l1", "dram", "aa")]}
+        )
+        deregistering = threading.Thread(
+            target=lambda: client.delete("/instances/node-a"), daemon=True
+        )
+        deregistering.start()
+        assert fence.started.wait(timeout=10)
+        registering = threading.Thread(
+            target=lambda: _register(client, "node-a"), daemon=True
+        )
+        registering.start()
+        registering.join(timeout=0.2)
+        assert registering.is_alive(), "registered before the fence ended"
+
+        fence.end()
+        deregistering.join(timeout=10)
+        registering.join(timeout=10)
+
+        assert _instance_ids(client) == {"node-a"}
+        assert _total_gb(client, "l1") == 0.0
+        applied = client.post(
+            "/events", json={"batches": [_store_batch("node-a", 2, "l1", "dram", "bb")]}
+        ).json()
+        assert applied["applied"] == 1
         assert _total_gb(client, "l1") > 0.0

@@ -24,7 +24,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import cast
-import threading
 
 # First Party
 from lmcache.v1.common.logging import init_logger
@@ -41,6 +40,7 @@ from lmcache.v1.mp_coordinator.persistence.durable_component import (
     PersistenceType,
 )
 from lmcache.v1.mp_coordinator.utils.encoding import decode_key, encode_key
+from lmcache.v1.mp_coordinator.utils.handoff_lock import HandoffLock
 from lmcache.v1.mp_coordinator.views.base import View
 
 logger = init_logger(__name__)
@@ -50,6 +50,11 @@ logger = init_logger(__name__)
 # for a shared pool — fleet-scoped bytes that outlive any one member, so
 # no owner's fencing removes them.
 _PlacementId = tuple[Tier, ObjectKey, str, str]
+
+FENCE_PART_SIZE = 500
+"""Placements :meth:`CacheUsageManager.fence_instance` removes in one hold
+of the view's lock. One part of this size holds the lock for about a
+millisecond."""
 
 
 @dataclass(frozen=True)
@@ -71,10 +76,26 @@ class CacheUsageManager(
 
     Every read is tier-explicit: a key resident in both tiers holds
     bytes in both, so a tier-blind total would double-count it.
+
+    A fence and the batches of *other* instances may run on different
+    threads at the same time. A fence and a batch of the *same* instance
+    must not: the caller keeps them apart, as the ingest gate does.
+
+    Args:
+        fence_part_size: Placements :meth:`fence_instance` removes in one
+            hold of the view's lock.
+
+    Raises:
+        ValueError: If ``fence_part_size`` is < 1.
     """
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    def __init__(self, fence_part_size: int = FENCE_PART_SIZE) -> None:
+        if fence_part_size < 1:
+            raise ValueError(f"fence_part_size must be >= 1 (got {fence_part_size})")
+        self._fence_part_size = fence_part_size
+        # A fence holds the lock a part at a time and hands it to the
+        # threads that wait between two parts.
+        self._lock = HandoffLock()
         self._placement_sizes: dict[_PlacementId, int] = {}
         self._key_bytes: dict[tuple[Tier, ObjectKey], int] = {}
         self._salt_bytes: dict[tuple[Tier, str], int] = {}
@@ -116,14 +137,35 @@ class CacheUsageManager(
         via ``DELETE`` events. Shared pools are owned by the fleet, not
         by any one reporter, so they are untouched.
 
+        The bytes are removed in parts of ``fence_part_size`` placements,
+        and the lock is handed to the threads that wait for it after each
+        part, so a read that arrives during a fence waits for one part
+        instead of for the whole removal. Until the fence returns, the
+        totals still hold the bytes not yet removed.
+
+        Blocks for as long as the removal takes, so call it from a thread
+        that may wait. Do not call :meth:`consume` with a batch of
+        ``instance_id`` before it returns.
+
         Args:
             instance_id: The instance whose reported L1 state is void.
         """
         with self._lock:
-            # Popped first, so the index cleanup in _remove is a no-op and
-            # cannot mutate the set being iterated.
-            for placement_id in self._l1_by_instance.pop(instance_id, set()):
-                self._remove(placement_id)
+            # Popped first, so the index cleanup in _remove is a no-op, and
+            # no other thread reads or writes the set: it can be emptied
+            # across releases of the lock.
+            remaining = self._l1_by_instance.pop(instance_id, None)
+        if not remaining:
+            return
+        while True:
+            with self._lock:
+                # Taken out one at a time, so each key that leaves is freed
+                # in its own part and not all of them in one step at the end.
+                for _ in range(min(self._fence_part_size, len(remaining))):
+                    self._remove(remaining.pop())
+            if not remaining:
+                break
+            self._lock.yield_to_waiters()
 
     def get_salt_bytes(self, tier: Tier, cache_salt: str) -> int:
         """Return ``tier`` bytes currently held under ``cache_salt``."""

@@ -60,6 +60,7 @@ from lmcache.v1.mp_coordinator.ingest.kafka_event_source import (
     KafkaCacheEventSource,
 )
 from lmcache.v1.mp_coordinator.ingest.stream_position import StreamPosition
+from lmcache.v1.mp_coordinator.instance_departures import InstanceDepartures
 from lmcache.v1.mp_coordinator.observability import register_coordinator_metrics
 from lmcache.v1.mp_coordinator.persistence.checkpoint import (
     CheckpointMonitor,
@@ -127,6 +128,9 @@ def create_app(
     # to read across the consumers consistently.
     quiesce = QuiesceLock()
     event_gate = EventGate(event_broadcaster, quiesce)
+    # A departure fences the instance, which takes seconds for a large
+    # one: it runs on a worker thread, not on the event loop.
+    instance_departures = InstanceDepartures(event_gate, server_configs)
     # Exactly one source feeds the gate, chosen by the config: the HTTP push
     # source behind ``POST /events`` or the Kafka pull source, never both, so
     # every emitter's stream has one ordered path in (which is what the
@@ -178,6 +182,7 @@ def create_app(
         controllers=controllers,
         token_hasher=token_hasher,
         event_gate=event_gate,
+        instance_departures=instance_departures,
         event_source=event_source,
         metadata_persister=metadata_persister,
         event_broadcaster=event_broadcaster,
@@ -218,14 +223,21 @@ def create_app(
         only via ``DELETE`` events. Its capacity declaration goes too,
         as on ``DELETE /instances``; a server that was only slow
         redeclares when it re-registers.
+
+        The fence runs on a worker thread and this pass waits for it, so
+        the event loop answers heartbeats meanwhile: a fence that held
+        the loop would make the next pass see every instance as stale.
         """
         departed = _evict_stale(registry, config.instance_timeout)
         if restored_instances and time.monotonic() >= restored_deadline:
             departed += _unreturned_instances(registry, restored_instances)
             restored_instances.clear()
-        for instance_id in departed:
-            event_gate.drop_instance(instance_id)
-            server_configs.forget(instance_id)
+        # Ask for every drop before the first await: an instance that
+        # registers again during the fence of another one then waits for
+        # its own drop, and a cancelled pass leaves no instance unfenced.
+        drops = [instance_departures.start_drop(i) for i in departed]
+        for drop in drops:
+            await asyncio.shield(drop)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -236,7 +248,8 @@ def create_app(
         ingestion, the source before controllers so no new work arrives while
         they settle, controllers before the final write so it captures what
         they settled on, and the client closes last because a draining
-        controller is still using it.
+        controller is still using it. A departure the health loop started
+        goes on when the loop is cancelled, so the final write waits for it.
 
         A controller that raises on the way in is logged and skipped;
         the rest still run.
@@ -257,6 +270,9 @@ def create_app(
                 # One last write on the way out, so a clean restart
                 # resumes here rather than at an interval-old copy.
                 stack.push_async_callback(_save_checkpoint)
+            # Before that write: a fence still running on its worker
+            # thread holds the checkpoint back until it times out.
+            stack.push_async_callback(instance_departures.wait_until_idle)
             # One controller is not allowed to take the coordinator down
             # with it: the endpoints belonging to no controller keep
             # working, and whatever the failed one does simply is not

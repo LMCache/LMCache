@@ -29,6 +29,7 @@ from lmcache.v1.mp_coordinator.ingest.event_broadcaster import (
 )
 from lmcache.v1.mp_coordinator.ingest.event_gate import EventGate
 from lmcache.v1.mp_coordinator.ingest.event_source import CacheEventSource
+from lmcache.v1.mp_coordinator.instance_departures import InstanceDepartures
 from lmcache.v1.mp_coordinator.persistence.metadata import MetadataPersister
 from lmcache.v1.mp_coordinator.views.base import View
 
@@ -55,6 +56,9 @@ class CoordinatorContext:
             ``ServerConfigRegistry`` for the declared capacities a usage
             ratio divides by.
         event_gate: Admission authority after a source delivers cache events.
+        instance_departures: Drops a departed instance off the event loop.
+            A handler awaits it rather than calling
+            ``event_gate.drop_instance``, which blocks for seconds.
         event_source: The one source adapter delivering cache events to the
             gate, per ``MPCoordinatorConfig.event_source_config``: the HTTP
             push source behind ``POST /events``, or the Kafka pull source
@@ -73,6 +77,7 @@ class CoordinatorContext:
     token_hasher: TokenHasher
     views: Registry[View]
     event_gate: EventGate
+    instance_departures: InstanceDepartures
     event_source: CacheEventSource
     metadata_persister: MetadataPersister
     event_broadcaster: CacheEventBroadcaster

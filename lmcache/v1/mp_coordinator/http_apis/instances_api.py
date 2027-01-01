@@ -28,9 +28,6 @@ from lmcache.v1.mp_coordinator.views.instance_registry import (
     InstanceRegistry,
     MPInstance,
 )
-from lmcache.v1.mp_coordinator.views.server_config import (
-    ServerConfigRegistry,
-)
 
 logger = init_logger(__name__)
 
@@ -57,6 +54,10 @@ async def register_instance(
             ctx.validate_chunk_size(body.chunk_size)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+    # A departure of this id may still be fencing on its worker thread.
+    # Registered before it ends, the instance would be dropped again by
+    # it: out of the gate, with its L1 batches refused as stale.
+    await ctx.instance_departures.wait_until_departed(instance_id)
     # Capacity is not taken here: it arrives as a report on the cache-event
     # stream, fenced by (incarnation, revision).
     # Wall-clock registration_time for display; monotonic last_heartbeat_time for
@@ -106,6 +107,8 @@ async def deregister_instance(instance_id: str, request: Request) -> Response:
     """Deregister an mp server.
 
     Idempotent: returns 204 whether or not the instance was registered.
+    Answers when the instance's L1 state is removed, which takes seconds
+    for a large instance; the event loop serves other requests meanwhile.
 
     Returns:
         An empty 204 response.
@@ -119,10 +122,10 @@ async def deregister_instance(instance_id: str, request: Request) -> Response:
     # bytes are void. Only the stale-eviction loop fenced them before, and
     # it never sees an instance that left cleanly -- deregistration already
     # removed it from the registry, so its bytes lingered for good.
-    ctx.event_gate.drop_instance(instance_id)
-    # Dropped with the membership, or declarations grow without bound
-    # across a churning fleet. Surviving L2 bytes lose their ratio.
-    ctx.views.get(ServerConfigRegistry).forget(instance_id)
+    # Its capacity declaration is dropped with the membership, or
+    # declarations grow without bound across a churning fleet; surviving
+    # L2 bytes lose their ratio.
+    await ctx.instance_departures.drop(instance_id)
     return Response(status_code=204)
 
 

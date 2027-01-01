@@ -47,6 +47,12 @@ class CacheEventConsumer(Protocol):
         Called on a restart or a departure. L2 bytes outlive the
         reporting process, so L2-only consumers no-op.
 
+        May take seconds for a large instance, and returns when the state
+        is discarded. It can run while :meth:`consume` applies batches of
+        *other* instances on another thread; no batch of ``instance_id``
+        is consumed until it returns. A consumer whose removal is long
+        must not hold a lock its readers need for all of it.
+
         Args:
             instance_id: The instance whose reported L1 state is void.
         """
