@@ -107,10 +107,11 @@ The concrete backend owns their types and ABI details.
 
 ```text
 lmcache/v1/platform/base/event_ipc.py     # protocol, lookup, default backend
+lmcache/v1/platform/base/event_reuse.py   # opt-in event pool and reusable handles
 lmcache/v1/platform/base/device_spec.py  # optional DeviceSpec capability
 lmcache/v1/platform/devices/cpu/__init__.py      # CPU stub backend registration
 lmcache/v1/platform/devices/cuda/__init__.py     # CUDA backend registration
-lmcache/v1/platform/devices/rocm/event_ipc.py    # ROCm opt-in host event wait
+lmcache/v1/platform/devices/rocm/event_ipc.py    # ROCm event reuse gate, opt-in host event wait
 lmcache/v1/platform/devices/musa/event_ipc.py    # MUSA capability gate and adapter
 lmcache/v1/platform/devices/musa/ipc_wrapper.py  # MUSA availability and torch.musa loader
 ```
@@ -136,9 +137,26 @@ backend before the multiprocess handle path can use them. This prevents an
 unsupported or misspelled device type from silently selecting the active
 accelerator's event implementation.
 
+`export_event` keeps the last 2048 exported events alive, so that a peer can
+still import a handle after the exporter dropped its own reference. An event
+that leaves this ring is dropped on a background thread
+(`lmcache-event-release`), not on the thread that exports the next event:
+destroying an interprocess event can block until all of the process's work on
+the device has drained (ROCm 7.2, `~IPCEvent` -> `ihipHostUnregister` ->
+`SyncAllStreams`, ROCm/rocm-systems#7520), and that thread is the engine's
+forward thread on the worker and a transfer thread on the server. The destroy
+still waits for the device, and other threads' HIP calls can wait behind it, so
+this removes the stall only where the device has idle gaps. With reuse on
+(`event_reuse.py`), a pooled event that leaves the ring is not destroyed,
+because the pool still holds it. At interpreter exit the release thread drops what it holds
+and is joined, so no event is destroyed on it while the device runtime shuts
+down.
+
 ### ROCm backend
 
-ROCm uses the CUDA selection by default. With `LMCACHE_ROCM_HOST_EVENT_WAIT`
+ROCm uses `RocmEventIPCBackend` by default, which reuses events where the
+runtime and the peer allow it (see [Event reuse](#event-reuse)), and the CUDA
+selection under isolated IPC. With `LMCACHE_ROCM_HOST_EVENT_WAIT`
 set, `RocmDeviceSpec` selects `RocmHostWaitEventIPCBackend`, whose `wait_event`
 waits for the event on the host instead of queueing a stream wait, and falls
 back to the stream wait after a timeout. Before ROCm 7.14 that stream wait is
@@ -163,6 +181,78 @@ and backend do. If the opt-in MUSA event API is unavailable,
 `check_event_support()` raises a device-named `RuntimeError`. Memory IPC and
 server-side block transfer are separate capabilities and are not required to
 validate the standalone event backend.
+
+### Event reuse
+
+`ReusingEventIPCBackend` (`lmcache/v1/platform/base/event_reuse.py`) lets an
+engine record its transfers on a small pool of long-lived events, so that the
+server opens each IPC handle once instead of once per transfer. A device opts
+in by returning it from `DeviceSpec.event_ipc_backend`. ROCm does, with and
+without the host event wait. Other devices keep one event per transfer.
+
+Reuse needs both processes, so it is agreed at registration:
+
+- The server advertises `REUSABLE_EVENT_HANDLES` through `get_experimental`
+  when its event backend keeps the events it imports.
+- The engine asks at `register()`. For such a server
+  `peer_event_ipc_backend(backend)` returns the backend of that registration,
+  which pools its events. For any other server the engine keeps one event per
+  transfer.
+- Reusable handle: `export_event` appends a trailer to the handle of a pooled
+  event, a mark and a tag unique to the event. The event keeps that handle
+  for its lifetime, also when the engine registers again.
+- Consumer: `import_event` keeps the import of a reusable handle, one per
+  process, and serves it for every later transfer. Any other handle is opened
+  for one transfer, as without reuse. The cache is bounded
+  (`IMPORTED_EVENT_CACHE_SIZE`, least recently used first out) and holds the
+  full pools of 32 registrations. An import that is evicted while its event is
+  still pooled is opened again by the event's next transfer. A runtime that
+  refuses that open (HIP 7.16) fails the transfer, and the engine then stops
+  reusing the event.
+- Pool: after it submits a transfer, the engine calls
+  `reuse_event_after(backend, event, future.query)`. `create_event` hands the
+  event out again once every transfer that carried it has completed and its
+  record has finished. An event that no transfer carried, or whose transfer
+  failed, is never handed out again. Past `MAX_POOLED_EVENTS` pooled events
+  per registration, new events are per transfer.
+
+The server's completion events, the events of the SDK ring and the events an
+engine creates without its transfer context stay one per transfer.
+The vLLM and SGLang connectors take their events from the transfer context,
+and so can ATOM through `AtomMPWorkerAdapter.create_recorded_event()`.
+
+Invariants:
+
+- An event takes a new record only when no wait for its previous record is
+  queued. A stream wait on an imported event waits for the event's latest
+  record when the stream reaches it, not for the record it was queued for. The
+  server queues that wait on the stream on which it later records the
+  transfer's completion event, so a completed transfer means the wait was
+  consumed.
+- A kept import is served only for the event it was opened for. A tag is
+  never issued for a second event, so a new event that gets the handle bytes
+  of a destroyed one (HIP 7.14 and 7.16 issue them again) still has a
+  different handle. The consumer drops the import of the destroyed event
+  before it opens the new one.
+- The handle of a live event is opened once per process while its import is
+  kept.
+
+Requirement on the runtime: an import follows every later record of the
+event. `ReusingEventIPCBackend.reuse_supported` decides it once per process
+and `handle_reusable` for each pooled event when it is first exported.
+`RocmEventIPCBackend` reads the type field of the HIP handle: events backed by
+a ROCr signal qualify, emulated events do not. HIP chooses the kind per
+event, so one event can be emulated on a runtime that shares the others; it
+is then exported and used as a per-transfer event.
+
+Measured on MI355X (two processes, raw `torch.cuda.Event`):
+
+| HIP runtime | Interprocess event | Kept import follows re-records | Same handle opened again | Handle bytes after destroy | Reuse |
+| --- | --- | --- | --- | --- | --- |
+| 7.2 | emulated | stream wait fails at the 33rd record | opens, misses the pending record | not issued again | off |
+| 7.14 | ROCr signal | yes | fails while the first import is alive | issued again | on |
+| 7.15 | ROCr signal | yes | yes | not issued again | on |
+| 7.16 | ROCr signal | yes | fails | issued again | on |
 
 ## Registration
 

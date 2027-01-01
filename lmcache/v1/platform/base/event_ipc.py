@@ -17,8 +17,13 @@ from __future__ import annotations
 
 # Standard
 from collections import deque
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
+import atexit
 import inspect
+import os
+import queue
+import threading
+import time
 
 # First Party
 from lmcache import torch_dev, torch_device_type
@@ -165,6 +170,93 @@ class EventIPCBackend(Protocol):
 # won't access the dangling references to the events.
 _EXPORTED_EVENT_RING_SIZE = 2048
 
+# Seconds an object handed to the release thread is kept before it is dropped,
+# so that the thread that handed it over has dropped its own references.
+_RELEASE_GRACE_S = 0.1
+
+
+class _BackgroundReleaser:
+    """Drops references on a daemon thread, started on first use.
+
+    Destroying an interprocess event can block the destroying thread: on
+    ROCm 7.2 it waits until all of the process's work on the device has
+    drained (``~IPCEvent`` -> ``ihipHostUnregister`` -> ``SyncAllStreams``,
+    ROCm/rocm-systems#7520). Events leaving the export ring are therefore
+    dropped here instead of on the thread that exports the next event, which
+    is the engine's forward thread on the worker and a transfer thread on the
+    server. The destroy is not cheaper here: while the device is busy, other
+    threads' HIP calls can still wait behind it, so this helps a process whose
+    device has idle gaps, not one that keeps it saturated.
+
+    At interpreter exit the thread drops what it still holds and is joined, so
+    no event is destroyed on it while the process tears the device runtime
+    down. Objects handed over after that are dropped by the caller.
+    """
+
+    _STOP = object()
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queue: queue.SimpleQueue[object] = queue.SimpleQueue()
+        self._thread: threading.Thread | None = None
+        self._pid = 0
+        # Process whose release thread was stopped; it drops objects inline.
+        self._stopped_pid = 0
+        atexit.register(self.stop)
+
+    def release(self, obj: object) -> None:
+        """Hand ``obj`` over to be dropped on the release thread."""
+        with self._lock:
+            if self._stopped_pid == os.getpid():
+                return
+            if self._pid != os.getpid():
+                # First use, or a forked child without the parent's thread.
+                self._queue = queue.SimpleQueue()
+                self._pid = os.getpid()
+                self._thread = threading.Thread(
+                    target=self._run,
+                    args=(self._queue,),
+                    daemon=True,
+                    name="lmcache-event-release",
+                )
+                self._thread.start()
+            self._queue.put(obj)
+
+    def stop(self) -> None:
+        """Drop everything handed over so far and stop the release thread."""
+        with self._lock:
+            self._stopped_pid = os.getpid()
+            thread = self._thread if self._pid == os.getpid() else None
+            self._thread = None
+            if thread is None:
+                return
+            self._queue.put(self._STOP)
+        thread.join()
+
+    @classmethod
+    def _run(cls, items: "queue.SimpleQueue[object]") -> None:
+        held: deque[tuple[float, object]] = deque()
+        while True:
+            timeout = (
+                max(0.0, held[0][0] + _RELEASE_GRACE_S - time.monotonic())
+                if held
+                else None
+            )
+            try:
+                obj = items.get(timeout=timeout)
+                if obj is cls._STOP:
+                    return
+                held.append((time.monotonic(), obj))
+                del obj
+            except queue.Empty:
+                pass
+            now = time.monotonic()
+            while held and now - held[0][0] >= _RELEASE_GRACE_S:
+                held.popleft()
+
+
+_background_releaser = _BackgroundReleaser()
+
 
 class DefaultEventIPCBackend(EventIPCBackend):
     """Event IPC backend over an injectable event module.
@@ -234,6 +326,9 @@ class DefaultEventIPCBackend(EventIPCBackend):
             The IPC handle bytes for ``event``.
         """
         handle = event.ipc_handle()  # type: ignore[attr-defined]
+        if len(self._exported_events) == _EXPORTED_EVENT_RING_SIZE:
+            # Destroying an event can block; drop the oldest off this thread.
+            _background_releaser.release(self._exported_events.popleft())
         self._exported_events.append(event)
         return handle
 
@@ -290,3 +385,50 @@ def get_event_ipc_backend(device: object) -> EventIPCBackend:
     if backend is None:
         raise RuntimeError(f"Device type {device_type!r} does not support event IPC.")
     return backend
+
+
+# Experimental feature a server advertises when it keeps the events it imports
+# through reusable handles (see ``lmcache.v1.platform.base.event_reuse``).
+REUSABLE_EVENT_HANDLES = "reusable_event_handles"
+
+
+def reuses_events(backend: EventIPCBackend) -> bool:
+    """Return whether ``backend`` can reuse interprocess events with a peer."""
+    return getattr(backend, "for_peer", None) is not None
+
+
+def peer_event_ipc_backend(backend: EventIPCBackend) -> EventIPCBackend:
+    """Return the backend to use for one registration with a peer that keeps
+    the events it imports through reusable handles.
+
+    A backend that reuses events (ROCm) returns a view that pools the events
+    of that registration. Any other backend is returned as is.
+
+    Args:
+        backend: The device's event IPC backend.
+
+    Returns:
+        The backend the registration should use for its event calls.
+    """
+    if not reuses_events(backend):
+        return backend
+    return backend.for_peer()  # type: ignore[attr-defined]
+
+
+def reuse_event_after(
+    backend: EventIPCBackend, event: object, transfer_done: Callable[[], bool]
+) -> None:
+    """Let ``backend`` record ``event`` again once a transfer has completed.
+
+    Called for each transfer ``event`` was exported for. A backend that does
+    not pool its events ignores it.
+
+    Args:
+        backend: The backend that created ``event``.
+        event: An event that was exported for a transfer.
+        transfer_done: Returns whether the transfer has completed; raises if
+            it failed.
+    """
+    hook = getattr(backend, "reuse_event_after", None)
+    if hook is not None:
+        hook(event, transfer_done)

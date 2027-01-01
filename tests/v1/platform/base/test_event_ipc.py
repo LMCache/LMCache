@@ -2,6 +2,8 @@
 # Standard
 import gc
 import inspect
+import threading
+import time
 import weakref
 
 # Third Party
@@ -13,6 +15,7 @@ from lmcache.v1.platform.base.device_spec import DeviceSpec
 from lmcache.v1.platform.base.event_ipc import (
     _EXPORTED_EVENT_RING_SIZE,
     DefaultEventIPCBackend,
+    _BackgroundReleaser,
     EventIPCBackend,
     get_event_ipc_backend,
 )
@@ -121,6 +124,46 @@ def test_exported_event_retention_is_bounded():
         backend.export_event(backend.create_event(_Device("fake")), _Device("fake"))
 
     assert len(backend._exported_events) == _EXPORTED_EVENT_RING_SIZE
+
+
+def test_event_leaving_the_export_ring_is_destroyed_off_the_exporting_thread():
+    """Destroying an IPC event can block until the device drains (ROCm 7.2),
+    so the export that pushes an event out of the ring must not destroy it."""
+    dropped_on: list[str] = []
+
+    class _TrackedEvent(_FakeEvent):
+        def __del__(self) -> None:
+            dropped_on.append(threading.current_thread().name)
+
+    class _TrackedModule:
+        Event = _TrackedEvent
+
+    backend = DefaultEventIPCBackend(event_module=_TrackedModule(), device_type="fake")
+    for _ in range(_EXPORTED_EVENT_RING_SIZE + 1):
+        backend.export_event(backend.create_event(_Device("fake")), _Device("fake"))
+
+    deadline = time.monotonic() + 5
+    while not dropped_on and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert dropped_on == ["lmcache-event-release"]
+
+
+def test_release_thread_drops_everything_when_stopped():
+    """At exit nothing is left to be destroyed on the release thread, and later
+    hand-overs are dropped by the caller."""
+    dropped_on: list[str] = []
+
+    class _TrackedEvent(_FakeEvent):
+        def __del__(self) -> None:
+            dropped_on.append(threading.current_thread().name)
+
+    releaser = _BackgroundReleaser()
+    releaser.release(_TrackedEvent())
+    releaser.stop()
+    assert dropped_on == ["lmcache-event-release"]
+
+    releaser.release(_TrackedEvent())
+    assert dropped_on == ["lmcache-event-release", threading.current_thread().name]
 
 
 def test_default_backend_record_wait_query_synchronize_delegate():

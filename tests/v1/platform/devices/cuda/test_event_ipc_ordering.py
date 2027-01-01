@@ -32,13 +32,21 @@ import torch
 import torch.multiprocessing as mp
 
 # First Party
-from lmcache.v1.platform.base.event_ipc import get_event_ipc_backend
+from lmcache.v1.platform.base.event_ipc import (
+    get_event_ipc_backend,
+    peer_event_ipc_backend,
+    reuse_event_after,
+)
+from lmcache.v1.platform.base.event_reuse import is_reusable_handle
 
 MAGIC = 7.0
 NUMEL = 1 << 22
 # ~2s of GPU busy-wait at 2 GHz, against a sub-millisecond handle round trip.
 SLEEP_CYCLES = 4_000_000_000
 HANDLE_TIMEOUT_S = 180.0
+# Transfers of the reuse test, each behind ~0.1s of GPU busy-wait.
+ROUNDS = 40
+ROUND_SLEEP_CYCLES = 200_000_000
 
 
 def _event_ipc_supported() -> bool:
@@ -141,6 +149,112 @@ def test_imported_event_orders_consumer_behind_producer(
             f"consumer read {unwritten}/{NUMEL} elements before the producer "
             "finished writing them"
         )
+    finally:
+        producer.join(timeout=60)
+        if producer.is_alive():
+            producer.terminate()
+            producer.join(timeout=10)
+
+
+def _reusing_producer(
+    buf: torch.Tensor, handle_q: "mp.Queue", go_q: "mp.Queue"
+) -> None:
+    """Run ``ROUNDS`` transfers as an engine does for a server that keeps the
+    events it imports.
+
+    Each transfer creates an event through the peer backend, records it behind
+    a slow write of the round number and ships only the handle. Where the
+    device reuses events, every transfer is recorded on the same event.
+
+    Args:
+        buf: Device buffer shared with the parent process; transfer ``n``
+            fills it with ``n``.
+        handle_q: Sends the handle of each transfer while its write is in
+            flight.
+        go_q: The parent's signal that the previous transfer has completed.
+    """
+    device = buf.device
+    torch.cuda.set_device(device)
+    backend = peer_event_ipc_backend(get_event_ipc_backend(device))
+    stream = torch.cuda.Stream(device=device)
+
+    buf.fill_(0.0)  # warm the fill kernel, see ``_producer``
+    torch.cuda.synchronize()
+
+    completed = [0]  # transfers the parent is done with
+    for round_ in range(1, ROUNDS + 1):
+        go_q.get(timeout=HANDLE_TIMEOUT_S)
+        completed[0] = round_ - 1
+        event = backend.create_event(device)
+        with torch.cuda.stream(stream):
+            torch.cuda._sleep(ROUND_SLEEP_CYCLES)
+            buf.fill_(float(round_))
+            backend.record_event(event, stream)
+        handle_q.put(bytes(backend.export_event(event, device)))
+
+        def transfer_done(n: int = round_) -> bool:
+            return completed[0] >= n
+
+        reuse_event_after(backend, event, transfer_done)
+    # The events must outlive the consumer's last wait.
+    go_q.get(timeout=HANDLE_TIMEOUT_S)
+
+
+@requires_event_ipc
+def test_every_transfer_of_a_reusing_producer_orders_the_consumer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each wait must make that transfer's write visible, reused event or not.
+
+    Where events are reused the producer records all transfers on one event
+    and the consumer keeps its import, so each wait is on a later record of an
+    event that was opened once. If the kept import showed an earlier record,
+    the wait would be a no-op and the consumer would read the previous round.
+    The rounds exceed the 32 records an emulated HIP event (ROCm 7.2) takes,
+    where events must not be reused.
+
+    Args:
+        monkeypatch: Used to clear ``CUDA_LAUNCH_BLOCKING`` for the child.
+    """
+    monkeypatch.delenv("CUDA_LAUNCH_BLOCKING", raising=False)
+
+    device = torch.device("cuda:0")
+    backend = get_event_ipc_backend(device)
+
+    buf = torch.zeros(NUMEL, device=device)
+    buf.share_memory_()
+
+    ctx = mp.get_context("spawn")
+    handle_q: "mp.Queue" = ctx.Queue()
+    go_q: "mp.Queue" = ctx.Queue()
+    producer = ctx.Process(target=_reusing_producer, args=(buf, handle_q, go_q))
+    producer.start()
+    try:
+        consumer_stream = torch.cuda.Stream(device=device)
+        handles = set()
+        for round_ in range(1, ROUNDS + 1):
+            go_q.put("go")
+            handle = handle_q.get(timeout=HANDLE_TIMEOUT_S)
+            handles.add(handle)
+            imported = backend.import_event(handle, device)
+            backend.wait_event(imported, consumer_stream)
+            with torch.cuda.stream(consumer_stream):
+                observed = buf.clone()
+            consumer_stream.synchronize()
+
+            stale = int((observed != float(round_)).sum().item())
+            assert stale == 0, (
+                f"transfer {round_}: consumer read {stale}/{NUMEL} elements "
+                "before the producer finished writing them"
+            )
+        can_reuse_events = getattr(backend, "can_reuse_events", None)
+        if can_reuse_events is not None and can_reuse_events(device):
+            # Each transfer starts after the previous one has completed.
+            assert all(is_reusable_handle(handle) for handle in handles)
+            assert len(handles) <= 2, f"{len(handles)} events for {ROUNDS} transfers"
+        else:
+            assert not any(is_reusable_handle(handle) for handle in handles)
+        go_q.put("done")
     finally:
         producer.join(timeout=60)
         if producer.is_alive():

@@ -10,7 +10,7 @@ transport and device-event futures stay under :mod:`lmcache.v1.multiprocess`.
 # Standard
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 import threading
 import uuid
 
@@ -488,6 +488,27 @@ class AtomMPWorkerAdapter:
         except Exception:
             self.shutdown()
             raise
+
+    def create_recorded_event(self) -> _IpcEvent | None:
+        """Record the ordering event for the next submit on the current stream.
+
+        The transfer context may hand out an event that an earlier transfer
+        was recorded on (see ``lmcache.v1.platform.base.event_reuse``); an
+        event ATOM creates itself is used for one transfer. Call it on the
+        thread that submits the transfer, since handing out a pooled event asks
+        whether that thread's earlier transfers have completed.
+
+        Returns:
+            A recorded event for contexts that need stream ordering, or
+            ``None`` for synchronous engine-driven transfer, before
+            ``register_kv_caches()``, and while the adapter is unhealthy and
+            the submit methods drop requests.
+        """
+        with self._state_lock:
+            if self._closed or not self._health_event.is_set():
+                return None
+            context = self._require_transfer_context_locked()
+            return cast("_IpcEvent | None", context.create_recorded_event())
 
     def submit_store_request(
         self,
