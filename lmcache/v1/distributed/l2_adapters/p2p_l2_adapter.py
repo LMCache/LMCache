@@ -143,6 +143,8 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
     - read_ttl_s: the L1 read-lock TTL, the same on every node; how long the
       peer keeps a looked-up object locked. The P2P controller sets it from
       the local L1.
+    - interchangeable: see ``L2AdapterConfigBase.interchangeable``; the P2P
+      controller sets it for discovered peers, never from user config.
     """
 
     def __init__(
@@ -155,9 +157,11 @@ class P2PL2AdapterConfig(PeerL2AdapterConfigBase):
         store_timeout_s: float = 10.0,
         write_l1_usage_threshold: float = 0.7,
         read_ttl_s: float = 300.0,
+        interchangeable: bool = False,
     ) -> None:
         super().__init__(peer_mq_server_url, lookup_timeout_s)
         self.read_ttl_s = read_ttl_s
+        self.interchangeable = interchangeable
         self.peer_transfer_channel_server_url = peer_transfer_channel_server_url
         self.load_timeout_s = load_timeout_s
         self.write_enabled = write_enabled

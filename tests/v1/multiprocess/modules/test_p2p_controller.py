@@ -854,6 +854,8 @@ def test_reconcile_adds_new_peer(
     assert config.peer_transfer_channel_server_url == "tc-host:9"
     assert config.read_ttl_s == _READ_TTL
     assert (config.lookup_timeout_s, config.load_timeout_s) == (7.0, 3.0)
+    # A borrowed object's lease is renewed only from the same peer.
+    assert config.interchangeable is (load_mode == "l1")
     assert controller.report_status()["p2p_peers"] == ["peerA"]
 
 

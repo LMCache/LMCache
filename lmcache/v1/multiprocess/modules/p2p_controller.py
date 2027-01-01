@@ -836,6 +836,11 @@ class P2PController(DiscoverableModule, EngineModule):
             write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
             # Every node uses the same L1 read TTL, so the local one is the peer's.
             read_ttl_s=l1_info.read_ttl_seconds,
+            # Discovered peers are indexed in coordinator order, which every
+            # server shares, so that order is no priority to keep. A borrowed
+            # object is the exception: a second borrow of it can renew its
+            # lease only when it comes from the same peer.
+            interchangeable=not self._p2p_config.is_borrowing,
         )
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)
