@@ -448,8 +448,8 @@ class BaseCacheContext(ABC):
 
         Grows the staging buffer on demand (at least doubling its capacity)
         when the flattened block IDs exceed its current size. On non-CPU
-        devices, the replaced buffer is kept alive via ``record_stream`` until
-        previously queued stream work finishes.
+        devices, :meth:`_retire_block_ids_buffer` keeps the replaced buffer
+        alive until previously queued stream work finishes.
 
         Returns one non-overlapping view per LMCache group.
         """
@@ -597,18 +597,26 @@ class BaseCacheContext(ABC):
             dtype=old_buffer.dtype,
             device=old_buffer.device,
         )
-        if old_buffer.device.type != "cpu":
-            # Keep the old buffer alive until already-queued work on the
-            # transfer (or current) stream finishes; the initial buffer may
-            # have been allocated on a different stream during __init__.
-            # First Party
-            from lmcache import torch_dev
-
-            old_buffer.record_stream(self.stream)
-            current_stream = torch_dev.current_stream(old_buffer.device)
-            if current_stream != self.stream:
-                old_buffer.record_stream(current_stream)
+        self._retire_block_ids_buffer(old_buffer)
         self.block_ids_buffer_ = new_buffer
+
+    def _retire_block_ids_buffer(self, old_buffer: torch.Tensor) -> None:
+        """Keep *old_buffer* alive until previously queued work finishes.
+
+        Non-CPU device contexts with non-blocking lifetime tracking (such as
+        CUDA ``record_stream``) should override this method. The default
+        synchronizes the transfer and current streams so backends without
+        ``record_stream`` do not raise ``NotImplementedError``.
+        """
+        if old_buffer.device.type == "cpu":
+            return
+        # First Party
+        from lmcache import torch_dev
+
+        self.stream.synchronize()
+        current_stream = torch_dev.current_stream(old_buffer.device)
+        if current_stream != self.stream:
+            current_stream.synchronize()
 
 
 class DeviceStagingCacheContext(BaseCacheContext):

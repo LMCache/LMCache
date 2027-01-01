@@ -568,6 +568,15 @@ class GPUCacheContext(BaseCacheContext):
         """
         return self.cuda_stream_
 
+    def _retire_block_ids_buffer(self, old_buffer: torch.Tensor) -> None:
+        """Keep the replaced staging buffer alive without syncing CUDA streams."""
+        # The initial buffer may have been allocated on a different stream
+        # during __init__, so record both the transfer and current streams.
+        old_buffer.record_stream(self.stream)
+        current_stream = torch_dev.current_stream(old_buffer.device)
+        if current_stream != self.stream:
+            old_buffer.record_stream(current_stream)
+
     @property
     def cupy_stream(self) -> "cupy.cuda.Stream":
         return self.cupy_stream_

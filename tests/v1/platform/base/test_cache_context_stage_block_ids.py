@@ -134,22 +134,29 @@ def test_stage_block_ids_handles_long_request_over_1m_entries() -> None:
     assert staged[0].untyped_storage().nbytes() == (1 << 21) * staged[0].element_size()
 
 
-def test_stage_block_ids_records_streams_before_replacing_non_cpu_buffer(
+def test_stage_block_ids_default_non_cpu_growth_synchronizes_streams(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Non-CPU buffers record transfer and current streams on growth."""
-    recorded: list[object] = []
+    """Base non-CPU growth syncs streams instead of requiring record_stream."""
+    synced: list[str] = []
+
+    class _FakeStream:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def synchronize(self) -> None:
+            synced.append(self.label)
 
     class _FakeNonCpuBuffer:
         shape = torch.Size([4])
         dtype = torch.long
-        device = torch.device("cuda", 0)
+        device = torch.device("xpu", 0)
 
-        def record_stream(self, stream: object) -> None:
-            recorded.append(stream)
+        def record_stream(self, _stream: object) -> None:
+            raise AssertionError("base fallback must not call record_stream")
 
-    transfer_stream = object()
-    current_stream = object()
+    transfer_stream = _FakeStream("transfer")
+    current_stream = _FakeStream("current")
     allocated: list[tuple[int, torch.dtype, torch.device]] = []
 
     # First Party
@@ -174,7 +181,39 @@ def test_stage_block_ids_records_streams_before_replacing_non_cpu_buffer(
 
     staged = ctx.stage_block_ids([[1, 2, 3, 4, 5]])
     assert staged[0].tolist() == [1, 2, 3, 4, 5]
-    assert allocated == [(8, torch.long, torch.device("cuda", 0))]
+    assert allocated == [(8, torch.long, torch.device("xpu", 0))]
+    assert synced == ["transfer", "current"]
+
+
+def test_cuda_retire_block_ids_buffer_records_transfer_and_current_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CUDA cache context keeps replaced buffers alive with record_stream."""
+    # Standard
+    from types import SimpleNamespace
+
+    # First Party
+    import lmcache.v1.platform.devices.cuda.cache_context as cuda_ctx_mod
+
+    recorded: list[object] = []
+
+    class _FakeCudaBuffer:
+        device = torch.device("cuda", 0)
+
+        def record_stream(self, stream: object) -> None:
+            recorded.append(stream)
+
+    transfer_stream = object()
+    current_stream = object()
+    monkeypatch.setattr(
+        cuda_ctx_mod.torch_dev, "current_stream", lambda _device: current_stream
+    )
+
+    fake_ctx = SimpleNamespace(stream=transfer_stream)
+    cuda_ctx_mod.GPUCacheContext._retire_block_ids_buffer(
+        fake_ctx,  # type: ignore[arg-type]
+        _FakeCudaBuffer(),  # type: ignore[arg-type]
+    )
     assert recorded == [transfer_stream, current_stream]
 
 
@@ -198,19 +237,16 @@ def test_stage_block_ids_preserves_buffer_when_growth_allocation_fails(
     assert ctx.block_ids_buffer_.tolist() == [7, 8, 9, 10]
 
 
-def test_stage_block_ids_skips_record_stream_when_growth_allocation_fails(
+def test_stage_block_ids_skips_retire_when_growth_allocation_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An allocation failure on a non-CPU buffer must not call record_stream."""
-    recorded: list[object] = []
+    """An allocation failure on a non-CPU buffer must not retire the old buffer."""
+    retired: list[object] = []
 
     class _FakeNonCpuBuffer:
         shape = torch.Size([4])
         dtype = torch.long
         device = torch.device("cuda", 0)
-
-        def record_stream(self, stream: object) -> None:
-            recorded.append(stream)
 
     ctx = _MinimalCacheContext(initial_capacity=1, stream=object())
     fake_old = _FakeNonCpuBuffer()
@@ -220,9 +256,10 @@ def test_stage_block_ids_skips_record_stream_when_growth_allocation_fails(
         raise RuntimeError("simulated OOM")
 
     monkeypatch.setattr(cache_context_mod.torch, "empty", _fail_empty)
+    monkeypatch.setattr(ctx, "_retire_block_ids_buffer", retired.append)
 
     with pytest.raises(RuntimeError, match="simulated OOM"):
         ctx.stage_block_ids([[1, 2, 3, 4, 5]])
 
     assert ctx.block_ids_buffer_ is fake_old
-    assert recorded == []
+    assert retired == []
