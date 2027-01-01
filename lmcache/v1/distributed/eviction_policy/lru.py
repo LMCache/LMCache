@@ -104,10 +104,16 @@ class LRUEvictionPolicy(EvictionPolicy):
         with self._lock:
             # NOTE: for the request, the later keys should be evicted first.
             # The example is the same as `on_keys_created`.
+            # Callers such as StorageManager.touch_cached_keys broadcast
+            # every key to every policy, so most keys here are untracked
+            # (another manager's, concurrently evicted, or never created):
+            # a hoisted membership test stays cheap on that majority, where
+            # a caught KeyError costs several times a failed lookup.
+            order = self._order
+            move_to_end = order.move_to_end
             for key in reversed(keys):
-                if key in self._order:
-                    # Move to end (most recently used)
-                    self._order.move_to_end(key)
+                if key in order:
+                    move_to_end(key)
 
     def on_keys_removed(self, keys: list[ObjectKey]):
         """
