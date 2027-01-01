@@ -17,8 +17,9 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.distributed.internal_api import L2AdapterListener
+from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
 from lmcache.v1.distributed.l2_adapters import s3_l2_adapter as s3mod
+from lmcache.v1.distributed.l2_adapters.base import L2TaskId
 from lmcache.v1.distributed.l2_adapters.s3_l2_adapter import (
     S3L2Adapter,
     S3L2AdapterConfig,
@@ -829,6 +830,282 @@ class TestCircuitBreaker:
         wait_for_event_fd(adapter.get_load_event_fd(), timeout=2.0)
         bm = adapter.query_load_result(tid)
         assert bm is not None and bm.test(0) is False
+
+    @staticmethod
+    def _wait_store_task(
+        adapter: S3L2Adapter,
+        task_id: L2TaskId,
+        completed: dict[L2TaskId, L2StoreResult],
+    ) -> L2StoreResult:
+        while task_id not in completed:
+            assert wait_for_event_fd(adapter.get_store_event_fd(), timeout=2.0)
+            completed.update(adapter.pop_completed_store_tasks())
+        return completed.pop(task_id)
+
+    def test_inflight_success_recovers_without_split_brain(
+        self, adapter: S3L2Adapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Hold one already-in-flight PUT open while three subsequent stores
+        # fail with connection errors and open the circuit breaker.
+        inflight_key = create_object_key(100)
+        inflight_key_str = _object_key_to_string(inflight_key)
+        inflight_started = threading.Event()
+        inflight_future: ConcurrentFuture[None] = ConcurrentFuture()
+
+        class _GatedS3Request(_FakeS3Request):
+            def __init__(self, *, request, **kwargs):
+                if (
+                    request.method == "PUT"
+                    and _path_to_key(request.path) == inflight_key_str
+                ):
+                    self.finished_future = inflight_future
+                    inflight_started.set()
+                    return
+                super().__init__(request=request, **kwargs)
+
+        monkeypatch.setattr(s3mod.s3, "S3Request", _GatedS3Request)
+
+        completed: dict[L2TaskId, L2StoreResult] = {}
+        inflight_tid = adapter.submit_store_task([inflight_key], [create_memory_obj()])
+        assert inflight_started.wait(timeout=2.0)
+
+        # Trip the breaker with 3 consecutive connection failures.
+        _BACKEND.set_error("CONNECTION_REFUSED: mock")
+        for i in range(adapter.max_connection_failures):
+            tid = adapter.submit_store_task(
+                [create_object_key(i)], [create_memory_obj()]
+            )
+            res = self._wait_store_task(adapter, tid, completed)
+            assert not res.is_successful()
+
+        status = adapter.report_status()
+        assert status["connection_disabled"] is True
+        assert status["is_healthy"] is False
+        assert status["connection_failures"] == adapter.max_connection_failures
+
+        # Now the in-flight request completes cleanly; the breaker must close
+        # instead of leaving connection_failures=0 with connection_disabled=True.
+        _BACKEND.set_error(None)
+        inflight_future.set_result(None)
+        res = self._wait_store_task(adapter, inflight_tid, completed)
+        assert res.is_successful()
+
+        status = adapter.report_status()
+        assert status["is_healthy"] is True
+        assert status["connection_disabled"] is False
+        assert status["connection_failures"] == 0
+
+        # Subsequent tasks execute normally without waiting for cooldown.
+        follow_tid = adapter.submit_store_task(
+            [create_object_key(101)], [create_memory_obj()]
+        )
+        assert self._wait_store_task(adapter, follow_tid, completed).is_successful()
+
+    def test_cooldown_admits_single_half_open_probe_while_concurrent_fail_fast(
+        self, adapter: S3L2Adapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeClock:
+            def __init__(self, now: float) -> None:
+                self.now = now
+
+            def monotonic(self) -> float:
+                return self.now
+
+        clock = _FakeClock(1000.0)
+        monkeypatch.setattr(s3mod, "time", clock)
+        adapter.circuit_cooldown_s = 10.0
+
+        # Trip the circuit at t=1000.0 -> cooldown expires at t=1010.0.
+        _BACKEND.set_error("CONNECTION_REFUSED: mock")
+        completed: dict[L2TaskId, L2StoreResult] = {}
+        for i in range(adapter.max_connection_failures):
+            tid = adapter.submit_store_task(
+                [create_object_key(i)], [create_memory_obj()]
+            )
+            self._wait_store_task(adapter, tid, completed)
+
+        assert adapter.report_status()["connection_disabled"] is True
+
+        # Still inside cooldown at t=1009.9: must fail fast without hitting S3.
+        _BACKEND.set_error(None)
+        clock.now = 1009.9
+        put_before = _BACKEND.counts()["put"]
+        tid = adapter.submit_store_task([create_object_key(10)], [create_memory_obj()])
+        assert not self._wait_store_task(adapter, tid, completed).is_successful()
+        assert _BACKEND.counts()["put"] == put_before
+
+        # Gate the half-open probe so concurrent requests arrive while it runs.
+        probe_started = threading.Event()
+        probe_future: ConcurrentFuture[None] = ConcurrentFuture()
+        probe_calls = {"count": 0}
+
+        class _ProbeS3Request(_FakeS3Request):
+            def __init__(self, *, request, **kwargs):
+                if request.method == "PUT":
+                    probe_calls["count"] += 1
+                    if probe_calls["count"] == 1:
+                        self.finished_future = probe_future
+                        probe_started.set()
+                        return
+                super().__init__(request=request, **kwargs)
+
+        monkeypatch.setattr(s3mod.s3, "S3Request", _ProbeS3Request)
+
+        # Cooldown expires at t=1010.0: first caller becomes the single probe.
+        clock.now = 1010.0
+        probe_tid = adapter.submit_store_task(
+            [create_object_key(11)], [create_memory_obj()]
+        )
+        assert probe_started.wait(timeout=2.0)
+        assert probe_calls["count"] == 1
+
+        # While the probe is still in flight, health stays False and concurrent
+        # store/lookup/load callers continue to fail fast.
+        status = adapter.report_status()
+        assert status["connection_disabled"] is True
+        assert status["is_healthy"] is False
+
+        head_before = _BACKEND.counts()["head"]
+        get_before = _BACKEND.counts()["get"]
+
+        c_store = adapter.submit_store_task(
+            [create_object_key(12)], [create_memory_obj()]
+        )
+        assert not self._wait_store_task(adapter, c_store, completed).is_successful()
+
+        c_lookup = adapter.submit_lookup_and_lock_task(
+            [create_object_key(12)], {0: _EMPTY_LAYOUT}
+        )
+        assert wait_for_event_fd(adapter.get_lookup_and_lock_event_fd(), timeout=2.0)
+        bm = adapter.query_lookup_and_lock_result(c_lookup)
+        assert bm is not None and bm.test(0) is False
+
+        c_load = adapter.submit_load_task(
+            [create_object_key(12)], [create_memory_obj()]
+        )
+        assert wait_for_event_fd(adapter.get_load_event_fd(), timeout=2.0)
+        bm = adapter.query_load_result(c_load)
+        assert bm is not None and bm.test(0) is False
+
+        assert probe_calls["count"] == 1
+        assert _BACKEND.counts()["head"] == head_before
+        assert _BACKEND.counts()["get"] == get_before
+
+        # Probe succeeds -> circuit closes and health is restored.
+        probe_future.set_result(None)
+        assert self._wait_store_task(adapter, probe_tid, completed).is_successful()
+
+        status = adapter.report_status()
+        assert status["is_healthy"] is True
+        assert status["connection_disabled"] is False
+        assert status["connection_failures"] == 0
+
+        # Subsequent operations run normally.
+        post_tid = adapter.submit_store_task(
+            [create_object_key(13)], [create_memory_obj()]
+        )
+        assert self._wait_store_task(adapter, post_tid, completed).is_successful()
+        assert probe_calls["count"] == 2
+
+    def test_half_open_probe_failure_rearms_cooldown_then_success_recovers(
+        self, adapter: S3L2Adapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeClock:
+            def __init__(self, now: float) -> None:
+                self.now = now
+
+            def monotonic(self) -> float:
+                return self.now
+
+        clock = _FakeClock(2000.0)
+        monkeypatch.setattr(s3mod, "time", clock)
+        adapter.circuit_cooldown_s = 10.0
+
+        _BACKEND.set_error("CONNECTION_REFUSED: mock")
+        completed: dict[L2TaskId, L2StoreResult] = {}
+        for i in range(adapter.max_connection_failures):
+            tid = adapter.submit_store_task(
+                [create_object_key(i)], [create_memory_obj()]
+            )
+            self._wait_store_task(adapter, tid, completed)
+
+        assert adapter.report_status()["connection_failures"] == 3
+        assert adapter.report_status()["connection_disabled"] is True
+
+        # First probe at t=2010.0 fails -> re-arms cooldown until t=2020.0.
+        clock.now = 2010.0
+        probe_tid = adapter.submit_store_task(
+            [create_object_key(20)], [create_memory_obj()]
+        )
+        assert not self._wait_store_task(adapter, probe_tid, completed).is_successful()
+
+        status = adapter.report_status()
+        assert status["connection_disabled"] is True
+        assert status["is_healthy"] is False
+        assert status["connection_failures"] == 4
+
+        # Inside re-armed cooldown at t=2019.9: fails fast even if backend is up.
+        _BACKEND.set_error(None)
+        clock.now = 2019.9
+        put_before = _BACKEND.counts()["put"]
+        fast_tid = adapter.submit_store_task(
+            [create_object_key(21)], [create_memory_obj()]
+        )
+        assert not self._wait_store_task(adapter, fast_tid, completed).is_successful()
+        assert _BACKEND.counts()["put"] == put_before
+
+        # At t=2020.0: second probe succeeds and restores health.
+        clock.now = 2020.0
+        recover_tid = adapter.submit_store_task(
+            [create_object_key(22)], [create_memory_obj()]
+        )
+        assert self._wait_store_task(adapter, recover_tid, completed).is_successful()
+        assert _BACKEND.counts()["put"] == put_before + 1
+
+        status = adapter.report_status()
+        assert status["is_healthy"] is True
+        assert status["connection_disabled"] is False
+        assert status["connection_failures"] == 0
+
+    def test_half_open_lookup_miss_recovers_circuit(
+        self, adapter: S3L2Adapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeClock:
+            def __init__(self, now: float) -> None:
+                self.now = now
+
+            def monotonic(self) -> float:
+                return self.now
+
+        clock = _FakeClock(3000.0)
+        monkeypatch.setattr(s3mod, "time", clock)
+        adapter.circuit_cooldown_s = 10.0
+
+        _BACKEND.set_error("CONNECTION_REFUSED: mock")
+        completed: dict[L2TaskId, L2StoreResult] = {}
+        for i in range(adapter.max_connection_failures):
+            tid = adapter.submit_store_task(
+                [create_object_key(i)], [create_memory_obj()]
+            )
+            self._wait_store_task(adapter, tid, completed)
+
+        assert adapter.report_status()["connection_disabled"] is True
+
+        # Backend returns HTTP 404 for an uncached key: transport is reachable
+        # so the half-open lookup probe must close the circuit.
+        _BACKEND.set_error(None)
+        clock.now = 3010.0
+        lookup_tid = adapter.submit_lookup_and_lock_task(
+            [create_object_key(999)], {0: _EMPTY_LAYOUT}
+        )
+        assert wait_for_event_fd(adapter.get_lookup_and_lock_event_fd(), timeout=2.0)
+        bm = adapter.query_lookup_and_lock_result(lookup_tid)
+        assert bm is not None and bm.test(0) is False
+
+        status = adapter.report_status()
+        assert status["is_healthy"] is True
+        assert status["connection_disabled"] is False
+        assert status["connection_failures"] == 0
 
 
 # =============================================================================

@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from unittest import mock
 import asyncio
 import threading
+import time
 
 # Third Party
 from google.api_core.exceptions import DeadlineExceeded
@@ -16,8 +17,10 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey
-from lmcache.v1.distributed.internal_api import L2AdapterListener
+from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
+from lmcache.v1.distributed.l2_adapters import bigtable_l2_adapter as btmod
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
+from lmcache.v1.distributed.l2_adapters.base import L2TaskId
 from lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter import (
     BigtableL2Adapter,
     BigtableL2AdapterConfig,
@@ -417,6 +420,290 @@ class TestBigtableL2Adapter:
             assert not _BACKEND_DATA
 
         adapter.close()
+
+    @staticmethod
+    def _wait_store_task(
+        adapter: BigtableL2Adapter,
+        task_id: L2TaskId,
+        completed: dict[L2TaskId, L2StoreResult],
+    ) -> L2StoreResult:
+        while task_id not in completed:
+            assert wait_for_event(adapter.get_store_event_fd(), timeout=2.0)
+            completed.update(adapter.pop_completed_store_tasks())
+        return completed.pop(task_id)
+
+    def test_circuit_breaker_inflight_success_recovers_without_split_brain(
+        self,
+    ) -> None:
+        cfg = create_test_config()
+        adapter = BigtableL2Adapter(cfg)
+        try:
+            inflight_key = create_test_key(100)
+            inflight_started = threading.Event()
+            release_inflight = threading.Event()
+            mutate_calls = 0
+            original_mutate_row = FakeTable.mutate_row
+
+            async def gated_mutate_row(self_table, row_key, mutations, **kwargs):
+                nonlocal mutate_calls
+                mutate_calls += 1
+                if mutate_calls == 1:
+                    inflight_started.set()
+                    while not release_inflight.is_set():
+                        await asyncio.sleep(0.005)
+                return await original_mutate_row(
+                    self_table, row_key, mutations, **kwargs
+                )
+
+            completed: dict[L2TaskId, L2StoreResult] = {}
+            with mock.patch.object(FakeTable, "mutate_row", gated_mutate_row):
+                # Start an in-flight store with healthy context.
+                _BACKEND_ERROR.set(None)
+                inflight_tid = adapter.submit_store_task(
+                    [inflight_key], [create_test_memory_obj(1, 128)]
+                )
+                assert inflight_started.wait(timeout=2.0)
+
+                # Three consecutive connection errors trip the breaker open.
+                _BACKEND_ERROR.set(DeadlineExceeded("Simulated gRPC Timeout"))
+                for i in range(adapter.max_connection_failures):
+                    tid = adapter.submit_store_task(
+                        [create_test_key(i)], [create_test_memory_obj(2, 128)]
+                    )
+                    res = self._wait_store_task(adapter, tid, completed)
+                    assert not res.is_successful()
+
+                status = adapter.report_status()
+                assert status["connection_disabled"] is True
+                assert status["is_healthy"] is False
+                assert status["connection_failures"] == adapter.max_connection_failures
+
+                # Release the in-flight request: its success must close the
+                # circuit cleanly without leaving connection_disabled=True.
+                _BACKEND_ERROR.set(None)
+                release_inflight.set()
+                res = self._wait_store_task(adapter, inflight_tid, completed)
+                assert res.is_successful()
+
+                status = adapter.report_status()
+                assert status["is_healthy"] is True
+                assert status["connection_disabled"] is False
+                assert status["connection_failures"] == 0
+
+                # Follow-up store succeeds immediately.
+                follow_tid = adapter.submit_store_task(
+                    [create_test_key(101)], [create_test_memory_obj(3, 128)]
+                )
+                assert self._wait_store_task(
+                    adapter, follow_tid, completed
+                ).is_successful()
+        finally:
+            adapter.close()
+
+    def test_circuit_breaker_cooldown_admits_single_half_open_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeClock:
+            time_ns = staticmethod(time.time_ns)
+
+            def __init__(self, now: float) -> None:
+                self.now = now
+
+            def monotonic(self) -> float:
+                return self.now
+
+        clock = _FakeClock(1000.0)
+        monkeypatch.setattr(btmod, "time", clock)
+
+        cfg = create_test_config()
+        adapter = BigtableL2Adapter(cfg)
+        adapter.circuit_cooldown_s = 10.0
+        try:
+            completed: dict[L2TaskId, L2StoreResult] = {}
+            _BACKEND_ERROR.set(DeadlineExceeded("Simulated gRPC Timeout"))
+            for i in range(adapter.max_connection_failures):
+                tid = adapter.submit_store_task(
+                    [create_test_key(i)], [create_test_memory_obj(10, 128)]
+                )
+                self._wait_store_task(adapter, tid, completed)
+
+            assert adapter.report_status()["connection_disabled"] is True
+
+            # Before cooldown expires (t=1009.9), tasks fail fast without
+            # calling Bigtable.
+            _BACKEND_ERROR.set(None)
+            clock.now = 1009.9
+            fast_tid = adapter.submit_store_task(
+                [create_test_key(10)], [create_test_memory_obj(10, 128)]
+            )
+            assert not self._wait_store_task(
+                adapter, fast_tid, completed
+            ).is_successful()
+            with _BACKEND_LOCK:
+                assert not _BACKEND_DATA
+
+            # After cooldown expires (t=1010.0), exactly one half-open probe is
+            # admitted while concurrent callers continue failing fast.
+            probe_started = threading.Event()
+            release_probe = threading.Event()
+            mutate_calls = 0
+            read_calls = 0
+            original_mutate_row = FakeTable.mutate_row
+            original_read_row = FakeTable.read_row
+
+            async def spy_mutate_row(self_table, row_key, mutations, **kwargs):
+                nonlocal mutate_calls
+                mutate_calls += 1
+                if mutate_calls == 1:
+                    probe_started.set()
+                    while not release_probe.is_set():
+                        await asyncio.sleep(0.005)
+                return await original_mutate_row(
+                    self_table, row_key, mutations, **kwargs
+                )
+
+            async def spy_read_row(self_table, row_key, **kwargs):
+                nonlocal read_calls
+                read_calls += 1
+                return await original_read_row(self_table, row_key, **kwargs)
+
+            with (
+                mock.patch.object(FakeTable, "mutate_row", spy_mutate_row),
+                mock.patch.object(FakeTable, "read_row", spy_read_row),
+            ):
+                clock.now = 1010.0
+                probe_tid = adapter.submit_store_task(
+                    [create_test_key(11)], [create_test_memory_obj(11, 128)]
+                )
+                assert probe_started.wait(timeout=2.0)
+                assert mutate_calls == 1
+
+                # While probe is in flight, health remains False and concurrent
+                # store/lookup/load tasks short-circuit without calling Bigtable.
+                status = adapter.report_status()
+                assert status["connection_disabled"] is True
+                assert status["is_healthy"] is False
+
+                c_store = adapter.submit_store_task(
+                    [create_test_key(12)], [create_test_memory_obj(12, 128)]
+                )
+                assert not self._wait_store_task(
+                    adapter, c_store, completed
+                ).is_successful()
+
+                c_lookup = adapter.submit_lookup_and_lock_task(
+                    [create_test_key(12)], {0: _EMPTY_LAYOUT}
+                )
+                assert wait_for_event(
+                    adapter.get_lookup_and_lock_event_fd(), timeout=2.0
+                )
+                bm = adapter.query_lookup_and_lock_result(c_lookup)
+                assert bm is not None and not bm.test(0)
+
+                c_load = adapter.submit_load_task(
+                    [create_test_key(12)], [create_test_memory_obj(0, 128)]
+                )
+                assert wait_for_event(adapter.get_load_event_fd(), timeout=2.0)
+                bm = adapter.query_load_result(c_load)
+                assert bm is not None and not bm.test(0)
+
+                assert mutate_calls == 1
+                assert read_calls == 0
+
+                # Probe succeeds -> circuit closes and health is restored.
+                release_probe.set()
+                assert self._wait_store_task(
+                    adapter, probe_tid, completed
+                ).is_successful()
+
+                status = adapter.report_status()
+                assert status["is_healthy"] is True
+                assert status["connection_disabled"] is False
+                assert status["connection_failures"] == 0
+
+                # Follow-up store hits Bigtable and succeeds.
+                post_tid = adapter.submit_store_task(
+                    [create_test_key(13)], [create_test_memory_obj(13, 128)]
+                )
+                assert self._wait_store_task(
+                    adapter, post_tid, completed
+                ).is_successful()
+                assert mutate_calls == 2
+        finally:
+            adapter.close()
+
+    def test_circuit_breaker_probe_failure_rearms_cooldown_then_recovers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _FakeClock:
+            time_ns = staticmethod(time.time_ns)
+
+            def __init__(self, now: float) -> None:
+                self.now = now
+
+            def monotonic(self) -> float:
+                return self.now
+
+        clock = _FakeClock(2000.0)
+        monkeypatch.setattr(btmod, "time", clock)
+
+        cfg = create_test_config()
+        adapter = BigtableL2Adapter(cfg)
+        adapter.circuit_cooldown_s = 10.0
+        try:
+            completed: dict[L2TaskId, L2StoreResult] = {}
+            _BACKEND_ERROR.set(DeadlineExceeded("Simulated gRPC Timeout"))
+            for i in range(adapter.max_connection_failures):
+                tid = adapter.submit_store_task(
+                    [create_test_key(i)], [create_test_memory_obj(10, 128)]
+                )
+                self._wait_store_task(adapter, tid, completed)
+
+            assert adapter.report_status()["connection_failures"] == 3
+            assert adapter.report_status()["connection_disabled"] is True
+
+            # Probe at t=2010.0 fails -> re-arms cooldown until t=2020.0.
+            clock.now = 2010.0
+            probe_tid = adapter.submit_store_task(
+                [create_test_key(20)], [create_test_memory_obj(20, 128)]
+            )
+            assert not self._wait_store_task(
+                adapter, probe_tid, completed
+            ).is_successful()
+
+            status = adapter.report_status()
+            assert status["connection_disabled"] is True
+            assert status["is_healthy"] is False
+            assert status["connection_failures"] == 4
+
+            # Inside re-armed cooldown at t=2019.9: fails fast without hitting
+            # Bigtable even after backend errors clear.
+            _BACKEND_ERROR.set(None)
+            clock.now = 2019.9
+            fast_tid = adapter.submit_store_task(
+                [create_test_key(21)], [create_test_memory_obj(21, 128)]
+            )
+            assert not self._wait_store_task(
+                adapter, fast_tid, completed
+            ).is_successful()
+            with _BACKEND_LOCK:
+                assert not _BACKEND_DATA
+
+            # At t=2020.0: second probe succeeds and restores health.
+            clock.now = 2020.0
+            recover_tid = adapter.submit_store_task(
+                [create_test_key(22)], [create_test_memory_obj(22, 128)]
+            )
+            assert self._wait_store_task(
+                adapter, recover_tid, completed
+            ).is_successful()
+
+            status = adapter.report_status()
+            assert status["is_healthy"] is True
+            assert status["connection_disabled"] is False
+            assert status["connection_failures"] == 0
+        finally:
+            adapter.close()
 
     def test_sharder_and_key_encoder(self):
         # First Party
