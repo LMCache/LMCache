@@ -730,6 +730,7 @@ class S3L2Adapter(L2AdapterInterface):
         return MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
     def close(self) -> None:
+        """Stop the loop and release adapter resources."""
         if self._closed:
             return
         self._closed = True
@@ -745,7 +746,8 @@ class S3L2Adapter(L2AdapterInterface):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        if self._loop.is_running():
+        # The thread can be alive before its first event-loop poll.
+        if self._loop_thread.is_alive():
             try:
                 asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result(
                     timeout=5

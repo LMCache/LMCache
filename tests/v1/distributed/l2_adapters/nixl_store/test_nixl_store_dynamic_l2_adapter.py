@@ -243,6 +243,16 @@ def create_adapter_for_path(
     return DynamicNixlStoreL2Adapter(config, l1_memory), l1_memory, config
 
 
+def test_close_before_event_loop_starts(
+    delayed_loop_start: threading.Event, tmp_path: Path
+) -> None:
+    """Closing a new adapter must also stop the loop before its first poll."""
+    buffer = torch.empty(PAGE_SIZE * NUM_BUFFER_PAGES, dtype=torch.uint8, device="cpu")
+    adapter, _, _ = create_adapter_for_path(tmp_path, buffer)
+    adapter.close()
+    assert delayed_loop_start.is_set()
+
+
 def store_and_wait(
     adapter: DynamicNixlStoreL2Adapter,
     keys: list[ObjectKey],
