@@ -85,12 +85,16 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     profiles = parser.add_subparsers(dest="replay_profile", title="Replay profiles")
     add_document_arguments(
         profiles.add_parser(
-            "long-doc-replay", help="Prime and replay a finite set of documents."
+            "long-doc-replay",
+            allow_abbrev=False,
+            help="Prime and replay a finite set of documents.",
         )
     )
     add_chat_arguments(
         profiles.add_parser(
-            "multi-round-qa", help="Replay synthetic or ShareGPT user sessions."
+            "multi-round-qa",
+            allow_abbrev=False,
+            help="Replay synthetic or ShareGPT user sessions.",
         )
     )
 

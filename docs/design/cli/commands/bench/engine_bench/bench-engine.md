@@ -16,6 +16,13 @@ For example, `lmcache bench engine long-doc-replay --num-documents 2
 two documents, then issues four measured queries. The priming and query rounds
 have separate stats collectors because CI consumes wall time for both rounds.
 
+Both profiles accept `--model` on either side of the profile name. The CLI
+checks the original engine arguments before dispatch because the parsed
+namespace loses the distinction between an omitted default and an explicit
+option such as `--seed 42`. Replay rejects engine-only flags with exit code 2
+before model discovery, traffic or report creation. Profile flags use their
+full spellings so `--json` cannot abbreviate `--json-output`.
+
 Chat replay checks for due turns at least once per target arrival interval
 when the event loop keeps up. An unfinished turn blocks only its own user.
 Each reporting window includes its start and excludes its end. Pending

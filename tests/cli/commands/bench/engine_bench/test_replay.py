@@ -323,3 +323,91 @@ def test_new_conversation_respects_target_rate() -> None:
     manager.step(102.0, None)
     assert len(manager.sessions) == 1
     assert manager.sessions[0].question_id == 1
+
+
+_CHAT_OPTIONS = [
+    "--num-users",
+    "1",
+    "--num-rounds",
+    "2",
+    "--qps",
+    "1",
+    "--shared-system-prompt",
+    "2",
+    "--user-history-prompt",
+    "2",
+    "--answer-len",
+    "2",
+    "--time",
+    "1",
+    "--disable-ramp-up",
+]
+
+
+@pytest.mark.parametrize("profile", ["long-doc-replay", "multi-round-qa"])
+@pytest.mark.parametrize("before", [True, False])
+def test_replay_model_position(
+    profile: str, before: bool, engine: tuple[str, list[dict]], tmp_path: Path
+) -> None:
+    """A model name that looks like a profile is still forwarded as a value."""
+    url, requests = engine
+    model = ["--model", "long-doc-replay"]
+    options = (
+        ["--num-documents", "1", "--document-length", "2", "--repeat-count", "1"]
+        if profile == "long-doc-replay"
+        else _CHAT_OPTIONS
+    )
+    args = [*model, profile] if before else [profile, *model]
+    result = subprocess.run(
+        [sys.executable, *CLI, *args, "--base-url", url, *options],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert requests and all(r["model"] == "long-doc-replay" for r in requests)
+
+
+@pytest.mark.parametrize(
+    "args, invalid",
+    [
+        (["--export-config", "out.json", "long-doc-replay"], "--export-config"),
+        (["--config", "missing.json", "long-doc-replay"], "--config"),
+        (["--no-warmup", "long-doc-replay"], "--no-warmup"),
+        (["--seed", "42", "long-doc-replay"], "--seed"),
+        (["--quiet", "long-doc-replay"], "--quiet"),
+        (["--json", "long-doc-replay"], "--json"),
+        (["long-doc-replay", "--json"], "--json"),
+        (
+            ["--model=test", "--no-warmup", "multi-round-qa", *_CHAT_OPTIONS],
+            "--no-warmup",
+        ),
+        (["multi-round-qa", *_CHAT_OPTIONS], "--model"),
+    ],
+)
+def test_replay_rejects_invalid_options(
+    args: list[str],
+    invalid: str,
+    engine: tuple[str, list[dict]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An invalid mixed invocation is a usage error without traffic or artifacts."""
+    # First Party
+    from lmcache.cli.main import main
+
+    url, requests = engine
+    monkeypatch.chdir(tmp_path)
+    options = (
+        ["--model", "test", "--num-documents", "1", "--document-length", "2"]
+        if "long-doc-replay" in args
+        else []
+    )
+    with pytest.raises(SystemExit) as error:
+        main(["bench", "engine", *args, "--base-url", url, *options])
+    assert error.value.code == 2
+    assert invalid in capsys.readouterr().err
+    assert not requests
+    assert not list(tmp_path.iterdir())

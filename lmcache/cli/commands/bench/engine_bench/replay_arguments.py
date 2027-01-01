@@ -77,7 +77,7 @@ def add_document_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         type=str,
-        default="auto",
+        default=argparse.SUPPRESS,
         help="Model name, can be set to 'auto' if the "
         "endpoint support openai api /models",
     )
@@ -186,7 +186,9 @@ def add_chat_arguments(parser: argparse.ArgumentParser) -> None:
         help="Number of rounds in the conversation",
     )
     parser.add_argument("--qps", type=float, required=True, help="Overall QPS")
-    parser.add_argument("--model", type=str, required=True, help="Model name")
+    parser.add_argument(
+        "--model", default=argparse.SUPPRESS, help="Model name (required)"
+    )
     parser.add_argument(
         "--base-url",
         type=str,

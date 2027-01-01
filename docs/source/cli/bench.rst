@@ -318,8 +318,16 @@ semaphore-controlled concurrency.
 Document and conversation replay
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Install the benchmark dependencies with ``pip install pandas openai``. To run
-the same long-document experiment as the multiprocess CI jobs:
+Install the benchmark dependencies with ``pip install pandas openai``.
+Put ``--model`` before or after the profile name. Document replay defaults to
+automatic model detection. Conversation replay requires a model. Place all
+profile-specific options after the profile name.
+
+Replay rejects engine-only options such as ``--config``, ``--export-config``
+and ``--no-warmup`` before sending requests. Use ``--json-output`` for the
+document summary.
+
+To run the same long-document experiment as the multiprocess CI jobs:
 
 .. code-block:: bash
 
@@ -340,8 +348,8 @@ To replay conversations for a fixed duration:
 
 .. code-block:: bash
 
-   lmcache bench engine multi-round-qa --base-url http://localhost:8000/v1 \
-       --model MODEL --num-users 2 --num-rounds 3 --qps 1 --time 60 \
+   lmcache bench engine --model MODEL multi-round-qa \
+       --base-url http://localhost:8000/v1 --num-users 2 --num-rounds 3 --qps 1 --time 60 \
        --shared-system-prompt 64 --user-history-prompt 64 --answer-len 16
 
 Each user waits for its previous answer before sending the next turn.
