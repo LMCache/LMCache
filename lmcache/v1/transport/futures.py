@@ -18,6 +18,8 @@ logger = init_logger(__name__)
 
 T = TypeVar("T")
 
+_RESULT_UNSET = object()
+
 
 class MessagingStream(Iterator[T]):
     """A cancellable response iterator with transport-provided blocking reads.
@@ -276,8 +278,9 @@ class DeviceMessagingFuture(MessagingFuture[T]):
         super().__init__()
         self.raw_future_ = raw_future
         self.event_: Any | None = None
-        self.result_: T | None = None
+        self.result_: Any = _RESULT_UNSET
         self._raw_response_processed = False
+        self._prepare_lock = threading.Lock()
         self.device_ = device if device is not None else torch_dev.current_device()
         if event_backend is None:
             event_backend = get_event_ipc_backend(self.device_)
@@ -288,17 +291,18 @@ class DeviceMessagingFuture(MessagingFuture[T]):
         """
         Update the device event and result when the raw future is complete.
         """
-        if self._raw_response_processed:
-            return
+        with self._prepare_lock:
+            if self._raw_response_processed:
+                return
 
-        event_bytes, result = self.raw_future_.result()
-        event = None
-        if event_bytes:
-            event = self._event_backend.import_event(event_bytes, self.device_)
+            event_bytes, result = self.raw_future_.result()
+            event = None
+            if event_bytes:
+                event = self._event_backend.import_event(event_bytes, self.device_)
 
-        self.result_ = result
-        self.event_ = event
-        self._raw_response_processed = True
+            self.result_ = result
+            self.event_ = event
+            self._raw_response_processed = True
 
     def _prepare(self, timeout: Optional[float] = None) -> T:
         """Import the remote completion event without waiting for it.
@@ -326,8 +330,10 @@ class DeviceMessagingFuture(MessagingFuture[T]):
                 )
             self._on_raw_future_complete()
 
-        assert self.result_ is not None
-        return self.result_
+        with self._prepare_lock:
+            result = self.result_
+        assert result is not _RESULT_UNSET
+        return cast(T, result)
 
     def wait_on_stream(self, stream: Any, timeout: Optional[float] = None) -> T:
         """Make ``stream`` wait for remote device work without blocking the CPU.
@@ -350,8 +356,10 @@ class DeviceMessagingFuture(MessagingFuture[T]):
             synchronization.
         """
         result = self._prepare(timeout)
-        if self.event_ is not None:
-            self._event_backend.wait_event(self.event_, stream)
+        with self._prepare_lock:
+            event = self.event_
+        if event is not None:
+            self._event_backend.wait_event(event, stream)
         return result
 
     def wait(self, timeout: Optional[float] = None) -> bool:
@@ -370,19 +378,18 @@ class DeviceMessagingFuture(MessagingFuture[T]):
         Notes:
             This function does not support waiting for a specific time.
         """
-        if self._raw_response_processed:
-            if self.event_ is not None:
-                self._event_backend.synchronize_event(self.event_, self.device_)
-            return True
+        if not self._raw_response_processed:
+            flag = self.raw_future_.wait(timeout)
+            if not flag:
+                return False
 
-        flag = self.raw_future_.wait(timeout)
-        if not flag:
-            return False
+            self._on_raw_future_complete()
 
-        self._on_raw_future_complete()
+        with self._prepare_lock:
+            event = self.event_
 
-        if self.event_ is not None:
-            self._event_backend.synchronize_event(self.event_, self.device_)
+        if event is not None:
+            self._event_backend.synchronize_event(event, self.device_)
 
         return True
 
@@ -408,8 +415,10 @@ class DeviceMessagingFuture(MessagingFuture[T]):
                 "DeviceMessagingFuture result not available within timeout"
             )
 
-        assert self.result_ is not None
-        return self.result_
+        with self._prepare_lock:
+            result = self.result_
+        assert result is not _RESULT_UNSET
+        return cast(T, result)
 
     def query(self) -> bool:
         """
@@ -418,18 +427,17 @@ class DeviceMessagingFuture(MessagingFuture[T]):
         Returns:
             bool: True if the future is done, False otherwise.
         """
-        if self._raw_response_processed:
-            if self.event_ is None:
-                return True
-            return self._event_backend.query_event(self.event_)
-
-        if self.raw_future_.query():
+        if not self._raw_response_processed:
+            if not self.raw_future_.query():
+                return False
             self._on_raw_future_complete()
-            if self.event_ is None:
-                return True
-            return self._event_backend.query_event(self.event_)
 
-        return False
+        with self._prepare_lock:
+            event = self.event_
+
+        if event is None:
+            return True
+        return self._event_backend.query_event(event)
 
     def set_result(self, result: T) -> None:
         raise NotImplementedError(

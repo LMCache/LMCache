@@ -965,3 +965,108 @@ def test_device_future_reuses_prevalidated_backend(
     raw.set_result((b"event", 7))
 
     assert future.result() == 7
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [None, 0, False, "", [], ()],
+    ids=["none", "zero", "false", "empty_str", "empty_list", "empty_tuple"],
+)
+@pytest.mark.parametrize("handle", [b"", b"ipc-handle"], ids=["no_event", "with_event"])
+def test_device_future_returns_falsy_results(payload: object, handle: bytes) -> None:
+    """Falsy payloads including None must not fail completion assertions."""
+    # First Party
+    from lmcache.v1.transport.futures import DeviceMessagingFuture
+
+    class _FakeBackend:
+        device_type = "fake"
+
+        def import_event(self, raw_handle: bytes, device: object) -> object:
+            return ("EVT", raw_handle, device)
+
+        def wait_event(self, event: object, stream: object) -> None:
+            return None
+
+        def synchronize_event(self, event: object, device: object) -> None:
+            return None
+
+        def query_event(self, event: object) -> bool:
+            return True
+
+    raw = MessagingFuture[tuple[bytes, object]]()
+    fut = DeviceMessagingFuture.FromMessagingFuture(
+        raw,
+        device="dev",
+        event_backend=_FakeBackend(),  # type: ignore[arg-type]
+    )
+    raw.set_result((handle, payload))
+
+    assert fut.query() is True
+    assert fut.wait(timeout=1.0) is True
+    assert fut.result(timeout=1.0) == payload
+    assert fut.wait_on_stream("stream-0", timeout=1.0) == payload
+
+
+def test_device_future_concurrent_completion_imports_event_once() -> None:
+    """Concurrent wait/query/wait_on_stream/result must import the IPC event
+    exactly once so device event handles are never leaked."""
+    # First Party
+    from lmcache.v1.transport.futures import DeviceMessagingFuture
+
+    import_count = 0
+    import_lock = threading.Lock()
+    barrier = threading.Barrier(8)
+
+    class _SlowImportBackend:
+        device_type = "fake"
+
+        def import_event(self, handle: bytes, device: object) -> object:
+            nonlocal import_count
+            time.sleep(0.05)
+            with import_lock:
+                import_count += 1
+                return ("EVT", import_count, handle, device)
+
+        def wait_event(self, event: object, stream: object) -> None:
+            return None
+
+        def synchronize_event(self, event: object, device: object) -> None:
+            return None
+
+        def query_event(self, event: object) -> bool:
+            return True
+
+    raw = MessagingFuture[tuple[bytes, int]]()
+    fut = DeviceMessagingFuture.FromMessagingFuture(
+        raw,
+        device="dev",
+        event_backend=_SlowImportBackend(),  # type: ignore[arg-type]
+    )
+    raw.set_result((b"ipc-handle", 42))
+
+    errors: list[BaseException] = []
+    results: list[object] = []
+
+    def _call(mode: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            if mode % 4 == 0:
+                assert fut.wait(timeout=5.0) is True
+            elif mode % 4 == 1:
+                assert fut.query() is True
+            elif mode % 4 == 2:
+                results.append(fut.wait_on_stream("s0", timeout=5.0))
+            else:
+                results.append(fut.result(timeout=5.0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_call, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert not errors, f"Concurrent DeviceMessagingFuture calls failed: {errors}"
+    assert results == [42] * 4
+    assert import_count == 1
