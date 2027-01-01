@@ -10,4 +10,5 @@ files or fixed-size slots on a disk or block device.
 
    fs
    fs_native
+   fs_multi
    raw_block
