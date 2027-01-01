@@ -1142,17 +1142,19 @@ async def _fetch_node_metrics(
         Metrics text, or a Prometheus comment describing the failure.
     """
     try:
+        # Node configs may give the port as a JSON number
+        port = str(node["port"])
         # Check if port is a socket path
-        is_socket_path = "/" in node["port"]
+        is_socket_path = "/" in port
 
         if is_socket_path:
-            if not _socket_allowed(node["port"], allowed_socket_paths):
+            if not _socket_allowed(port, allowed_socket_paths):
                 return (
                     f"# ERROR: Socket path for {node['name']} is not configured "
                     "for proxy access\n"
                 )
             # Use UDS transport for socket paths
-            transport = httpx.AsyncHTTPTransport(uds=node["port"])
+            transport = httpx.AsyncHTTPTransport(uds=port)
             # Use localhost as host
             url = "http://localhost/metrics"
             async with httpx.AsyncClient(transport=transport, timeout=5.0) as client:
@@ -1163,7 +1165,7 @@ async def _fetch_node_metrics(
                 return response.text
         else:
             # Build URL for regular port
-            url = f"http://{node['host']}:{node['port']}/metrics"
+            url = f"http://{node['host']}:{port}/metrics"
             async with httpx.AsyncClient(timeout=5.0) as client:
                 response = await client.get(
                     url, headers=_authorization_headers(authorization_header)

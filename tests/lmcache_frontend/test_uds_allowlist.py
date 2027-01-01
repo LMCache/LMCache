@@ -118,6 +118,42 @@ def test_metrics_skips_unconfigured_socket(monkeypatch: pytest.MonkeyPatch) -> N
     assert DENIED in response.text
 
 
+@pytest.mark.parametrize("port", [8085, "8085"], ids=["int", "str"])
+def test_metrics_accepts_numeric_and_string_ports(
+    monkeypatch: pytest.MonkeyPatch, port: int | str
+) -> None:
+    frontend.target_nodes.append(
+        {
+            "name": "proxy",
+            "host": "localhost",
+            "port": "8000",
+            "nodes": [{"name": "tcp", "host": "127.0.0.1", "port": port}],
+        }
+    )
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        return httpx.Response(200, text="lmcache_up 1\n")
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(
+            **{**kwargs, "transport": httpx.MockTransport(handler)}
+        ),
+    )
+
+    with TestClient(frontend.create_app()) as client:
+        response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert requested == ["http://127.0.0.1:8085/metrics"]
+    assert "lmcache_up 1" in response.text
+    assert "# ERROR" not in response.text
+
+
 def test_startup_sockets_are_trusted(tmp_path: Path) -> None:
     nodes = [
         {"name": "uds", "host": "localhost", "port": "/tmp/configured.sock"},
