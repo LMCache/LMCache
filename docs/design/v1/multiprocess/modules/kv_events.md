@@ -25,6 +25,7 @@ For each `(model_name, world_size, cache_salt, identity_tags, chunk_hash)`:
 | Duplicate write or another readable copy, with Stored still retained | None |
 | One L1 copy disappears while another holds the same object | None |
 | The final copy of any required object disappears | Removed, once |
+| The same, while the chunk is still announced for another salt, tag set or world size | None |
 | The missing object is committed again | Stored |
 
 Different L1 managers may supply different required objects. Distinct models,
@@ -87,5 +88,7 @@ idle engine publication are separate work.
 The legacy wire does not distinguish salts, identity tags, or parallel setups
 for a shared model; separate ownership scopes prevent mixed-shard completeness
 but do not solve
-router identity collisions. The supported routing profile uses one unsalted,
-uniformly tagged parallel setup per model and full-attention object groups.
+router identity collisions. Removed is therefore sent only when the last chunk
+announced under a model name and hash is gone. The supported routing profile uses
+one unsalted, uniformly tagged parallel setup per model and full-attention object
+groups.

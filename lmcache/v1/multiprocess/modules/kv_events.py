@@ -2,7 +2,7 @@
 """CPU KV-event subscriptions and replay for the MP server."""
 
 # Standard
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Sequence
 from itertools import islice
 import threading
@@ -193,6 +193,9 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         ] = OrderedDict()
         self._residency = CommittedKVResidency(ctx.layout_desc_registry)
         self._announced: dict[_ChunkKey, int] = {}
+        # Announced chunks per (model name, chunk hash). A record carries only
+        # these two, so chunks of other salts, tags or world sizes share them.
+        self._announced_copies: Counter[tuple[str, bytes]] = Counter()
         if not self._kv_events_enabled:
             return
         self._ctx.event_bus.subscribe_drops(self._record_kv_event_loss)
@@ -372,6 +375,24 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
         self._kv_event_next_seq += 1
         self._kv_event_lock.notify_all()
 
+    def _withdraw(self, key: ObjectKey) -> None:
+        """Record that a chunk lost its copy, holding the event lock.
+
+        Subscribers know the chunk by model name and hash. While one with
+        another salt, tag set or world size is still announced under the same
+        pair, a removal would hide that live copy, so none is recorded.
+
+        Args:
+            key: An object of the chunk that is no longer complete.
+        """
+        shared = (key.model_name, key.chunk_hash)
+        self._announced_copies[shared] -= 1
+        if self._announced_copies[shared] == 0:
+            del self._announced_copies[shared]
+            self._append_kv_event(
+                KV_EVENT_KIND_REMOVED, key.model_name, [key.chunk_hash]
+            )
+
     def _record_kv_event_loss(self) -> None:
         """Wake subscribers even when the final eviction was dropped."""
         with self._kv_event_lock:
@@ -381,6 +402,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 self._kv_event_lost_markers += 1
                 self._residency.clear()
                 self._announced.clear()
+                self._announced_copies.clear()
                 self._append_kv_event(_KIND_LOST, "", [])
             elif not self._discard_until_empty:
                 # A repeat notification for a drop already recorded: the gap it
@@ -432,9 +454,7 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 if not self._residency.is_committed(key):
                     if announced is not None:
                         del self._announced[chunk]
-                        self._append_kv_event(
-                            KV_EVENT_KIND_REMOVED, key.model_name, [key.chunk_hash]
-                        )
+                        self._withdraw(key)
                     continue
                 if evicted:
                     continue
@@ -446,6 +466,8 @@ class KVEventModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                     self._kv_event_unbound_stores += 1
                     continue
                 tokens, parent = binding
+                if announced is None:
+                    self._announced_copies[key.model_name, key.chunk_hash] += 1
                 self._announced[chunk] = self._kv_event_next_seq
                 self._append_kv_event(
                     KV_EVENT_KIND_STORED,
