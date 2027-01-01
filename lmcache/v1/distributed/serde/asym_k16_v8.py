@@ -57,6 +57,7 @@ from lmcache.v1.multiprocess.distributed.kv_codec import (
     ScaleScope,
 )
 from lmcache.v1.multiprocess.distributed.kv_codec.asym_k16_v8 import (
+    _cast_computed_v_scales,
     _tensor_to_bytes_fast,
     compute_v_scales,
     dequantize_v_fp8,
@@ -364,7 +365,8 @@ class AsymK16V8VOnlyMultiSerializer(MultiSerializer):
             v,
             self._scale_scope,
             fp8_dtype=self._fp8_dtype,
-        ).to(self._scale_dtype)
+        )
+        v_scales = _cast_computed_v_scales(v_scales, self._scale_dtype)
         v_quant = quantize_v_fp8(
             v,
             v_scales,

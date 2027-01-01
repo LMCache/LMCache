@@ -148,6 +148,15 @@ def compute_v_scales(
     raise UnsupportedConfigError(f"unknown scale scope: {scope}")
 
 
+def _cast_computed_v_scales(scales: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Keep positive scales representable when stored in FP16."""
+    if dtype == torch.float16:
+        # A zero divisor produces NaN for zero V entries. Use the smallest
+        # positive FP16 subnormal so tiny chunks retain as much range as possible.
+        scales = scales.clamp_min(2.0**-24)
+    return scales.to(dtype)
+
+
 def quantize_v_fp8(
     v: torch.Tensor,
     scales: torch.Tensor,
@@ -325,7 +334,8 @@ class AsymK16V8Codec:
                 fp8_dtype=self.fp8_dtype,
                 head_axis=head_axis,
                 page_axis=page_axis,
-            ).to(self.scale_dtype)
+            )
+            v_scales = _cast_computed_v_scales(v_scales, self.scale_dtype)
             v_quant = quantize_v_fp8(
                 v,
                 v_scales,
