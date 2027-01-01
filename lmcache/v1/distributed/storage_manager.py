@@ -340,14 +340,33 @@ class StorageManager:
         target_of: dict[ObjectKey, L1ManagerId] = {}
         for owner, group in targets.items():
             target_of.update(dict.fromkeys(group, owner))
+            l1_manager = self._l1_managers_by_id[owner]
             reserve_result.update(
-                self._l1_managers_by_id[owner].reserve_write(
+                l1_manager.reserve_write(
                     keys=group,
                     is_temporary=[is_temporary] * len(group),
                     layout_desc=layout_desc,
                     tag=writer_tag,
                 )
             )
+            # The L1 manager reserves all keys or none. If the batch ran out
+            # of memory, retry the keys one at a time and keep the leading
+            # keys that fit.
+            keys_out_of_memory = [
+                key for key in group if reserve_result[key][0] == L1Error.OUT_OF_MEMORY
+            ]
+            for key in keys_out_of_memory:
+                retry_result = l1_manager.reserve_write(
+                    keys=[key],
+                    is_temporary=[is_temporary],
+                    layout_desc=layout_desc,
+                    tag=writer_tag,
+                )
+                error, _ = retry_result[key]
+                if error == L1Error.OUT_OF_MEMORY:
+                    # A prefix hit cannot use the keys after the first gap.
+                    break
+                reserve_result[key] = retry_result[key]
 
         # Report in request order, whatever grouping the policy chose.
         result = {k: m for k in keys if (m := reserve_result[k][1]) is not None}

@@ -334,13 +334,37 @@ def test_oom_on_the_selected_l1_does_not_fall_back(
         monkeypatch, (primary, fallback)
     )
     keys = [key(1), key(2)]
-    # The batch does not fit the selected L1 even though the other one is idle.
-    assert store.reserve_write(keys, LAYOUT) == ({}, {})
-    primary_attempt.assert_called_once()
-    assert primary_attempt.call_args.kwargs["keys"] == keys
+    # Only the first key fits the selected L1, and the second does not fall
+    # back to the other one even though it is idle.
+    objects, owners = store.reserve_write(keys, LAYOUT)
+    assert list(objects) == [key(1)]
+    assert owners == {key(1): primary.l1_manager_id}
+    assert [c.kwargs["keys"] for c in primary_attempt.call_args_list] == [
+        keys,
+        [key(1)],
+        [key(2)],
+    ]
     fallback_attempt.assert_not_called()
-    assert primary.get_memory_usage()[0] == 0
+    assert primary.get_memory_usage()[0] == 4096
     assert fallback.get_memory_usage()[0] == 0
+
+
+def test_partial_reservation_stops_at_the_first_key_that_does_not_fit(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, (l1_manager,) = storage_factory((4096,))
+    (attempt,) = _wrap_reserve_write(monkeypatch, (l1_manager,))
+    keys = [key(1), key(2), key(3)]
+    objects, owners = store.reserve_write(keys, LAYOUT)
+    assert list(objects) == [key(1)]
+    # key(3) is not tried on its own once key(2) does not fit.
+    assert [c.kwargs["keys"] for c in attempt.call_args_list] == [
+        keys,
+        [key(1)],
+        [key(2)],
+    ]
+    store.abort_write(list(objects), owners)
+    assert l1_manager.get_memory_usage()[0] == 0
 
 
 @pytest.mark.parametrize("bad", ["unregistered", "duplicate", "unplaced"])
