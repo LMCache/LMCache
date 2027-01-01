@@ -714,13 +714,13 @@ class ValkeyL2Adapter(L2AdapterInterface):
             )
             with self._lock:
                 self._completed_stores[task_id] = L2StoreResult(False, 0)
-            self._store_efd.notify()
+            self._signal_event_fd(self._store_efd)
             return task_id
 
         if not keys:
             with self._lock:
                 self._completed_stores[task_id] = L2StoreResult(True, 0)
-            self._store_efd.notify()
+            self._signal_event_fd(self._store_efd)
             return task_id
 
         wire_keys = [self._wire_key(k) for k in keys]
@@ -813,13 +813,15 @@ class ValkeyL2Adapter(L2AdapterInterface):
                     self._key_sizes[k] = sz
                     stored_sizes.append(sz)
                     bytes_transferred += sz
+            if stored_keys:
+                self._record_stored_bytes(stored_keys, stored_sizes)
             self._completed_stores[batch.task_id] = L2StoreResult(
                 all_ok, bytes_transferred
             )
 
         if stored_keys:
-            self._notify_keys_stored(stored_keys, stored_sizes)
-        self._store_efd.notify()
+            self._publish_keys_stored(stored_keys, stored_sizes)
+        self._signal_event_fd(self._store_efd)
 
     def pop_completed_store_tasks(
         self,
@@ -869,13 +871,13 @@ class ValkeyL2Adapter(L2AdapterInterface):
             )
             with self._lock:
                 self._completed_lookups[task_id] = Bitmap(len(keys))
-            self._lookup_efd.notify()
+            self._signal_event_fd(self._lookup_efd)
             return task_id
 
         if not keys:
             with self._lock:
                 self._completed_lookups[task_id] = Bitmap(0)
-            self._lookup_efd.notify()
+            self._signal_event_fd(self._lookup_efd)
             return task_id
 
         wire_keys = [self._wire_key(k) for k in keys]
@@ -953,7 +955,7 @@ class ValkeyL2Adapter(L2AdapterInterface):
             self._completed_lookups[batch.task_id] = bitmap
         if accessed:
             self._notify_keys_accessed(accessed)
-        self._lookup_efd.notify()
+        self._signal_event_fd(self._lookup_efd)
 
     def query_lookup_and_lock_result(self, task_id: L2TaskId) -> Bitmap | None:
         """Non-blockingly pop the result of a lookup-and-lock task.
@@ -1017,13 +1019,13 @@ class ValkeyL2Adapter(L2AdapterInterface):
             )
             with self._lock:
                 self._completed_loads[task_id] = Bitmap(len(keys))
-            self._load_efd.notify()
+            self._signal_event_fd(self._load_efd)
             return task_id
 
         if not keys:
             with self._lock:
                 self._completed_loads[task_id] = Bitmap(0)
-            self._load_efd.notify()
+            self._signal_event_fd(self._load_efd)
             return task_id
 
         wire_keys = [self._wire_key(k) for k in keys]
@@ -1121,7 +1123,7 @@ class ValkeyL2Adapter(L2AdapterInterface):
             self._completed_loads[batch.task_id] = bitmap
         if accessed:
             self._notify_keys_accessed(accessed)
-        self._load_efd.notify()
+        self._signal_event_fd(self._load_efd)
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         """Non-blockingly pop the result of a load task.
@@ -1167,7 +1169,18 @@ class ValkeyL2Adapter(L2AdapterInterface):
             return
 
         wire_keys = [self._wire_key(k) for k in deletable]
-        futures = [self._pool.submit_delete(wk) for wk in wire_keys]
+        futures: list[Future] = []
+        for i, wk in enumerate(wire_keys):
+            try:
+                futures.append(self._pool.submit_delete(wk))
+            except Exception as e:
+                logger.warning(
+                    "Valkey DEL dispatch failed after %d/%d keys: %s",
+                    i,
+                    len(wire_keys),
+                    e,
+                )
+                break
 
         deleted_keys: list[ObjectKey] = []
         deleted_sizes: list[int] = []
@@ -1241,6 +1254,13 @@ class ValkeyL2Adapter(L2AdapterInterface):
         self._lookup_efd.close()
         self._load_efd.close()
         logger.info("ValkeyL2Adapter closed")
+
+    def _signal_event_fd(self, efd: Any) -> None:
+        """Signal an event notifier, ignoring errors after close()."""
+        try:
+            efd.notify()
+        except (OSError, ValueError):
+            logger.debug("ValkeyL2Adapter event notifier closed before signaling")
 
     def _new_task_id(self) -> L2TaskId:
         """Allocate the next task id. Caller must hold ``self._lock``."""
