@@ -368,6 +368,17 @@ def repeat_prompts(prompts, repeat_count, mode: str):
         )
 
 
+def _parse_hit_miss_ratio(ratio: str) -> tuple[int, int]:
+    error = "--hit-miss-ratio requires two nonnegative counts H:M, not both zero"
+    try:
+        hit, miss = map(int, ratio.split(":"))
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if hit < 0 or miss < 0 or hit + miss == 0:
+        raise ValueError(error)
+    return hit, miss
+
+
 def add_cache_misses(prompts, hit_miss_ratio):
     """
     Add cache misses to the prompts and return a boolean mask aligned with prompts.
@@ -375,13 +386,13 @@ def add_cache_misses(prompts, hit_miss_ratio):
     if hit_miss_ratio is None:
         return prompts, [False] * len(prompts)
 
-    hit, miss = map(int, hit_miss_ratio.split(":", 1))
+    hit, miss = _parse_hit_miss_ratio(hit_miss_ratio)
     period = hit + miss
     miss_mask = [False] * len(prompts)
 
     for i in range(len(prompts)):
         # every (hit+miss) window: first `hit` are hits, rest are misses
-        if period and (i % period) >= hit:
+        if (i % period) >= hit:
             miss_mask[i] = True
             prompts[i] = f"{random.randint(-10_000_000, 10_000_000)} {prompts[i]}"
 
@@ -720,7 +731,8 @@ def create_argument_parser():
         type=str,
         default=None,
         help=(
-            "In query round, control how many of the prompts will miss the cache."
+            "In query round, control how many of the prompts will miss the cache. "
+            "Use nonnegative hit:miss counts with at least one positive count. "
             "For example, 3:1 means every fourth repeated prompt will be randomized "
             "to force a cache miss. 2:2 means 2 hits and 2 misses"
         ),
@@ -756,6 +768,9 @@ def create_argument_parser():
 
 
 def validate_args(args):
+    if args.hit_miss_ratio is not None:
+        _parse_hit_miss_ratio(args.hit_miss_ratio)
+
     # Verify port and base_url are exclusive
     has_host_port = args.host is not None and args.port is not None
     has_base_url = args.base_url is not None
