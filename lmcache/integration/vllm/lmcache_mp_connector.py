@@ -91,6 +91,7 @@ from lmcache.integration.vllm.lmcache_mp_metrics import (
 from lmcache.integration.vllm.mp_server_launcher import (
     is_mp_server_autostart_enabled,
 )
+from lmcache.integration.vllm.recurrent_scheduler import RecurrentHistoryScheduler
 from lmcache.integration.vllm.utils import (
     vllm_layout_hints,
 )
@@ -953,6 +954,40 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
             # GPU block pool reference
             self._gpu_block_pool: "BlockPool | None" = None
+            self._recurrent_history: RecurrentHistoryScheduler | None = None
+            self._recurrent_groups: list[int] = []
+            if vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache.mp.restore_recurrent_history", False
+            ):
+                if (
+                    kv_cache_config is None
+                    or mamba_cache_mode != "align"
+                    or not vllm_config.cache_config.enable_prefix_caching
+                    or parallel_strategy.pp_size != 1
+                    or parallel_strategy.dcp_size != 1
+                    or len(server_urls) != 1
+                    or vllm_config.parallel_config.data_parallel_size != 1
+                    or vllm_config.parallel_config.prefill_context_parallel_size != 1
+                    or any(
+                        span != scheduler_block_size for span in group_tokens_per_block
+                    )
+                ):
+                    raise ValueError(
+                        "Recurrent history requires align mode, PP1/DP1 without CP, "
+                        "one server, and equal-sized cache blocks"
+                    )
+                self._recurrent_groups = [
+                    i
+                    for i, group in enumerate(kv_cache_config.kv_cache_groups)
+                    if any(
+                        cls.__name__ == "MambaSpec"
+                        for cls in type(group.kv_cache_spec).__mro__
+                    )
+                ]
+                if not self._recurrent_groups:
+                    raise ValueError(
+                        "Recurrent history requires recurrent cache groups"
+                    )
             # Blocks held for stores to read; every worker reports each
             # store's end, so a pin waits for all of vLLM's workers.
             self._store_pins = StorePins(parallel_strategy.vllm_world_size)
@@ -1232,21 +1267,20 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             cache_salts.append(meta.cache_salt)
             request_configs_list.append(meta.request_configs)
 
-        if len(request_ids) == 0:
-            return
+        if request_ids:
+            event = getattr(self, "_bound_load_event", None)
+            self._bound_load_event = None
+            if event is None:
+                event = self.worker_adapter.create_recorded_event()
 
-        event = getattr(self, "_bound_load_event", None)
-        self._bound_load_event = None
-        if event is None:
-            event = self.worker_adapter.create_recorded_event()
-
-        self.worker_adapter.batched_submit_retrieve_requests(
-            request_ids,
-            ops,
-            event,
-            cache_salts=cache_salts,
-            request_configs_list=request_configs_list,
-        )
+            self.worker_adapter.batched_submit_retrieve_requests(
+                request_ids,
+                ops,
+                event,
+                cache_salts=cache_salts,
+                request_configs_list=request_configs_list,
+            )
+        self.worker_adapter.advance_background_copies(metadata.history_tasks)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """
@@ -1418,13 +1452,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     def build_connector_worker_meta(self) -> LMCacheMPWorkerMetadata | None:
-        """Build this step's store results for the scheduler.
+        """Build this step's history receipts and store results for the scheduler.
 
         Returns:
-            The pins whose store ended on this worker and, with lazy offload,
-            the completion counts and failed request IDs; None when there are
-            no new results.
+            History receipts, ended pins and, with lazy offload, completion
+            counts and failed request IDs. None when there are no new results.
         """
+        receipts = self.worker_adapter.history_receipts.copy()
+        self.worker_adapter.history_receipts.clear()
         ended_pins = self.worker_adapter.pop_ended_pins()
         completed_store_requests = failed_store_requests = None
         if self.lazy_offload:
@@ -1432,12 +1467,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 self.worker_adapter.get_completed_store_requests()
             )
             failed_store_requests = self.worker_adapter.get_failed_store_requests()
-        if not (completed_store_requests or failed_store_requests or ended_pins):
+        if not (
+            completed_store_requests or failed_store_requests or ended_pins or receipts
+        ):
             return None
         return LMCacheMPWorkerMetadata(
             completed_store_requests=completed_store_requests or {},
             failed_store_requests=failed_store_requests or set(),
             ended_pins=dict.fromkeys(ended_pins, 1),
+            history_receipts=receipts,
         )
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -1511,6 +1549,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         if self.role == KVConnectorRole.SCHEDULER:
             logger.info("Bind GPU block pool in LMCacheMPConnector scheduler")
             self._gpu_block_pool = gpu_block_pool
+            if self._recurrent_groups:
+                if (
+                    gpu_block_pool.hash_block_size
+                    != self.scheduler_adapter.lmcache_tokens_per_chunk
+                ):
+                    raise ValueError(
+                        "Recurrent history requires equal hash and chunk sizes"
+                    )
+                self._recurrent_history = RecurrentHistoryScheduler(
+                    gpu_block_pool, self.scheduler_adapter, self._recurrent_groups
+                )
             self._store_pins.bind_block_pool(gpu_block_pool)
             if self.lazy_offload:
                 self._lazy_offload_manager.bind_block_pool(gpu_block_pool)
@@ -1852,6 +1901,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     free_end,
                 )
 
+        if num_external_tokens and self._recurrent_history is not None:
+            self._recurrent_history.begin_background(request, tracker)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
@@ -1870,6 +1922,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         metadata.need_flush_before_forward = _has_preemption_reqs(scheduler_output)
         metadata.delay_free_req_ids = self._delay_free_req_ids
         self._delay_free_req_ids = set()
+
+        if self._recurrent_history is not None:
+            self._recurrent_history.poll()
+            metadata.history_tasks = self._recurrent_history.take_background_tasks()
 
         self._process_retrieve_requests(metadata)
         self._process_new_requests(scheduler_output, metadata)
@@ -1921,12 +1977,21 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         """
         Update KVConnector state from worker-side connectors output.
 
+        Finished receives settle optional recurrent history before completed
+        stores release their retained blocks.
+
         Args:
             connector_output (KVConnectorOutput): the worker-side
                 connectors output.
         """
         store_pins = self._store_pins
         meta = connector_output.kv_connector_worker_meta
+        if self._recurrent_history is not None:
+            if isinstance(meta, LMCacheMPWorkerMetadata):
+                for rid, lease, rank in meta.history_receipts:
+                    self._recurrent_history.worker_finished(rid, lease, rank)
+            for request_id in connector_output.finished_recving or ():
+                self._recurrent_history.settle(request_id)
         if isinstance(meta, LMCacheMPWorkerMetadata):
             store_pins.on_stores_ended(meta.ended_pins)
         # A request's stores are done once its workers report it sent.
@@ -1995,6 +2060,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 "num_lmcache_extra_cached_tokens": max(0, num_lmcache - num_vllm),
             }
 
+        if self._recurrent_history is not None:
+            normal_finish = request.status in (
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+            )
+            self._recurrent_history.finish_request(request.request_id, normal_finish)
         # Keep the blocks only while a store may still read them. A preempted
         # request starts over with a new tracker on its next lookup.
         tracker = self.request_trackers.get(request.request_id)
@@ -2080,10 +2151,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             during a connector-only step. Non-lazy mode uses vLLM's normal
             delayed-free path and does not need this keepalive.
         """
-        if self.role != KVConnectorRole.SCHEDULER or not self.lazy_offload:
+        if self.role != KVConnectorRole.SCHEDULER:
             return False
-
-        return self._lazy_offload_manager.has_inflight_store_work()
+        history = getattr(self, "_recurrent_history", None)
+        if history is not None and history.has_work():
+            return True
+        return (
+            self.lazy_offload and self._lazy_offload_manager.has_inflight_store_work()
+        )
 
     @classmethod
     def requests_sliding_window_replay(
