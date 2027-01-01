@@ -22,12 +22,13 @@ import (
 	monitoringv1 "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	lmcachev1alpha1 "github.com/LMCache/LMCache/api/v1alpha1"
 )
 
-// coordinatorDefaultMetricsPort is the metrics port used when prometheus is
-// enabled but no port is configured (mirrors the engine default).
+// coordinatorDefaultMetricsPort is the metrics Service port used when no port
+// is configured (mirrors the engine default).
 const coordinatorDefaultMetricsPort int32 = 9090
 
 // CoordinatorServiceName returns the name of the ClusterIP Service that fronts
@@ -49,17 +50,8 @@ func CoordinatorEndpoint(coordinator *lmcachev1alpha1.LMCacheCoordinator) string
 	)
 }
 
-// coordinatorPrometheusEnabled reports whether prometheus metrics are enabled
-// for the coordinator. Unlike the engines, the coordinator defaults to disabled
-// because it does not yet serve a /metrics endpoint.
-func coordinatorPrometheusEnabled(spec *lmcachev1alpha1.LMCacheCoordinatorSpec) bool {
-	if spec.Prometheus == nil {
-		return false
-	}
-	return derefBool(spec.Prometheus.Enabled, false)
-}
-
-// coordinatorMetricsPort returns the configured metrics port (default 9090).
+// coordinatorMetricsPort returns the configured metrics Service port (default
+// 9090). It does not change where the coordinator serves /metrics.
 func coordinatorMetricsPort(spec *lmcachev1alpha1.LMCacheCoordinatorSpec) int32 {
 	if spec.Prometheus == nil {
 		return coordinatorDefaultMetricsPort
@@ -103,7 +95,9 @@ func BuildCoordinatorService(coordinator *lmcachev1alpha1.LMCacheCoordinator) *c
 }
 
 // BuildCoordinatorMetricsService creates a headless Service for Prometheus
-// scraping of the coordinator. Callers must ensure prometheus is enabled.
+// scraping of the coordinator. The coordinator serves /metrics on its HTTP
+// port, so the Service targets the "http" container port regardless of
+// spec.prometheus.port.
 func BuildCoordinatorMetricsService(coordinator *lmcachev1alpha1.LMCacheCoordinator) *corev1.Service {
 	name := coordinator.Name
 
@@ -118,9 +112,10 @@ func BuildCoordinatorMetricsService(coordinator *lmcachev1alpha1.LMCacheCoordina
 			Selector:  CoordinatorSelectorLabels(name),
 			Ports: []corev1.ServicePort{
 				{
-					Name:     "metrics",
-					Port:     coordinatorMetricsPort(&coordinator.Spec),
-					Protocol: corev1.ProtocolTCP,
+					Name:       "metrics",
+					Port:       coordinatorMetricsPort(&coordinator.Spec),
+					TargetPort: intstr.FromString(coordinatorPortName),
+					Protocol:   corev1.ProtocolTCP,
 				},
 			},
 		},

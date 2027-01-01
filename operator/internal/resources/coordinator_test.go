@@ -22,6 +22,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	lmcachev1alpha1 "github.com/LMCache/LMCache/api/v1alpha1"
 )
@@ -128,6 +129,42 @@ func TestBuildCoordinatorService_ClusterIP(t *testing.T) {
 	}
 	if svc.Spec.ClusterIP == corev1.ClusterIPNone {
 		t.Errorf("main coordinator service must not be headless")
+	}
+}
+
+// The coordinator serves /metrics on its HTTP port, so the metrics Service must
+// target the "http" container port whatever spec.prometheus.port is.
+func TestBuildCoordinatorMetricsService_TargetsHTTPPort(t *testing.T) {
+	c := minimalCoordinator()
+	c.Spec.Prometheus = &lmcachev1alpha1.PrometheusSpec{
+		Enabled: ptr(true),
+		Port:    ptr(int32(9191)),
+		ServiceMonitor: &lmcachev1alpha1.ServiceMonitorSpec{
+			Enabled: ptr(true),
+		},
+	}
+
+	svc := BuildCoordinatorMetricsService(c)
+	if len(svc.Spec.Ports) != 1 {
+		t.Fatalf("expected 1 metrics service port, got %d", len(svc.Spec.Ports))
+	}
+	port := svc.Spec.Ports[0]
+	if port.Name != "metrics" || port.Port != 9191 {
+		t.Errorf("expected service port metrics/9191, got %s/%d", port.Name, port.Port)
+	}
+	if port.TargetPort != intstr.FromString("http") {
+		t.Errorf("expected targetPort http, got %v", port.TargetPort)
+	}
+
+	sm := BuildCoordinatorServiceMonitor(c)
+	if len(sm.Spec.Endpoints) != 1 || sm.Spec.Endpoints[0].Port != port.Name {
+		t.Errorf("expected ServiceMonitor to scrape service port %q, got %v", port.Name, sm.Spec.Endpoints)
+	}
+
+	// Nothing listens on spec.prometheus.port, so no container port is declared for it.
+	ports := BuildCoordinatorDeployment(c).Spec.Template.Spec.Containers[0].Ports
+	if len(ports) != 1 || ports[0].Name != "http" || ports[0].ContainerPort != 9300 {
+		t.Errorf("expected single container port http/9300, got %v", ports)
 	}
 }
 

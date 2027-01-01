@@ -619,10 +619,10 @@ The global-CacheBlend knobs (`blendChunkSize`, `blendProbeStride`) render into t
 `--blend-chunk-size` / `--blend-probe-stride` flags and default to 256 / 1. Note
 `blendChunkSize` **must equal** the blend servers' chunk size.
 
-> **Metrics caveat:** the coordinator process exposes only `/healthz`, not a
-> Prometheus `/metrics` endpoint. ServiceMonitor support is wired for parity but
-> defaults **disabled**; enabling it is only useful once a metrics endpoint is
-> added to the coordinator app.
+> **Metrics:** the coordinator serves Prometheus `/metrics` on its HTTP port
+> (unless started with `--disable-metrics` or `--otlp-endpoint`). ServiceMonitor
+> support defaults **disabled**; when enabled, the `<name>-metrics` Service
+> exposes `prometheus.port` (default 9090) and targets that HTTP port.
 
 ### Connecting engines to a coordinator
 
