@@ -1143,16 +1143,17 @@ Quota Management
 ----------------
 
 These endpoints manage the per-``cache_salt`` storage budgets consumed by
-the ``IsolatedLRU`` eviction policy (selected via
-``--eviction-policy IsolatedLRU``). Quotas are **soft**: setting a limit
+the ``IsolatedLRU`` eviction policy (selected per L2 adapter with
+``"eviction": {"eviction_policy": "IsolatedLRU"}`` in its ``--l2-adapter``
+spec). Quotas are **soft**: setting a limit
 does not reject writes — any over-budget ``cache_salt`` is evicted at
 the next eviction cycle (~1 s).
 A ``cache_salt`` with no registered quota has an effective limit of
 ``0`` bytes, so its data is cleared next cycle (allowlist semantics).
 
-These endpoints are no-ops on engines that did not start with
-``--eviction-policy IsolatedLRU``: the ``QuotaManager`` is still
-present, but the LRU policy ignores the registered quotas.
+These endpoints are no-ops on servers with no ``IsolatedLRU`` L2
+adapter: the ``QuotaManager`` is still present, but the other policies
+ignore the registered quotas.
 
 **URL escaping for the empty salt.** ``cache_salt=""`` (un-salted /
 anonymous traffic) cannot appear in a URL path parameter, so the API
