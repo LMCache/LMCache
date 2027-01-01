@@ -334,12 +334,14 @@ def test_oom_on_the_selected_l1_does_not_fall_back(
         monkeypatch, (primary, fallback)
     )
     keys = [key(1), key(2)]
-    # The batch does not fit the selected L1 even though the other one is idle.
-    assert store.reserve_write(keys, LAYOUT) == ({}, {})
+    # The batch does not fit the selected L1 even though the other one is
+    # idle: the selected L1 reserves the prefix that fits, nothing moves.
+    objects, owners = store.reserve_write(keys, LAYOUT)
+    assert owners == {key(1): primary.l1_manager_id}
+    assert set(objects) == {key(1)}
     primary_attempt.assert_called_once()
     assert primary_attempt.call_args.kwargs["keys"] == keys
     fallback_attempt.assert_not_called()
-    assert primary.get_memory_usage()[0] == 0
     assert fallback.get_memory_usage()[0] == 0
 
 

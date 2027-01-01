@@ -2103,17 +2103,18 @@ class TestReservationFailures:
     @pytest.mark.parametrize(
         ("fetching_policy", "expected_rows"),
         [
-            ("full", [[0, 1, 2], []]),
-            ("whole_chunk", [[], []]),
-            ("prefix", [[], []]),
+            ("full", [[0, 1, 2], [0]]),
+            ("whole_chunk", [[0], [0]]),
+            ("prefix", [[0], [0]]),
         ],
     )
-    def test_out_of_memory_row_is_dropped(self, fetching_policy, expected_rows):
-        """An L1 with room for one row's buffers but not two leaks nothing.
-        Under "prefix" the unreserved row empties the servable prefix; under
-        "full" rows are independent, so the reserved row is still a hit; under
-        "whole_chunk" a chunk counts only when every row loads, so the
-        whole-column trim releases the reserved row too."""
+    def test_out_of_memory_row_keeps_the_prefix_that_fits(
+        self, fetching_policy, expected_rows
+    ):
+        """An L1 with room for one row and one more chunk leaks nothing: the
+        second row reserves only its first chunk. Under "full" rows are
+        independent, so each row's reserved prefix is a hit; under "prefix"
+        and "whole_chunk" only the first chunk is loaded in every row."""
         layout = make_layout()
         object_bytes = 100 * 2 * 512 * 2
         l1_manager = DramL1Manager(
@@ -2158,13 +2159,13 @@ class TestReservationFailures:
 
     def test_out_of_memory_trims_to_whole_columns(self):
         """Under ``"whole_chunk"`` the shortfall keeps only columns
-        complete in every row. Batched reservation is all-or-nothing per
-        row, so a row that cannot fully reserve empties the whole-column
-        set; the released chunks stay loadable (found, no locks held)."""
+        complete in every row. L1 has room for one row only, so a row
+        that reserves nothing empties the whole-column set; the released
+        chunks stay loadable (found, no locks held)."""
         layout = make_layout()
         object_bytes = 100 * 2 * 512 * 2
         l1_manager = DramL1Manager(
-            make_l1_config(size_in_bytes=object_bytes * 4 + 65536, use_lazy=False)
+            make_l1_config(size_in_bytes=object_bytes * 3 + 65536, use_lazy=False)
         )
         adapter = make_adapter()
         rows = [
@@ -2205,7 +2206,7 @@ class TestReservationFailures:
         layout = make_layout()
         object_bytes = 100 * 2 * 512 * 2
         l1_manager = DramL1Manager(
-            make_l1_config(size_in_bytes=object_bytes * 4 + 65536, use_lazy=False)
+            make_l1_config(size_in_bytes=object_bytes * 3 + 65536, use_lazy=False)
         )
         adapter = make_adapter()
         rows = [
