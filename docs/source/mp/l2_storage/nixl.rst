@@ -199,3 +199,8 @@ populates the in-memory index when a file is found.
   through to a secondary lookup on disk: if the deterministic file
   exists, it is treated as a hit and the in-memory index is populated
   lazily from the file size.
+- **Files removed behind the server** (evicted by another server sharing
+  the directory, or cleaned up by an operator): the first load that finds
+  the file gone (``ENOENT``/``ESTALE``) drops the key from the index and
+  logs a warning, so the next request misses and stores it again. A store
+  whose directory was removed recreates it.

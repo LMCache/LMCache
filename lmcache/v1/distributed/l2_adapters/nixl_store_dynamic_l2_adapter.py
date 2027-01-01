@@ -19,14 +19,25 @@ Secondary lookup (always on):
 - Lookup always checks secondary storage (disk) on miss and lazily
   populates the in-memory index when a file is found. File names are
   derived deterministically from ObjectKey.
+
+Index/disk consistency:
+- ``delete()`` drops keys from the index under the lock and unlinks their
+  files outside it. Until the unlink is done the keys stay in
+  ``_deleting``: lookup does not adopt them from disk, and a store of the
+  same key waits, so the unlink cannot remove the file it publishes.
+- A load that finds its file gone (ENOENT/ESTALE), e.g. evicted by another
+  server sharing the directory, drops the key from the index, so later
+  lookups miss instead of failing on every load.
 """
 
 # Future
 from __future__ import annotations
 
 # Standard
+from concurrent.futures import Future
 from typing import Optional
 import asyncio
+import errno
 import threading
 
 # First Party
@@ -59,6 +70,13 @@ from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
+
+
+def _is_missing_file_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` means the object's file is no longer there."""
+    return isinstance(exc, FileNotFoundError) or (
+        isinstance(exc, OSError) and exc.errno == errno.ESTALE
+    )
 
 
 def _create_dynamic_nixl_storage_agent(
@@ -161,6 +179,10 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         # Cache data structures
         self._memory_objects: dict[ObjectKey, NixlStoreObj] = {}
         self._inflight_stores: dict[ObjectKey, asyncio.Future[None]] = {}
+        # Keys dropped from the index whose files ``delete()`` has not
+        # unlinked yet. The future completes when that ``delete()`` is done;
+        # it is not an asyncio one because ``delete()`` runs on other threads.
+        self._deleting: dict[ObjectKey, Future[None]] = {}
         self._total_bytes: int = 0
 
         # Task ID management
@@ -268,6 +290,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete objects from storage, removing their files from disk."""
         to_delete: list[tuple[ObjectKey, int]] = []
+        done: Future[None] = Future()
         with self._lock:
             for key in keys:
                 obj = self._memory_objects.get(key)
@@ -282,17 +305,31 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     continue
                 self._total_bytes -= obj.size
                 del self._memory_objects[key]
+                self._deleting[key] = done
                 to_delete.append((key, obj.size))
+        if not to_delete:
+            return
         # Filesystem I/O outside the lock to avoid blocking concurrent
-        # store/lookup/load operations.
-        deleted_keys: list[ObjectKey] = []
-        deleted_sizes: list[int] = []
-        for key, size in to_delete:
-            self.nixl_agent.dynamic_delete(key)
-            deleted_keys.append(key)
-            deleted_sizes.append(size)
-        if deleted_keys:
-            self._notify_keys_deleted(deleted_keys, deleted_sizes)
+        # store/lookup/load operations; ``_deleting`` keeps them off these
+        # keys until their files are gone.
+        try:
+            for key, _ in to_delete:
+                try:
+                    self.nixl_agent.dynamic_delete(key)
+                except OSError as e:
+                    # The key is out of the index either way. Raising here
+                    # would stop the caller's eviction thread for good.
+                    logger.warning("Failed to delete L2 file for %s: %r", key, e)
+            # Announce before releasing the keys: a store waiting for them
+            # must not be announced first, or listeners would drop its key.
+            self._notify_keys_deleted(
+                [key for key, _ in to_delete], [size for _, size in to_delete]
+            )
+        finally:
+            with self._lock:
+                for key, _ in to_delete:
+                    del self._deleting[key]
+            done.set_result(None)
 
     # ``get_usage`` is inherited from L2AdapterInterface; byte accounting
     # is driven by ``_notify_keys_*`` through the base class now.
@@ -464,12 +501,18 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         """
         mem_size = obj.meta.phy_size
 
-        # Reserve the key, or wait for the task that is storing it.
+        # Reserve the key, or wait for the task that is storing it or the
+        # ``delete()`` that is removing its file.
         while True:
             with self._lock:
                 if key in self._memory_objects:
                     return 0
-                owner = self._inflight_stores.get(key)
+                deletion = self._deleting.get(key)
+                owner = (
+                    asyncio.wrap_future(deletion)
+                    if deletion is not None
+                    else self._inflight_stores.get(key)
+                )
                 if owner is None:
                     if self._total_bytes + mem_size > self._max_capacity_bytes:
                         raise _CapacityExceededError()
@@ -478,8 +521,9 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     )
                     self._total_bytes += mem_size
                     break
-            # The owner's future completes whether its store succeeded or
-            # failed, so the loop checks the key again after waking up.
+            # The owner's future completes whether its store or delete
+            # succeeded or failed, so the loop checks the key again after
+            # waking up.
             # ``asyncio.wait`` is used because awaiting the future directly
             # would cancel it for every waiter if this task were cancelled.
             await asyncio.wait([owner])
@@ -533,14 +577,22 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                 if obj is not None:
                     bitmap.set(i)
                     obj.increase_pin_count()
-                else:
+                elif key not in self._deleting:
+                    # A key being deleted still has its file until the
+                    # unlink: adopting it now would index a vanishing file.
                     missing.append((i, key))
 
         # Filesystem I/O outside the lock to avoid blocking concurrent
         # store/lookup/load operations.
         stats: dict[tuple[int, ObjectKey], int] = {}
         for i, key in missing:
-            obj_size = self.nixl_agent.get_stored_size(key)
+            try:
+                obj_size = self.nixl_agent.get_stored_size(key)
+            except OSError as e:
+                # Treat as a miss: raising here would lose this task's
+                # result and leave the caller waiting for it.
+                logger.warning("Secondary lookup failed for %s: %r", key, e)
+                continue
             if obj_size is not None:
                 stats[(i, key)] = obj_size
 
@@ -551,7 +603,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                     bitmap.set(i)
                     obj.increase_pin_count()
                     continue
-                if key in self._inflight_stores:
+                if key in self._inflight_stores or key in self._deleting:
                     continue
                 if self._total_bytes + obj_size > self._max_capacity_bytes:
                     logger.debug(
@@ -576,6 +628,29 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
             self._notify_keys_stored(recovered_keys, recovered_sizes)
         self._signal_lookup_event()
 
+    def _drop_missing_objects(
+        self, missing: list[tuple[ObjectKey, NixlStoreObj]]
+    ) -> None:
+        """Drop index entries whose file was gone at load time.
+
+        An entry is dropped only if it is still the object the load used, so
+        an entry re-created meanwhile (by a store or a lookup) is kept.
+        """
+        dropped_keys: list[ObjectKey] = []
+        dropped_sizes: list[int] = []
+        with self._lock:
+            for key, storage_obj in missing:
+                if self._memory_objects.get(key) is not storage_obj:
+                    continue
+                del self._memory_objects[key]
+                self._total_bytes -= storage_obj.size
+                dropped_keys.append(key)
+                dropped_sizes.append(storage_obj.size)
+        for key in dropped_keys:
+            logger.warning("L2 file missing on load, dropped from index: %s", key)
+        if dropped_keys:
+            self._notify_keys_deleted(dropped_keys, dropped_sizes)
+
     async def _execute_load_in_loop(
         self,
         keys: list[ObjectKey],
@@ -592,6 +667,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         """
         bitmap = Bitmap(len(keys))
         accessed_keys: list[ObjectKey] = []
+        missing: list[tuple[ObjectKey, NixlStoreObj]] = []
         try:
             # Read every present key's file concurrently (asyncio.gather
             # below) so a multi-chunk request does not pay per-file NIXL
@@ -604,7 +680,7 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
             # Trade-off: one large per-request registration list vs. many
             # small ones.
             coros = []
-            found_positions: list[int] = []
+            found: list[tuple[int, NixlStoreObj]] = []
             for i, key in enumerate(keys):
                 with self._lock:
                     storage_obj = self._memory_objects.get(key)
@@ -615,15 +691,18 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
                 mem_size = objects[i].meta.phy_size
                 mem_indices = self.nixl_agent.get_memory_indices(mem_addr, mem_size)
                 coros.append(self.nixl_agent.dynamic_load(mem_indices, key))
-                found_positions.append(i)
+                found.append((i, storage_obj))
 
             if coros:
                 # return_exceptions=True so one chunk's failure doesn't
                 # discard the chunks that loaded successfully: mark each
                 # key by its own result rather than all-or-nothing.
                 results = await asyncio.gather(*coros, return_exceptions=True)
-                for pos, result in zip(found_positions, results, strict=True):
+                for (pos, storage_obj), result in zip(found, results, strict=True):
                     if isinstance(result, BaseException):
+                        if _is_missing_file_error(result):
+                            missing.append((keys[pos], storage_obj))
+                            continue
                         logger.error(
                             "Dynamic NIXL load failed for key %s: %r",
                             keys[pos],
@@ -636,6 +715,8 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         except Exception:
             logger.exception("Dynamic NIXL load task %d failed", task_id)
 
+        if missing:
+            self._drop_missing_objects(missing)
         if accessed_keys:
             self._notify_keys_accessed(accessed_keys)
         with self._lock:
