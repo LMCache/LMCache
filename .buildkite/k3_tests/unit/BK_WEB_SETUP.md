@@ -7,6 +7,7 @@
 - Build when pull request is opened or updated: Yes
 - Build when pull request becomes ready for review: Yes
 - Skip when pull request has existing build for commit and branch: **No**
+- Build pull requests from third-party forked repositories: **No**
 
 **Builds settings**: Cancel Intermediate Builds: Yes, so a new push cancels the
 running build of the previous commit.
@@ -18,6 +19,15 @@ commit. Converting the PR back to draft cancels its running build
 (`.github/workflows/pr_draft_cancel_buildkite.yml`); that is why "Skip ...
 existing build" must be off, or the next ready-for-review on the same commit
 would leave the required check canceled.
+
+PRs from forks are not built automatically. The webhook would otherwise run a
+fork's code, including its edits to `.buildkite/`, on the GPU agents before
+anyone has reviewed it: GitHub's "Approve and run" for first-time contributors
+only holds GitHub Actions, not Buildkite. For a fork PR, Code Quality, Test and
+CPU device are the pre-review checks; the unit tests are optional until a
+maintainer has read the diff and starts a build of the PR's head commit with
+**New Build** on this pipeline. Until then the required check stays
+"Expected", so a fork PR cannot merge without that build.
 
 Why ready-for-review commits, in parallel (PR CI baseline, 2026-10-17 to
 2026-11-15, 805 GPU-h of unit tests):
