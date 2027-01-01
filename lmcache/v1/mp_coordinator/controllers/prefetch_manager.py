@@ -14,6 +14,7 @@ submit and status calls are quick and the client drives completion on demand.
 from __future__ import annotations
 
 # Standard
+from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 import threading
@@ -116,7 +117,7 @@ class PrefetchManager(Controller, MetricSource):
         # Locked: handlers record from the event loop while metrics read
         # from another thread, and reading expires old entries.
         self._lock = threading.Lock()
-        self._submitted_at: dict[tuple[str, str], float] = {}
+        self._submitted_at: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._stats = PrefetchStats()
         register_metric_source(self)
 
@@ -150,10 +151,11 @@ class PrefetchManager(Controller, MetricSource):
         except (httpx.HTTPError, ValueError):
             self._count_submit("server_error")
             raise
-        accepted_at = time.monotonic()
         submit_result = "noop" if reply.get("status") == "noop" else "submitted"
         request_id = reply.get("request_id")
         with self._lock:
+            # Timestamp under the lock so insertion order is also expiry order.
+            accepted_at = time.monotonic()
             self._forget_abandoned_locked()
             self._stats.requests_submitted[submit_result] += 1
             self._stats.chunks_requested_per_request.observe(reply.get("chunks", 0))
@@ -161,7 +163,9 @@ class PrefetchManager(Controller, MetricSource):
             # Without a request id it cannot be polled, so there is nothing
             # to track.
             if submit_result == "submitted" and request_id:
-                self._submitted_at[(target.instance_id, request_id)] = accepted_at
+                key = (target.instance_id, request_id)
+                self._submitted_at[key] = accepted_at
+                self._submitted_at.move_to_end(key)
         logger.info(
             "Prefetch submitted to %s: %d keys, %d tokens",
             target.instance_id,
@@ -271,11 +275,8 @@ class PrefetchManager(Controller, MetricSource):
         """Forget, and count, prefetches older than ``abandon_after_seconds``.
         Call holding ``self._lock``."""
         submitted_before = time.monotonic() - self._abandon_after_seconds
-        abandoned_prefetches = [
-            prefetch
-            for prefetch, submitted_at in self._submitted_at.items()
-            if submitted_at < submitted_before
-        ]
-        for prefetch in abandoned_prefetches:
-            del self._submitted_at[prefetch]
-        self._stats.requests_abandoned += len(abandoned_prefetches)
+        while self._submitted_at:
+            if next(iter(self._submitted_at.values())) >= submitted_before:
+                break
+            self._submitted_at.popitem(last=False)
+            self._stats.requests_abandoned += 1
