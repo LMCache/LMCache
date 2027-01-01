@@ -107,12 +107,14 @@ has address zero, the buffer length, and a process-wide, thread-safe synthetic
 descriptor has the same fields. Distinct IDs are required because a NIXL file
 backend rejects simultaneously registered paths that reuse one `devId`.
 
-Store deliberately performs no existence query. For each key it chooses an
-unused temporary path in the final directory and registers this metadata:
+Store deliberately performs no existence query. For each key it chooses a
+random temporary name in the final directory and registers this metadata. The
+name does not contain the key, so a final name that uses all NAME_MAX (255)
+bytes still has a valid temporary name:
 
 ```text
-rw,create,sync:/data/lmcache/l2/model@0x00000000@0@00000001.data.tmp.42
-rw,create,sync,direct:/data/lmcache/l2/model@0x00000000@0@00000002.data.tmp.43
+rw,create,sync:/data/lmcache/l2/.tmp.3120417365.94011823
+rw,create,sync,direct:/data/lmcache/l2/.tmp.1508230291.2770958116
 ```
 
 NIXL opens each path during `registerMem`, owns the descriptor for the batched
