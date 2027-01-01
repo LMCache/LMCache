@@ -30,6 +30,12 @@ or MinIO) that accepts virtual-hosted style requests.
 - ``max_capacity_gb`` (float, default ``0.0``): Aggregate capacity used by
   ``get_usage()``.  A value of ``0`` disables aggregate eviction
   (``usage_fraction == -1.0``).
+- ``shared`` (bool, default ``false``): Set to ``true`` when several
+  LMCache servers use the same bucket.  A successful
+  ``lookup_and_lock`` then writes a lease object under
+  ``.lmcache-lock/`` so another server's eviction cannot delete a key
+  that is still locked.  Unlock removes the lease; a lease left by a
+  crashed server expires after 300 seconds.
 
 **Object sizes:**
 

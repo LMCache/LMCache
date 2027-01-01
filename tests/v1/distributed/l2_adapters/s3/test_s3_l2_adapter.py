@@ -10,6 +10,7 @@ routes PUT/GET/HEAD/DELETE against a shared dict.  No network required.
 from concurrent.futures import Future as ConcurrentFuture
 import select
 import threading
+import time
 
 # Third Party
 import pytest
@@ -259,6 +260,8 @@ class _FakeS3Request:
                     _BACKEND._get_count += 1
                 data = _BACKEND.get(key_str)
                 if data is None:
+                    if on_headers is not None:
+                        on_headers(404, [])
                     self.finished_future.set_exception(
                         RuntimeError(f"S3 GET 404 for {key_str}")
                     )
@@ -1062,3 +1065,120 @@ class TestS3L2AdapterListKeys:
             page.entries[0].key
             == create_object_key(0, model_name="m").to_encoded_object_key()
         )
+
+
+# =============================================================================
+# Shared-bucket locking across adapters
+# =============================================================================
+
+
+def _make_s3_adapter(*, shared: bool) -> S3L2Adapter:
+    """Build an adapter against the in-memory fake bucket.
+
+    Args:
+        shared: When True, mark the adapter as mounting a fleet-shared
+            bucket so lookup locks are visible to other adapters.
+    """
+    config = S3L2AdapterConfig(
+        s3_endpoint="s3://test-bucket",
+        s3_region="us-east-1",
+        s3_prefer_http2=False,
+        s3_num_io_threads=1,
+        max_capacity_gb=0.001,
+    )
+    config.shared = shared
+    return S3L2Adapter(config)
+
+
+def _store_key(adapter: S3L2Adapter, key: ObjectKey, obj: TensorMemoryObj) -> None:
+    adapter.submit_store_task([key], [obj])
+    assert wait_for_event_fd(adapter.get_store_event_fd())
+    completed = adapter.pop_completed_store_tasks()
+    assert completed
+    assert next(iter(completed.values())).is_successful()
+
+
+def _lookup_lock(adapter: S3L2Adapter, key: ObjectKey) -> bool:
+    tid = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+    assert wait_for_event_fd(adapter.get_lookup_and_lock_event_fd())
+    bitmap = adapter.query_lookup_and_lock_result(tid)
+    return bitmap is not None and bitmap.test(0)
+
+
+def _load_key(adapter: S3L2Adapter, key: ObjectKey) -> bool:
+    dst = create_memory_obj(fill_value=0.0)
+    tid = adapter.submit_load_task([key], [dst])
+    assert wait_for_event_fd(adapter.get_load_event_fd())
+    bitmap = adapter.query_load_result(tid)
+    return bitmap is not None and bitmap.test(0)
+
+
+class TestSharedCrossAdapterLock:
+    """``lookup_and_lock`` must stop eviction on every adapter that shares
+    the bucket, not only on the adapter that took the lock."""
+
+    def test_remote_lock_blocks_other_adapter_delete(self):
+        # Server A stores K; server B looks K up and locks it; server A
+        # then deletes K as its local eviction would. B's subsequent load
+        # must still hit: the lock is documented to cover the lookup-to-load
+        # window for the shared pool.
+        adapter_a = _make_s3_adapter(shared=True)
+        adapter_b = _make_s3_adapter(shared=True)
+        try:
+            key = create_object_key(7626)
+            payload = create_memory_obj(fill_value=7.0)
+            _store_key(adapter_a, key, payload)
+
+            assert _lookup_lock(adapter_b, key) is True
+
+            adapter_a.delete([key])
+
+            dst = create_memory_obj(fill_value=0.0)
+            tid = adapter_b.submit_load_task([key], [dst])
+            assert wait_for_event_fd(adapter_b.get_load_event_fd())
+            bitmap = adapter_b.query_load_result(tid)
+            assert bitmap is not None and bitmap.test(0) is True
+            assert torch.allclose(dst.tensor, torch.full((16,), 7.0))
+        finally:
+            adapter_a.close()
+            adapter_b.close()
+
+    def test_remote_unlock_allows_other_adapter_delete(self):
+        adapter_a = _make_s3_adapter(shared=True)
+        adapter_b = _make_s3_adapter(shared=True)
+        try:
+            key = create_object_key(7627)
+            _store_key(adapter_a, key, create_memory_obj())
+            assert _lookup_lock(adapter_b, key) is True
+
+            adapter_b.submit_unlock([key])
+
+            key_str = _object_key_to_string(key)
+            deadline = time.monotonic() + 5.0
+            deleted = False
+            while time.monotonic() < deadline:
+                adapter_a.delete([key])
+                if not _BACKEND.contains(key_str):
+                    deleted = True
+                    break
+                time.sleep(0.01)
+            assert deleted is True
+            assert _load_key(adapter_b, key) is False
+        finally:
+            adapter_a.close()
+            adapter_b.close()
+
+    def test_shared_listing_omits_lock_markers(self):
+        adapter_a = _make_s3_adapter(shared=True)
+        adapter_b = _make_s3_adapter(shared=True)
+        try:
+            key = create_object_key(7628, model_name="m")
+            _store_key(adapter_a, key, create_memory_obj())
+            assert _lookup_lock(adapter_b, key) is True
+
+            page = adapter_a.list_l2_keys(page_size=10)
+            listed = [entry.key for entry in page.entries]
+            assert listed == [key.to_encoded_object_key()]
+        finally:
+            adapter_a.close()
+            adapter_b.close()
