@@ -53,9 +53,13 @@ I/O queue depth on a single Python thread.
       requirement holds even when KV chunk byte sizes are not multiples of
       the block size; on-disk files are correspondingly padded, and loads
       must run with the same ``use_odirect`` and ``--l1-align-bytes``
-      settings as the stores.  Raise ``--l1-align-bytes`` to match the
-      block size on filesystems with large blocks (GPFS and similar
-      parallel filesystems often use several MiB).
+      settings as the stores.  When loading into a DRAM L1, a file whose
+      size differs from the transfer length is a miss and is not rewritten,
+      so padded files keep missing after ``use_odirect`` is turned off; use
+      an empty ``base_path`` when changing either setting.  Raise
+      ``--l1-align-bytes`` to match the block size on filesystems with
+      large blocks (GPFS and similar parallel filesystems often use
+      several MiB).
 
    2. **Memory-buffer alignment.**  The I/O buffer pointer itself must
       also be aligned (typically to 4096 bytes on local disks, or to the
