@@ -336,6 +336,13 @@ class TokenHasher:
         prefix_hash = self.none_hash if prefix_hash is None else prefix_hash
         effective_len = min(len(token_ids), end) if end is not None else len(token_ids)
         num_complete = effective_len - effective_len % self.chunk_size
+        if num_complete == 0:
+            return []
+        if self.hash_algorithm_name == "blake3":
+            packed = pack_token_ids(token_ids, 0, num_complete)
+            return self.compute_packed_chunk_hashes(
+                packed, prefix_hash=prefix_hash, start=start, end=num_complete
+            )
         for i in range(0, num_complete, self.chunk_size):
             prefix_hash = self.hash_tokens(
                 token_ids[i : i + self.chunk_size], prefix_hash
