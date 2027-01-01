@@ -24,6 +24,7 @@ import httpx
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.prefetch import DEFAULT_PREFETCH_ABANDON_AFTER_SECONDS
 from lmcache.v1.mp_coordinator.controllers.base import Controller
 from lmcache.v1.mp_coordinator.metric_sources import (
     MetricSource,
@@ -111,7 +112,9 @@ class PrefetchManager(Controller, MetricSource):
             without a completed poll.
     """
 
-    def __init__(self, abandon_after_seconds: float = 600.0) -> None:
+    def __init__(
+        self, abandon_after_seconds: float = DEFAULT_PREFETCH_ABANDON_AFTER_SECONDS
+    ) -> None:
         self._abandon_after_seconds = abandon_after_seconds
         # Locked: handlers record from the event loop while metrics read
         # from another thread, and reading expires old entries.

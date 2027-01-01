@@ -23,6 +23,7 @@ import uuid
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.prefetch import DEFAULT_PREFETCH_ABANDON_AFTER_SECONDS
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
     PrefetchHandle,
@@ -38,9 +39,6 @@ PENDING = "pending"
 COMPLETED = "completed"
 UNKNOWN = "unknown"
 
-# Match the coordinator's default abandonment interval, but keep jobs alive
-# while a client is polling them, even if the load takes longer.
-_IDLE_SECONDS = 600.0
 # Reclaim faster than one new job per submit, but bound the work after a burst.
 _SWEEP_BATCH = 8
 
@@ -102,7 +100,13 @@ class WarmPrefetchJobs:
             )
         )
         request_id = uuid.uuid4().hex
-        self._track_job(storage_manager, request_id, handle)
+        with self._lock:
+            now = monotonic()
+            expired = self._pop_expired(now - DEFAULT_PREFETCH_ABANDON_AFTER_SECONDS)
+            self._jobs[request_id] = (now, handle)
+
+        for stale in expired:
+            storage_manager.abandon_prefetch_task(stale)
         return request_id
 
     def poll(
@@ -122,7 +126,23 @@ class WarmPrefetchJobs:
             polls for the same id return ``UNKNOWN``. An id idle for more than
             ten minutes also returns ``UNKNOWN``.
         """
-        handle = self._track_job(storage_manager, request_id)
+        handle = None
+        with self._lock:
+            now = monotonic()
+            cutoff = now - DEFAULT_PREFETCH_ABANDON_AFTER_SECONDS
+            expired = self._pop_expired(cutoff)
+            # A poll can name an expired job beyond this batch.
+            entry = self._jobs.pop(request_id, None)
+            if entry is not None:
+                last_seen, candidate = entry
+                if last_seen < cutoff:
+                    expired.append(candidate)
+                else:
+                    handle = candidate
+                    self._jobs[request_id] = (now, handle)
+
+        for stale in expired:
+            storage_manager.abandon_prefetch_task(stale)
         if handle is None:
             return WarmStatus(state=UNKNOWN)
 
@@ -145,36 +165,12 @@ class WarmPrefetchJobs:
             total_keys=handle.total_requested_keys,
         )
 
-    def _track_job(
-        self,
-        storage_manager: StorageManager,
-        request_id: str,
-        submitted: PrefetchHandle | None = None,
-    ) -> PrefetchHandle | None:
-        """Register a submission or refresh a live poll, sweeping idle jobs."""
-        active = submitted
+    def _pop_expired(self, cutoff: float) -> list[PrefetchHandle]:
+        """Pop idle jobs under the lock. Callers abandon results after unlocking."""
         expired = []
-        with self._lock:
-            now = monotonic()
-            cutoff = now - _IDLE_SECONDS
-            for _ in range(_SWEEP_BATCH):
-                if not self._jobs or next(iter(self._jobs.values()))[0] >= cutoff:
-                    break
-                _, (_, handle) = self._jobs.popitem(last=False)
-                expired.append(handle)
-
-            # A poll can name an expired job beyond this batch.
-            if submitted is None and request_id in self._jobs:
-                last_seen, handle = self._jobs.pop(request_id)
-                if last_seen < cutoff:
-                    expired.append(handle)
-                else:
-                    active = handle
-            if active is not None:
-                self._jobs[request_id] = (now, active)
-
-        # Do not nest the job lock with the controller's result lock.
-        # NO_LOCK jobs have no reader to release, even after completion.
-        for handle in expired:
-            storage_manager.abandon_prefetch_task(handle)
-        return active
+        for _ in range(_SWEEP_BATCH):
+            if not self._jobs or next(iter(self._jobs.values()))[0] >= cutoff:
+                break
+            _, (_, handle) = self._jobs.popitem(last=False)
+            expired.append(handle)
+        return expired
