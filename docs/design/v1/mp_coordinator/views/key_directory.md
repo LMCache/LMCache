@@ -189,6 +189,12 @@ The L1 reverse index (`_l1_keys_by_instance`) is what makes
 full directory scan. The emitter's stream cursor is **not** here — it
 belongs to the gate ([ingest.md](../ingest.md)).
 
+`capture()` copies these maps a part at a time and releases the directory
+lock between parts, so lookups are served during a checkpoint. A version
+counter, incremented by `consume`, `fence_instance` and `restore`, tells
+the capture whether the parts are one state; see
+[persistence](../persistence/README.md#the-directory-is-copied-in-parts).
+
 Placement counts and reported logical bytes are maintained per tier alongside
 these mutations. They are derived state rather than checkpoint payload:
 `restore()` rebuilds them from the restored placements. `stats()` includes the

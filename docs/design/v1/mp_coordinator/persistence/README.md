@@ -112,7 +112,7 @@ timeout is long spent by then.
 Captures are serialized against each other, so two cannot interleave over
 the same state.
 
-Two consequences worth keeping in mind:
+Consequences worth keeping in mind:
 
 - **A quiesce stalls ingest**, so it must cover reads of in-memory state
   and nothing else. Encoding or writing under one pauses the fleet's
@@ -122,11 +122,72 @@ Two consequences worth keeping in mind:
   key count. Bringing it down means capturing cheap references and
   flattening outside the quiesce, which needs replace-on-write internals
   the components do not have today.
+- **A quiesce stalls only ingest.** Reads must go on, so a component whose
+  copy is long must not hold its own lock for all of it (see
+  [the directory](#the-directory-is-copied-in-parts)).
 - **A quiesce cannot be taken from inside a batch** -- it would wait for
   a batch that is waiting for it. Captures run on their own thread, never
   from a consumer.
 - **A wedged batch times out** rather than stalling ingest indefinitely.
   A capture is best effort; the event stream is not.
+
+### The directory is copied in parts
+
+A quiesce stops the writers. It must not stop the readers: lookups run on
+the HTTP event loop, and so does `/healthz`. `KeyDirectory.capture` holding
+the directory lock for the whole copy (seconds at a million keys) parks the
+event loop on that lock at the first lookup, and Kubernetes restarts a pod
+whose health probe gets no answer.
+
+So `capture` takes the directory lock once per *part* -- `CAPTURE_PART_SIZE`
+(1000) keys or token bindings -- and releases it in between:
+
+```text
+lock:    list the keys                     (references only)
+per part of 1000 keys:
+  lock:    read last_access, access_count, placements
+  no lock: encode the keys of the part     <- a waiting lookup runs here
+lock:    list the chunk hashes
+per part of 1000 bindings:
+  lock:    read token_offset and the token array reference
+  no lock: token arrays -> bytes           <- and here
+per instance:
+  lock:    list its L1 keys                (a set cannot be read in parts)
+```
+
+The dicts are never iterated across a release. Their keys are listed in
+one hold and looked up part by part, so no iterator is open while another
+thread may run.
+
+**What keeps the parts one state.** The quiesce: every write to the keys,
+placements and token bindings enters through `EventGate.ingest` or
+`EventGate.drop_instance`, and both hold `applying()`. (`record_lookup`
+does not, and writes only lookup statistics, which are not captured.) The
+directory does not rely on that rule alone. It counts its own writes
+(`consume`, `fence_instance`, `restore`), and every hold of the lock in a
+capture compares the count with the one the capture started at:
+
+| Writes during the capture | Result |
+|---|---|
+| none | the copy, as one state |
+| during the first copy | a warning; the copy starts again, once |
+| during the second copy too | `CaptureConflictError` |
+
+`save_checkpoint` treats `CaptureConflictError` like a failed write: it
+logs it, reports `result="error"`, and leaves the stored checkpoint as it
+was. The checkpoint loop counts the pass as failed and tries again at the
+next interval.
+
+At a million keys (two placements and 256 tokens each) a lookup waited
+4 to 10 s for the lock before this, and waits 25 ms at most now -- the
+one hold that lists the L1 keys of an instance holding all of them. Two
+stalls remain that the lock is not the cause of. The capture thread holds
+the interpreter lock for up to 5 ms at a time, so each step of the event
+loop during a capture can start that much late. And a capture allocates
+enough objects that the garbage collector may run a full pass, which
+stops every thread for its duration (1.5 to 4 s in that measurement).
+
+Ingest stays paused for the whole copy, as before.
 
 ### Why the directory is a component like any other
 

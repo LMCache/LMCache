@@ -5,7 +5,9 @@ Stream admission itself (seq dedup, gap detection, incarnation
 comparison) is the gate's job -- see ``test_event_gate.py``."""
 
 # Standard
+from collections.abc import Callable
 from dataclasses import FrozenInstanceError
+import threading
 
 # Third Party
 import numpy as np
@@ -20,6 +22,10 @@ from lmcache.v1.mp_coordinator.api import (
     CacheEventEntry,
     CacheEventType,
 )
+from lmcache.v1.mp_coordinator.persistence.durable_component import (
+    CaptureConflictError,
+)
+from lmcache.v1.mp_coordinator.utils.encoding import EncodedKey, encode_key
 from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
 
 
@@ -753,6 +759,167 @@ def test_failed_restore_keeps_existing_placement_aggregates() -> None:
     assert after.l1_size_bytes == before.l1_size_bytes
     assert after.l2_count == before.l2_count
     assert after.l2_size_bytes == before.l2_size_bytes
+
+
+# -- Capture in parts -----------------------------------------------------------
+#
+# ``capture`` reads the directory a part at a time and encodes each part
+# with the directory lock released, so these tests reach "between two
+# parts" by wrapping the key encoder: it runs once per captured key, always
+# outside the lock.
+
+
+def _fill(directory: KeyDirectory) -> None:
+    """Store seven keys over two instances and both tiers, with token
+    content, an access, and a delete that leaves a gap."""
+    keys = [_key(i) for i in range(1, 8)]
+    directory.consume(_batch(seq=1, keys=keys, token_ids=[5, 6, 7], token_offset=4))
+    directory.consume(
+        _batch(instance_id="node-b", seq=1, keys=keys[:4], tier=Tier.L2, backend="fs")
+    )
+    directory.consume(
+        _batch(seq=2, event_type=CacheEventType.ACCESS, keys=[_key(1)], ts=9.0)
+    )
+    directory.consume(_batch(seq=3, event_type=CacheEventType.DELETE, keys=[_key(7)]))
+
+
+def _on_each_captured_key(
+    monkeypatch: pytest.MonkeyPatch, action: Callable[[], None]
+) -> None:
+    """Run ``action`` each time a capture encodes a key."""
+
+    def encode(key: ObjectKey) -> EncodedKey:
+        action()
+        return encode_key(key)
+
+    monkeypatch.setattr(
+        "lmcache.v1.mp_coordinator.views.key_directory.encode_key", encode
+    )
+
+
+def _run_on_another_thread(action: Callable[[], object]) -> None:
+    """Run ``action`` as a request or a batch would arrive: on a thread
+    that is not the capture's. Fails instead of hanging when the capture
+    keeps that thread waiting."""
+    thread = threading.Thread(target=action, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive(), "blocked on the directory during a capture"
+
+
+def test_capture_rejects_a_part_size_below_one():
+    with pytest.raises(ValueError, match="capture_part_size"):
+        KeyDirectory(capture_part_size=0)
+
+
+def test_capture_in_parts_equals_capture_in_one_part():
+    in_parts = KeyDirectory(capture_part_size=3)
+    in_one_part = KeyDirectory()
+    _fill(in_parts)
+    _fill(in_one_part)
+
+    captured = in_parts.capture()
+
+    assert len(captured["keys"]) == 6, "more keys than one part holds"
+    assert captured == in_one_part.capture()
+
+
+def test_capture_serves_lookups_between_parts(monkeypatch: pytest.MonkeyPatch):
+    """A lookup that arrives during a capture waits for one part, not for
+    the copy; neither it nor its statistics restart the copy."""
+    directory = KeyDirectory(capture_part_size=2)
+    _fill(directory)
+    expected = directory.capture()
+    served: list[int] = []
+
+    def look_up() -> None:
+        [placements] = directory.lookup([_key(1)])
+        directory.get_keys_across_object_groups([_key(1)])
+        directory.get_token_ids([_key(1).chunk_hash])
+        directory.record_lookup("prefix", chunks_requested=1, chunks_found=1)
+        served.append(len(placements))
+
+    _on_each_captured_key(monkeypatch, lambda: _run_on_another_thread(look_up))
+
+    assert directory.capture() == expected
+    assert served == [2] * 6, "one lookup served per captured key"
+
+
+def test_capture_starts_again_after_a_write_between_parts(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """One write during the copy costs one more copy; the capture is the
+    directory after that write, never a mix of before and after."""
+    late_store = _batch(
+        instance_id="node-b", seq=2, keys=[_key(0x20)], tier=Tier.L2, backend="fs"
+    )
+    directory = KeyDirectory(capture_part_size=2)
+    _fill(directory)
+    after_the_write = KeyDirectory()
+    _fill(after_the_write)
+    after_the_write.consume(late_store)
+    pending = [late_store]
+
+    def write_once() -> None:
+        if pending:
+            batch = pending.pop()
+            _run_on_another_thread(lambda: directory.consume(batch))
+
+    _on_each_captured_key(monkeypatch, write_once)
+
+    assert directory.capture() == after_the_write.capture()
+    assert not pending, "the write happened during the capture"
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda directory: directory.consume(
+            _batch(instance_id="node-c", keys=[_key(0x30)])
+        ),
+        lambda directory: directory.consume(
+            _batch(seq=4, event_type=CacheEventType.ACCESS, keys=[_key(1)])
+        ),
+        lambda directory: directory.fence_instance("node-a"),
+    ],
+    ids=["store", "access", "fence"],
+)
+def test_capture_fails_when_the_directory_keeps_changing(
+    monkeypatch: pytest.MonkeyPatch, write: Callable[[KeyDirectory], None]
+):
+    """A write during the second copy too means ingest is not held still;
+    the capture says so instead of returning a state that never existed."""
+    directory = KeyDirectory(capture_part_size=2)
+    _fill(directory)
+    _on_each_captured_key(
+        monkeypatch, lambda: _run_on_another_thread(lambda: write(directory))
+    )
+
+    with pytest.raises(CaptureConflictError, match="key directory"):
+        directory.capture()
+
+    monkeypatch.undo()
+    restored = KeyDirectory()
+    restored.restore(directory.capture())
+    assert restored.list_keys() == directory.list_keys(), "the next capture works"
+
+
+def test_capture_in_parts_restores_every_key_placement_and_token():
+    live = KeyDirectory(capture_part_size=2)
+    _fill(live)
+    keys = [_key(i) for i in range(1, 8)]
+
+    restored = KeyDirectory(capture_part_size=2)
+    restored.restore(live.capture())
+
+    assert restored.list_keys() == live.list_keys()
+    assert restored.lookup(keys) == live.lookup(keys)
+    chunk_hashes = [key.chunk_hash for key in keys]
+    assert restored.get_token_ids(chunk_hashes) == live.get_token_ids(chunk_hashes)
+    assert restored.get_access_counts(keys) == live.get_access_counts(keys)
+    restored.fence_instance("node-a")
+    live.fence_instance("node-a")
+    assert restored.list_keys() == live.list_keys(), "the L1 reverse index came back"
 
 
 # -- Shared locations ----------------------------------------------------------

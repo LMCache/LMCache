@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
+import threading
 import time
 
 # Third Party
@@ -37,16 +38,20 @@ from lmcache.v1.mp_coordinator.persistence.durable_component import (
 )
 from lmcache.v1.mp_coordinator.persistence.quiesce import QuiesceLock
 from lmcache.v1.mp_coordinator.persistence.store import LocalArtifactStore
+from lmcache.v1.mp_coordinator.utils.encoding import EncodedKey, encode_key
 from lmcache.v1.mp_coordinator.views.instance_registry import InstanceRegistry
-from lmcache.v1.mp_coordinator.views.key_directory import KeyDirectory
+from lmcache.v1.mp_coordinator.views.key_directory import (
+    CAPTURE_PART_SIZE,
+    KeyDirectory,
+)
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 
 
 class _Coordinator:
     """The consumers a coordinator wires up, plus its capture."""
 
-    def __init__(self) -> None:
-        self.directory = KeyDirectory()
+    def __init__(self, capture_part_size: int = CAPTURE_PART_SIZE) -> None:
+        self.directory = KeyDirectory(capture_part_size=capture_part_size)
         self.usage = CacheUsageManager()
         self.controller = FleetEvictionController(
             usage_manager=self.usage, registry=InstanceRegistry()
@@ -114,6 +119,29 @@ class TestRoundTrip:
         assert restarted.directory.stats().num_keys == 3
         assert restarted.usage.get_salt_bytes(Tier.L2, "") == 2048
         assert _capture(restarted) == _capture(live)
+
+    def test_a_directory_copied_in_parts_restores_whole(self, tmp_path: Path):
+        """The directory is copied a part at a time so lookups are served
+        during a checkpoint; the checkpoint must still hold all of it."""
+        store = LocalArtifactStore(tmp_path / "checkpoint")
+        keys = [_key(chunk_id) for chunk_id in range(1, 8)]
+        live = _Coordinator(capture_part_size=2)
+        live.gate.ingest(_store(seq=1, keys=keys))
+        live.gate.ingest(_store(seq=2, keys=keys[2:5], tier=Tier.L1))
+
+        assert save_checkpoint(store, live.quiesce, live.components).result == "ok"
+        restarted = _Coordinator()
+        load_checkpoint(store, restarted.components)
+
+        assert restarted.directory.list_keys() == live.directory.list_keys()
+        assert restarted.directory.lookup(keys) == live.directory.lookup(keys)
+        chunk_hashes = [key.chunk_hash for key in keys]
+        assert restarted.directory.get_token_ids(
+            chunk_hashes
+        ) == live.directory.get_token_ids(chunk_hashes)
+        restarted.gate.drop_instance("node-a")
+        live.gate.drop_instance("node-a")
+        assert restarted.directory.list_keys() == live.directory.list_keys()
 
     def test_a_restart_keeps_measuring_dropped_events(self, tmp_path: Path):
         """The last dropped_events count survives the msgpack round trip, so
@@ -235,6 +263,45 @@ class TestSurvivableFailures:
         live = _Coordinator()
 
         save_checkpoint(LocalArtifactStore(unwritable), live.quiesce, live.components)
+
+    def test_a_directory_written_during_its_copy_costs_one_checkpoint(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Every writer of the directory goes through the gate, which a
+        checkpoint holds still. One that does not is caught: that write
+        is skipped and reported, the stored checkpoint stays, and the
+        next write works."""
+        path = tmp_path / "checkpoint"
+        store = LocalArtifactStore(path)
+        live = _Coordinator(capture_part_size=1)
+        live.gate.ingest(_store(seq=1, keys=[_key(1), _key(2), _key(3)]))
+        save_checkpoint(store, live.quiesce, live.components)
+        stored_before = path.read_bytes()
+
+        def write_past_the_gate(key: ObjectKey) -> EncodedKey:
+            # The copy encodes keys between two holds of the directory lock.
+            writer = threading.Thread(
+                target=live.directory.consume, args=(_store(seq=2, keys=[_key(9)]),)
+            )
+            writer.start()
+            writer.join(timeout=5)
+            return encode_key(key)
+
+        monkeypatch.setattr(
+            "lmcache.v1.mp_coordinator.views.key_directory.encode_key",
+            write_past_the_gate,
+        )
+        failed_write = save_checkpoint(store, live.quiesce, live.components)
+        monkeypatch.undo()
+
+        assert failed_write.result == "error"
+        assert failed_write.error is not None
+        assert failed_write.error.startswith("CaptureConflictError: ")
+        assert failed_write.pause_ingest_seconds is not None
+        assert (failed_write.copy_seconds, failed_write.write_seconds) == (None, None)
+        assert path.read_bytes() == stored_before
+        live.gate.ingest(_store(seq=3, keys=[_key(4)]))
+        assert save_checkpoint(store, live.quiesce, live.components).result == "ok"
 
 
 class TestReports:
