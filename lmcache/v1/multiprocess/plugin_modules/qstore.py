@@ -804,6 +804,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                     )
                 else:
                     total_bytes = 0
+                    if l1_owners:
+                        # Abort after the partial copies drain, not at write TTL.
+                        submit_callback_to_stream(
+                            cache_context.cupy_stream, "abort_write", l1_owners
+                        )
                 self._ctx.event_bus.publish_on_stream(
                     cache_context.cupy_stream,
                     Event(
@@ -1359,6 +1364,11 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                         cache_context.cupy_stream,
                         "finish_write",
                         l1_owners,
+                    )
+                elif all_dict:
+                    # Abort after the partial copies drain, not at write TTL.
+                    submit_callback_to_stream(
+                        cache_context.cupy_stream, "abort_write", l1_owners
                     )
         if succeeded:
             logger.info(

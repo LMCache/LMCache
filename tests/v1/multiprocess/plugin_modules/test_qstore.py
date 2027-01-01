@@ -531,6 +531,47 @@ def test_store_q_tracks_its_blocks_until_completed(stub_device, monkeypatch) -> 
     assert [blocks for _, blocks in state.pending_stores] == [[0, 1]]
 
 
+def test_store_q_copy_failure_aborts_reserved_writes(stub_device, monkeypatch) -> None:
+    """A copy failure must release the L1 writes it reserved, not hold the
+    keys' write locks until the TTL expires."""
+    ctx = _ctx()
+    ctx.resolve_obj_keys.return_value = [["obj-0"]]
+    reserved = MagicMock(name="reserved")
+    reserved.get_size.return_value = 8
+    owners = {"obj-0": 0}
+    ctx.storage_manager.reserve_write.return_value = ({"obj-0": reserved}, owners)
+    monkeypatch.setattr(
+        qstore_mod, "downsample_and_stage_block_ids", lambda _c, ids: ids
+    )
+    monkeypatch.setattr(qstore_mod, "get_layout_desc", lambda *a, **kw: MagicMock())
+    module = _module(ctx)
+    cache_context = MagicMock(name="cache_context")
+    cache_context.transfer_object_group.side_effect = RuntimeError("D2H failed")
+    cache_context.kv_layer_groups_manager.num_object_groups = 1
+    cache_context.kv_layer_groups_manager.num_kernel_groups = 1
+    cache_context.calculate_num_blocks.return_value = 2
+    module._q_contexts[1] = ContextEntry(
+        cache_context,
+        *REGISTER_ARGS,
+        TokenHasher(256),
+        time.monotonic(),
+        event_backend=stub_device,
+    )
+    _ring_state(module)
+    callbacks: list = []
+    monkeypatch.setattr(
+        qstore_mod,
+        "submit_callback_to_stream",
+        lambda _stream, kind, payload: callbacks.append((kind, payload)),
+    )
+
+    handle, ok = module.store_q(MagicMock(), 1, [[0, 1]], b"peer-handle")
+
+    assert (handle, ok) == (b"event-handle", False)
+    assert callbacks == [("abort_write", owners)]
+    ctx.storage_manager.finish_write.assert_not_called()
+
+
 def test_unregister_drops_the_ring_state(monkeypatch) -> None:
     _stub_registration(monkeypatch)
     module = _module()
@@ -804,6 +845,31 @@ def test_sdk_store_writes_pieces_into_reserved_objects_and_commits(
         )
         assert torch.equal(reserved[f"a{chunk}"].data, expected)
     assert callbacks[-1] == ("finish_write", {"a0": 0, "a1": 0, "a2": 0})
+
+
+def test_sdk_store_copy_failure_aborts_reserved_writes(
+    stub_device, monkeypatch
+) -> None:
+    """Raw-object copies that fail must abort every reservation made for the
+    store instead of leaving the keys write-locked for the TTL."""
+    module, ctx, _, callbacks = _sdk_module(stub_device, monkeypatch)
+    owners = {f"a{index}": 0 for index in range(3)}
+
+    def reserve(keys, layout):
+        return {key: MagicMock(name=key) for key in keys}, dict.fromkeys(keys, 0)
+
+    def fail_copy(*args, **kwargs):
+        raise RuntimeError("D2H failed")
+
+    ctx.storage_manager.reserve_write.side_effect = reserve
+    monkeypatch.setattr(qstore_mod, "_copy_object", fail_copy)
+
+    handle, ok = module.sdk_store(_sdk_key(), 1, [0], [0, 1, 2, 3, 4, 5], b"peer")
+
+    assert (handle, ok) == (b"event-handle", False)
+    assert callbacks[-1] == ("abort_write", owners)
+    assert all(kind != "finish_write" for kind, _ in callbacks)
+    ctx.storage_manager.finish_write.assert_not_called()
 
 
 def test_sdk_store_rejects_pieces_in_blocks_vllm_holds(
