@@ -637,7 +637,9 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         size = self._l1_memory_desc.size
         out = []
         for offset, obj_size in lmcache_addresses:
-            if offset < 0 or offset + obj_size > size:
+            if obj_size <= 0:
+                raise ValueError(f"obj_size must be positive, got {obj_size}")
+            if offset < 0 or offset > size or obj_size > size - offset:
                 raise ValueError(
                     f"Object [{offset:#x}, {offset + obj_size:#x}) is outside the "
                     f"registered L1 region [0x0, {size:#x})"
