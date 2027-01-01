@@ -345,6 +345,9 @@ To replay conversations for a fixed duration:
        --shared-system-prompt 64 --user-history-prompt 64 --answer-len 16
 
 Each user waits for its previous answer before sending the next turn.
+The configured QPS is a target across users. Actual QPS counts submissions in
+each reporting interval, while processing speed counts completions.
+Use ``--request-with-user-id`` to send the ``x-user-id`` header on user turns.
 ``--sharegpt`` reads a prepared ``ShareGPT.json`` from the working directory.
 The per-turn measurements are written to ``summary.csv``.
 

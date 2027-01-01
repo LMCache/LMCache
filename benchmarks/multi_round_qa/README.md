@@ -14,6 +14,7 @@ This repository contains benchmarking tools for evaluating the performance of la
 1. Install the required dependencies:
    ```bash
    pip install -r requirements.txt
+   # Run from a checkout with LMCache installed, including its CLI.
    ```
 
 ## Running the Multi-Round QA Benchmark
@@ -46,7 +47,7 @@ vllm serve mistralai/Mistral-7B-Instruct-v0.2
 #### Configuring the workload
 - `--num-users <int>`: The maximum number of concurrent users in the system.
 - `--num-rounds <int>`: The number of rounds per user.
-- `--qps <float>`: The overall queries per second (QPS) rate for the system.
+- `--qps <float>`: Target submissions per second across all users. A user waits for its previous response, so a slow engine can limit the achieved rate.
 - `--shared-system-prompt <int>`: Length of the system prompt shared across all users (in tokens).
 - `--user-history-prompt <int>`: Length of the user-specific context (simulating existing chat history) (in tokens).
 - `--answer-len <int>`: Length of the answer expected (in tokens).
@@ -85,7 +86,7 @@ The `multi-round-qa` profile works by:
 
 ## Benchmark Metrics
 
-- **Queries Per Second (QPS)**: The average number of queries processed by the model per second.
+- **Actual QPS** counts requests submitted in the reporting interval. Processing speed counts completed requests. A request that spans two intervals contributes once to each metric, even if it remains pending across multiple reports.
 - **Average Prompt Throughput**: Tokens generated in the prompt per second.
 - **Average Generation Throughput**: Tokens generated as part of the response per second.
 - **Average TTFT (Time to First Token)**: Average time taken for the model to generate the first token of a response.

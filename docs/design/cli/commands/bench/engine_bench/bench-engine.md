@@ -16,6 +16,12 @@ For example, `lmcache bench engine long-doc-replay --num-documents 2
 two documents, then issues four measured queries. The priming and query rounds
 have separate stats collectors because CI consumes wall time for both rounds.
 
+Chat replay checks for due turns at least once per target arrival interval
+when the event loop keeps up. An unfinished turn blocks only its own user.
+Each reporting window includes its start and excludes its end. Pending
+submissions contribute to launch rates in their original window only.
+Completed turns supply latency, token counts and CSV rows.
+
 If `--engine-url`, `--workload`, or either `--tokens-per-gb-kvcache` /
 `--lmcache-url` is missing, the command drops into a guided **interactive
 TUI**. `--config FILE` loads a previously-exported config and skips the TUI;

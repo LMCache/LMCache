@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from unittest.mock import Mock
 import csv
 import json
 import subprocess
@@ -14,8 +15,52 @@ import sys
 # Third Party
 import pytest
 
+# First Party
+from lmcache.cli.commands.bench.engine_bench.runner import RequestRunner
+from lmcache.cli.commands.bench.engine_bench.workloads.chat_replay import (
+    UserSessionManager,
+    WorkloadConfig,
+)
+
 ROOT = Path(__file__).resolve().parents[5]
 CLI = ["-m", "lmcache.cli.main", "bench", "engine"]
+
+
+def _run_chat(
+    tmp_path: Path, url: str, command: list[str], rounds: int, qps: int, *options: str
+) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            *command,
+            "--base-url",
+            url,
+            "--model",
+            "test",
+            "--num-users",
+            "1",
+            "--num-rounds",
+            str(rounds),
+            "--qps",
+            str(qps),
+            "--shared-system-prompt",
+            "2",
+            "--user-history-prompt",
+            "2",
+            "--answer-len",
+            "5",
+            *options,
+            "--disable-ramp-up",
+            "--enforce-strict-concurrent-users",
+            "--time",
+            "1",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.fixture
@@ -26,6 +71,7 @@ def engine() -> Iterator[tuple[str, list[dict]]]:
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            payload["user_header"] = self.headers.get("x-user-id")
             requests.append(payload)
             answer = f"answer-{len(requests)}"
             choices: list[dict[str, object]]
@@ -129,6 +175,15 @@ def test_document_replay(
     assert all(value > 0 for value in summary.values())
     with (tmp_path / "query_round.csv").open() as stream:
         rows = list(csv.DictReader(stream))
+    assert list(rows[0]) == [
+        "prompt_id",
+        "request_start",
+        "ttft",
+        "request_end",
+        "successful",
+        "is_miss",
+        "ttft_time",
+    ]
     assert [row["is_miss"] for row in rows] == ["False", "True"] * 2
     assert all(row["successful"] == "True" for row in rows)
     middle = sorted(float(row["ttft"]) for row in rows)[1:-1]
@@ -144,43 +199,18 @@ def test_chat_replay(
     """The second turn includes the first answer and both appear in the CSV."""
     url, requests = engine
     if sharegpt:
-        conversations = [{"value": f"turn-{i}", "num_tokens": 3} for i in range(6)]
+        conversations = [{"value": f"turn-{i}", "num_tokens": 3} for i in range(4)]
         (tmp_path / "ShareGPT.json").write_text(
-            json.dumps([{"num_round": 6, "conversations": conversations}])
+            json.dumps([{"num_round": 4, "conversations": conversations}])
         )
-    result = subprocess.run(
-        [
-            sys.executable,
-            *CLI,
-            "multi-round-qa",
-            "--base-url",
-            url,
-            "--model",
-            "test",
-            "--num-users",
-            "1",
-            "--num-rounds",
-            "2",
-            "--qps",
-            "10",
-            "--shared-system-prompt",
-            "2",
-            "--user-history-prompt",
-            "2",
-            "--answer-len",
-            "5",
-            *(["--sharegpt"] if sharegpt else []),
-            "--disable-ramp-up",
-            "--enforce-strict-concurrent-users",
-            "--time",
-            "1",
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=30,
+    command = (
+        CLI + ["multi-round-qa"]
+        if sharegpt
+        else [str(ROOT / "benchmarks/multi_round_qa/multi-round-qa.py")]
     )
-    assert result.returncode == 0, result.stderr
+    options = ["--sharegpt", "--request-with-user-id"] if sharegpt else []
+    _run_chat(tmp_path, url, command, 2, 10, *options)
+    assert requests[10]["user_header"] == ("1" if sharegpt else None)
     assert requests[11]["messages"][1] == {"role": "assistant", "content": "answer-11"}
     if sharegpt:
         assert requests[11]["messages"][-1]["content"] == "turn-2"
@@ -216,3 +246,80 @@ def test_document_rejects_empty_stream(
     assert result.returncode == 1
     assert "Request 0 failed" in result.stderr
     assert not (tmp_path / "query_round.csv").exists()
+
+
+def test_fast_chat_replay(engine: tuple[str, list[dict]], tmp_path: Path) -> None:
+    """A fast local user can exceed ten turns per second without overlapping turns."""
+    url, requests = engine
+    _run_chat(tmp_path, url, CLI + ["multi-round-qa"], 100, 50)
+    assert len(requests[10:]) > 10
+    assert requests[-1]["messages"][-2]["content"] == f"answer-{len(requests) - 1}"
+
+
+def test_pending_turn_counted_only_in_launch_window(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A long-running turn contributes to submitted QPS once while still pending."""
+    config = WorkloadConfig(
+        num_users=1,
+        system_prompt_len=1,
+        user_info_len=1,
+        answer_len=1,
+        num_rounds=2,
+        qps=1,
+        model="test",
+        enable_user_id=False,
+        disable_ramp_up=True,
+        enforce_strict_concurrent_users=True,
+    )
+    manager = UserSessionManager(config)
+    manager.step(100.0, Mock(spec=RequestRunner))
+    for start, expected in [(100.0, "1.0000"), (101.0, "0.0000")]:
+        manager.summary(start, start + 1)
+        lines = capsys.readouterr().out.splitlines()
+        actual = next(line for line in lines if "Actual QPS" in line)
+        assert f"{expected} reqs/s" in actual
+
+
+def test_incomplete_sharegpt_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject inconsistent turn counts before any HTTP traffic."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "ShareGPT.json").write_text(
+        json.dumps([{"num_round": 6, "conversations": []}])
+    )
+    config = WorkloadConfig(
+        num_users=1,
+        system_prompt_len=1,
+        user_info_len=1,
+        answer_len=1,
+        num_rounds=2,
+        qps=1,
+        model="test",
+        enable_user_id=False,
+    )
+    with pytest.raises(ValueError, match="ShareGPT"):
+        UserSessionManager(config, use_sharegpt=True)
+
+
+def test_new_conversation_respects_target_rate() -> None:
+    """Two turns at one QPS leave the next user due two seconds after the first."""
+    config = WorkloadConfig(
+        num_users=1,
+        system_prompt_len=1,
+        user_info_len=1,
+        answer_len=1,
+        num_rounds=2,
+        qps=1,
+        model="test",
+        enable_user_id=False,
+        disable_ramp_up=True,
+    )
+    manager = UserSessionManager(config)
+    manager.step(100.0, None)
+    manager.step(101.0, None)
+    assert len(manager.sessions) == 1
+    manager.step(102.0, None)
+    assert len(manager.sessions) == 1
+    assert manager.sessions[0].question_id == 1

@@ -174,7 +174,20 @@ def _report(
     query_duration: float,
 ) -> None:
     warmup_df.to_csv("warmup_round.csv", index=False)
-    benchmark_df.to_csv("query_round.csv", index=False)
+    # The legacy query CSV places the miss flag before the TTFT timestamp.
+    benchmark_df.to_csv(
+        "query_round.csv",
+        index=False,
+        columns=[
+            "prompt_id",
+            "request_start",
+            "ttft",
+            "request_end",
+            "successful",
+            "is_miss",
+            "ttft_time",
+        ],
+    )
     # Print results
     warmup_mean_ttft = _trimmed_mean(
         warmup_df.query("successful == True")["ttft"], args.trim_fraction
