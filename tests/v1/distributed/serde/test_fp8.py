@@ -203,6 +203,24 @@ def test_deserialize_wide_kv_dequantizes_from_fp8(
     assert torch.equal(dst.tensor.view(torch.uint8), expected.view(torch.uint8))
 
 
+@pytest.mark.parametrize("fp8_format", _FP8_FORMATS)
+@pytest.mark.parametrize("kv_dtype", _WIDE_KV_DTYPES)
+def test_roundtrip_clamps_out_of_range_values(kv_dtype: str, fp8_format: str) -> None:
+    """Values too large for fp8 come back as its largest value, not NaN or inf."""
+    fp8_dtype = _torch_dtype(fp8_format)
+    original = torch.tensor([1.0, 65000.0, -65000.0], dtype=_torch_dtype(kv_dtype))
+    src = _FakeMemoryObj(tensor=original)
+    temp = _FakeMemoryObj(tensor=torch.zeros(3, dtype=torch.uint8))
+    recovered = _FakeMemoryObj(tensor=torch.zeros_like(original))
+
+    Fp8QuantizationSerializer(fp8_dtype).serialize(src, temp, _TEST_KEY)  # type: ignore[arg-type]
+    Fp8QuantizationDeserializer(fp8_dtype).deserialize(temp, recovered, _TEST_KEY)  # type: ignore[arg-type]
+
+    largest = torch.finfo(fp8_dtype).max
+    assert recovered.tensor is not None
+    assert recovered.tensor.tolist() == [1.0, largest, -largest]
+
+
 def test_serialize_raises_on_missing_tensor() -> None:
     """A MemoryObj without ``.tensor`` is rejected rather than silently no-op'd."""
     serializer = Fp8QuantizationSerializer()
