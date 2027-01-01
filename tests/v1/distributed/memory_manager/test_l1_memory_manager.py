@@ -595,6 +595,44 @@ def test_use_hugepages_rejects_lazy_allocation():
         )
 
 
+@pytest.mark.parametrize(
+    "conflict",
+    [{"use_lazy": True}, {"shm_name": "lmcache_l1_pool_test"}, {"use_hugepages": True}],
+)
+def test_an_l1_not_pinned_for_the_device_rejects_other_backings(conflict):
+    options = {"use_lazy": False, "shm_name": "", **conflict}
+    with pytest.raises(ValueError, match="not pinned for the device"):
+        L1MemoryManagerConfig(size_in_bytes=1 << 30, pin_for_device=False, **options)
+
+
+def test_the_l1_is_pinned_for_the_device_unless_the_flag_says_otherwise():
+    default = L1MemoryManagerConfig(size_in_bytes=1 << 30, use_lazy=False)
+    assert default.pin_for_device is True
+    common = ["--eviction-policy", "LRU", "--l1-size-gb", "1"]
+    assert parse_args(common).l1_manager_config.memory_config.pin_for_device is True
+    unpinned = parse_args(common + ["--no-l1-pin-for-device"])
+    memory = unpinned.l1_manager_config.memory_config
+    assert memory.pin_for_device is False
+    assert memory.use_lazy is False
+
+
+def test_an_l1_not_pinned_for_the_device_allocates_and_keeps_bytes(basic_layout):
+    config = L1MemoryManagerConfig(
+        size_in_bytes=64 << 20, use_lazy=False, shm_name="", pin_for_device=False
+    )
+    manager = L1MemoryManager(config)
+    try:
+        assert manager.get_l1_memory_desc().size == 64 << 20
+        error, (first, second) = manager.allocate(basic_layout, count=2)
+        assert error == L1Error.SUCCESS
+        first.tensor.fill_(1)
+        second.tensor.fill_(2)
+        assert first.tensor.eq(1).all() and second.tensor.eq(2).all()
+        assert manager.free([first, second]) == L1Error.SUCCESS
+    finally:
+        manager.close()
+
+
 def _patch_open(monkeypatch, contents):
     """Patch builtins.open to return queued ``contents`` strings per call.
 

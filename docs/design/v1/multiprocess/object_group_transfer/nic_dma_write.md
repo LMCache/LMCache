@@ -120,10 +120,39 @@ around them is:
 4. Commit after the write: `p2p_finish_write` with the write's result, and the
    same call to drop the reservation when the store fails or is unconfirmed.
 
+## L1 not pinned for the device
+
+Why the local L1 uses this path at all: a host/GPU copy needs the L1 pinned for
+CUDA, and pinning takes GPU memory in proportion to the L1 size. That memory
+comes out of what the engine can give its running KV cache. The NIC needs only
+its own registration of the L1, which takes no GPU memory.
+
+`--no-l1-pin-for-device` (`L1MemoryManagerConfig.pin_for_device = False`)
+allocates the arena as plain anonymous memory. It needs an eagerly allocated L1
+without SHM, hugepages or Device-DAX, and is meant to be used with `nic_dma`.
+
+Measured on one B300, L1 allocated in full, server alone:
+
+| L1 | Engine | GPU memory used | Start-up |
+|---|---|---|---|
+| 256 GiB, pinned | `gpu_dma` | 1,140 MiB | 93 s |
+| 32 GiB, pinned | `gpu_dma` | 690 MiB | 17 s |
+| 256 GiB, not pinned | `nic_dma` | 4 MiB | 120 s |
+
+So pinning costs about 2 MiB of GPU memory per GiB of L1. Against that, each
+cache context of `nic_dma` holds 512 MiB of GPU staging. With one engine the two
+cancel at about 256 GiB: a full run had the same total GPU memory either way.
+The saving only shows above that size, which has not been measured.
+
+Start-up is not faster yet: registering pageable memory with the NIC faults
+every page in.
+
 ## Not done
 
-- The L1 is still pinned for CUDA, so no GPU memory is saved yet.
-- The unfull-chunk L1 is not registered and uses host/GPU copies.
+- No measurement with an L1 larger than 256 GiB, where the unpinned L1 should
+  free GPU memory, and none of the engine running with a larger KV cache.
+
+- The unfull-chunk L1 is not registered, stays pinned and uses host/GPU copies.
 - A store writes one step at a time and waits for each write; it neither batches
   steps into one write nor overlaps the next gather.
   Each chunk costs a stream wait, a write and a blocking poll on the instance's

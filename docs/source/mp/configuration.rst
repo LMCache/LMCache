@@ -519,6 +519,15 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        pinned memory. It requires pre-allocated hugepages
        (``sysctl vm.nr_hugepages``). Mutually exclusive with ``--shm-name``
        and ``--l1-use-lazy`` (enabling it auto-disables lazy).
+   * - ``--l1-pin-for-device`` / ``--no-l1-pin-for-device``
+     - ``True``
+     - Pin the L1 memory for host/GPU copies. Pinning takes GPU memory in
+       proportion to the L1 size (about 2 MiB per GiB measured on CUDA) and
+       time at start-up. ``--no-l1-pin-for-device`` leaves the L1 pageable and
+       allocates it all at once; use it only with
+       ``--dram-l1-transfer-engine nic_dma``, where objects move through the
+       NIC. Rejected with lazy allocation, a non-empty ``--shm-name``,
+       hugepages and Device-DAX.
    * - ``--l1-devdax-path``
      - *(not set)*
      - Optional ``/dev/dax*`` device or mmap-able file to use as the L1
