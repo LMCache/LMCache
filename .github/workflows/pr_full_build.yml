@@ -2,7 +2,7 @@ name: PR Full Build
 
 # Build all release artifacts (sdist + CUDA wheel, CLI wheel, raw-block Rust
 # module wheels, NIXL connector wheels, standard ROCm wheel, ROCm torch 2.10
-# wheel) on PRs carrying the `full` label.
+# and torch 2.15 wheels) on PRs carrying the `full` label.
 # The `full` label is added automatically by automerge-labeler.yml when
 # auto-merge is enabled on a code-change PR, so this acts as a pre-merge sanity
 # check that wheels still build.
@@ -88,4 +88,12 @@ jobs:
             contains(github.event.pull_request.labels.*.name, 'full') &&
             github.event.pull_request.draft != true
         uses: ./.github/workflows/build_rocm_torch210_artifacts.yml
+        secrets: inherit
+
+    build-rocm-torch215:
+        name: Build ROCm torch 2.15
+        if: >-
+            contains(github.event.pull_request.labels.*.name, 'full') &&
+            github.event.pull_request.draft != true
+        uses: ./.github/workflows/build_rocm_torch215_artifacts.yml
         secrets: inherit

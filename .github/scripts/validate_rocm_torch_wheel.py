@@ -1,40 +1,47 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Validate the exact AMD ROCm 7.2.4 / torch 2.10 build ABI."""
+"""Validate a ROCm wheel against the one AMD torch build it was built for.
+
+Every expectation comes from the caller's environment (``EXPECTED_*``, and
+``PYTORCH_ROCM_ARCH`` for the GPU check), so one script serves each wheel
+variant.
+"""
 
 # Standard
 from importlib.metadata import distribution
 import argparse
 import importlib.util
 import os
+import re
 import sys
 
 # Third Party
 import torch
 
-DEFAULT_TORCH_VERSION = "2.10.0+rocm7.2.4.git3d3aa833"
-DEFAULT_TORCH_GIT_VERSION = "3d3aa833db84eed6b7f5595cb5f162c2f78300a4"
-DEFAULT_HIP_VERSION = "7.2.53211"
-DEFAULT_ROCM_VERSION = "7.2.4"
-DEFAULT_PYTHON_ABI = "cp312"
-DEFAULT_CXX11_ABI = "1"
-DEFAULT_WHEEL_TAG = "cp312-cp312-manylinux_2_39_x86_64"
 
+def _expected(name: str) -> str:
+    """Return the caller's expectation for one ABI field.
 
-def _required_value(name: str, default: str) -> str:
-    """Return an expected ABI value, allowing the workflow to override it."""
-    return os.environ.get(name, default)
+    Args:
+        name: Environment variable that carries the expected value.
+
+    Returns:
+        The expected value.
+
+    Raises:
+        KeyError: If ``name`` is not set. No variant is the default, so a
+            missing expectation cannot pass as another build's.
+    """
+    return os.environ[name]
 
 
 def _validate_runtime_abi() -> None:
     """Require the exact torch, ROCm, Python, and libstdc++ ABI tuple."""
-    expected_torch = _required_value("EXPECTED_TORCH_VERSION", DEFAULT_TORCH_VERSION)
-    expected_git = _required_value(
-        "EXPECTED_TORCH_GIT_VERSION", DEFAULT_TORCH_GIT_VERSION
-    )
-    expected_hip = _required_value("EXPECTED_HIP_VERSION", DEFAULT_HIP_VERSION)
-    expected_rocm = _required_value("EXPECTED_ROCM_VERSION", DEFAULT_ROCM_VERSION)
-    expected_python_abi = _required_value("EXPECTED_PYTHON_ABI", DEFAULT_PYTHON_ABI)
-    expected_cxx11_abi = _required_value("EXPECTED_CXX11_ABI", DEFAULT_CXX11_ABI)
+    expected_torch = _expected("EXPECTED_TORCH_VERSION")
+    expected_git = _expected("EXPECTED_TORCH_GIT_VERSION")
+    expected_hip = _expected("EXPECTED_HIP_VERSION")
+    expected_rocm = _expected("EXPECTED_ROCM_VERSION")
+    expected_python_abi = _expected("EXPECTED_PYTHON_ABI")
+    expected_cxx11_abi = _expected("EXPECTED_CXX11_ABI")
 
     actual_python_abi = f"cp{sys.version_info.major}{sys.version_info.minor}"
     actual_cxx11_abi = str(int(torch._C._GLIBCXX_USE_CXX11_ABI))
@@ -55,7 +62,7 @@ def _validate_runtime_abi() -> None:
     )
 
     print(
-        "ROCm torch 2.10 ABI:",
+        "ROCm torch ABI:",
         "torch",
         torch.__version__,
         "torch_git",
@@ -73,7 +80,7 @@ def _validate_runtime_abi() -> None:
 
 def _validate_installed_wheel_tag() -> None:
     """Require the installed wheel to advertise the supported Python/platform ABI."""
-    expected_tag = _required_value("EXPECTED_WHEEL_TAG", DEFAULT_WHEEL_TAG)
+    expected_tag = _expected("EXPECTED_WHEEL_TAG")
     wheel_metadata = distribution("lmcache").read_text("WHEEL")
     assert wheel_metadata is not None, "installed lmcache has no WHEEL metadata"
     assert f"Tag: {expected_tag}" in wheel_metadata, wheel_metadata
@@ -99,8 +106,7 @@ def _validate_gpu_kernels() -> None:
     """Run small LMCache D2H and H2D HIP kernel transfers."""
     # First Party
     from lmcache.v1.common.utils import make_page_buffer_shape_desc
-    from lmcache.v1.platform.native_block_transfer import transfer_with_address_kernel
-    import lmcache.cuda_ops  # noqa: PLC0415
+    from lmcache.v1.platform import resolve_device_ops
     import lmcache.lmcache_native as native
 
     blocks, block_size, heads, head_size = 2, 16, 2, 8
@@ -113,12 +119,12 @@ def _validate_gpu_kernels() -> None:
     host = torch.empty(
         (2, 1, block_size, heads, head_size), pin_memory=True, dtype=pages.dtype
     )
+    ops = resolve_device_ops(pages.device.type)
 
     def transfer(
         pool: torch.Tensor, block: int, direction: native.TransferDirection
     ) -> None:
-        transfer_with_address_kernel(
-            lmcache.cuda_ops.multi_layer_block_kv_transfer,
+        ops.multi_layer_block_kv_transfer(
             [pool],
             [host],
             [block],
@@ -155,6 +161,7 @@ def main() -> None:
 
     # First Party
     import lmcache.cuda_ops  # noqa: PLC0415
+    import lmcache.lmcache_native  # noqa: PLC0415
 
     _validate_installed_wheel_tag()
     atom_available = _validate_atom_integration()
@@ -163,12 +170,13 @@ def main() -> None:
         assert torch.cuda.is_available(), "ROCm GPU is not available"
         properties = torch.cuda.get_device_properties(0)
         arch = getattr(properties, "gcnArchName", "unknown").split(":", 1)[0]
-        assert arch in {"gfx942", "gfx950"}, arch
+        built_arches = set(re.split("[;,]", _expected("PYTORCH_ROCM_ARCH")))
+        assert arch in built_arches, (arch, built_arches)
         _validate_gpu_kernels()
         print("ROCm GPU and LMCache kernels:", properties.name, arch)
 
     print(
-        "OK: ROCm torch 2.10 wheel ABI;",
+        "OK: ROCm torch wheel ABI;",
         "ATOM adapters",
         "available" if atom_available else "not in this release;",
         "torch",

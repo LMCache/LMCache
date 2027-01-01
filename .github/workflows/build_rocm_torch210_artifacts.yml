@@ -105,7 +105,7 @@ jobs:
                     -e EXPECTED_CXX11_ABI="${EXPECTED_CXX11_ABI}" \
                     -e EXPECTED_WHEEL_TAG="${EXPECTED_WHEEL_TAG}" \
                     -v "${PWD}/dist_rocm_torch210:/wheel:ro" \
-                    -v "${PWD}/.github/scripts/validate_rocm_torch210_wheel.py:/validate_rocm_torch210_wheel.py:ro" \
+                    -v "${PWD}/.github/scripts/validate_rocm_torch_wheel.py:/validate_rocm_torch_wheel.py:ro" \
                     --entrypoint bash "${ROCM_PYTORCH_IMAGE}" -lc '
                       set -euo pipefail
                       python -m pip uninstall -y lmcache
@@ -127,7 +127,7 @@ jobs:
                         sortedcontainers
                       python -m pip install --no-deps --force-reinstall /wheel/*.whl
                       cd /tmp
-                      python /validate_rocm_torch210_wheel.py
+                      python /validate_rocm_torch_wheel.py
                     '
 
             - name: Upload ROCm torch 2.10 release artifacts to GHA
