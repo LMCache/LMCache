@@ -265,8 +265,8 @@ stay L2-only for the same reason.
 The L2 adapters publish key events on the observability bus; one
 ``CacheEventSubscriber`` per MP server turns them into ordered batches
 delivered to ``POST /events`` (flushes paced by
-``event_flush_interval``, default 1s); failures drop the batch (the
-resulting seq gap flags replay). See
+``event_flush_interval``, default 1s); failures are retried for up
+to 30 seconds, then drop the batch (the resulting seq gap flags replay). See
 [cache_events.md](cache_events.md) for the subscriber/transport design.
 ``l2.keys.deleted`` becomes a ``DELETE`` event so the coordinator can
 drop the key from its usage accounting and LRU tracking. The L1 side needs

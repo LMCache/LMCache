@@ -172,6 +172,7 @@ def test_http_event_source_round_trip_over_real_http() -> None:
             sink.publish([_cache_event_batch(seq=1, hash_byte=1)])
         finally:
             sink.close()
+        assert sink.dropped_events == 0
 
         response = requests.post(
             f"{base}/directory/lookup",
@@ -206,6 +207,7 @@ def test_http_event_source_marks_real_sequence_gap() -> None:
             sink.publish([_cache_event_batch(seq=3, hash_byte=3)])
         finally:
             sink.close()
+        assert sink.dropped_events == 0
 
         stream = app.state.ctx.event_gate.stats().streams["event-source-node"]
         assert stream.last_seq == 3

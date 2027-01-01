@@ -30,10 +30,22 @@ storage layer ──► EventBus ──► CacheEventSubscriber ──► CacheE
   coordinator accepted it. A sink never needs exactly-once or global
   ordering.
 - **`HttpCacheEventSink`** — the first sink: one
-  `POST /events` per flush, batches in list order. Failures
-  raise `CacheEventPublishError`. Retrying is safe; the current subscriber
-  drops a failed drained list, consumes its sequence numbers, and leaves a
-  gap that marks the coordinator view stale.
+  `POST /events` per flush, batches in list order, delivered from a
+  single daemon sender thread reading a bounded FIFO queue. `publish` does
+  not wait for the coordinator, so a slow or unresponsive coordinator never
+  stalls the event bus's drain thread.
+  A flush that gets no answer or a 5xx is re-sent one second after each
+  failure, before any later flush, for up to 30 seconds; the gate discards
+  the `seq` numbers an earlier attempt already applied. Any other error
+  answer is final. The entries of a flush given up on are logged and
+  counted in `dropped_events`, and its `seq` numbers leave a gap that marks
+  the coordinator view stale. Its capacity declaration is still re-sent
+  until it gets through, because nothing else repeats it. The queue holds
+  16,384 entries (filled in about 40 seconds at 400 per second); a full queue
+  or closed sink drops the new flush, counts its entries, and raises
+  `CacheEventPublishError`. `close` tries each queued flush a last time
+  and returns within `2 * timeout + 1.0` seconds, dropping flushes not
+  started within `timeout`.
 - **`TraceCacheEventSink`** appends each batch, in wire form, to an
   `events`-level trace file (`lmcache server --trace-level events`); it
   needs no coordinator. **`MultiCacheEventSink`** fans one flush out to
@@ -83,22 +95,25 @@ One `CacheEventSubscriber` per MP-server process owns the buffer, the
   Alternating identities therefore produce multiple pending batches of
   the same identity; that is intentional (extra batch headers, never
   reordering).
-- **`seq` is consumed even when publish fails.** A failed flush drops
-  the drained list (bounding memory while the coordinator is down) but
+- **`seq` is consumed even when delivery fails.** A flush that `publish`
+  refuses, or that the sink gives up on after its retries, loses its
+  placements (bounding memory while the coordinator is down) but
   keeps the `seq` numbers it assigned. The directory sees a gap and
   sets `gap_detected` for the instance when a later batch arrives — the
   honest signal that events were lost. Replay can reconcile the gap only
   if a durable transport retained the failed batch; HTTP did not.
-  Reusing the seqs instead would hide partial-delivery ambiguity (an
+  An HTTP retry re-sends the same batches under the same seqs. Giving
+  those seqs to different batches instead would hide partial-delivery ambiguity (an
   HTTP timeout after the coordinator applied the batch).
 - **`dropped_events` says how much was lost.** A `seq` numbers a batch,
   so a gap shows that something was lost, not how much. Every batch also
   carries `dropped_events`: the cumulative number of entries this
   incarnation's sink failed to deliver (a refused or undelivered Kafka
-  record, a failed HTTP post), read from `CacheEventSink.dropped_events`
-  when the batch is built. A loss is therefore reported by the next batch
-  that gets through. An HTTP request that timed out after the coordinator
-  applied it is counted too, so the number is an upper bound. The field is
+  record, an HTTP flush given up on), read from `CacheEventSink.dropped_events`
+  when the batch is built. A loss is therefore reported by the first batch
+  built after it; flushes already queued carry the older count, and the
+  `seq` gap flags the loss before then. An HTTP flush given up on after a timeout may
+  have been applied and is counted too, so the number is an upper bound. The field is
   optional on the wire (default `0`), so older emitters and trace files
   still parse.
 - **`incarnation` = server start time** (`int(time.time())` at
@@ -177,9 +192,11 @@ listener plumbing or a dedicated flush task:
   subscribes to `l1.eviction.loop_tick` (published continuously by the
   L1 eviction loop) as a flush pump, so a burst-ending tail (e.g. L2
   store completions) is delivered within one tick of the interval
-  elapsing instead of waiting for the next request. The sink posts
-  synchronously with a short timeout (a slow coordinator briefly
-  stalls the drain, bounded by the timeout). Overflow beyond the bus's
+  elapsing instead of waiting for the next request. Neither built-in
+  sink waits for the network inside `publish` (HTTP uses a bounded
+  background sender thread; Kafka hands records to the producer buffer),
+  so a slow coordinator does not stall other subscribers on the drain
+  thread. Overflow beyond the bus's
   bounded queue happens before the subscriber assigns `seq`, so it is
   logged by the bus but is not detectable as a gate sequence gap.
 - **Coupling.** The stream requires the bus: enabling
@@ -232,9 +249,9 @@ so HTTP-only deployments never load it.
   rate-limited warning), so the gate cannot detect the loss. A durable
   transport also cannot replay an event that never reached its producer;
   a local spool is separate future work.
-- **A Kafka declaration dropped after it was queued is not re-sent.** The
-  subscriber restores a capacity declaration only when `publish` raises.
-  When the producer drops it later, the coordinator lacks that
+- **A capacity declaration the Kafka producer drops later is not re-sent.**
+  The subscriber restores a declaration only when `publish` raises, and the
+  Kafka sink does not repeat one it queued. The coordinator then lacks that
   instance's capacity until the next declaration.
 - **The flush pump is coupled to the eviction loop's tick** — decouple
   it (e.g. a bus-owned periodic hook) so tail freshness does not depend
