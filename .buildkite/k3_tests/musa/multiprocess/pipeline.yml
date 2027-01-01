@@ -1,0 +1,53 @@
+# MUSA serving E2E. Uploaded by musa-mp-test.
+# All modes use the shared multiprocess harness.
+
+env:
+  HF_HUB_OFFLINE: "1"
+  LMCACHE_TRACK_USAGE: "false"
+  DEFAULT_MODEL: "/models/Qwen3-0.6B"
+  MODEL: "/models/Qwen3-0.6B"
+  SGLANG_MAX_TOTAL_TOKENS: "16384"
+  SGLANG_MEM_FRACTION_STATIC: "0.50"
+  MUSA_VISIBLE_DEVICES: "0"
+  TRANSFORMERS_OFFLINE: "1"
+
+x-musa-hw: &musa-hw
+  concurrency: 1
+  concurrency_group: "lmcache/musa-hardware-smoke"
+  agents: { queue: "MooreThreads" }
+
+steps:
+  - label: "MUSA {{matrix.inference_engine}} E2E"
+    <<: *musa-hw
+    command: |
+      case "{{matrix.inference_engine}}" in
+        vllm)
+          export LM_EVAL_VERIFY_MODE="samples"
+          ;;
+        sglang)
+          export LM_EVAL_VERIFY_MODE="score"
+          export SCORE_TOLERANCE="0.01"
+          export MUSA_E2E_STARTUP_TIMEOUT="900"
+          ;;
+        *)
+          echo "Unsupported inference engine: {{matrix.inference_engine}}" >&2
+          exit 1
+          ;;
+      esac
+      bash .buildkite/k3_tests/musa/run-in-container.sh \
+        "{{matrix.inference_engine}}-e2e"
+    matrix:
+      setup:
+        inference_engine:
+          - "vllm"
+          - "sglang"
+    timeout_in_minutes: 90
+    env:
+      MUSA_CI_ARTIFACT_DIR: "musa-ci-artifacts/{{matrix.inference_engine}}-e2e"
+      MUSA_MP_TEST_MODE: "lm_eval"
+      INFERENCE_ENGINE: "{{matrix.inference_engine}}"
+      VERIFY_LMCACHE_RETRIEVAL: "true"
+      LIMIT: "4"
+      NUM_CONCURRENT: "2"
+    artifact_paths:
+      - "musa-ci-artifacts/{{matrix.inference_engine}}-e2e/**/*"
