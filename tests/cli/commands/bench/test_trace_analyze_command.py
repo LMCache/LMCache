@@ -5,12 +5,15 @@
 from pathlib import Path
 import argparse
 import json
+import subprocess
+import sys
 
 # Third Party
 import pytest
 
 # First Party
 from lmcache.cli.commands.bench import BenchCommand
+from tests.import_utils import lmcache_subprocess_env
 
 FIXTURE = (
     Path(__file__).parents[3] / "tools" / "data" / "trace_formats" / "lmcache.jsonl"
@@ -47,14 +50,35 @@ def test_chunk_size_rejects_non_positive(
     assert "--chunk-size" in capsys.readouterr().err
 
 
-def test_end_to_end_writes_report_and_summary(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_end_to_end_ignores_extra_structured_attributes(tmp_path: Path) -> None:
+    lines = FIXTURE.read_text(encoding="utf-8").splitlines()
+    batch = json.loads(lines[0])
+    spans = batch["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    span = next(span for span in spans if span["name"] == "mp.request.trace")
+    span["attributes"].append(
+        {
+            "key": "example.context",
+            "value": {
+                "kvlistValue": {
+                    "values": [{"key": "source", "value": {"stringValue": "collector"}}]
+                }
+            },
+        }
+    )
+    lines[0] = json.dumps(batch)
+    trace = tmp_path / "enriched.jsonl"
+    trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
     html = tmp_path / "report.html"
-    args = _parse(
+    result = subprocess.run(
         [
+            sys.executable,
+            "-m",
+            "lmcache.cli.main",
+            "bench",
+            "trace-analyze",
             "-i",
-            str(FIXTURE),
+            str(trace),
             "--chunk-size",
             "4",
             "--capacity",
@@ -64,11 +88,17 @@ def test_end_to_end_writes_report_and_summary(
             str(html),
             "--format",
             "json",
-        ]
+        ],
+        cwd=tmp_path,
+        env=lmcache_subprocess_env(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
-    args.func(args)
+    assert result.returncode == 0, result.stderr
 
-    out = json.loads(capsys.readouterr().out)["metrics"]
+    out = json.loads(result.stdout)["metrics"]
     assert out["trace"]["requests"] == 4
     assert out["trace"]["total_tokens"] == 38
     rows = out["grid"]

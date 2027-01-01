@@ -216,7 +216,9 @@ def _lmcache_records(line: dict[str, Any]) -> Iterable[TraceRecord]:
 
     A line is an OTLP JSON export batch; the format is the MP server's
     ``mp.request.trace`` span with ``lmcache.model``, ``lmcache.input_ids``
-    and ``session_id``. Other spans in the batch are skipped.
+    and ``session_id``. Other spans in the batch are skipped. Only these three
+    attributes are decoded. Additional attributes are ignored, and decoding
+    errors on the three required attributes propagate.
     ``lmcache.input_ids`` is the OTLP integer array as emitted, or one JSON
     string of the same integers, which is how a collector ``transform``
     may carry it compactly; both decode to the same ids.
@@ -224,7 +226,11 @@ def _lmcache_records(line: dict[str, Any]) -> Iterable[TraceRecord]:
     for span in _iter_spans(line):
         if span.get("name") != TRACE_SPAN_NAME:
             continue
-        attrs = {a["key"]: _attribute_value(a["value"]) for a in span["attributes"]}
+        attrs = {
+            a["key"]: _attribute_value(a["value"])
+            for a in span["attributes"]
+            if a["key"] in ("lmcache.input_ids", "lmcache.model", "session_id")
+        }
         ids = attrs["lmcache.input_ids"]
         if isinstance(ids, str):
             ids = json.loads(ids)
@@ -262,6 +268,10 @@ def _dynamo_records(line: dict[str, Any]) -> Iterable[TraceRecord]:
     per token) and results are an estimate. Other records, and the marker
     Dynamo sends without the request when a record is over its size limit,
     are skipped.
+
+    In the Dynamo scope, only ``event_type``, ``payload``, ``model`` and ``rid``
+    are decoded before filtering by event type. Additional attributes are
+    ignored, and decoding errors on the selected attributes propagate.
     """
     for resource_logs in line.get("resourceLogs", []):
         for scope_logs in resource_logs.get("scopeLogs", []):
@@ -269,7 +279,9 @@ def _dynamo_records(line: dict[str, Any]) -> Iterable[TraceRecord]:
                 continue
             for log in scope_logs.get("logRecords", []):
                 attrs = {
-                    a["key"]: _attribute_value(a["value"]) for a in log["attributes"]
+                    a["key"]: _attribute_value(a["value"])
+                    for a in log["attributes"]
+                    if a["key"] in ("event_type", "payload", "model", "rid")
                 }
                 if attrs["event_type"] != "request_payload":
                     continue
