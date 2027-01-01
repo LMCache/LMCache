@@ -1763,3 +1763,29 @@ def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
     else:
         assert values == {2.0}
         assert forward_was_done
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_cache_miss_stores_only_when_scheduler_healthy(
+    mock_io: SimpleNamespace, available: bool
+) -> None:
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.lazy_offload": False},
+        )
+    )
+    mock_io.scheduler.is_healthy = available
+    connector = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    connector.bind_gpu_block_pool(mock_io.pool)
+    request = _request()
+    try:
+        assert connector.get_num_new_matched_tokens(request, 0) == (0, False)
+        connector.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: ([0, 1, 2],)), 0
+        )
+        metadata = connector.build_connector_meta(_schedule(num_tokens=12, new=True))
+        assert bool(metadata.requests) is available
+    finally:
+        connector.shutdown()
