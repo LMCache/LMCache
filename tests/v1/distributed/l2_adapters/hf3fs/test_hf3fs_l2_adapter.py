@@ -22,6 +22,7 @@ Runtime test gating:
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import patch
 import os
 import shutil
 import time
@@ -740,6 +741,65 @@ class TestHf3fsShardDirsConfig:
 
 
 # =============================================================================
+# Capacity Config Tests (no C++ extension)
+# =============================================================================
+
+
+class TestHf3fsCapacityConfig:
+    """Tests for Hf3fsL2AdapterConfig.max_capacity_gb.
+
+    ``max_capacity_gb`` only declares capacity for usage accounting;
+    watermark eviction runs only when the adapter spec also carries an
+    ``eviction`` block.
+    """
+
+    def _make_config_dict(self, tmp_path: Any, **extra: Any) -> dict[str, Any]:
+        """Build a base config dict with valid paths and apply overrides."""
+        bp = tmp_path / "path1"
+        bp.mkdir()
+        d: dict[str, Any] = {
+            "mount_point": str(tmp_path),
+            "base_paths": str(bp),
+            "num_workers": 4,
+        }
+        d.update(extra)
+        return d
+
+    def test_default_capacity_is_zero(self, tmp_path: Any) -> None:
+        """Default max_capacity_gb is 0 (capacity accounting disabled)."""
+        config = Hf3fsL2AdapterConfig.from_dict(self._make_config_dict(tmp_path))
+        assert config.max_capacity_gb == 0
+
+    def test_capacity_without_eviction_warns(self, tmp_path: Any) -> None:
+        """Declaring capacity without an eviction block logs a warning."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters import hf3fs_l2_adapter
+
+        with patch.object(hf3fs_l2_adapter.logger, "warning") as warn:
+            config = Hf3fsL2AdapterConfig.from_dict(
+                self._make_config_dict(tmp_path, max_capacity_gb=500)
+            )
+        assert config.max_capacity_gb == 500
+        assert len(warn.call_args_list) == 1
+        msg = warn.call_args_list[0][0][0] % warn.call_args_list[0][0][1:]
+        assert "eviction" in msg
+        assert "500" in msg
+
+    def test_negative_capacity_raises_value_error(self, tmp_path: Any) -> None:
+        """A negative max_capacity_gb raises ValueError."""
+        with pytest.raises(ValueError, match="max_capacity_gb"):
+            Hf3fsL2AdapterConfig.from_dict(
+                self._make_config_dict(tmp_path, max_capacity_gb=-1)
+            )
+
+    def test_help_includes_capacity(self) -> None:
+        """help() documents the max_capacity_gb field."""
+        help_text = Hf3fsL2AdapterConfig.help()
+        assert "max_capacity_gb" in help_text
+        assert "eviction" in help_text
+
+
+# =============================================================================
 # Factory Tests
 # =============================================================================
 
@@ -1409,3 +1469,205 @@ class TestHf3fsL2AdapterIntegration:
 
         # Batch delete
         hf3fs_l2_adapter.delete(keys)
+
+
+# =============================================================================
+# Watermark Eviction Tests (require C++ extension + 3FS cluster)
+# =============================================================================
+
+_GIB = 1024**3
+_OBJ_BYTES = 4096  # create_memory_obj(1024) -> 1024 float32 values
+
+
+@requires_hf3fs_cluster
+class TestHf3fsEviction:
+    """Watermark eviction via declared capacity.
+
+    Covers the contract added by ``max_capacity_gb``: usage accounting
+    against the declared capacity, delete-driven usage decay, and the
+    ``L2EvictionController`` triggering LRU eviction above the watermark.
+    """
+
+    @pytest.fixture
+    def make_capacity_adapter(self):
+        """Factory fixture: wrap a client in a capacity-declaring adapter.
+
+        Usage accounting starts at zero and counts only the stores issued
+        by this process. ``capacity_bytes`` must be a power of two so the
+        GiB round-trip (float division then int multiplication) is exact.
+
+        Every adapter built here is closed on teardown (``close`` also
+        closes its underlying client, whose ``close`` is idempotent).
+        """
+        adapters: list[Any] = []
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
+            NativeConnectorL2Adapter,
+        )
+
+        def _build(client, capacity_bytes: int):
+            adapter = NativeConnectorL2Adapter(
+                client,
+                _MEMORY_TAGS,
+                type_name="Hf3fsL2Adapter",
+                max_capacity_gb=capacity_bytes / _GIB,
+            )
+            adapters.append(adapter)
+            return adapter
+
+        yield _build
+        for adapter in adapters:
+            adapter.close()
+
+    @pytest.fixture
+    def make_eviction_state(self):
+        """Factory fixture: build a controller + per-adapter state.
+
+        The controller is never started: tests drive one synchronous
+        eviction pass via ``_check_and_evict`` (the production loop calls
+        it from a 1s-periodic thread, which would add timing flakiness).
+        """
+        # First Party
+        from lmcache.v1.distributed.config import EvictionConfig
+        from lmcache.v1.distributed.storage_controllers.eviction_controller import (
+            L2AdapterEvictionState,
+            L2EvictionController,
+        )
+
+        def _build(adapter):
+            state = L2AdapterEvictionState(
+                adapter_id=0,
+                adapter=adapter,
+                eviction_config=EvictionConfig(
+                    eviction_policy="LRU",
+                    # 8 objs x 4 KiB = 32 KiB; against 1 MiB capacity that is
+                    # 0.03125, which must exceed the watermark to trigger.
+                    trigger_watermark=0.01,
+                    eviction_ratio=0.5,
+                ),
+            )
+            controller = L2EvictionController([state])
+            return state, controller
+
+        return _build
+
+    def _store_one_by_one(self, adapter, keys):
+        """Store each key in its own batch so LRU order == store order."""
+        for key in keys:
+            adapter.submit_store_task([key], [create_memory_obj(1024)])
+            _wait_for_store(adapter)
+
+    def _assert_exists_map(self, adapter, keys, expected: list[bool]):
+        """Assert each key's existence against the expected lookup bitmap.
+
+        Runs a single lookup-and-lock over ``keys`` and verifies bit ``i``
+        equals ``expected[i]``, then unlocks only the keys that were found
+        (lookup_and_lock locks its hits).
+        """
+        lookup_task_id = adapter.submit_lookup_and_lock_task(keys, {0: _EMPTY_LAYOUT})
+        _wait_for_lookup(adapter)
+        bitmap = adapter.query_lookup_and_lock_result(lookup_task_id)
+        assert bitmap is not None
+        assert len(expected) == len(keys)
+        present = [key for i, key in enumerate(keys) if bitmap.test(i)]
+        if present:
+            adapter.submit_unlock(present)
+        for i in range(len(keys)):
+            assert bitmap.test(i) == expected[i]
+
+    def _assert_exists(self, adapter, keys, expected: bool):
+        """Assert every key exists (or is absent) on the backend.
+
+        Lookup does not fire the LRU touch notification (only load does),
+        so existence checks cannot disturb the policy ordering under test.
+        """
+        self._assert_exists_map(adapter, keys, [expected] * len(keys))
+
+    def _wait_for_touch(self, state, protected_key, timeout: float = 10.0):
+        """Wait until a load-access notification has reached the eviction policy.
+
+        Polls the policy's non-mutating victim pre-selection: after a load
+        touches ``protected_key`` it must no longer be the global LRU victim.
+        Deterministic — no arbitrary sleep.
+        """
+        start = os.times().elapsed if hasattr(os, "times") else 0
+        while True:
+            elapsed = os.times().elapsed if hasattr(os, "times") else 0
+            if elapsed - start > timeout:
+                raise TimeoutError(
+                    f"Timed out waiting for access notification on {protected_key}"
+                )
+            victims = state.eviction_policy.get_eviction_candidates(1)
+            if victims and victims[0] != protected_key:
+                return
+            time.sleep(0.1)
+
+    def test_store_usage_and_delete_reach_zero(
+        self, hf3fs_native_client, make_capacity_adapter
+    ):
+        """Storing drives usage up against capacity; delete returns it to zero."""
+        capacity_bytes = 1024 * 1024  # 1 MiB
+        adapter = make_capacity_adapter(hf3fs_native_client[0], capacity_bytes)
+        assert adapter.supports_global_eviction
+
+        keys = [create_object_key(5000 + i) for i in range(4)]
+        self._store_one_by_one(adapter, keys)
+
+        usage = adapter.get_usage()
+        expected_used = 4 * _OBJ_BYTES
+        assert usage.total_capacity_bytes == capacity_bytes
+        assert usage.total_bytes_used == expected_used
+        assert abs(usage.usage_fraction - expected_used / capacity_bytes) < 1e-6
+        self._assert_exists(adapter, keys, True)
+
+        adapter.delete(keys)
+
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == 0
+        assert usage.usage_fraction == 0.0
+        self._assert_exists(adapter, keys, False)
+
+    def test_watermark_eviction_via_controller(
+        self, hf3fs_native_client, make_capacity_adapter, make_eviction_state
+    ):
+        """Above the watermark, the controller evicts the oldest half."""
+        adapter = make_capacity_adapter(hf3fs_native_client[0], 1024 * 1024)
+        state, controller = make_eviction_state(adapter)
+
+        keys = [create_object_key(5200 + i) for i in range(8)]
+        self._store_one_by_one(adapter, keys)
+        assert adapter.get_usage().usage_fraction > 0.01
+
+        controller._check_and_evict(state)
+
+        # LRU order == store order: the oldest half is evicted, the
+        # newest half survives both on the backend and in accounting.
+        self._assert_exists_map(adapter, keys, [False] * 4 + [True] * 4)
+        assert adapter.get_usage().total_bytes_used == 4 * _OBJ_BYTES
+
+    def test_load_touch_protects_key_from_eviction(
+        self, hf3fs_native_client, make_capacity_adapter, make_eviction_state
+    ):
+        """A loaded (touched) key moves to MRU and survives eviction."""
+        adapter = make_capacity_adapter(hf3fs_native_client[0], 1024 * 1024)
+        state, controller = make_eviction_state(adapter)
+
+        keys = [create_object_key(5300 + i) for i in range(8)]
+        self._store_one_by_one(adapter, keys)
+
+        # Touch the oldest key via a load; the demux thread fires
+        # _notify_keys_accessed on load completion, moving the key to the
+        # MRU end of the LRU order.
+        load_obj = create_memory_obj(1024)
+        load_task_id = adapter.submit_load_task([keys[0]], [load_obj])
+        _wait_for_load(adapter)
+        assert adapter.query_load_result(load_task_id) is not None
+        # Wait until the access notification has actually reached the
+        # policy (the demux fires it just after recording the load), so
+        # eviction runs against the updated LRU order.
+        self._wait_for_touch(state, keys[0])
+
+        controller._check_and_evict(state)
+
+        # The touched key survives; the next-oldest four are evicted.
+        self._assert_exists_map(adapter, keys, [True] + [False] * 4 + [True] * 3)

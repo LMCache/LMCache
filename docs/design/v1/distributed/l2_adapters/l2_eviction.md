@@ -187,11 +187,11 @@ To support eviction in a new adapter:
 1. **Call `super().__init__()`** in the adapter's `__init__`. This initializes
    the listener list from the base class.
 
-2. **Fire `_notify_keys_stored(keys)`** after keys are durably written to L2
+2. **Fire `_notify_keys_stored(keys, sizes)`** after keys are durably written to L2
    storage (e.g., after a store task completes).
 
-3. **Fire `_notify_keys_deleted(keys)`** after keys are removed by a
-   `delete()` request. Fire for every key that is no longer in storage, including keys
+3. **Fire `_notify_keys_deleted(keys, sizes)`** inside `delete()` after keys are
+   removed. Fire for every key that is no longer in storage, including keys
    the backend reports as not found (another instance sharing the storage may
    have deleted them): the policy keeps selecting a key it still tracks. Skip
    keys skipped due to pinning and keys whose delete failed.
@@ -221,6 +221,7 @@ capacity) can omit steps 2–6 and rely on the base class no-op defaults.
 | `RawBlockL2Adapter`        | ✓ (skips locked) | ✓ | stored, accessed, deleted |
 | `FSL2Adapter`              | ✓ (best-effort) | total only (no max cap) | stored, accessed, deleted |
 | `NativeConnectorL2Adapter` | ✓ (via `submit_batch_delete`; skips keys a borrowed view holds) | ✓ (client-side, requires `max_capacity_gb`) | stored, deleted |
+| `Hf3fsL2Adapter`           | ✓ (via `do_single_delete_result()`) | ✓ (client-side; starts at zero; no restart recovery) | stored, accessed, deleted |
 
 **Note on `NativeConnectorL2Adapter`:** Eviction support requires two things:
 
@@ -233,6 +234,13 @@ capacity) can omit steps 2–6 and rely on the base class no-op defaults.
 2. The adapter must be configured with `max_capacity_gb > 0` to enable client-side
    size tracking for `get_usage()`. Without it, `get_usage()` returns `(-1, -1)` and
    the eviction controller will not trigger.
+
+**Note on the `Hf3fsL2Adapter` config:** Restart recovery is **not supported**. Usage
+accounting starts at zero for every process: the connector performs no usage
+scan, and `.data` files left by previous runs are invisible to eviction (not
+charged, never picked as victims) until this process rewrites or deletes them.
+`max_capacity_gb > 0` still declares capacity and drives usage accounting for
+objects stored by the current process.
 
 **Note on `FSL2Adapter`:** `delete()` and the listener events are implemented, so
 the base class tracks `total_bytes_used` from the store / delete notifications.

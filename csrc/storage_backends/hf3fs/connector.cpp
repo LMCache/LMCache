@@ -97,18 +97,24 @@ Hf3fsConnector::Hf3fsConnector(std::string mount_point, std::string base_paths,
   }
 
   if (buffer_enabled_) {
-    fprintf(stderr, "[LMCache HF3FS] Buffer enabled, begin scan...\n");
+    fprintf(stderr,
+            "[LMCache HF3FS] Startup scan enabled (key buffer),"
+            " begin scan...\n");
     auto t0 = std::chrono::high_resolution_clock::now();
-    scan_and_build_buffer_();
+    // A single pass gathers key-buffer entries.
+    const size_t skipped_names = scan_existing_keys();
     auto t1 = std::chrono::high_resolution_clock::now();
     auto elapsed_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+    // ``skipped_names`` counts .data files whose name cannot be turned back
+    // into a key -- the long-name fallback ("l-<sha256>.data") in particular.
     fprintf(stderr,
-            "[LMCache HF3FS] End of scan, scanned %zu keys from %zu "
-            "base_path(s), elapsed %ld ms\n",
-            key_buffer_.size(), base_paths_.size(), elapsed_ms);
+            "[LMCache HF3FS] End of scan, scanned %zu keys from"
+            " %zu base_path(s), skipped %zu undecodable name(s),"
+            " elapsed %ld ms\n",
+            key_buffer_.size(), base_paths_.size(), skipped_names, elapsed_ms);
   } else {
-    fprintf(stderr, "[LMCache HF3FS] Buffer disabled\n");
+    fprintf(stderr, "[LMCache HF3FS] Startup scan disabled, skipped\n");
   }
 
   // IMPORTANT: start worker threads at the END of the constructor
@@ -651,20 +657,25 @@ DeleteResult Hf3fsConnector::do_single_delete_result(WorkerHf3fsConn& conn,
 }
 
 /**
- * Scan all base_paths in parallel and populate the key buffer.
+ * Scan all base_paths in parallel, populating the key buffer.
  *
  * The scan roots are the base paths, or with ``shard_dirs_`` the first-level
- * shard directories under every base path. Splits the roots into
- * num_workers_ contiguous slices (bounded by the number of roots). Each
- * thread scans one slice of directories into a
- * private local_set to avoid contention, then all local_sets are merged into
- * key_buffer_ in a single-threaded pass.
+ * shard directories under every base path. Each thread scans one slice of
+ * directories into a private local set to avoid contention,
+ * then all local sets are merged into a global set in a single-threaded pass.
+ *
+ * The scan is gated on buffer_enabled_: filenames are gathered into
+ * ``key_buffer_``.
  *
  * Called from the constructor (single-threaded, before workers start).
+ *
+ * @return the number of ".data" files whose filename could not be turned back
+ *   into a wire key (foreign files and the irreversible "l-<sha256>.data"
+ *   long-name fallback).
  */
-void Hf3fsConnector::scan_and_build_buffer_() {
+size_t Hf3fsConnector::scan_existing_keys() {
   if (base_paths_.empty()) {
-    return;
+    return 0;
   }
 
   // With sharding, the first-level shard directories are the unit of work so
@@ -684,7 +695,7 @@ void Hf3fsConnector::scan_and_build_buffer_() {
     scan_roots = base_paths_;
   }
   if (scan_roots.empty()) {
-    return;
+    return 0;
   }
 
   int num_workers = std::min(num_workers_, static_cast<int>(scan_roots.size()));
@@ -695,6 +706,8 @@ void Hf3fsConnector::scan_and_build_buffer_() {
   std::vector<std::thread> threads;
   threads.reserve(static_cast<size_t>(num_workers));
   std::vector<std::unordered_set<std::string>> local_sets(num_workers);
+  // Per-thread count of ".data" files whose name is not reversible to a key.
+  std::vector<size_t> local_skipped(num_workers, 0);
 
   for (int i = 0; i < num_workers; ++i) {
     // slice sizes differ by at most one.
@@ -704,11 +717,11 @@ void Hf3fsConnector::scan_and_build_buffer_() {
                  static_cast<size_t>(num_workers);
 
     threads.emplace_back(
-        &Hf3fsConnector::buffer_scan_worker_, this,
+        &Hf3fsConnector::scan_workers_, this,
         std::vector<std::string>(
             scan_roots.begin() + static_cast<std::ptrdiff_t>(start),
             scan_roots.begin() + static_cast<std::ptrdiff_t>(end)),
-        std::ref(local_sets[i]));
+        std::ref(local_sets[i]), std::ref(local_skipped[i]));
   }
 
   for (auto& t : threads) {
@@ -718,38 +731,56 @@ void Hf3fsConnector::scan_and_build_buffer_() {
   }
 
   // Single-threaded merge -- no contention
-  for (int i = 0; i < num_workers; ++i) {
-    for (const auto& key : local_sets[i]) {
-      key_buffer_.Insert(key);
+  if (buffer_enabled_) {
+    for (int i = 0; i < num_workers; ++i) {
+      for (const auto& key : local_sets[i]) {
+        key_buffer_.Insert(key);
+      }
     }
   }
+
+  size_t skipped = 0;
+  for (size_t count : local_skipped) {
+    skipped += count;
+  }
+  return skipped;
 }
 
 /**
  * Scan the given directories and recover keys from .data filenames.
  *
- * This keeps directory traversal local to the connector; the per-file mapping
- * from filename to the original wire key is delegated to the shared
- * ``keys.h::filename_to_key`` (the inverse of ``keys.h::key_to_filename``),
- * so the on-disk encoding stays consistent with the fs_native connector.
+ * This keeps directory traversal local to the connector; the per-file
+ * mapping from filename to the original wire key is delegated to the
+ * shared ``keys.h::filename_to_key`` (the inverse of
+ * ``keys.h::key_to_filename``).
  *
  * Without sharding, each root is a base path holding the .data files. With
  * sharding, each root is a first-level shard directory and the .data files
  * live one level below it. Every regular ".data" file that decodes to a
- * well-formed key is inserted into the provided local set.
+ * well-formed key is inserted into the local set.
  *
- * Called from worker threads spawned in scan_and_build_buffer_().
+ * Called from worker threads spawned in scan_existing_keys().
  *
  * @param scan_roots Base paths, or first-level shard directories
  * @param local_set Set to populate with recovered keys
+ * @param local_skipped Incremented for every ".data" file whose name cannot be
+ *   reversed into a wire key, so the caller can report them
  */
-void Hf3fsConnector::buffer_scan_worker_(
-    const std::vector<std::string>& scan_roots,
-    std::unordered_set<std::string>& local_set) {
+void Hf3fsConnector::scan_workers_(const std::vector<std::string>& scan_roots,
+                                   std::unordered_set<std::string>& local_set,
+                                   size_t& local_skipped) {
   std::error_code ec;
   auto scan_files = [&](const std::filesystem::path& directory) {
-    for (const auto& entry :
-         std::filesystem::directory_iterator(directory, ec)) {
+    std::error_code dir_ec;
+    std::filesystem::directory_iterator it(directory, dir_ec);
+    if (dir_ec) {
+      // A directory that cannot be opened contributes nothing to the scan.
+      const std::string path = directory.string();
+      fprintf(stderr, "[LMCache HF3FS] Startup scan: cannot open %s: %s\n",
+              path.c_str(), dir_ec.message().c_str());
+      return;
+    }
+    for (const auto& entry : it) {
       if (!entry.is_regular_file(ec)) {
         continue;
       }
@@ -760,8 +791,21 @@ void Hf3fsConnector::buffer_scan_worker_(
       // built from the key and delete removes it by key, so a skipped name is
       // neither hidden from lookups nor unreclaimable.
       std::string recovered = filename_to_key(filename);
-      if (!recovered.empty()) {
-        local_set.insert(std::move(recovered));
+      if (recovered.empty()) {
+        // Count only names that look like our own data files; a foreign file
+        // dropped into a shared directory is not a name we lost. Spelled
+        // without ends_with(): this extension builds at -std=c++17.
+        const std::string ext(FILE_EXT);
+        if (filename.size() >= ext.size() &&
+            filename.compare(filename.size() - ext.size(), ext.size(), ext) ==
+                0) {
+          ++local_skipped;
+        }
+        continue;
+      }
+
+      if (buffer_enabled_) {
+        local_set.insert(recovered);
       }
     }
   };
@@ -771,7 +815,14 @@ void Hf3fsConnector::buffer_scan_worker_(
       scan_files(root);
       continue;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+    std::error_code root_ec;
+    std::filesystem::directory_iterator root_it(root, root_ec);
+    if (root_ec) {
+      fprintf(stderr, "[LMCache HF3FS] Startup scan: cannot open %s: %s\n",
+              root.c_str(), root_ec.message().c_str());
+      continue;
+    }
+    for (const auto& entry : root_it) {
       if (entry.is_directory(ec)) {
         scan_files(entry.path());
       }
