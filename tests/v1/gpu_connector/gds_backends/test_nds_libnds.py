@@ -265,6 +265,20 @@ class TestBlockingIO:
         assert ctypes.addressof(reap_ctx.contents) == ctypes.addressof(ctx.contents)
         assert (min_nr, max_nr, timeout) == (1, 1, None)
 
+    @pytest.mark.parametrize("completed_bytes", [4096, 2048])
+    def test_io_returns_positive_completion_byte_count(
+        self,
+        lib: OpenEulerNDSLibrary,
+        fake_cdll: _FakeCDLL,
+        completed_bytes: int,
+    ) -> None:
+        fake_cdll.completion_res = completed_bytes
+        lib.register_stream(7)
+        assert (
+            lib._io(lib._stream_ctxs[7], 3, 0x1000, 4096, 0, 0, False)
+            == completed_bytes
+        )
+
     def test_io_raises_on_negative_completion(
         self, lib: OpenEulerNDSLibrary, fake_cdll: _FakeCDLL
     ) -> None:
