@@ -2,6 +2,7 @@
 
 use std::os::unix::io::RawFd;
 
+use crate::blkio_device::BlkioSession;
 use crate::error::DeviceError;
 use crate::posix::{pread_into, pwrite_from_ptr, FdGuard};
 
@@ -10,21 +11,38 @@ use crate::posix::{pread_into, pwrite_from_ptr, FdGuard};
 /// This type owns the descriptor and cached size but knows nothing about
 /// Python. The PyO3 `RawBlockDevice` is the adapter around it; io_uring stays
 /// in the adapter until Phase 2b.
+///
+/// A device is backed either by a POSIX descriptor or, for
+/// `io_engine="libblkio"`, by a libblkio session that owns its own connection
+/// to the device. `read`/`write`/`close` dispatch to whichever is present.
 pub(crate) struct Device {
-    fd: FdGuard,
+    fd: Option<FdGuard>,
+    blkio: Option<BlkioSession>,
     size: u64,
 }
 
 impl Device {
     pub(crate) fn new(fd: RawFd, size: u64) -> Self {
         Self {
-            fd: FdGuard::new(fd),
+            fd: Some(FdGuard::new(fd)),
+            blkio: None,
             size,
         }
     }
 
+    /// Wrap an open libblkio session; the device has no POSIX descriptor.
+    #[cfg(feature = "blkio")]
+    pub(crate) fn from_blkio(session: BlkioSession, size: u64) -> Self {
+        Self {
+            fd: None,
+            blkio: Some(session),
+            size,
+        }
+    }
+
+    /// Return the POSIX descriptor, or -1 for a libblkio-backed device.
     pub(crate) fn fd(&self) -> RawFd {
-        self.fd.fd()
+        self.fd.as_ref().map_or(-1, FdGuard::fd)
     }
 
     pub(crate) fn size(&self) -> u64 {
@@ -43,6 +61,10 @@ impl Device {
         dst: *mut u8,
         len: usize,
     ) -> Result<(), DeviceError> {
+        #[cfg(feature = "blkio")]
+        if let Some(session) = &self.blkio {
+            return session.do_aligned_io(true, offset, dst, len);
+        }
         unsafe { pread_into(self.fd(), offset, dst, len) }
     }
 
@@ -58,10 +80,20 @@ impl Device {
         src: *const u8,
         len: usize,
     ) -> Result<(), DeviceError> {
+        #[cfg(feature = "blkio")]
+        if let Some(session) = &self.blkio {
+            return session.do_aligned_io(false, offset, src as *mut u8, len);
+        }
         unsafe { pwrite_from_ptr(self.fd(), offset, src, len) }
     }
 
+    /// Release the descriptor or libblkio session. Idempotent.
     pub(crate) fn close(&mut self) -> Result<(), DeviceError> {
-        self.fd.close()
+        // Dropping the session destroys the libblkio instance.
+        self.blkio = None;
+        match self.fd.as_mut() {
+            Some(fd) => fd.close(),
+            None => Ok(()),
+        }
     }
 }

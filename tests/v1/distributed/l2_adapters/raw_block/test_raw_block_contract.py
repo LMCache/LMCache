@@ -99,6 +99,7 @@ class TestConstructorContract:
             "alignment",
             "io_engine",
             "iouring_queue_depth",
+            "blkio_driver",
         ]
         assert params["path"].default is inspect.Parameter.empty
         assert params["writable"].default is inspect.Parameter.empty
@@ -107,6 +108,7 @@ class TestConstructorContract:
         assert params["use_uring_cmd"].default is False
         assert params["alignment"].default == 4096
         assert params["io_engine"].default is None
+        assert params["blkio_driver"].default is None
 
     def test_public_methods_are_stable(self) -> None:
         methods = {n for n in dir(RawBlockDevice) if not n.startswith("_")}
@@ -135,7 +137,8 @@ class TestConstructorContract:
     def test_unknown_io_engine_is_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(
             ValueError,
-            match="io_engine must be one of posix, io_uring; got bogus",
+            # ``libblkio`` is listed only when built with ``--features blkio``.
+            match=r"io_engine must be one of posix, io_uring(, libblkio)?; got bogus",
         ):
             _device(make_raw_block_file(tmp_path), io_engine="bogus")
 
