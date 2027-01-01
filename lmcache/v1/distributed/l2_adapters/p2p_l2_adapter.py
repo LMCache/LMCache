@@ -388,9 +388,7 @@ class PeerL2AdapterBase(L2AdapterInterface):
         self._closed = False
 
         with ExitStack() as resources:
-            self._req_client: P2PClient = P2PClient(
-                config.peer_mq_server_url,
-            )
+            self._req_client: P2PClient = self._create_peer_client()
             resources.callback(self._req_client.close)
             self._health = _PeerHealth(
                 config.peer_mq_server_url, self._req_client.probe
@@ -607,6 +605,10 @@ class PeerL2AdapterBase(L2AdapterInterface):
         and drain reads. If it raises, ``close`` leaves the adapter open,
         with its RPC resources, so teardown can be retried.
         """
+
+    def _create_peer_client(self) -> P2PClient:
+        """Return the client for the peer's lookup, unlock and write RPCs."""
+        return P2PClient(self._config.peer_mq_server_url)
 
     def _on_lookup_ack(self, task_id: L2TaskId, future: MessagingFuture[int]) -> None:
         """Record the peer task id and chain the result query.
