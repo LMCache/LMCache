@@ -8,6 +8,28 @@ server.  Arguments are grouped by the config module that defines them.
    :local:
    :depth: 2
 
+Full collections in standalone MP servers
+-----------------------------------------
+
+On GIL-enabled CPython 3.14.11 with automatic GC enabled, an unfrozen heap
+and the default thresholds of (2000, 10, 10), standalone server commands
+observe the cost of full collections. Set ``LMCACHE_MP_GC_PACING=0``
+before starting the server to opt out. Embedded servers keep the caller's
+policy.
+
+When two full collections finish within 90 seconds, each takes at least
+250 ms, and each reclaims fewer than 1024 objects with no uncollectable
+garbage, the server raises only the third threshold to 512. Young collections
+and explicit collections still run. A qualifying full collection renews the
+60-second observation window. The first young collection after the window,
+a quick full collection or a collection that finds substantial garbage
+restores the threshold. Shutdown also restores the threshold when the server
+still owns it.
+
+Full collections can still block requests. Delaying a sweep can retain cycles
+longer. Compare process memory and high-percentile latency before enabling this
+policy across a deployment.
+
 Per-request LMCache configuration
 ---------------------------------
 
