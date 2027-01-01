@@ -1,12 +1,13 @@
 # Cache Policy Interface
 
-`lmcache/v1/distributed/cache_policy/`: `actions.py`, `view.py`, `policy.py`.
-`CacheEvent` and `MemoryTags` are in `lmcache/v1/distributed/api.py`.
+`lmcache/v1/distributed/cache_policy/`: `actions.py`, `view.py`, `policy.py`,
+`default_policy.py`. `CacheEvent` and `MemoryTags` are in
+`lmcache/v1/distributed/api.py`.
 
 The types of the unified cache policy: the view a policy reads, the actions it
-returns and the events it receives. This module only defines them. No
-controller asks a `CachePolicy` yet; the lookup, write, store, load and
-eviction stages move to it one at a time (see
+returns and the events it receives; and the eviction decision of the default
+policy. No controller asks a `CachePolicy` yet; the lookup, write, store, load
+and eviction stages move to it one at a time (see
 [#6958](https://github.com/LMCache/LMCache/issues/6958)).
 
 ## Why
@@ -162,9 +163,45 @@ CacheEvent(type, location, keys, sizes)
   `CacheEventBatch` has the same `CacheEventType`. `RESERVE` stays inside the
   server, so a batch of that type is rejected.
 
+## The default policy
+
+`DefaultCachePolicy(view)` decides evictions; its other decisions raise. It
+follows the rules of `L1EvictionController` and `L2EvictionController`:
+
+| Question | Rule |
+|---|---|
+| When is a location evicted? | `used_bytes / capacity_bytes` is at or above `trigger_watermark`; never when `capacity_bytes` is `0` |
+| How much? | `eviction_ratio` of its keys, at least one |
+| In which order? | that of `eviction_policy` (`LRU`, `FIFO`, `ARC`), kept by the classes in `eviction_policy/` |
+| By whose settings? | its own: `L1ManagerConfig.eviction` or `L2AdapterConfigBase.eviction_config`. With `noop` or without settings it is never evicted |
+
+`IsolatedLRU` is rejected when the policy is built: it evicts by tenant quota,
+and a policy knows no quotas.
+
+**Locked keys.** `L1EvictionController` skips a locked key while it picks. A
+policy cannot see locks, and naming the oldest keys on every tick would evict
+nothing for as long as those are locked. So it steps over a key that an L1
+refused, until the key's next event, until the L1 is below its watermark, or
+until no other key is left. Ten keys, ratio 0.3, keys 0 to 3 locked:
+
+| Tick | Named | Deleted |
+|---|---|---|
+| 1 | 0, 1, 2 | none |
+| 2 | 3, 4, 5 | 4, 5 |
+| 3 | 6, 7 | 6, 7 |
+
+This relies on an L1 finishing a `Delete` before the next tick asks: a key
+without a `DELETE` event was then refused. An L2 only submits a delete, so
+there the policy names the same keys until their `DELETE` events arrive, as
+`L2EvictionController` does.
+
+**What the view must report.** For an L1, `status` is `get_memory_usage()`,
+which the controller compares with the watermark today. On the lazy tier its
+total is the memory allocated so far, not the configured size.
+
 ## Not in this module yet
 
-- The server's policy class, built by `StorageManager` from a `CacheView`
-  and its `params`.
+- The other decisions of the default policy, and its `params`.
+- Building the policy in `StorageManager` and sending it events.
 - The helpers that turn actions into each controller's plan.
 - Selecting a policy (`--cache-policy`, `--cache-policy-params`).
