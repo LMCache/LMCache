@@ -9,6 +9,7 @@ extension is not available.
 
 # Standard
 from typing import Any, cast
+from unittest.mock import Mock
 from uuid import uuid4
 import os
 import select
@@ -363,18 +364,47 @@ class TestMooncakeStoreRegistration:
         name = get_type_name_for_config(config)
         assert name == "mooncake_store"
 
-    def test_factory_raises_without_extension(self):
-        """Factory should raise RuntimeError when C++ extension
-        is not available."""
-        if _native_mooncake_available():
-            pytest.skip("C++ Mooncake extension is available")
-
+    @pytest.mark.parametrize("entry_point", ["factory", "l1_requirements"])
+    @pytest.mark.parametrize(
+        "load_error",
+        [
+            ModuleNotFoundError(
+                "No module named 'lmcache.lmcache_mooncake'",
+                name="lmcache.lmcache_mooncake",
+            ),
+            ImportError("libmooncake_store.so: cannot open shared object file"),
+            ImportError("lmcache_mooncake.so: undefined symbol: mooncake_client"),
+        ],
+        ids=["missing-extension", "missing-library", "undefined-symbol"],
+    )
+    def test_extension_load_failure_is_actionable(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        entry_point: str,
+        load_error: ImportError,
+    ) -> None:
+        """Both startup paths retain the loader error and explain how to rebuild."""
+        monkeypatch.setattr(
+            mooncake_store_module, "import_module", Mock(side_effect=load_error)
+        )
         config = MooncakeStoreL2AdapterConfig(
             setup_config={"local_hostname": "localhost"},
             num_workers=2,
         )
-        with pytest.raises(RuntimeError, match="Mooncake"):
-            create_l2_adapter_from_registry(config)
+        with pytest.raises(RuntimeError, match="Mooncake") as exc_info:
+            if entry_point == "factory":
+                create_l2_adapter_from_registry(config)
+            else:
+                _ = config.l1_requirements
+
+        message = str(exc_info.value)
+        assert str(load_error) in message
+        assert "BUILD_MOONCAKE=1" in message
+        assert "MOONCAKE_INCLUDE_DIR=" in message
+        assert "MOONCAKE_LIB_DIR=" in message
+        assert "--no-build-isolation" in message
+        assert "https://docs.lmcache.ai/mp/l2_storage/mooncake_store.html" in message
+        assert exc_info.value.__cause__ is load_error
 
 
 def _install_fake_mooncake_extension(

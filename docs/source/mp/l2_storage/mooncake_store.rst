@@ -18,7 +18,13 @@ enable it:
 
 .. code-block:: bash
 
-    BUILD_MOONCAKE=1 pip install -e . --verbose
+    BUILD_MOONCAKE=1 python -m pip install -e . --no-build-isolation --verbose
+
+Install PyTorch and ``requirements/build.txt`` in the active environment first.
+The native adapter also needs Mooncake Store's C++ headers and shared library
+(``libmooncake_store.so`` on Linux); installing a Python Mooncake package alone
+does not establish that these build artifacts are available. Use headers and
+libraries from the same Mooncake build.
 
 The ``BUILD_MOONCAKE`` environment variable controls compilation:
 
@@ -29,15 +35,79 @@ The ``BUILD_MOONCAKE`` environment variable controls compilation:
   backward compatibility.  If ``MOONCAKE_INCLUDE_DIR`` is also unset,
   the extension is skipped.
 
-If the Mooncake headers are not installed in the system include path
-(e.g., ``/usr/local/include``), you must point to them explicitly:
+For a shared SDK built with CMake, point ``MOONCAKE_LIB_DIR`` at the directory
+containing ``libmooncake_store.so`` in that build tree:
+
+.. code-block:: bash
+
+    BUILD_MOONCAKE=1 \
+    MOONCAKE_LIB_DIR=/path/to/mooncake/build/mooncake-store/src \
+    python -m pip install -e . --no-build-isolation --verbose
+
+LMCache finds ``compile_commands.json`` beside ``CMakeCache.txt`` in the library
+directory or an ancestor. It reads the ``real_client.cpp`` compile context to
+reuse that SDK's include directories and ``-D``/``-U`` definitions. No command
+from the database is executed. SDK export definitions ending in ``_EXPORTS``
+are excluded because LMCache is a consumer of the SDK. Conflicting contexts
+fail the build with the metadata filename instead of selecting an arbitrary ABI.
+Configure the SDK with ``-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`` if needed.
+
+For an installed SDK without CMake compilation metadata, retain the explicit
+header and library paths:
 
 .. code-block:: bash
 
     BUILD_MOONCAKE=1 \
     MOONCAKE_INCLUDE_DIR=/path/to/mooncake/include \
     MOONCAKE_LIB_DIR=/path/to/mooncake/lib \
-    pip install -e . --verbose
+    python -m pip install -e . --no-build-isolation --verbose
+
+Both path variables accept semicolon-separated directories. Quote the value so
+the shell passes it as one argument. A Mooncake source build may require headers
+from both its source tree and generated build tree, as well as dependency headers;
+use the include paths for your SDK build rather than copying a version-specific
+list:
+
+.. code-block:: bash
+
+    BUILD_MOONCAKE=1 \
+    MOONCAKE_INCLUDE_DIR="/path/to/mooncake/include;/path/to/generated/include" \
+    MOONCAKE_LIB_DIR="/path/to/mooncake/lib;/path/to/dependency/lib" \
+    python -m pip install -e . --no-build-isolation --verbose
+
+Without metadata, inspect the SDK's build configuration and pass matching
+``-D`` definitions through ``CPPFLAGS``. Options such as ``WITH_METRICS`` and
+``USE_URING`` can affect types exposed by the headers. The legacy build retains
+``-DYLT_ENABLE_IBV``; metadata-based builds use the SDK's setting instead.
+The SDK's own runtime dependencies must still be discoverable by the dynamic
+linker, particularly when installed in a custom prefix.
+
+**Troubleshooting extension loading:**
+
+Before starting a server, check the extension in the same Python environment:
+
+.. code-block:: bash
+
+    python -c 'import torch; import lmcache.lmcache_mooncake as mc; print(mc.__file__)'
+
+- ``No module named 'lmcache.lmcache_mooncake'``: the extension is unavailable in
+  this environment. Check the verbose build output to confirm that the Mooncake
+  extension was enabled and compiled, then reinstall with the paths above.
+- ``libmooncake_store.so: cannot open shared object file`` (or another missing
+  library): check the extension's runtime dependencies with ``ldd`` on Linux.
+  ``MOONCAKE_LIB_DIR`` supplies library search paths and runtime paths when building
+  the extension; its dependent shared libraries must also be discoverable by the
+  dynamic linker at runtime.
+- ``undefined symbol``: check that the loaded Mooncake libraries match the headers,
+  ABI-affecting compiler definitions and dependency versions used to build the
+  extension. Rebuild against the matching SDK; adding include paths alone does not
+  repair a binary mismatch. Also check that the SDK's shared libraries link their
+  own dependencies: unresolved symbols from a static dependency can survive the
+  SDK build and only surface when Python imports the extension.
+
+The adapter's startup error includes the original import failure and preserves it
+as the chained exception, so a missing module can be distinguished from a dynamic
+linker failure.
 
 **LMCache-specific fields:**
 

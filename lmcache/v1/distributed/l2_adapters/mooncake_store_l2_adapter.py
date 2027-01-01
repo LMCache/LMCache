@@ -48,14 +48,22 @@ _LMCACHE_ONLY_KEYS = {
 
 
 def _load_mooncake_extension() -> ModuleType:
+    """Load the native module or raise RuntimeError with build and loader details."""
     try:
         return import_module("lmcache.lmcache_mooncake")
     except ImportError as e:
         raise RuntimeError(
-            "Mooncake Store L2 adapter requires the "
-            "C++ Mooncake extension. Build with: "
-            "MOONCAKE_INCLUDE_DIR=/path/to/mooncake-"
-            "store/include pip install -e ."
+            "Mooncake Store L2 adapter failed to import the C++ Mooncake "
+            f"extension (lmcache.lmcache_mooncake): {e}. "
+            "Build the Mooncake Store shared library first, then rebuild LMCache "
+            "with matching Mooncake headers and libraries in an environment "
+            "with PyTorch and the build dependencies installed: "
+            "BUILD_MOONCAKE=1 MOONCAKE_INCLUDE_DIR=/path/to/mooncake/include "
+            "MOONCAKE_LIB_DIR=/path/to/mooncake/lib "
+            "python -m pip install -e . --no-build-isolation --verbose. "
+            "If the extension is already built, check its shared-library "
+            "dependencies and ABI compatibility. See "
+            "https://docs.lmcache.ai/mp/l2_storage/mooncake_store.html"
         ) from e
 
 
