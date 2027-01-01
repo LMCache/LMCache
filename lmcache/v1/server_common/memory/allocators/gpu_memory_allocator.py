@@ -139,7 +139,7 @@ class GPUMemoryAllocator(MemoryAllocatorInterface):
             update_stats: Whether to update allocator statistics.
         """
         with self.device_mem_lock:
-            self.allocator.batched_free(memory_objs)
+            self.allocator.batched_free(memory_objs, allocator_type, update_stats)
 
     def memcheck(self) -> bool:
         """Return whether allocator state is consistent."""
