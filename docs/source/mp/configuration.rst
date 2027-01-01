@@ -153,11 +153,10 @@ Source: ``lmcache/v1/multiprocess/config.py``
        L1. ``gpu_dma`` (default) uses host/GPU copies. ``nic_dma`` uses RDMA
        reads and writes through the NIC; it needs ``nixl`` and a NIC that can
        register GPU memory, and stores then wait for each write.
-       The NIC registration pins the L1 in host memory, so the locked-memory
-       limit must allow the L1 size.
-       With ``nic_dma`` a plain DRAM L1 is not pinned for the GPU, which
-       saves the GPU memory that pinning takes (about 2 MiB per GiB of L1
-       measured on CUDA); it is then allocated at once, as with
+       The L1 is pinned in host memory either way. ``gpu_dma`` registers it
+       with the GPU, whose page table takes GPU memory (about 2 MiB per GiB
+       of L1 measured on CUDA). With ``nic_dma`` a plain DRAM L1 is
+       registered with the NIC only, which takes no GPU memory; it is then allocated at once, as with
        ``--no-l1-use-lazy``, and without SHM. An L1 on hugepages, Device-DAX,
        GDS, or ``--no-l1-use-lazy`` with ``--shm-name`` stays pinned.
        Choices: ``gpu_dma``, ``nic_dma``.

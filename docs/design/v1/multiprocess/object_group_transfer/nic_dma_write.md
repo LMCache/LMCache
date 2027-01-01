@@ -122,14 +122,20 @@ around them is:
 
 ## L1 not pinned for the device
 
-Why the local L1 uses this path at all: a host/GPU copy needs the L1 pinned for
-CUDA, and pinning takes GPU memory in proportion to the L1 size. That memory
-comes out of what the engine can give its running KV cache. The NIC needs only
-its own registration of the L1. Registration also pins the pages, but on the
-host only: it counts against the locked-memory limit and takes NIC translation
-entries, and no GPU memory.
+Why the local L1 uses this path at all. The L1's host pages are pinned either
+way; what differs is who holds their page table:
 
-So `nic_dma` leaves the L1 unpinned; there is no separate flag. At startup the
+| | Registered with | Page table lives in |
+|---|---|---|
+| `gpu_dma` | The GPU (CUDA pinned memory) | GPU memory, in proportion to the L1 size |
+| `nic_dma` | The NIC (memory registration) | The host and the NIC |
+
+With `gpu_dma` that GPU memory comes out of what the engine can give its running
+KV cache. With `nic_dma` it does not: the registration counts only against the
+host's locked-memory limit and the NIC's translation entries.
+
+So with `nic_dma` the L1 is not registered with the GPU; there is no separate
+flag. At startup the
 server calls `unpin_first_dram_l1`, which sets
 `L1MemoryManagerConfig.pin_for_device = False`: the arena is plain anonymous
 memory, allocated at once (lazy allocation is turned off) and without SHM. An
