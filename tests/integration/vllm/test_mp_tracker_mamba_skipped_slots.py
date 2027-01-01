@@ -52,11 +52,14 @@ def test_relocated_speculative_block_is_nulled():
     tracker = _tracker()
     tracker.append_block_ids(([50, 51], [10, 11, 12, 13, 14]), NUM_SPECULATIVE_BLOCKS)
     tracker.increase_num_scheduled_tokens(100)
+    tracker.update_num_engine_computed_tokens(0, 100)
     tracker.append_block_ids(([52], [15]), NUM_SPECULATIVE_BLOCKS)
     tracker.increase_num_scheduled_tokens(100)
+    tracker.update_num_engine_computed_tokens(100, 100)
     assert _store_blocks(tracker) == [[50, 51], [10, 11]]
     tracker.append_block_ids(([53, 54], [12, 16]), NUM_SPECULATIVE_BLOCKS)
     tracker.increase_num_scheduled_tokens(137)
+    tracker.update_num_engine_computed_tokens(200, 137)
     assert tracker.allocated_block_ids[MAMBA] == [10, 11, 0, 13, 14, 15, 12, 16]
     assert tracker.allocated_block_ids[ATTN] == [50, 51, 52, 53, 54]
     assert _store_blocks(tracker) == [[52], [0]]
