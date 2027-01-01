@@ -234,6 +234,26 @@ def _convert_kv_event_hash(block_hash: bytes | int | None) -> bytes | int | None
 
 
 # Helper functions
+def _skip_external_kv_read(request: "Request") -> bool:
+    """Return whether the scheduler will discard an external prefix hit.
+
+    Args:
+        request: vLLM request entering the queue or being scheduled.
+
+    Returns:
+        The external KV decision on vLLM 0.34+, or the legacy prefix-cache
+        flag and prompt scoring policy on older requests. Completions with
+        echo and logprobs already carry prompt_logprobs here.
+    """
+    skip_external = getattr(request, "skip_reading_external_kv", None)
+    if skip_external is not None:
+        return skip_external
+    if getattr(request, "skip_reading_prefix_cache", False):
+        return True
+    params = getattr(request, "sampling_params", None)
+    return getattr(params, "prompt_logprobs", None) is not None
+
+
 def _has_preemption_reqs(scheduler_output: SchedulerOutput) -> bool:
     """Return whether the scheduler output contains preemption-related requests.
 
@@ -649,7 +669,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     - lmcache.mp.heartbeat_interval: interval (seconds) between server
       heartbeat pings.
     - lmcache.mp.eager_prefetch: submit the LMCache lookup when a request
-      enters vLLM's waiting queue. Disabled by default.
+      enters vLLM's waiting queue if it can read external KV. Disabled by default.
     - lmcache.mp.request_snapshot: report observed active requests for
       best-effort policy hints. Disabled by default.
     - lmcache.mp.request_snapshot_interval_ms: nonnegative integer milliseconds
@@ -1524,6 +1544,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         Get number of new tokens that can be loaded from the
         external KV cache beyond the num_computed_tokens.
 
+        Requests that skip external reads return (0, False) without a lookup.
+        They still need a tracker for block allocation and potential stores.
+
         Args:
             request (Request): the request object.
             num_computed_tokens (int): the number of locally
@@ -1583,6 +1606,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             tracker.state = LMCacheMPRequestState.BYPASS_LMCACHE
             return 0, False
 
+        # A request scoring only part of its prompt can reuse a local prefix
+        # even though vLLM will discard any external hit.
+        local_hit = (
+            num_computed_tokens
+            // self._hit_alignment_tokens
+            * self._hit_alignment_tokens
+        )
+        if _skip_external_kv_read(request):
+            tracker.num_vllm_hit_tokens = local_hit
+            return 0, False
+
         # APC-covered lookup start (0 = none; stays 0 after a shrink):
         # the vLLM hit floored to every group's paged-chunk boundary and the
         # LMCache chunk size. It never exceeds the aligned lookup end since
@@ -1591,13 +1625,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         lookup_start = 0
         if not tracker.need_full_lookup:
             tokens_per_chunk = self.scheduler_adapter.lmcache_tokens_per_chunk
-            lookup_start = (
-                num_computed_tokens
-                // self._hit_alignment_tokens
-                * self._hit_alignment_tokens
-                // tokens_per_chunk
-                * tokens_per_chunk
-            )
+            lookup_start = local_hit // tokens_per_chunk * tokens_per_chunk
 
         if tracker.lookup_started_at is None:
             tracker.lookup_started_at = time.monotonic()
@@ -1629,11 +1657,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # down to a boundary aligned for every engine group (a full-prompt
         # APC hit reports num_prompt_tokens - 1), so the retrieve-skip
         # range stays paged-chunk-aligned in all groups.
-        tracker.num_vllm_hit_tokens = (
-            num_computed_tokens
-            // self._hit_alignment_tokens
-            * self._hit_alignment_tokens
-        )
+        tracker.num_vllm_hit_tokens = local_hit
 
         # APC shrank below the frozen boundary: stop skipping (sticky),
         # remember the abandoned lookup's locked range for the next FREE,
@@ -1732,9 +1756,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         return need_to_load, need_to_load > 0
 
     def on_new_request(self, request: "Request") -> None:
-        """Submit an LMCache lookup when a request enters the waiting queue.
+        """Prefetch eligible requests when they enter the waiting queue.
 
-        Also track the request when snapshots are enabled.
+        Snapshots also include requests that skip external KV reads.
 
         Args:
             request (Request): The request object.
@@ -1743,7 +1767,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return
         if self._request_snapshot_enabled:
             self._observed_requests[request.request_id] = request
-        if not self._eager_prefetch or request.resumable:
+        if (
+            not self._eager_prefetch
+            or request.resumable
+            or _skip_external_kv_read(request)
+        ):
             return
 
         tracker = self._get_or_create_request_tracker(request)

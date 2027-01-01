@@ -1329,7 +1329,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
      - Submit the LMCache lookup when a request enters vLLM's waiting queue,
        allowing L2-to-L1 KV staging to overlap with scheduler queue wait.
        Resumable requests are skipped because their token IDs may be incomplete
-       at enqueue time.
+       at enqueue time. Requests that skip external KV reads, including
+       ``prompt_logprobs`` and completions with ``echo`` and ``logprobs``,
+       skip both eager and scheduler-time lookups. The store policy is unchanged.
    * - ``lmcache.mp.request_snapshot``
      - ``false``
      - Publish request snapshots. See :ref:`mp-request-snapshot`.
