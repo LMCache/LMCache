@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator
 import threading
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey
+from lmcache.v1.distributed.api import MAINTENANCE_TOUCH_ATTRIBUTE, ObjectKey
 from lmcache.v1.distributed.eviction import EvictionPolicy
 from lmcache.v1.distributed.internal_api import (
     EvictionAction,
@@ -132,6 +132,10 @@ class ARCEvictionPolicy(EvictionPolicy):
     def on_keys_touched(self, keys: list[ObjectKey]) -> None:
         """Promote touched resident keys to the frequent list.
 
+        Keys flagged with :data:`MAINTENANCE_TOUCH_ATTRIBUTE` refresh their
+        recency order within their current resident list without promoting
+        ``T1`` entries to ``T2``.
+
         Args:
             keys: Resident keys that were accessed.
         """
@@ -140,8 +144,11 @@ class ARCEvictionPolicy(EvictionPolicy):
         with self._lock:
             for key in reversed(keys):
                 if key in self._t1:
-                    del self._t1[key]
-                    self._t2[key] = None
+                    if key.extra_attributes.get(MAINTENANCE_TOUCH_ATTRIBUTE, False):
+                        self._t1.move_to_end(key)
+                    else:
+                        del self._t1[key]
+                        self._t2[key] = None
                 elif key in self._t2:
                     self._t2.move_to_end(key)
 

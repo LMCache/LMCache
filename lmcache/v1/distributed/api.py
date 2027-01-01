@@ -68,6 +68,12 @@ no lookup asks for again. The unfull-chunk L1's eviction policy evicts that
 key first once this one is written. The old key has the same identity but
 for the hash."""
 
+MAINTENANCE_TOUCH_ATTRIBUTE = "_lmcache_internal.maintenance_touch"
+"""``extra_attributes`` flag on a key touched solely for eviction recency
+ordering (for example newly stored miss chunks in ``LookupModule.end_session``),
+not a cache hit. Eviction policies refresh recency within the key's current
+list without promoting one-hit writes."""
+
 
 def _lookup_kv_ranks(
     ipc_key: "IPCCacheServerKey", tp_replicas: int, dcp_shards: int
