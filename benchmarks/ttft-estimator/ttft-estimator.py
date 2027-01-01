@@ -16,6 +16,10 @@ python ttft-estimator.py \
     --model meta-llama/Llama-3.1-8B-Instruct \
     --host localhost --port 8000\
     --context-lengths 2000,5000,10000,20000,30000,50000,75000,100000,128000
+
+Set --host and --port to the serving endpoint you want to measure. TTFT
+includes network and server time up to the first non-empty text delta;
+it is not an isolated measurement of GPU prefill.
 """
 
 # Standard
@@ -24,9 +28,6 @@ import time
 
 # Third Party
 from openai import OpenAI
-from transformers import AutoTokenizer
-import matplotlib.pyplot as plt
-import numpy as np
 
 args = None
 tokenizer = None
@@ -34,38 +35,43 @@ tokenizer = None
 hi_multiplier = None
 context_length_ttfts = []
 
-client = OpenAI(api_key="dummy-key", base_url="http://localhost:8000/v1")
+
+def open_client(host, port):
+    return OpenAI(api_key="dummy-key", base_url=f"http://{host}:{port}/v1")
 
 
-def query_and_measure_ttft(prompt):
+def query_and_measure_ttft(client, model, prompt):
     start = time.perf_counter()
     ttft = None
 
-    chat_completion = client.chat.completions.create(
+    with client.chat.completions.create(
         messages=[{"role": "user", "content": prompt}],
-        model=args.model,
+        model=model,
         temperature=0.7,
         stream=True,
         max_completion_tokens=5,
-    )
+    ) as chat_completion:
+        for chunk in chat_completion:
+            if not chunk.choices:
+                continue
+            chunk_message = chunk.choices[0].delta.content
+            if chunk_message:
+                if ttft is None:
+                    ttft = time.perf_counter()
+                print(chunk_message, end="", flush=True)
 
-    for chunk in chat_completion:
-        chunk_message = chunk.choices[0].delta.content
-        if chunk_message is not None:
-            if ttft is None:
-                ttft = time.perf_counter()
-            print(chunk_message, end="", flush=True)
-
+    if ttft is None:
+        raise RuntimeError("Cannot measure TTFT: the stream contained no text")
     print("\n")
     return ttft - start
 
 
-def main():
+def main(client):
     # first send a dummy request
     # e.g. on vLLM the very first request sometimes has higher
     # TTFT due to kernel JIT compilation
     warm_up_prompt = "bye" * 50
-    query_and_measure_ttft(warm_up_prompt)
+    query_and_measure_ttft(client, args.model, warm_up_prompt)
     print("Warm up complete")
 
     for i, context_length in enumerate(
@@ -74,7 +80,7 @@ def main():
         number_of_his = context_length * hi_multiplier // 10_000
         # break the prefix with the enumeration
         prompt = f"{i}" + "hi" * number_of_his
-        ttft = query_and_measure_ttft(prompt)
+        ttft = query_and_measure_ttft(client, args.model, prompt)
         print(f"Context length: {context_length}, TTFT: {ttft}")
         context_length_ttfts.append((context_length, ttft))
     draw_quadratic_interpolation()
@@ -98,6 +104,10 @@ def parse_args():
 
 
 def draw_quadratic_interpolation():
+    # Third Party
+    import matplotlib.pyplot as plt
+    import numpy as np
+
     # Note: this interpolation is completely speculative and should NOT be trusted
     # This is to visualize under the assumption that prefill is quadratic complexity
     xs = [context_length for context_length, _ in context_length_ttfts]
@@ -123,7 +133,11 @@ def draw_quadratic_interpolation():
 
 
 if __name__ == "__main__":
+    # Third Party
+    from transformers import AutoTokenizer
+
     args = parse_args()
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     set_hi_multiplier()
-    main()
+    with open_client(args.host, args.port) as client:
+        main(client)
