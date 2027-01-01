@@ -722,11 +722,13 @@ def test_parse_args_defaults_and_capacity_rounding(tmp_path):
         state_dir=tmp_path,
         max_workers=16,
         write_ttl_seconds=600.0,
+        read_lease_ttl_seconds=0.0,
     )
     config = parse_args(
         [*required, "--capacity-bytes", str(10 * ALIGN + 5), "--alignment", "4k"]
         + ["--layout-fingerprint", "custom", "--visibility-mode", "coherent"]
         + ["--listen", "[::]:0", "--write-ttl-seconds", "12.5"]
+        + ["--read-lease-ttl-seconds", "12.5"]
     )
     assert config.capacity_bytes == 10 * ALIGN
     assert config.alignment_bytes == ALIGN
@@ -734,6 +736,7 @@ def test_parse_args_defaults_and_capacity_rounding(tmp_path):
     assert config.visibility_mode == "coherent"
     assert config.listen == "[::]:0"
     assert config.write_ttl_seconds == 12.5
+    assert config.read_lease_ttl_seconds == 12.5
 
 
 @pytest.mark.parametrize(
@@ -750,6 +753,10 @@ def test_parse_args_defaults_and_capacity_rounding(tmp_path):
         ["--write-ttl-seconds", "-1"],
         ["--write-ttl-seconds", "nan"],
         ["--write-ttl-seconds", "inf"],
+        ["--read-lease-ttl-seconds", "-1"],
+        ["--read-lease-ttl-seconds", "abc"],
+        ["--read-lease-ttl-seconds", "nan"],
+        ["--read-lease-ttl-seconds", "inf"],
     ],
 )
 def test_parse_args_rejects_invalid_flags(tmp_path, extra):
