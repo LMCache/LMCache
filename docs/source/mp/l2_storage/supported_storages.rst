@@ -37,6 +37,9 @@ target.
    * - :doc:`S3 <s3>`
      - ``s3``
      - Remote & Distributed
+   * - :doc:`Azure Blob Storage <azure_blob>`
+     - ``azure_blob``
+     - Remote & Distributed
    * - :doc:`HF Bucket <hfbucket>`
      - ``hfbucket``
      - Remote & Distributed
