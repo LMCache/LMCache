@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <type_traits>
 
 namespace lmcache_mp {
@@ -478,8 +479,8 @@ void launch_multi_layer_block_transfer(
 
 /**
  * Transfer-unit (vectorisation width) selection. Calls
- * `fn(TransferUnit<T>{})` with the widest unit T the head row allows; the
- * callback recovers it with
+ * `fn(TransferUnit<T>{})` with the widest unit T allowed by the head row,
+ * block stride and format. The callback recovers it with
  * `using ScalarType = typename decltype(transfer_unit)::type;`.
  */
 template <typename T>
@@ -494,22 +495,30 @@ void dispatch_by_transfer_unit(const PageBufferShapeDesc& shape_desc,
   TORCH_CHECK(head_bytes % sizeof(uint16_t) == 0, "head_size * element_size (",
               head_bytes, ") must be divisible by 2 for vectorized access");
 
+  // Block offsets are counted in transfer units. A padded stride can be
+  // less aligned than the head, so the unit must divide both byte counts.
+  size_t transfer_alignment = head_bytes;
+  if (shape_desc.block_stride_elems > 0) {
+    transfer_alignment =
+        std::gcd(transfer_alignment, shape_desc.scalars_per_block<uint8_t>());
+  }
+
   if (engine_kv_format == EngineKVFormat::NL_X_NB_BSV_BSS) {
-    // Blocked-scale indexer cache: the per-token fp32 scale must be a whole
-    // number of transfer units, so pin 4-byte units regardless of row width.
+    // The per-token fp32 scale must also be a whole number of units.
     TORCH_CHECK(head_bytes % sizeof(uint32_t) == 0,
                 "NL_X_NB_BSV_BSS row bytes (", head_bytes,
                 ") must be divisible by 4");
-    fn(TransferUnit<uint32_t>{});
-    return;
+    transfer_alignment = std::gcd(transfer_alignment, sizeof(uint32_t));
   }
 
-  if (head_bytes % sizeof(uint4) == 0) {
+  if (transfer_alignment % sizeof(uint4) == 0) {
     fn(TransferUnit<uint4>{});  // 16 bytes per copy
-  } else if (head_bytes % sizeof(uint32_t) == 0) {
+  } else if (transfer_alignment % sizeof(uint32_t) == 0) {
     fn(TransferUnit<uint32_t>{});  // 4 bytes per copy
+  } else if (transfer_alignment % sizeof(uint16_t) == 0) {
+    fn(TransferUnit<uint16_t>{});  // 2 bytes per copy
   } else {
-    fn(TransferUnit<uint16_t>{});  // 2 bytes per copy (minimum granularity)
+    fn(TransferUnit<uint8_t>{});  // Odd byte stride
   }
 }
 
