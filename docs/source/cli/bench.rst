@@ -1072,6 +1072,10 @@ pass reserves request-exclusive KV blocks and releases them when it finishes.
    reader's checksums with the cold-pass reference. The two passes may use
    different physical block IDs.
 
+If the server already holds the first chunks of a request, the cold pass stores
+and hashes only the missing ones, and only those are compared. Chunks that were
+cached before the run have no reference, so damage in them is not reported.
+
 The full RPC path exercised is::
 
    REGISTER_KV_CACHE → GET_CHUNK_SIZE → LOOKUP
