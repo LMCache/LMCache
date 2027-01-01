@@ -32,6 +32,7 @@ from lmcache.v1.mp_coordinator.views.instance_registry import (
     InstanceRegistry,
     MPInstance,
 )
+from lmcache.v1.mp_coordinator.views.pin_table import PinTable
 from lmcache.v1.mp_coordinator.views.usage_manager import CacheUsageManager
 
 
@@ -50,6 +51,7 @@ def _setup(
     default_limit_bytes: int | None = 0,
     check_interval: float = 0.0,
     instances: tuple[MPInstance, ...] = (),
+    pins: PinTable | None = None,
 ) -> tuple[FleetEvictionController, QuotaManager, CacheUsageManager]:
     """Build the controller plus the quota registry it owns and the
     usage view it reads.
@@ -67,6 +69,7 @@ def _setup(
         eviction_ratio=eviction_ratio,
         trigger_watermark=trigger_watermark,
         check_interval=check_interval,
+        pins=pins,
     )
     ctrl.quota.set_default_limit_bytes(default_limit_bytes)
     return ctrl, ctrl.quota, usage
@@ -510,6 +513,21 @@ def test_pin_excludes_key_from_eviction_plan():
     _store(ctrl, kd, k2, 100)
 
     ctrl.pin([k1])
+    plan = ctrl.compute_eviction_plan()
+    assert k1 not in plan.get("a", [])
+    assert k2 in plan["a"]
+
+
+def test_a_policy_pin_excludes_its_key_from_the_eviction_plan():
+    pins = PinTable()
+    ctrl, _, kd = _setup(eviction_ratio=1.0, pins=pins)
+    k1 = _make_key("a", h="01")
+    k2 = _make_key("a", h="02")
+    _store(ctrl, kd, k1, 100)
+    _store(ctrl, kd, k2, 100)
+
+    pins.set_policy_pins([k1], pinned=True)
+
     plan = ctrl.compute_eviction_plan()
     assert k1 not in plan.get("a", [])
     assert k2 in plan["a"]
