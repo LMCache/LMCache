@@ -36,6 +36,9 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.p2p_controller import P2PController
+from lmcache.v1.multiprocess.plugin_modules.shared_devdax_controller import (
+    SharedDevDaxController,
+)
 from lmcache.v1.multiprocess.request_handler import iter_request_handlers
 from lmcache.v1.transport.server_module import ServerModuleCallRequest
 
@@ -404,7 +407,7 @@ def test_load_mode_cxl_replaces_the_p2p_controller(
 ) -> None:
     """Exactly one P2P controller is built: the CXL one in load mode cxl."""
     create = MagicMock(return_value=None)
-    monkeypatch.setattr(server_mod.SharedDevDaxController, "create", create)
+    monkeypatch.setattr(SharedDevDaxController, "create", create)
     pool = "pool" if load_mode == "cxl" else ""
 
     server_mod._build_modules(

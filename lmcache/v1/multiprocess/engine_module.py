@@ -16,6 +16,7 @@ from typing import (
     TypeGuard,
     TypeVar,
     cast,
+    runtime_checkable,
 )
 import abc
 import weakref
@@ -54,6 +55,15 @@ class EngineModule(Protocol):
 
     def close(self) -> None:
         """Release resources owned by this module."""
+        ...
+
+
+@runtime_checkable
+class DiscoveryMetadataSource(Protocol):
+    """A module that publishes metadata to peers through the coordinator."""
+
+    def discovery_metadata(self) -> dict[str, str]:
+        """Return the metadata this server registers with the coordinator."""
         ...
 
 

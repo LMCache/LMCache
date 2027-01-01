@@ -58,6 +58,8 @@ Changed public interfaces:
 | `mp_coordinator/registrar.py` | `register` and `keep_registered` take `metadata: dict[str, str] \| None = None`. | The coordinator already stores and lists instance metadata; a server publishes its slab there. |
 | `multiprocess/engine_context.py` | `MPCacheServerContext.devdax_l1_config -> L1ManagerConfig \| None`: the startup config of the one Device-DAX L1. | `StorageManager.describe_l1_memory` does not name the device range a slab is. |
 | `multiprocess/config.py` | `P2PConfig.load_mode` gains `cxl`, new field `cxl_pool_id`, and `enabled` is true in load mode cxl. CLI: `--p2p-load-mode cxl`, `--p2p-cxl-pool-id`. | Turns the mode on, with no `--p2p-advertise-url`. |
+| `multiprocess/config.py` | `P2PConfig.shadow_l1_segment -> MemorySegment \| None`: the segment of the shadow L1 a load mode needs. In load mode cxl `MPServerConfig` adds the controller's module to `server_modules`. | The server starts both borrowing modes without naming either. |
+| `multiprocess/engine_module.py`, `multiprocess/server.py` | New protocol `DiscoveryMetadataSource` (`discovery_metadata() -> dict[str, str]`); `MPCacheServer.discovery_metadata` merges it over the modules, and the HTTP server registers the result. | A module publishes to its peers without the HTTP server knowing what. |
 
 Approval: pending.
 

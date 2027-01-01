@@ -21,7 +21,6 @@ from lmcache.usage_telemetry.l2_usage import InitializeL2ConnectorUsage
 from lmcache.usage_telemetry.mp import InitializeMPUsageContext
 from lmcache.usage_telemetry.mp_continuous import InitializeMPContinuousUsage
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
@@ -58,6 +57,7 @@ from lmcache.v1.multiprocess.config import (
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
+    DiscoveryMetadataSource,
     EngineModule,
     ModuleBuildContext,
     discover_modules,
@@ -75,9 +75,6 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
-from lmcache.v1.multiprocess.plugin_modules.shared_devdax_controller import (
-    SharedDevDaxController,
-)
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
@@ -145,6 +142,16 @@ class MPCacheServer:
     def context(self) -> MPCacheServerContext:
         """Return the shared engine context."""
         return self._context
+
+    @property
+    def discovery_metadata(self) -> dict[str, str]:
+        """Return what the modules publish to peers through the coordinator."""
+        return {
+            key: value
+            for module in self._modules
+            if isinstance(module, DiscoveryMetadataSource)
+            for key, value in module.discovery_metadata().items()
+        }
 
     @property
     def mq_port(self) -> int:
@@ -269,8 +276,6 @@ def _build_server_components(
         module_type: config for module_type, config in configured_external
     }
     external_modules = [module_type for module_type, _ in configured_external]
-    if mp_config.p2p_config.load_mode == "cxl":
-        external_modules.append(SharedDevDaxController)
     builtin_modules = discover_modules()
     builtin_by_name = {
         module_type.module_name: module_type for module_type in builtin_modules
@@ -473,15 +478,11 @@ def _start_cache_server(
                 )
                 mem_cfg.shm_name = ""
 
-    if mp_config.p2p_config.is_borrowing:
-        # Borrowed peer chunks are indexed by a DRAM shadow L1.
+    shadow_l1_segment = mp_config.p2p_config.shadow_l1_segment
+    if shadow_l1_segment is not None:
+        # Borrowed peer chunks are indexed by a shadow L1.
         storage_manager_config = with_shadow_l1(
-            storage_manager_config, MemorySegment.DRAM
-        )
-    elif mp_config.p2p_config.load_mode == "cxl":
-        # Borrowed CXL views go into a CXL shadow L1.
-        storage_manager_config = with_shadow_l1(
-            storage_manager_config, MemorySegment.CXL
+            storage_manager_config, shadow_l1_segment
         )
 
     # blend engine: full per-chunk SWA KV (blended chunks reuse at arbitrary

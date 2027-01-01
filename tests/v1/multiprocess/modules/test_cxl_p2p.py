@@ -180,9 +180,7 @@ def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cluste
         config = _storage_config(str(path), offset)
         manager = StorageManager(with_shadow_l1(config, MemorySegment.CXL))
         managers[name] = manager
-        slab = DevDaxSlab.lent_by(config.l1_manager_config, "pool")
-        register(name, slab)
-        controllers[name] = SharedDevDaxController(
+        lender = SharedDevDaxController(
             cast(
                 MPCacheServerContext,
                 SimpleNamespace(
@@ -193,7 +191,11 @@ def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cluste
             CoordinatorConfig(url="http://coordinator"),
             instance_id=name,
         )
-    assert slab is not None
+        controllers[name] = lender
+        # The server registers what its controller publishes.
+        slab = DevDaxSlab.lent_by(config.l1_manager_config, "pool")
+        assert lender.discovery_metadata() == slab.to_metadata()
+        register(name, slab)
     register("stranger", replace(slab, pool_id="another-pool", offset=PAGE * 12))
     try:
         yield _Cluster(

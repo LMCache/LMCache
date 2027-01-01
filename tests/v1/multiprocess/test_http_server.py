@@ -306,6 +306,34 @@ def test_p2p_write_without_p2p_is_rejected(monkeypatch: pytest.MonkeyPatch) -> N
         _start_server_with_p2p(monkeypatch, P2PConfig(enable_write=True))
 
 
+def test_registration_carries_the_modules_discovery_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the modules publish reaches the coordinator with the registration."""
+    engine = MagicMock(discovery_metadata={"slab": "{}"})
+    _patch_lifespan_dependencies(
+        monkeypatch,
+        CoordinatorConfig(url="http://coordinator:9300"),
+        MagicMock(),
+        engine,
+        MagicMock(),
+    )
+    registered: dict[str, object] = {}
+
+    async def register(*args: object, **kwargs: object) -> None:
+        registered.update(kwargs)
+
+    monkeypatch.setattr(http_server_module, "keep_registered", register)
+
+    async def exercise_lifespan() -> None:
+        async with http_server_module.lifespan(FastAPI()):
+            await asyncio.sleep(0)
+
+    asyncio.run(exercise_lifespan())
+
+    assert registered["metadata"] == {"slab": "{}"}
+
+
 def test_shutdown_flushes_cache_events_before_deregistering(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -43,6 +43,10 @@ class SharedDevDaxController(P2PController):
         self._mapped: dict[str, DevDaxSlab] = {}
         super().__init__(ctx, p2p_config, coordinator_config, instance_id)
 
+    def discovery_metadata(self) -> dict[str, str]:
+        """Return the slab this server lends, for its peers to map."""
+        return self._slab.to_metadata()
+
     def _start_transfer_channel(self) -> None:
         """Do nothing: peers map the slab themselves."""
 

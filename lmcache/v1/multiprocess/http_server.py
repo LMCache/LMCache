@@ -21,7 +21,6 @@ from lmcache.v1.distributed.config import (
     l1_exposes_single_memory_region,
     parse_args_to_config,
 )
-from lmcache.v1.distributed.l2_adapters.cxl_peer_l2_adapter import DevDaxSlab
 from lmcache.v1.mp_coordinator.cache_events import (
     maybe_create_cache_event_subscriber,
 )
@@ -211,12 +210,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         # Canonical id resolved by run_cache_server above; shared with
         # the OTel service.instance.id so membership matches metrics/traces.
-        slab = None
-        if mp_config.p2p_config.load_mode == "cxl":
-            # The P2P controller already refused a server that cannot lend.
-            slab = DevDaxSlab.lent_by(
-                engine.context.devdax_l1_config, mp_config.p2p_config.cxl_pool_id
-            )
         coordinator_registration_task = asyncio.create_task(
             keep_registered(
                 coordinator_client,
@@ -229,7 +222,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 mq_port=engine.mq_port,
                 on_registered=engine.storage_manager.publish_capacity,
                 chunk_size=engine.context.default_chunk_size,
-                metadata=slab.to_metadata() if slab else None,
+                metadata=engine.discovery_metadata,
             )
         )
     # Optionally emit cache events: to the coordinator, to an events-level
@@ -324,9 +317,8 @@ def run_http_server(
                 "--coordinator-url (or LMCACHE_COORDINATOR_URL) when "
                 "P2P is enabled."
             )
-        if (
-            mp_config.p2p_config.load_mode != "cxl"
-            and not l1_exposes_single_memory_region(storage_manager_config)
+        if mp_config.p2p_config.advertise_url and not (
+            l1_exposes_single_memory_region(storage_manager_config)
         ):
             raise ValueError(
                 "P2P requires a single L1 memory region the transfer channel "

@@ -14,12 +14,16 @@ import uuid
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
+from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
     parse_server_module_specs,
 )
 
 logger = init_logger(__name__)
+
+# Replaces the P2P controller in load mode cxl.
+_CXL_CONTROLLER = "lmcache.v1.multiprocess.plugin_modules.shared_devdax_controller"
 
 
 class _DeprecatedStoreTrue(argparse.Action):
@@ -220,6 +224,10 @@ class MPServerConfig:
         if self.p2p_config.is_borrowing and self.grpc_server_mode == "sync":
             # A pending GDR retrieve would hold a sync gRPC worker thread.
             raise ValueError("--p2p-load-mode gdr excludes --grpc-server-mode sync")
+        if self.p2p_config.load_mode == "cxl" and all(
+            spec.module_path != _CXL_CONTROLLER for spec in self.server_modules
+        ):
+            self.server_modules.append(ExtServerModuleSpec(_CXL_CONTROLLER))
 
 
 @dataclass
@@ -320,6 +328,12 @@ class P2PConfig:
     def is_borrowing(self) -> bool:
         """Whether peer objects stay on the peer (gdr)."""
         return self.load_mode == "gdr"
+
+    @property
+    def shadow_l1_segment(self) -> MemorySegment | None:
+        """The segment of the shadow L1 that indexes borrowed peer objects;
+        None when the load mode borrows nothing."""
+        return {"gdr": MemorySegment.DRAM, "cxl": MemorySegment.CXL}.get(self.load_mode)
 
     @property
     def enabled(self) -> bool:
