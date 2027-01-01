@@ -277,6 +277,15 @@ class FSL2Adapter(L2AdapterInterface):
     _STORE_JOB_MAX_KEYS = 32
     _STORE_JOB_MAX_BYTES = 8 * 1024 * 1024
 
+    # A load task splits its keys into groups of at most this many keys or
+    # bytes and reads the groups concurrently, one executor job per group.
+    # Small groups keep large objects from serialising behind each other;
+    # the key cap amortises the executor handoff for small objects.
+    _LOAD_GROUP_MAX_KEYS = 8
+    _LOAD_GROUP_MAX_BYTES = 8 * 1024 * 1024
+    # Read jobs in flight across all load tasks of this adapter.
+    _LOAD_CONCURRENCY = 8
+
     def __init__(self, config: FSL2AdapterConfig):
         super().__init__()
         self._config = config
@@ -329,6 +338,8 @@ class FSL2Adapter(L2AdapterInterface):
         self._loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self._run_event_loop, daemon=True)
         self._loop_thread.start()
+        # Bounds concurrent read jobs across load tasks; acquired on the loop.
+        self._load_sem = asyncio.Semaphore(self._LOAD_CONCURRENCY)
 
         logger.info(
             "Initialized FSL2Adapter with base_path=%s, "
@@ -829,6 +840,123 @@ class FSL2Adapter(L2AdapterInterface):
             num_read == len(dst_buf) and self._crc32_matches(file_path, dst_buf)
         )
 
+    def _load_one_sync(
+        self,
+        file_path: Path,
+        dst_buf: Union[bytes, memoryview],
+    ) -> bool:
+        """Load one key into *dst_buf*; True on a hit.
+
+        Same per-key rules as the previous sequential loop: a missing,
+        truncated, unreadable, or (with ``checksum="crc32"``) corrupt file is
+        a miss for that key alone. Runs on an executor thread.
+        """
+        try:
+            expected = len(dst_buf)
+
+            if self._use_odirect:
+                num_read, verified = self._read_with_odirect_verified(
+                    file_path, dst_buf
+                )
+                if num_read != expected:
+                    logger.warning(
+                        "Incomplete O_DIRECT read for %s: expected %d, got %d",
+                        file_path.name,
+                        expected,
+                        num_read or 0,
+                    )
+                    return False
+                if not verified:
+                    return False
+                logger.debug(
+                    "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
+                    file_path.name,
+                    num_read,
+                )
+                return True
+
+            with open(file_path, "rb") as f:
+                if self._read_ahead_size is None:
+                    num_read = _readinto_full(f, dst_buf)
+                else:
+                    if not isinstance(dst_buf, memoryview):
+                        dst_buf = memoryview(dst_buf)
+                    # Trigger readahead with a small initial read
+                    ra = self._read_ahead_size
+                    n_head = _readinto_full(f, dst_buf[:ra])
+                    if n_head == ra:
+                        n_tail = _readinto_full(f, dst_buf[ra:])
+                        num_read = n_head + n_tail
+                    else:
+                        num_read = n_head
+                if num_read != expected:
+                    logger.warning(
+                        "Incomplete read for %s: expected %d, got %d",
+                        file_path.name,
+                        expected,
+                        num_read,
+                    )
+                    return False
+                if self._use_crc32:
+                    trailer = _crc32_trailer(dst_buf)
+                    f.seek(expected)
+                    # nothing may follow the trailer
+                    if f.read(len(trailer) + 1) != trailer:
+                        logger.warning(
+                            "FSL2Adapter checksum mismatch for %s", file_path.name
+                        )
+                        return False
+
+            logger.debug(
+                "FSL2Adapter loaded key %s (%d bytes)",
+                file_path.name,
+                num_read,
+            )
+            return True
+        except FileNotFoundError:
+            return False
+        except Exception:
+            logger.exception(
+                "FSL2Adapter failed to load %s",
+                file_path,
+            )
+            return False
+
+    def _load_group_sync(
+        self,
+        items: list[tuple[int, ObjectKey, "MemoryObj"]],
+    ) -> list[int]:
+        """Load one group of keys in a single executor job; return hit indices."""
+        return [
+            i
+            for i, key, obj in items
+            if self._load_one_sync(self._key_to_path(key), obj.byte_array)
+        ]
+
+    def _load_groups(
+        self,
+        keys: list[ObjectKey],
+        objects: list["MemoryObj"],
+    ) -> list[list[tuple[int, ObjectKey, "MemoryObj"]]]:
+        """Split a load into groups of bounded key count and byte size."""
+        groups: list[list[tuple[int, ObjectKey, "MemoryObj"]]] = []
+        group: list[tuple[int, ObjectKey, "MemoryObj"]] = []
+        group_bytes = 0
+        for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
+            size = obj.get_size()
+            if group and (
+                len(group) >= self._LOAD_GROUP_MAX_KEYS
+                or group_bytes + size > self._LOAD_GROUP_MAX_BYTES
+            ):
+                groups.append(group)
+                group = []
+                group_bytes = 0
+            group.append((i, key, obj))
+            group_bytes += size
+        if group:
+            groups.append(group)
+        return groups
+
     async def _execute_load(
         self,
         keys: list[ObjectKey],
@@ -836,83 +964,32 @@ class FSL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        for i, key in enumerate(keys):
-            file_path = self._key_to_path(key)
-            try:
-                dst_buf: Union[bytes, memoryview] = objects[i].byte_array
-                expected = len(dst_buf)
-                num_read: Optional[int] = None
+        groups = self._load_groups(keys, objects)
 
-                # O_DIRECT path (sync, via executor)
-                if self._use_odirect:
-                    num_read, verified = await self._loop.run_in_executor(
-                        None,
-                        self._read_with_odirect_verified,
-                        file_path,
-                        dst_buf,
-                    )
-                    if num_read != expected:
-                        logger.warning(
-                            "Incomplete O_DIRECT read for %s: expected %d, got %d",
-                            file_path.name,
-                            expected,
-                            num_read or 0,
-                        )
-                    elif verified:
-                        bitmap.set(i)
-                        logger.debug(
-                            "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
-                            file_path.name,
-                            num_read,
-                        )
-                    continue
-
-                # Standard async path with optional
-                # read-ahead
-                expected = len(dst_buf)
-                async with aiofiles.open(file_path, "rb") as f:
-                    if self._read_ahead_size is None:
-                        num_read = await _async_readinto_full(f, dst_buf)
-                    else:
-                        if not isinstance(dst_buf, memoryview):
-                            dst_buf = memoryview(dst_buf)
-                        # Trigger readahead with a
-                        # small initial read
-                        ra = self._read_ahead_size
-                        n_head = await _async_readinto_full(f, dst_buf[:ra])
-                        if n_head == ra:
-                            n_tail = await _async_readinto_full(f, dst_buf[ra:])
-                            num_read = n_head + n_tail
-                        else:
-                            num_read = n_head
-
-                    if num_read != expected:
-                        logger.warning(
-                            "Incomplete read for %s: expected %d, got %d",
-                            file_path.name,
-                            expected,
-                            num_read,
-                        )
-                        continue
-                    if self._use_crc32 and not await self._loop.run_in_executor(
-                        None, self._crc32_matches, file_path, dst_buf
-                    ):
-                        continue
-
-                    bitmap.set(i)
-                    logger.debug(
-                        "FSL2Adapter loaded key %s (%d bytes)",
-                        file_path.name,
-                        num_read,
-                    )
-            except FileNotFoundError:
-                continue
-            except Exception:
-                logger.exception(
-                    "FSL2Adapter failed to load %s",
-                    file_path,
+        async def _run_group(
+            group: list[tuple[int, ObjectKey, "MemoryObj"]],
+        ) -> list[int]:
+            # Shared across load tasks, so concurrent requests cannot flood
+            # the executor with read jobs.
+            async with self._load_sem:
+                return await self._loop.run_in_executor(
+                    None, self._load_group_sync, group
                 )
+
+        if len(groups) <= 1:
+            results: list[list[int] | BaseException] = [
+                await _run_group(g) for g in groups
+            ]
+        else:
+            results = await asyncio.gather(
+                *(_run_group(g) for g in groups), return_exceptions=True
+            )
+        for res in results:
+            if isinstance(res, BaseException):
+                logger.error("FSL2Adapter load task %s group failed: %s", task_id, res)
                 continue
+            for i in res:
+                bitmap.set(i)
 
         loaded_keys = [keys[i] for i in bitmap.get_indices_list()]
         if loaded_keys:
