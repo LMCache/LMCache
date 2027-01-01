@@ -27,7 +27,7 @@ on the Device-DAX L1's device range is a configuration error
 (`validate_storage_manager_config`), not an overflow hint. `StorageManager`
 sums managers of one medium into one capacity compartment
 (`l1_capacity_bytes_by_backend` in `/status`, `SM_CAPACITY_CHANGED`), so the
-coordinator's `(tier, backend)` key is unchanged.
+coordinator's `(tier, backend, shared)` key is unchanged.
 
 ## Why a base class plus subclasses
 

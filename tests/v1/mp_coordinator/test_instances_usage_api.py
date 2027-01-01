@@ -361,6 +361,28 @@ class TestFleetMemory:
         assert pools[0]["used_bytes"] == 0
         assert pools[0]["capacity_bytes"] == 100 * GIB
 
+    @pytest.mark.parametrize("local_first", [True, False])
+    def test_local_and_shared_compartments_of_one_type_stay_apart(
+        self, client: TestClient, local_first: bool
+    ) -> None:
+        local = {"tier": "l2", "backend": "fs_native", "capacity_bytes": GIB}
+        pool = {
+            "tier": "l2",
+            "backend": "fs_native",
+            "capacity_bytes": 5 * GIB,
+            "shared": True,
+        }
+        _register(client, "mp-1", [local, pool] if local_first else [pool, local])
+        _ingest(client, "mp-1", Tier.L2, "fs_native", GIB // 2, index=1)
+
+        body = client.get("/instances/usage").json()
+        (instance,) = body["instances"]
+        module = _module(instance, "l2", "fs_native")
+        assert module["capacity_bytes"] == GIB
+        assert module["usage_ratio"] == pytest.approx(0.5)
+        (shared,) = body["shared_modules"]
+        assert shared["capacity_bytes"] == 5 * GIB
+
     def test_empty_fleet(self, client: TestClient) -> None:
         assert client.get("/instances/usage").json() == {
             "instances": [],
@@ -418,9 +440,7 @@ class TestRegistration:
     ) -> None:
         # Per-compartment batches means the registry never sees the whole
         # list, so it cannot reject a duplicate the way a single whole-list
-        # report could. It upserts, and the last batch wins. The emitter
-        # derives one entry per medium and adapter, so this is unreachable
-        # from a correct producer.
+        # report could. It upserts, and the last batch wins.
         _register(client, "mp-1", [])
         _declare(
             client,
@@ -606,15 +626,16 @@ class TestDeparture:
 class TestDurableComponent:
     """The registry persists itself like every other event consumer."""
 
-    def _registry(self) -> ServerConfigRegistry:
-        """A registry holding one two-compartment declaration."""
+    def _registry(
+        self,
+        modules: tuple[tuple[Tier, str, int, bool], ...] = (
+            (Tier.L1, "dram", 40 * GIB, False),
+            (Tier.L2, "s3", 0, True),
+        ),
+    ) -> ServerConfigRegistry:
+        """A registry holding one declaration of ``modules``."""
         registry = ServerConfigRegistry()
-        for offset, (tier, backend, capacity, shared) in enumerate(
-            [
-                (Tier.L1, "dram", 40 * GIB, False),
-                (Tier.L2, "s3", 0, True),
-            ]
-        ):
+        for offset, (tier, backend, capacity, shared) in enumerate(modules):
             registry.consume(
                 CacheEventBatch(
                     instance_id="mp-1",
@@ -656,6 +677,22 @@ class TestDurableComponent:
         assert restored.get("mp-1") == (
             ModuleMemoryCapacity(Tier.L1, "dram", 40 * GIB, False),
             ModuleMemoryCapacity(Tier.L2, "s3", 0, True),
+        )
+
+    def test_restore_keeps_a_local_and_a_shared_compartment_of_one_type(
+        self,
+    ) -> None:
+        registry = self._registry(
+            (
+                (Tier.L2, "fs_native", GIB, False),
+                (Tier.L2, "fs_native", 5 * GIB, True),
+            )
+        )
+        restored = ServerConfigRegistry()
+        restored.restore(registry.capture())
+        assert restored.get("mp-1") == (
+            ModuleMemoryCapacity(Tier.L2, "fs_native", GIB, False),
+            ModuleMemoryCapacity(Tier.L2, "fs_native", 5 * GIB, True),
         )
 
     def test_restore_keeps_the_stamp_so_a_straggler_cannot_win(self) -> None:
