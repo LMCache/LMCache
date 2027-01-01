@@ -244,7 +244,8 @@ covers the complete LMCache object.
 Persistent identities
 ---------------------
 
-Names follow ``nixl_store_dynamic``. A model slash becomes ``--`` and all
+Names use the shared native serializer
+(``csrc/storage_backends/keys.h``). A model slash becomes ``-SEP-`` and all
 ``ObjectKey`` identity fields are retained:
 
 .. code-block:: text
@@ -258,7 +259,10 @@ and salt ``tenant`` becomes:
 
    org-SEP-model@0x0000002a@7@00112233@tenant.data
 
-This is the same persistent filename format used by ``fs_native``. With
+A model name containing a literal ``-SEP-`` (or one formed across a slash
+boundary) would collide with a slash-encoded name, so such keys take an
+``l-<sha256>`` digest name instead. This is the same persistent filename
+format used by ``fs_native``. With
 ``shard_dirs: "true"``, the example lives below
 ``00/11/``. For object storage those separators form an object-key prefix; for
 file storage they are directories beneath ``file_path``.

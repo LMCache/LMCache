@@ -225,8 +225,14 @@ org/model@0000002a@7@00112233@tenant
 
 The mapping retains model, rank, object group, hash, and salt. It cannot escape
 the configured namespace because model separators are removed and `ObjectKey`
-rejects separators in salt. Names longer than the filesystem component limit
-are rejected. Compatibility with `fs_native` is intentionally not provided;
+rejects separators in salt. A model name whose `-SEP-` substitution does not
+round-trip (a literal `-SEP-`, or one formed across a slash boundary) would
+collide with a slash-encoded name, so it takes an `l-<sha256>` digest name
+hashed over the canonical wire key instead, the same non-reversible shape as
+the over-`NAME_MAX` fallback in `keys.h`; sharding still prefixes the
+chunk-hash directories. Names whose substitution round-trips keep the name
+above byte-for-byte. Compatibility with `fs_native` is intentionally not
+provided;
 that connector retains its established `.data` identity.
 
 ## Optional dependency boundary

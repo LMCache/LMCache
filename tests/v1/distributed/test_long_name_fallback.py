@@ -109,6 +109,52 @@ def test_sharding_keeps_the_same_digest(tmp_path: Path) -> None:
     assert len(native.encode()) <= 255
 
 
+def test_a_lossy_model_name_picks_the_same_digest(tmp_path: Path) -> None:
+    """A literal -SEP- must digest identically on both sides, shard or not.
+
+    The Python FS adapter is flat-only, so its real on-disk path anchors
+    the flat name; the native shard layout (HF3FS, nixl_native) must wrap
+    that same filename in the two chunk-hash prefix directories.
+    """
+    pytest.importorskip("aiofiles")
+    # First Party
+    from lmcache.v1.distributed.l2_adapters.fs_l2_adapter import (
+        FSL2Adapter,
+        FSL2AdapterConfig,
+    )
+
+    executable = _key_to_filename_program(tmp_path)
+    key = ObjectKey(
+        identity=ObjectKeyIdentity(
+            chunk_hash=b"\xde\xad\xbe\xef",
+            kv_rank=42,
+            model_name="org/model-SEP-name",
+            object_group_id=3,
+        )
+    )
+    adapter = FSL2Adapter(FSL2AdapterConfig(base_path=str(tmp_path)))
+    try:
+        python_path = adapter._key_to_path(key)
+    finally:
+        adapter.close()
+
+    flat = subprocess.check_output(
+        [str(executable), encode_storage_key(key)], text=True
+    ).strip()
+    sharded = subprocess.check_output(
+        [str(executable), encode_storage_key(key), "shard"], text=True
+    ).strip()
+
+    assert flat == python_path.name
+    assert flat.startswith("l-") and flat.endswith(".data")
+    chunk_hex = key.chunk_hash.hex()
+    assert Path(sharded).parts == (
+        chunk_hex[:2],
+        chunk_hex[2:4],
+        python_path.name,
+    )
+
+
 def test_a_non_ascii_model_hashes_the_same_bytes(tmp_path: Path) -> None:
     """The digest is over UTF-8 bytes on both sides, not characters."""
     executable = _key_to_filename_program(tmp_path)
