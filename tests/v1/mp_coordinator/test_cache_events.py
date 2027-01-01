@@ -747,6 +747,127 @@ def test_bus_stop_flushes_buffered_events():
     assert sink.closed is True
 
 
+def test_bus_overflow_is_reported_in_dropped_events():
+    """Events the bus discards never reach the subscriber, so the next
+    batch must carry the bus's discard count for the gate to see the loss."""
+    sink = _RecordingSink()
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink))
+    # The bus is never started, so nothing drains: the first event fills
+    # the queue and the next two are discarded.
+    for hash_byte in (1, 2, 3):
+        bus.publish(
+            Event(
+                event_type=EventType.L2_KEYS_STORED,
+                metadata={"keys": [_key(hash_byte)], "sizes": [100], "backend": "fs"},
+            )
+        )
+    assert bus.dropped_events_count() == 2
+
+    # stop() drains the queue, then shuts the subscriber down, which
+    # flushes the one event that was delivered.
+    bus.stop()
+
+    [[batch]] = sink.published
+    assert len(batch.entries) == 1
+    assert batch.dropped_events == 2
+
+
+def test_flush_during_drain_reports_bus_overflow():
+    """A flush triggered while the bus is still dispatching must already
+    carry the discards, since drop notices only run after dispatch."""
+    sink = _RecordingSink()
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink, flush_interval=0.0))
+    for hash_byte in (1, 2, 3):
+        bus.publish(
+            Event(
+                event_type=EventType.L2_KEYS_STORED,
+                metadata={"keys": [_key(hash_byte)], "sizes": [100], "backend": "fs"},
+            )
+        )
+    assert bus.dropped_events_count() == 2
+
+    # One drain pass: with no flush interval, delivering the queued event
+    # flushes it right away, before the bus sends its drop notices.
+    bus._drain_all()
+
+    [[batch]] = sink.published
+    assert batch.dropped_events == 2
+
+
+def _l2_stored_event(hash_byte: int) -> Event:
+    return Event(
+        event_type=EventType.L2_KEYS_STORED,
+        metadata={"keys": [_key(hash_byte)], "sizes": [100], "backend": "fs"},
+    )
+
+
+def test_bus_overflow_of_a_non_l2_event_is_reported():
+    """The bus counts every event it discards, whatever its type, so a
+    discarded token event shows up on the next cache-event batch."""
+    sink = _RecordingSink()
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink))
+    # The bus is never started: the L2 event fills the queue and the two
+    # token events are discarded.
+    bus.publish(_l2_stored_event(1))
+    for _ in range(2):
+        bus.publish(
+            Event(
+                event_type=EventType.MP_TOKENS,
+                metadata={
+                    "chunk_hashes": [_key(2).chunk_hash],
+                    "token_chunks": [[1, 2]],
+                    "token_offsets": [0],
+                },
+            )
+        )
+    assert bus.dropped_events_count() == 2
+
+    bus.stop()
+
+    [[batch]] = sink.published
+    assert batch.dropped_events == 2
+
+
+def test_dropped_events_adds_sink_drops_and_bus_overflow():
+    sink = _RecordingSink()
+    sink.dropped = 3
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink))
+    for hash_byte in (1, 2, 3):
+        bus.publish(_l2_stored_event(hash_byte))
+    assert bus.dropped_events_count() == 2
+
+    bus.stop()
+
+    [[batch]] = sink.published
+    assert batch.dropped_events == 5
+
+
+def test_bus_overflow_stays_cumulative_across_flushes():
+    """A later batch still carries the earlier discards: the count is a
+    running total, not the discards since the previous flush."""
+    sink = _RecordingSink()
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=1))
+    bus.register_subscriber(_subscriber(sink, flush_interval=0.0))
+    for hash_byte in (1, 2, 3):
+        bus.publish(_l2_stored_event(hash_byte))
+    assert bus.dropped_events_count() == 2
+    # With no flush interval, each drained event is flushed right away.
+    bus._drain_all()
+
+    # The queue is empty again, so this event is not discarded.
+    bus.publish(_l2_stored_event(4))
+    assert bus.dropped_events_count() == 2
+    bus._drain_all()
+
+    [[first], [second]] = sink.published
+    assert first.dropped_events == 2
+    assert second.dropped_events == 2
+
+
 # -- HTTP sink end-to-end -------------------------------------------------------
 
 

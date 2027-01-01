@@ -61,7 +61,7 @@ how many store entries carry token ids.
      trace_schema_version:       2
      duration:                   612.480s
      sm_config_digest:           7a10b9a5c8e8344d32b5f8b7a530327a19f189439f5d2d5151065fd5d19ecff8
-     cache_event_schema_version: 1
+     cache_event_schema_version: 2
      instance_id:                node-a
      lmcache_version:            0.5.6
      total_records:              8
