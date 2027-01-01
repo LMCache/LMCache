@@ -2,7 +2,7 @@
 
 # Standard
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import List, Optional, Union
 import threading
 
@@ -19,6 +19,9 @@ from lmcache.v1.memory_management import (
     MemoryObj,
     TensorMemoryObj,
 )
+from lmcache.v1.platform import resolve_device_ops
+from lmcache.v1.platform.ipc_policy import host_only_shm
+from lmcache.v1.platform.posix_shm import shm_create_readwrite, shm_munmap, shm_unlink
 from lmcache.v1.server_common.memory.allocators.buffer_allocator import BufferAllocator
 from lmcache.v1.server_common.memory.allocators.paged_tensor_memory_allocator import (
     PagedTensorMemoryAllocator,
@@ -31,7 +34,7 @@ import lmcache.v1.memory_management as memory_management
 
 class MixedMemoryAllocator(MemoryAllocatorInterface):
     """
-    Allocates (1) memory in the pre-allocated pinned or managed memory.
+    Allocates (1) memory in the pre-allocated host or managed pool.
               (2) byte_array buffer memory.
     """
 
@@ -45,7 +48,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         **kwargs,
     ) -> None:
         """
-        :param int size: The size of the pinned or managed memory in bytes.
+        :param int size: The size of the host or managed pool in bytes.
         :param bool use_hugepages: Whether to use hugepages.
         :param bool use_uvm: Use CPU-preferred CUDA managed memory.
         """
@@ -74,24 +77,39 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             raise ValueError(
                 "use_uvm is incompatible with use_hugepages, shm_name and numa_mapping"
             )
-        segment_bytes = (
-            None if use_uvm else memory_management.pinned_pool_segment_bytes(size)
-        )
-        if use_paging and segment_bytes is not None:
-            # Pages are laid out back to back, so one could lie across a
-            # boundary between two host registrations.
-            raise ValueError(
-                "Paged allocation is not supported for a pinned pool that is "
-                "registered in more than one range"
-            )
 
         self._release_uvm: Callable[[], None] | None = None
-        if use_uvm and size:
-            self.buffer, self._release_uvm = device_ops.alloc_managed_host_buffer(size)
+        self._shm_cleanup: ExitStack | None = None
+        if self.shm_name and host_only_shm.get() and size > 0 and not use_hugepages:
+            # No device registration boundaries apply to a plain mapping.
+            segment_bytes = None
+            with ExitStack() as cleanup:
+                ptr = shm_create_readwrite(self.shm_name, size)
+                cleanup.callback(shm_unlink, self.shm_name)
+                cleanup.callback(shm_munmap, ptr, size)
+                self.buffer = resolve_device_ops("cpu").tensor_from_ptr(
+                    ptr, (size,), torch.uint8, torch.device("cpu")
+                )
+                self._shm_cleanup = cleanup.pop_all()
         else:
-            self.buffer = memory_management._allocate_cpu_memory(
-                size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
+            segment_bytes = (
+                None if use_uvm else memory_management.pinned_pool_segment_bytes(size)
             )
+            if use_paging and segment_bytes is not None:
+                # Pages are laid out back to back, so one could lie across a
+                # boundary between two host registrations.
+                raise ValueError(
+                    "Paged allocation is not supported for a pinned pool that is "
+                    "registered in more than one range"
+                )
+            if use_uvm and size:
+                self.buffer, self._release_uvm = device_ops.alloc_managed_host_buffer(
+                    size
+                )
+            else:
+                self.buffer = memory_management._allocate_cpu_memory(
+                    size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
+                )
         self._unregistered = False
 
         self.pin_allocator: MemoryAllocatorInterface
@@ -128,7 +146,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         allocator_type: Optional[str] = None,
     ) -> Optional[MemoryObj]:
-        """Allocate one object from the mixed pinned/buffer allocator.
+        """Allocate one object from the mixed host/buffer allocator.
 
         Args:
             shapes: Logical tensor shape or shapes to allocate.
@@ -170,7 +188,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         fmt: MemoryFormat = MemoryFormat.KV_2LTD,
         allocator_type: Optional[str] = None,
     ) -> Optional[List[MemoryObj]]:
-        """Allocate multiple objects from the mixed pinned/buffer allocator.
+        """Allocate multiple objects from the mixed host/buffer allocator.
 
         Args:
             shapes: Logical tensor shape or shapes for each allocation.
@@ -280,8 +298,12 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             return self.pin_allocator.memcheck()
 
     def close(self) -> None:
-        """Release the owned pinned or managed CPU arena."""
+        """Release the host or managed arena, syncing only device-backed pools."""
         if not self._unregistered:
+            if self._shm_cleanup is not None:
+                self._shm_cleanup.close()
+                self._unregistered = True
+                return
             if torch_dev.is_available():
                 torch_dev.synchronize()
             if self.buffer.numel() == 0:

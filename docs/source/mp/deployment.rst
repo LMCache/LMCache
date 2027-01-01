@@ -359,7 +359,10 @@ server offers workers one of two engine-driven transports:
 
 - **SHM pool** -- the server backs its L1 pool with a named POSIX shared-memory
   segment and workers copy KV chunks directly into or out of that segment.
-  This is the transport to use for any real workload.
+  With ``--supported-transfer-mode engine_driven``, the server maps the pool
+  without initializing a device or pinning the mapping for DMA. Workers
+  register their own mappings for device copies. In ``auto`` mode the server
+  also pins the pool because it can perform transfers on behalf of workers.
 - **Typed inline** -- the fallback when no SHM pool is available.  Every KV
   chunk is serialised into the request message and copied through the
   gRPC request channel on each store and retrieve (and deserialised on the

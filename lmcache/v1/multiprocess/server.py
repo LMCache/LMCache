@@ -78,7 +78,7 @@ from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
-from lmcache.v1.platform.ipc_policy import set_isolated_ipc
+from lmcache.v1.platform.ipc_policy import host_only_shm, set_isolated_ipc
 
 if TYPE_CHECKING:
     # First Party
@@ -398,6 +398,7 @@ def _start_cache_server(
     start_prometheus_http_server: bool,
     coordinator_config: CoordinatorConfig,
 ) -> tuple[RequestServer, MPCacheServer, EventBus]:
+    """Start the server, leaving device access to workers for engine-only SHM."""
     # Before any event IPC backend is resolved (KV-cache registration), so
     # the setting is observed by every resolver in this process.
     set_isolated_ipc(mp_config.isolated_ipc)
@@ -480,18 +481,27 @@ def _start_cache_server(
     # stock hybrid clients.
     is_blend = mp_config.engine_type == "blend"
 
-    # TODO(chunxiaozheng): Support multiple chunk sizes in CacheBlend and
-    # Coordinator, then remove this compatibility guard.
-    ctx = MPCacheServerContext(
-        storage_manager_config=storage_manager_config,
-        chunk_size=mp_config.chunk_size,
-        hash_algorithm=mp_config.hash_algorithm,
-        null_block_id=mp_config.null_block_id,
-        separate_object_groups=mp_config.separate_object_groups,
-        full_sw_kv=is_blend,
-        session_ttl_seconds=mp_config.session_ttl_seconds,
-        requires_global_chunk_size=is_blend or bool(coordinator_config.url),
+    # Only workers issue device copies for engine-driven SHM. Auto can
+    # also serve IPC transfers, and multi-L1 servers do not advertise SHM.
+    engine_only = mp_config.supported_transfer_mode == "engine_driven"
+    token = host_only_shm.set(
+        engine_only and len(storage_manager_config.l1_manager_configs) == 1
     )
+    try:
+        # TODO(chunxiaozheng): Support multiple chunk sizes in CacheBlend and
+        # Coordinator, then remove this compatibility guard.
+        ctx = MPCacheServerContext(
+            storage_manager_config=storage_manager_config,
+            chunk_size=mp_config.chunk_size,
+            hash_algorithm=mp_config.hash_algorithm,
+            null_block_id=mp_config.null_block_id,
+            separate_object_groups=mp_config.separate_object_groups,
+            full_sw_kv=is_blend,
+            session_ttl_seconds=mp_config.session_ttl_seconds,
+            requires_global_chunk_size=is_blend or bool(coordinator_config.url),
+        )
+    finally:
+        host_only_shm.reset(token)
 
     components = _build_server_components(ctx, mp_config, coordinator_config)
     with ExitStack() as startup_resources:
@@ -532,13 +542,14 @@ def _start_cache_server(
             mp_config.port,
         )
 
-        if not hasattr(torch_dev, "init"):
-            logger.warning(
-                "Backend '%s' does not support init(), skipping device init",
-                torch_device_type,
-            )
-        else:
-            torch_dev.init()
+        if not engine_only or not ctx.shm_pool_info["shm_name"]:
+            if not hasattr(torch_dev, "init"):
+                logger.warning(
+                    "Backend '%s' does not support init(), skipping device init",
+                    torch_device_type,
+                )
+            else:
+                torch_dev.init()
         server.start()
         if p2p_server is not None:
             p2p_server.start()
