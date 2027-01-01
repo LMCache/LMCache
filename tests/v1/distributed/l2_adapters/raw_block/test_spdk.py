@@ -17,6 +17,7 @@ hardware.
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 import ctypes
+import errno
 import importlib.util
 
 # Third Party
@@ -332,6 +333,16 @@ class TestSpdkBlockIOBufferRegistration:
         try:
             assert engine.supports_buffer_registration() is True
             assert engine.capacity_bytes() == 0x40000000
+        finally:
+            engine.close()
+
+    def test_discard_is_not_supported(self, tmp_path):
+        """SpdkBlockIO keeps the default discard, which raises EOPNOTSUPP."""
+        engine = _make_spdk_engine(tmp_path, _FakeSpdkIoEngine())
+        try:
+            with pytest.raises(OSError) as exc_info:
+                engine.discard(0, RAW_BLOCK_CI_BLOCK_ALIGN)
+            assert exc_info.value.errno == errno.EOPNOTSUPP
         finally:
             engine.close()
 
