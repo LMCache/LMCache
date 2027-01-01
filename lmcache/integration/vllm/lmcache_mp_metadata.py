@@ -107,6 +107,10 @@ class LMCacheMPRequestTracker:
     # Whether a STORE was sent to the workers since this tracker was created.
     store_scheduled: bool = False
 
+    # Whether a RETRIEVE has been emitted to workers and has not yet been
+    # reported back in finished_recving.
+    retrieve_in_flight: bool = False
+
     # Staging load operation -- save vllm and lmcache hit tokens during lookup
     num_vllm_hit_tokens: int = 0
     num_lmcache_hit_tokens: int = 0
@@ -169,6 +173,7 @@ class LMCacheMPRequestTracker:
         self.num_engine_computed_tokens = 0
         self.num_stored_tokens = 0
         self.store_scheduled = False
+        self.retrieve_in_flight = False
         self.num_vllm_hit_tokens = 0
         self.num_lmcache_hit_tokens = 0
         self.unfull_chunk_boundaries = set()
@@ -708,6 +713,10 @@ class LMCacheMPConnectorMetadata(KVConnectorMetadata):
         self.need_flush_before_forward: bool = False
         # Requests whose request_finished returned True since the last step.
         self.delay_free_req_ids: set[str] = set()
+        # Requests aborted while in WAITING_FOR_LOAD (before RETRIEVE was
+        # emitted); workers report them once in finished_recving without
+        # submitting a retrieve RPC.
+        self.aborted_load_req_ids: set[str] = set()
 
     def add_request_metadata(self, request_metadata: LMCacheMPRequestMetadata):
         self.requests.append(request_metadata)

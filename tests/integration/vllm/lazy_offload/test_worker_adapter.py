@@ -161,7 +161,7 @@ def _prepare_for_get_finished(adapter: LMCacheMPWorkerAdapter) -> None:
 def test_finished_store_future_yields_receipt_and_is_untracked() -> None:
     adapter = _make_worker_adapter()
     _prepare_for_get_finished(adapter)
-    adapter.store_futures["req"] = _FakeStoreFuture(done=True)  # type: ignore[assignment]
+    adapter.store_futures["req"] = [_FakeStoreFuture(done=True)]  # type: ignore[list-item]
 
     adapter.get_finished_with_lazy_offload()
 
@@ -180,7 +180,7 @@ def test_failed_store_future_reports_failure_alongside_receipt() -> None:
     """
     adapter = _make_worker_adapter()
     _prepare_for_get_finished(adapter)
-    adapter.store_futures["req"] = _FakeStoreFuture(done=True, result=None)  # type: ignore[assignment]
+    adapter.store_futures["req"] = [_FakeStoreFuture(done=True, result=None)]  # type: ignore[list-item]
 
     adapter.get_finished_with_lazy_offload()
 
@@ -193,7 +193,7 @@ def test_failed_store_future_reports_failure_alongside_receipt() -> None:
 def test_pending_store_future_yields_no_receipt_yet() -> None:
     adapter = _make_worker_adapter()
     _prepare_for_get_finished(adapter)
-    adapter.store_futures["req"] = _FakeStoreFuture(done=False)  # type: ignore[assignment]
+    adapter.store_futures["req"] = [_FakeStoreFuture(done=False)]  # type: ignore[list-item]
 
     adapter.get_finished_with_lazy_offload()
 
@@ -207,7 +207,7 @@ def test_unhealthy_drain_receipts_all_outstanding_stores() -> None:
     be unpinned). The outcome is unknown, so the data cannot be assumed stored.
     """
     adapter = _make_worker_adapter(healthy=False)
-    adapter.store_futures["req"] = _FakeStoreFuture(done=False)  # type: ignore[assignment]
+    adapter.store_futures["req"] = [_FakeStoreFuture(done=False)]  # type: ignore[list-item]
 
     stores, retrieves = adapter.get_finished_with_lazy_offload()
 
