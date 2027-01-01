@@ -739,39 +739,6 @@ class NicDmaContext(DMAContext):
             time.sleep(_POLL_MIN_S)
 
 
-def _local_addresses(
-    targets: Sequence[tuple[MemoryObj, int]],
-) -> tuple[list[TransferChannelAddress], list[TransferChannelAddress]]:
-    """Return the targets' addresses in the region and in the L1."""
-    staging, l1 = [], []
-    for obj, offset in targets:
-        staging.append(TransferChannelAddress(offset, obj.get_size()))
-        l1.append(TransferChannelAddress(obj.shm_offset, obj.get_size()))
-    return staging, l1
-
-
-def _read_local(
-    region_id: int, targets: Sequence[tuple[MemoryObj, int]]
-) -> PendingRead:
-    """Start reading objects of the server's own L1 into a registered
-    region, through the channel's local client."""
-    client = get_transfer_channel_context().get_local_transfer_channel_client()
-    staging, l1 = _local_addresses(targets)
-    task_id = client.submit_read(staging, l1, local_region=region_id)
-    return _LocalTransfer(client, task_id)
-
-
-def _write_local(
-    region_id: int, targets: Sequence[tuple[MemoryObj, int]]
-) -> PendingRead:
-    """Start writing a registered region to objects of the server's own L1,
-    through the channel's local client."""
-    client = get_transfer_channel_context().get_local_transfer_channel_client()
-    staging, l1 = _local_addresses(targets)
-    task_id = client.submit_write(staging, l1, local_region=region_id)
-    return _LocalTransfer(client, task_id)
-
-
 def register_local_l1(owner: L1ManagerId, info: L1MemoryInfo) -> None:
     """Make sure a transfer channel has this DRAM L1 registered, and give
     its objects their read_many and write_many through it.
@@ -797,10 +764,23 @@ def register_local_l1(owner: L1ManagerId, info: L1MemoryInfo) -> None:
         initialize_transfer_channel_context(
             "nixl", memory_desc, listen_url="", advertise_url=""
         )
-    # Fail at startup, not at the first transfer, on a channel that cannot
-    # target its own L1.
-    get_transfer_channel_context().get_local_transfer_channel_client()
-    set_l1_region_transfers(owner, _read_local, _write_local)
+    # Taken here, so a channel that cannot target its own L1 fails at startup.
+    client = get_transfer_channel_context().get_local_transfer_channel_client()
+
+    def start(
+        submit: Callable[..., int],
+        region_id: int,
+        targets: Sequence[tuple[MemoryObj, int]],
+    ) -> PendingRead:
+        staging, l1 = [], []
+        for obj, offset in targets:
+            staging.append(TransferChannelAddress(offset, obj.get_size()))
+            l1.append(TransferChannelAddress(obj.shm_offset, obj.get_size()))
+        return _LocalTransfer(client, submit(staging, l1, local_region=region_id))
+
+    set_l1_region_transfers(
+        owner, partial(start, client.submit_read), partial(start, client.submit_write)
+    )
 
 
 class _Gather:
@@ -813,9 +793,7 @@ class _Gather:
         """Return whether the gather ended."""
         return self.ended
 
-    def succeeded(self) -> bool:
-        """Return whether the gather ended."""
-        return self.ended
+    succeeded = is_finished
 
 
 class _LocalTransfer:

@@ -2,19 +2,10 @@
 """Shared memory object contracts and metadata."""
 
 # Standard
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import (
-    Any,
-    Callable,
-    List,
-    NewType,
-    Optional,
-    Protocol,
-    Sequence,
-    Tuple,
-    Union,
-)
+from typing import Any, List, NewType, Optional, Protocol, Tuple, Union
 import abc
 
 # Third Party
@@ -279,8 +270,8 @@ class MemoryObj(metaclass=abc.ABCMeta):
 
         Args:
             region_id: The local region.
-            targets: (object, offset) pairs: objects of this object's source
-                and the byte offset of each destination within the region.
+            targets: (object of this object's source, its byte offset within
+                the region) pairs.
 
         Returns:
             The in-flight transfer.
@@ -293,16 +284,7 @@ class MemoryObj(metaclass=abc.ABCMeta):
     def write_many(
         self, region_id: int, targets: Sequence[tuple[Self, int]]
     ) -> PendingRead:
-        """Start one transfer of a registered local device region's bytes
-        into every target.
-
-        Args:
-            region_id: The local region.
-            targets: (object, offset) pairs: objects of this object's source
-                and the byte offset of each one's bytes within the region.
-
-        Returns:
-            The in-flight transfer.
+        """The reverse of read_many: the region's bytes into every target.
 
         Raises:
             NotImplementedError: If the object cannot be written this way.

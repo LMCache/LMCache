@@ -134,12 +134,22 @@ def test_a_store_writes_after_its_gather_and_returns_after_the_write(local) -> N
     assert local.log == ["gathered", "synchronized", "write", "landed"]
 
 
-def test_a_failed_write_raises(local) -> None:
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_a_write_that_failed_or_was_cancelled_at_its_deadline_fails_the_store(
+    local, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """The transport stopped it, so the store is failed, not unconfirmed."""
+    if cancelled:
+        monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
+        local.channel.cancellable = True
     obj = local.channel.local_obj(chunk=0)
     done = local.store(obj, 1)
-    local.channel.finish(*local.channel.wait_for_tasks(1), False)
-    with pytest.raises(RuntimeError):
+    (write,) = local.channel.wait_for_tasks(1)
+    if not cancelled:
+        local.channel.finish(write, False)
+    with pytest.raises(RuntimeError) as failure:
         done.result(timeout=5)
+    assert not isinstance(failure.value, UnconfirmedDMAError)
     assert not obj.raw_data.any()
 
 
@@ -175,17 +185,6 @@ def test_a_write_not_known_to_have_stopped_is_unconfirmed_and_keeps_its_half(
     wait_until(lambda: bool(done))
     assert done == [DMAFlushResult.FAILED]
     assert len(local.channel.tasks) == 2
-
-
-def test_a_write_cancelled_at_its_deadline_fails_the_store(
-    local, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The transport stopped it, so the store is failed, not unconfirmed."""
-    monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
-    local.channel.cancellable = True
-    with pytest.raises(RuntimeError) as failure:
-        local.store(local.channel.local_obj(0), 1).result(timeout=5)
-    assert not isinstance(failure.value, UnconfirmedDMAError)
 
 
 def test_a_store_waits_for_a_half_while_a_retrieve_holds_both(local) -> None:
@@ -283,12 +282,19 @@ def test_a_retrieve_reads_from_the_l1_and_scatters_after_the_read(local) -> None
 def test_only_the_chosen_l1_uses_nic_dma_until_the_choice_is_reset(
     local,
 ) -> None:
-    """The unfull-chunk L1 has the same memory tags and keeps host/GPU
-    copies. After a reset, as at server close, so does the DRAM L1."""
+    """The unfull-chunk L1 has the same memory tags but was not registered:
+    it keeps host/GPU copies and its objects are neither gathered nor
+    written. After a reset, as at server close, so does the DRAM L1."""
     chosen = local.channel.local_obj(0)
     other = local.channel.local_obj(1, owner=UNFULL_CHUNK_L1)
     assert select_engine(local.cache_context, chosen) is _LOCAL_NIC
     assert select_engine(local.cache_context, other) is TransferEngine.GPU_DMA
+    assert not other.can_write_many
+    with pytest.raises(NotImplementedError):
+        local.store(other, 3).result(timeout=5)
+    with pytest.raises(NotImplementedError):
+        other.read_many(0, [(other, 0)])
+    assert local.log == [] and local.channel.tasks == []
 
     reset_l1_engine_choices()
     default: Any = FakeCacheContext()
@@ -297,18 +303,6 @@ def test_only_the_chosen_l1_uses_nic_dma_until_the_choice_is_reset(
     with pytest.raises(LookupError):
         get_dma_context(default, _LOCAL_NIC)
     assert default.allocated == []
-
-
-def test_an_object_of_an_l1_without_region_transfers_is_not_stored(local) -> None:
-    """The context asks the object: the unfull-chunk L1 was not registered,
-    so nothing is gathered or written."""
-    other = local.channel.local_obj(1, owner=UNFULL_CHUNK_L1)
-    assert not other.can_write_many
-    with pytest.raises(NotImplementedError):
-        local.store(other, 3).result(timeout=5)
-    with pytest.raises(NotImplementedError):
-        other.read_many(0, [(other, 0)])
-    assert local.log == [] and local.channel.tasks == []
 
 
 def test_choosing_nic_dma_gives_a_local_dram_l1_a_channel_without_a_server(
@@ -336,7 +330,6 @@ def test_choosing_nic_dma_gives_a_local_dram_l1_a_channel_without_a_server(
         choose_l1_engine("nic_dma", LOCAL_L1, l1)
         urls = {"listen_url": "", "advertise_url": ""}
         assert created == [("nixl", l1.memory_desc, urls)]
-        assert local_obj_engine(channel) is _LOCAL_NIC
 
         shadow = MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW)
         with pytest.raises(ValueError):
@@ -354,13 +347,3 @@ def test_choosing_nic_dma_gives_a_local_dram_l1_a_channel_without_a_server(
             choose_l1_engine("nic_dma", LOCAL_L1, l1)
     finally:
         reset_l1_engine_choices()
-
-
-def local_obj_engine(channel: FakeLocalChannel) -> TransferEngine:
-    """The engine of an object of LOCAL_L1 in a fresh cache context."""
-    cache_context: Any = FakeCacheContext()
-    build_dma_contexts(cache_context, LOCAL_L1_TAGS)
-    try:
-        return select_engine(cache_context, channel.local_obj(0))
-    finally:
-        cache_context.close()
