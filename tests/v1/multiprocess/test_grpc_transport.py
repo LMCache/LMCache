@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 import importlib
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -1143,3 +1144,24 @@ def test_second_server_cannot_bind_a_served_port(grpc_server_mode: str) -> None:
 
 def _affinity_workers() -> int:
     return sum(t.name.startswith("grpc-affinity") for t in threading.enumerate())
+
+
+def test_lookup_does_not_queue_prefetch_until_reconnect() -> None:
+    """An unavailable peer must not keep a new lookup queued for replay."""
+    key = IPCCacheServerKey(
+        model_name="model",
+        world_size=1,
+        worker_id=None,
+        token_bytes=pack_token_ids((1, 2, 3)),
+        start=0,
+        end=3,
+        request_id="request",
+    )
+    with socket.socket() as endpoint:
+        # Reserve a port without listening to force connection refusal.
+        endpoint.bind(("127.0.0.1", 0))
+        address = f"grpc://127.0.0.1:{endpoint.getsockname()[1]}"
+        with closing(RequestClientFactory.create(address)) as client:
+            with pytest.raises(MPServerUnavailableError) as exc:
+                client.lookup(key, 1).result(timeout=3)
+            assert exc.value.code == "UNAVAILABLE"
