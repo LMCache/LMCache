@@ -132,9 +132,10 @@ def _resolve_pinned_alloc_free(
         else:
             current_device_id = 0
         gpu_to_numa_mapping = numa_mapping.gpu_to_numa_mapping
-        assert current_device_id in gpu_to_numa_mapping, (
-            f"Current device {current_device_id} is not in the GPU NUMA mapping."
-        )
+        if current_device_id not in gpu_to_numa_mapping:
+            raise ValueError(
+                f"Current device {current_device_id} is not in the GPU NUMA mapping."
+            )
         numa_id = gpu_to_numa_mapping[current_device_id]
         if use_hugepages:
             return PinnedAllocFree(
@@ -305,12 +306,14 @@ class TensorMemoryObj(MemoryObj):
         metadata: MemoryObjMetadata,
         parent_allocator: Optional["MemoryAllocatorInterface"],
     ):
-        assert metadata.dtype is not None, "dtype must be specified for TensorMemoryObj"
         super().__init__(metadata)
         self.raw_data = raw_data
-        self.valid = True
+        self.valid = False
         self.lock = threading.Lock()
         self.parent_allocator = parent_allocator
+        if metadata.dtype is None:
+            raise ValueError("dtype must be specified for TensorMemoryObj")
+        self.valid = True
         # ``None`` means "use the layout-derived size from
         # group_prefix_sum"; a non-None value narrows the logical view to
         # exactly that many bytes (see set_used_size).  Allocator reuse

@@ -453,11 +453,13 @@ def get_group_data_ptrs(
 def assert_is_vllm_flash_attn_or_flash_infer(
     engine_kv_format: "lmcache_native.EngineKVFormat",
 ):
+    """Ensure that we have an Engine KV Cache Format that is either
+    vLLM's flash attention or flash infer.
+
+    Raises:
+        ValueError: If *engine_kv_format* is not one of the accepted formats.
     """
-    Ensure that we have an Engine KV Cache Format
-    that is either vLLM's flash attention or flash infer.
-    """
-    assert engine_kv_format in (
+    if engine_kv_format not in (
         lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS,
         lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS,
         lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS,
@@ -468,7 +470,8 @@ def assert_is_vllm_flash_attn_or_flash_infer(
         lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_TWO_HS,
         lmcache_native.EngineKVFormat.NL_X_NB_NH_BS_CS,
         lmcache_native.EngineKVFormat.NL_X_NB_BS_NH_CS,
-    )
+    ):
+        raise ValueError(f"Unsupported EngineKVFormat: {engine_kv_format}")
 
 
 def assert_is_vllm_mla_or_flash_attn_or_flash_infer(
@@ -486,16 +489,17 @@ def assert_is_vllm_mla_or_flash_attn_or_flash_infer(
         - ``NL_X_NB_BS_HS`` (MLA)
 
     Raises:
-        AssertionError: If *engine_kv_format* is not one of the accepted formats.
+        ValueError: If *engine_kv_format* is not one of the accepted formats.
     """
-    assert engine_kv_format in (
+    if engine_kv_format not in (
         lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS,
         lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS,
         lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS,
         lmcache_native.EngineKVFormat.NL_X_NB_TWO_NH_BS_HS,
         lmcache_native.EngineKVFormat.NL_X_NB_BS_HS,
         lmcache_native.EngineKVFormat.NL_X_NB_BSV_BSS,
-    )
+    ):
+        raise ValueError(f"Unsupported EngineKVFormat: {engine_kv_format}")
 
 
 def get_device(kv_caches: DiscoverableKVCache) -> torch.device:
@@ -894,11 +898,15 @@ def round_up(x: int, y: int) -> int:
 def get_size_bytes(shapes: list[torch.Size], kv_dtypes: list[torch.dtype]):
     """
     Calculate the size in bytes with the given shapes and dtypes.
+
+    Raises:
+        ValueError: If shapes and dtypes have different lengths.
     """
-    assert len(shapes) == len(kv_dtypes), (
-        f"shapes and dtypes must have the same length, "
-        f"but got {len(shapes)} and {len(kv_dtypes)}"
-    )
+    if len(shapes) != len(kv_dtypes):
+        raise ValueError(
+            f"shapes and dtypes must have the same length, "
+            f"but got {len(shapes)} and {len(kv_dtypes)}"
+        )
     return sum(
         shape.numel() * kv_dtype.itemsize
         for shape, kv_dtype in zip(shapes, kv_dtypes, strict=True)

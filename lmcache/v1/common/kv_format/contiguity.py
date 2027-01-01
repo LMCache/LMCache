@@ -33,7 +33,8 @@ def _get_expected_shape(stride: tuple[int, ...], num_elems: int) -> tuple[int, .
     Returns:
         The expected shape for a contiguous layout.
     """
-    assert len(stride) > 0, "Stride must have at least one dimension"
+    if len(stride) == 0:
+        raise ValueError("Stride must have at least one dimension")
     expected_shape = [num_elems // stride[0]]
     for i in range(0, len(stride) - 1):
         expected_shape.append(stride[i] // stride[i + 1])

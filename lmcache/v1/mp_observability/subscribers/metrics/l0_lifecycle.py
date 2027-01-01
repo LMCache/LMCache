@@ -83,12 +83,14 @@ class L0LifecycleSubscriber(EventSubscriber):
     Parameters:
         sample_rate: Fraction of blocks to track (0, 1.0].  Default 0.01
             (1%) matches vLLM's default.
+
+    Raises:
+        ValueError: If ``sample_rate`` is not in (0, 1.0].
     """
 
     def __init__(self, sample_rate: float = 0.01) -> None:
-        assert 0 < sample_rate <= 1.0, (
-            f"sample_rate must be in (0, 1.0], got {sample_rate}"
-        )
+        if not 0 < sample_rate <= 1.0:
+            raise ValueError(f"sample_rate must be in (0, 1.0], got {sample_rate}")
         self._sample_rate = sample_rate
 
         # Shadow map: (instance_id, block_id) -> lifecycle state.

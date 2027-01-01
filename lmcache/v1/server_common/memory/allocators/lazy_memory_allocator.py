@@ -322,13 +322,12 @@ class LazyMemoryAllocator(MemoryAllocatorInterface):
             offset (int): Offset in the buffer to pin.
             size (int): Size of the memory chunk in bytes.
         """
-        assert offset & (self.PIN_CHUNK_SIZE - 1) == 0, (
-            "Offset must be aligned to PIN_CHUNK_SIZE"
-        )
-        assert size & (self.PIN_CHUNK_SIZE - 1) == 0, (
-            "Size must be aligned to PIN_CHUNK_SIZE"
-        )
-        assert offset + size <= self._final_size, "Pinning exceeds buffer size"
+        if offset & (self.PIN_CHUNK_SIZE - 1) != 0:
+            raise ValueError("Offset must be aligned to PIN_CHUNK_SIZE")
+        if size & (self.PIN_CHUNK_SIZE - 1) != 0:
+            raise ValueError("Size must be aligned to PIN_CHUNK_SIZE")
+        if offset + size > self._final_size:
+            raise ValueError("Pinning exceeds buffer size")
 
         ptr = self._buffer.data_ptr() + offset
         # Use flag: cudaHostRegisterMapped (0x02)

@@ -380,6 +380,11 @@ class TestL0ReuseGaps:
 
 
 class TestL0Sampling:
+    @pytest.mark.parametrize("sample_rate", [0.0, -0.1, 1.01, float("nan")])
+    def test_invalid_sample_rate_is_rejected(self, sample_rate):
+        with pytest.raises(ValueError, match=r"sample_rate must be in \(0, 1\.0\]"):
+            L0LifecycleSubscriber(sample_rate=sample_rate)
+
     def test_full_sample_rate_tracks_all(self, bus):
         sub = L0LifecycleSubscriber(sample_rate=1.0)
         bus.register_subscriber(sub)

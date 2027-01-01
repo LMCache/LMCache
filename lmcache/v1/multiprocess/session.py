@@ -135,13 +135,15 @@ class Session:
             List of hash values for chunks in [start_chunk, end_chunk).
 
         Raises:
-            ValueError: If an explicit ``end`` exceeds the current tokens
-                (hashing past them yields valid-looking garbage).
+            ValueError: If ``start`` or an explicit ``end`` is not aligned to
+                ``chunk_size``, or if an explicit ``end`` exceeds the current
+                tokens (hashing past them yields valid-looking garbage).
         """
         chunk_size = self.hasher.chunk_size
-        assert start % chunk_size == 0, (
-            f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
-        )
+        if start % chunk_size != 0:
+            raise ValueError(
+                f"start ({start}) must be a multiple of chunk_size ({chunk_size})"
+            )
         start_chunk = start // chunk_size
 
         with self._lock:
@@ -157,9 +159,10 @@ class Session:
                 # Lock must be held here because `self.tokens` may be
                 # concurrently replaced by `set_tokens` from another thread.
                 end = held - (held % chunk_size)
-            assert end % chunk_size == 0, (
-                f"end ({end}) must be a multiple of chunk_size ({chunk_size})"
-            )
+            if end % chunk_size != 0:
+                raise ValueError(
+                    f"end ({end}) must be a multiple of chunk_size ({chunk_size})"
+                )
             end_chunk = end // chunk_size
             self._compute_hash(end_chunk)
             return self.chunk_hashes[start_chunk:end_chunk]

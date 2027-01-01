@@ -47,6 +47,26 @@ class TestSession:
         hashes = session.get_hashes(0, 8)
         assert len(hashes) == 2
 
+    @pytest.mark.parametrize("start", [-1, 1, 5])
+    def test_get_hashes_rejects_misaligned_start(
+        self, session: Session, start: int
+    ) -> None:
+        session.set_tokens(pack_token_ids(list(range(8))))
+        with pytest.raises(
+            ValueError,
+            match=rf"start \({start}\) must be a multiple of chunk_size \(4\)",
+        ):
+            session.get_hashes(start, 8)
+        assert session.num_chunks_processed == 0
+
+    def test_get_hashes_rejects_misaligned_end(self, session: Session) -> None:
+        session.set_tokens(pack_token_ids(list(range(8))))
+        with pytest.raises(
+            ValueError, match=r"end \(6\) must be a multiple of chunk_size \(4\)"
+        ):
+            session.get_hashes(0, 6)
+        assert session.num_chunks_processed == 0
+
     def test_get_hashes_incremental(self, session: Session) -> None:
         """Calling get_hashes incrementally should produce same results."""
         tokens = list(range(12))
