@@ -58,6 +58,7 @@ class FakeClient:
 
     def __init__(self) -> None:
         self.lookups: list[MessagingFuture[Any]] = []
+        self.lookup_keys: list[IPCCacheServerKey] = []
         self.queries: list[MessagingFuture[Any]] = []
         self.frees: list[IPCCacheServerKey] = []
         self.next_lookups: deque[MessagingFuture[Any]] = deque()
@@ -70,6 +71,7 @@ class FakeClient:
     ) -> MessagingFuture[Any]:
         """Return the next prepared LOOKUP future, or a pending one."""
         assert tp_size == 1
+        self.lookup_keys.append(key)
         future = self.next_lookups.popleft() if self.next_lookups else MessagingFuture()
         self.lookups.append(future)
         return future
@@ -498,3 +500,58 @@ def test_full_hit_is_the_chunks_every_server_holds() -> None:
 
     assert state.get_result() == 0
     assert state.get_full_hit_tokens() == 3 * TOKENS_PER_CHUNK
+
+
+def test_keys_by_server_scopes_lookup_and_tail_lock_release() -> None:
+    first, second = FakeClient(), FakeClient()
+    key_s0 = IPCCacheServerKey.from_token_ids(
+        model_name="model",
+        world_size=2,
+        worker_id=None,
+        token_ids=list(range(256)),
+        start=0,
+        end=256,
+        request_id="r",
+        global_world_size=4,
+        global_rank_offset=0,
+    )
+    key_s1 = IPCCacheServerKey.from_token_ids(
+        model_name="model",
+        world_size=2,
+        worker_id=None,
+        token_ids=list(range(256)),
+        start=0,
+        end=256,
+        request_id="r",
+        global_world_size=4,
+        global_rank_offset=2,
+    )
+    state = LookupState(
+        key_s0,
+        {
+            "s0": cast(RequestClient, first),
+            "s1": cast(RequestClient, second),
+        },
+        tp_size=1,
+        tokens_per_chunk=TOKENS_PER_CHUNK,
+        timeout=5.0,
+        blocking_lookup=False,
+        keys_by_server={"s0": key_s0, "s1": key_s1},
+    )
+    state.submit()
+    assert first.lookup_keys == [key_s0]
+    assert second.lookup_keys == [key_s1]
+
+    first.lookups[0].set_result(None)
+    second.lookups[0].set_result(None)
+    first.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    second.queries[0].set_result(PrefetchStatus(4 * TOKENS_PER_CHUNK))
+
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+    assert first.frees == []
+    assert len(second.frees) == 1
+    assert second.frees[0].global_world_size == 4
+    assert second.frees[0].global_rank_offset == 2
+    assert second.frees[0].start == 2 * TOKENS_PER_CHUNK
+    assert second.frees[0].end == 4 * TOKENS_PER_CHUNK
+

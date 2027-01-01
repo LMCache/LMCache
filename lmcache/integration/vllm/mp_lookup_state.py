@@ -110,6 +110,7 @@ class LookupState:
         timeout: float,
         blocking_lookup: bool,
         engine_id: str | None = None,
+        keys_by_server: Mapping[str, IPCCacheServerKey] | None = None,
     ) -> None:
         """
         Args:
@@ -121,8 +122,12 @@ class LookupState:
             blocking_lookup: Whether ``on_scheduler_check`` waits for the
                 QUERY_PREFETCH_STATUS replies in flight. LOOKUP replies are
                 never waited for.
+            keys_by_server: Optional per-server LOOKUP keys keyed by server
+                URL (used in multi-server TP so each server receives its own
+                global rank offset). Falls back to ``key`` when omitted.
         """
         self._key = key
+        self._keys_by_server = dict(keys_by_server) if keys_by_server else {}
         self._engine_id = engine_id
         self._tp_size = tp_size
         self._tokens_per_chunk = tokens_per_chunk
@@ -141,13 +146,19 @@ class LookupState:
         # Guards ``_servers`` and ``_result``; every send happens under it.
         self._lock = threading.Lock()
 
+    def _key_for_server(self, url: str) -> IPCCacheServerKey:
+        """Return the LOOKUP / lock-release key scoped to ``url``."""
+        return self._keys_by_server.get(url, self._key)
+
     def submit(self) -> None:
         """Send LOOKUP to every server."""
         deadline = time.monotonic() + self._timeout
         sent_lookups: list[tuple[str, MessagingFuture[None]]] = []
         with self._lock:
             for url, server in self._servers.items():
-                future = server.client.lookup(self._key, self._tp_size, self._engine_id)
+                future = server.client.lookup(
+                    self._key_for_server(url), self._tp_size, self._engine_id
+                )
                 server.future = future
                 server.deadline = deadline
                 sent_lookups.append((url, future))
@@ -410,11 +421,12 @@ class LookupState:
                 if server.hit_tokens <= common_tokens:
                     continue
 
+                server_key = self._key_for_server(url)
                 tail_key = replace(
-                    self._key,
+                    server_key,
                     start=common_tokens,
                     end=min(
-                        server.hit_tokens, num_packed_tokens(self._key.token_bytes)
+                        server.hit_tokens, num_packed_tokens(server_key.token_bytes)
                     ),
                 )
                 server.client.free_lookup_locks(tail_key, self._tp_size)

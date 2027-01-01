@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
 import enum
@@ -459,6 +459,18 @@ class ParallelStrategy:
         """Workers assigned to one MP server in a contiguous rank block."""
         return max(1, self.vllm_world_size // self.n_servers)
 
+    @property
+    def kv_global_world_size(self) -> int:
+        """Global world size across all backing servers (0 when single-server)."""
+        return self.vllm_world_size if self.n_servers > 1 else 0
+
+    @property
+    def kv_rank_offset(self) -> int:
+        """First global rank owned by this worker's server (0 when single-server)."""
+        if self.n_servers <= 1:
+            return 0
+        return (self.vllm_worker_id // self.ranks_per_server) * self.ranks_per_server
+
 
 def _normalize_adapter_init_args(
     vllm_block_size: int,
@@ -912,6 +924,14 @@ class LMCacheMPSchedulerAdapter:
 
         # Do not wait for the acknowledgement here: that is a full server
         # round trip on the scheduler thread.
+        keys_by_server = (
+            {
+                url: self._key_for_server(key, idx)
+                for idx, url in enumerate(self._server_urls)
+            }
+            if self.parallel_strategy.n_servers > 1
+            else None
+        )
         lookup = LookupState(
             key,
             self.req_clients,
@@ -920,6 +940,7 @@ class LMCacheMPSchedulerAdapter:
             timeout=self._mq_timeout,
             blocking_lookup=not self._nonblocking_lookup_status,
             engine_id=self.engine_id,
+            keys_by_server=keys_by_server,
         )
         self._lookups[request_id] = lookup
         lookup.submit()
@@ -1110,9 +1131,9 @@ class LMCacheMPSchedulerAdapter:
             cache_salt=cache_salt,
             request_configs=request_configs,
         ).no_worker_id_version()
-        for url in self._server_urls:
+        for idx, url in enumerate(self._server_urls):
             self.req_clients[url].free_lookup_locks(
-                base_key, self.tp_size, extra_ranges
+                self._key_for_server(base_key, idx), self.tp_size, extra_ranges
             )
 
     def end_session(self, request_id: str) -> None:
@@ -1325,6 +1346,18 @@ class LMCacheMPSchedulerAdapter:
             request_id=request_id,
             cache_salt=cache_salt,
             request_configs=request_configs,
+        )
+
+    def _key_for_server(
+        self, key: IPCCacheServerKey, server_idx: int
+    ) -> IPCCacheServerKey:
+        """Scope a scheduler key to server ``server_idx`` in multi-server TP."""
+        if self.parallel_strategy.n_servers <= 1:
+            return key
+        return replace(
+            key,
+            global_world_size=self.parallel_strategy.kv_global_world_size,
+            global_rank_offset=server_idx * self.parallel_strategy.ranks_per_server,
         )
 
     def update_pending_store_count(self, req_id: str, count: int) -> bool:
@@ -2771,4 +2804,6 @@ class LMCacheMPWorkerAdapter:
             request_id=request_id,
             cache_salt=cache_salt,
             request_configs=request_configs,
+            global_world_size=self.parallel_strategy.kv_global_world_size,
+            global_rank_offset=self.parallel_strategy.kv_rank_offset,
         )
