@@ -2465,6 +2465,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             # Unfull-chunk boundaries lie on this grid, so the server probes
             # only it.
             request_configs["lmcache.hint.unfull_chunk_grid"] = self._unfull_chunk_grid
+        if tracker.pending_free_ranges:
+            # The previous lookup's read locks are released only with the
+            # next FREE, so the server must not count them against this one.
+            request_configs["lmcache.hint.holds_previous_lookup"] = True
         return request_configs
 
     def _starts_a_block(self, token_idx: int) -> bool:
