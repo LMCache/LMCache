@@ -257,11 +257,9 @@ WorkerConn RedisConnector::create_connection() {
 
 void RedisConnector::do_single_get(WorkerConn& conn, const std::string& key,
                                    void* buf, size_t len, size_t chunk_size) {
-  if (len != chunk_size) {
-    throw std::runtime_error("buffer size mismatch");
-  }
+  (void)chunk_size;
 
-  const std::string& size_header = conn.make_size_header(chunk_size);
+  const std::string& size_header = conn.make_size_header(len);
   const std::string& key_header = conn.make_key_header(key);
 
   conn.send_multipart({{conn.get_prefix.data(), conn.get_prefix.size()},
