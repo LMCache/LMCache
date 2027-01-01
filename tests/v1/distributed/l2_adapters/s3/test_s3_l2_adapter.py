@@ -746,6 +746,22 @@ class TestEviction:
 
 
 class TestGetUsage:
+    def test_repeated_put_counts_transfer_once_per_write(
+        self, adapter: S3L2Adapter
+    ) -> None:
+        """Both PUTs transfer the payload, but only one object occupies space."""
+        key = create_object_key(1)
+        obj = create_memory_obj()
+
+        for puts in (1, 2):
+            task_id = adapter.submit_store_task([key], [obj])
+            assert wait_for_event_fd(adapter.get_store_event_fd())
+            result = adapter.pop_completed_store_tasks()[task_id]
+            assert result.is_successful()
+            assert _BACKEND.counts()["put"] == puts
+            assert result.bytes_transferred() == obj.get_size()
+            assert adapter.get_usage().total_bytes_used == obj.get_size()
+
     def test_disabled_returns_minus_one(self):
         cfg = S3L2AdapterConfig(
             s3_endpoint="s3://b",

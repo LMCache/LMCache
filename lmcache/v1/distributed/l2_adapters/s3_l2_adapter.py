@@ -1016,6 +1016,7 @@ class S3L2Adapter(L2AdapterInterface):
         objects: list[MemoryObj],
         task_id: L2TaskId,
     ) -> None:
+        """Count each successful PUT toward transfer bytes, even on overwrite."""
         futures: list[Optional[asyncio.Future]] = []
         indexed: list[tuple[int, ObjectKey, MemoryObj, Optional[str]]] = []
         for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
@@ -1041,6 +1042,7 @@ class S3L2Adapter(L2AdapterInterface):
                 results.append(next(real_iter))
 
         success = True
+        bytes_transferred = 0
         # Track net-new keys for accounting notification. Same chunk_hash
         # re-stored is identical content (content-addressed), so skipping
         # re-notify here prevents the base class from double-counting
@@ -1062,6 +1064,7 @@ class S3L2Adapter(L2AdapterInterface):
             # aggregate-watermark eviction. Matches the convention used
             # by ``native_connector_l2_adapter`` and ``mock_l2_adapter``.
             size = obj.get_size()
+            bytes_transferred += size
             with self._lock:
                 is_new = key not in self._key_sizes
                 self._key_sizes[key] = size
@@ -1073,7 +1076,6 @@ class S3L2Adapter(L2AdapterInterface):
 
         self._record_connection_outcome(last_error if not success else None)
 
-        bytes_transferred = sum(newly_stored_sizes)
         with self._lock:
             self._completed_store_tasks[task_id] = L2StoreResult(
                 success, bytes_transferred
