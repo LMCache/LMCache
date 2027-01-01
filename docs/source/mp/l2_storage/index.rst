@@ -107,6 +107,12 @@ Select policies via CLI:
      - Buffer-only mode.  Store all keys to all adapters, then
        **delete them from L1** immediately.  Pair with
        ``--eviction-policy noop`` to avoid useless LRU overhead.
+   * - ``--l2-store-policy``
+     - ``second_hit``
+     - Scan-resistant admission.  Keep first-time writes in L1 only and
+       admit an object to L2 on its second observation (either a genuine
+       L1 cache-hit access or a subsequent write hitting the bounded ghost
+       history).  Never delete from L1.
    * - ``--l2-prefetch-policy``
      - ``default``
      - For each key, pick the first (lowest-indexed) adapter that has it.

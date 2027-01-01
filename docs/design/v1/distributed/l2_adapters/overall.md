@@ -220,23 +220,33 @@ L1 finish_write()
   ▼ (BaseL1Manager listener callback, inside L1 lock — must be non-blocking)
 StoreListener.on_l1_keys_write_finished(keys)
   │  appends keys + signals eventfd
-  │  (on_l1_keys_deleted_by_manager records deleted keys, no signal)
+  │  (for DeferredStorePolicy only, an internal access-tracking listener also
+  │   records non-maintenance on_l1_keys_accessed hits + signals eventfd,
+  │   discards pre-write accesses on finish_write, and prunes deleted keys;
+  │   for write-only policies, on_l1_keys_accessed is a no-op)
   ▼
-_store_loop: every round, pop written and deleted keys together;
-  │  drop the deleted keys from the queue first
+_store_loop: every round, pop written, deleted (and accessed for deferred
+  │  policies) atomically; drop deleted keys from queue and deferred state first
   ▼
-_process_new_keys(keys)
+_process_new_keys(keys) / _process_accessed_keys(keys)
   │
   ├─ 1. Group keys by shape (today: (model_name, kv_rank); L1 is a shared
   │     pool so one drain may span models/parallelism configs with different
   │     KV shapes, and each submit_store_task must see uniform (shape, dtype)).
+  │     For DeferredStorePolicy, accessed keys with remaining unrouted active
+  │     adapters are grouped by (shape, remaining_adapter_ids).
   │
   ├─ 2. Queue the groups. Pop them oldest first while in-flight stores
   │     read-lock less than the budget (see below); the rest wait unlocked.
   │
   ├─ 3. For each popped group:
-  │     StorePolicy.select_store_targets(group_keys, adapters)
+  │     - initial write: StorePolicy.select_store_targets(group_keys, adapters)
+  │     - deferred access: DeferredStorePolicy.select_access_targets(
+  │         group_keys, remaining_adapters)
   │       → dict[adapter_index, list[ObjectKey]]
+  │     For DeferredStorePolicy, keys not routed to all eligible adapters remain
+  │     tracked for their unrouted adapter IDs until admitted, deleted, or
+  │     rewritten.
   │
   ├─ 4. For each adapter target:
   │     BaseL1Manager.reserve_read(target_keys)  → get MemoryObj + read lock

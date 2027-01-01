@@ -14,6 +14,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
+    MAINTENANCE_TOUCH_ATTRIBUTE,
     L1ManagerId,
     ObjectKey,
     PrefetchHandle,
@@ -876,6 +877,11 @@ class LookupModule(DiscoverableModule, EngineModule):
         obj_keys = self._all_object_keys(
             session.lookup_ipc_key, chunk_hashes, lookup_layout=session.lookup_layout
         )
+        # Mark end_session's unified recency refresh as a maintenance touch so
+        # eviction policies keep prefix order without counting freshly stored
+        # cold chunks as cache-hit accesses for deferred L2 store policies.
+        for obj_key in obj_keys:
+            obj_key.extra_attributes[MAINTENANCE_TOUCH_ATTRIBUTE] = True
         # unified touch of all keys, which include retrieved and stored keys
         # TODO(chunxiaozheng): when l2 is enabled, the prefetched keys from l2 are temp
         #  and will be deleted after finish_read, when we touch all keys,
