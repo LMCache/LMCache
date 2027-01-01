@@ -116,7 +116,10 @@ class P2PClient:
     def p2p_query_lookup_results(
         self, task_id: int
     ) -> MessagingFuture[list[TransferChannelAddress] | None]:
-        """Poll the task; None means pending, a list contains peer addresses."""
+        """Poll the task; None means pending, a list contains peer addresses.
+
+        The future fails when the peer does not know the task.
+        """
         return _future(
             self._stub.P2PQueryLookupResults.future(
                 pb.P2pQueryLookupResultsRequest(task_id=task_id), wait_for_ready=True
