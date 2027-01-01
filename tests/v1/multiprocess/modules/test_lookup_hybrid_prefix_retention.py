@@ -23,6 +23,7 @@ from lmcache.v1.distributed.api import (
 )
 from lmcache.v1.distributed.eviction_policy.lru import LRUEvictionPolicy
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.session import SessionManager
 
 CHUNK_SIZE = 16
 
@@ -65,6 +66,9 @@ def _make_ctx(
         A context whose storage manager records the touched keys.
     """
     ctx = MagicMock()
+    ctx.session_manager = SessionManager(
+        ctx.default_token_hasher, cleanup_interval=None
+    )
     token_hasher = MagicMock(chunk_size=CHUNK_SIZE)
     token_hasher.compute_packed_chunk_hashes.return_value = [
         bytes([chunk]) * 4 for chunk in range(n_chunks)

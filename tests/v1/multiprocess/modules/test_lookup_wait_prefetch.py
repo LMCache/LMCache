@@ -18,6 +18,7 @@ from lmcache.lmcache_native import Bitmap
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import PrefetchHandle, PrefetchResult
 from lmcache.v1.multiprocess.modules.lookup import LookupModule, _PrefetchJob
+from lmcache.v1.multiprocess.session import SessionManager
 
 
 def _result(found):
@@ -48,6 +49,9 @@ def _make_ctx(found=None):
     ctx.storage_manager = storage_manager
     ctx.event_bus = mock.Mock()
     ctx.default_chunk_size = 256
+    ctx.session_manager = SessionManager(
+        TokenHasher(ctx.default_chunk_size), cleanup_interval=None
+    )
     return ctx
 
 
@@ -76,8 +80,10 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
     ctx = _make_ctx(found=found)
     module = _make_module(ctx)
     token_hasher = TokenHasher(chunk_size=ctx.default_chunk_size)
+    session = ctx.session_manager.get_or_create("req", token_hasher)
     module._prefetch_jobs["req"] = _PrefetchJob(
         handle=handle,
+        session=session,
         row_windows=(-1,) * world_size,
         request_id="req",
         requested_tokens=512,
@@ -92,9 +98,10 @@ def test_wait_prefetch_status_returns_count_and_consumes_job():
     assert "req" not in module._prefetch_jobs
     # The hit length is recorded on the session so free_lookup_locks can
     # later reconstruct which keys the prefetch read-locked.
-    ctx.session_manager.get_or_create.assert_called_once_with("req", token_hasher)
-    session = ctx.session_manager.get_or_create.return_value
-    session.record_prefetch_result.assert_called_once_with(4, (0,), {})
+    assert ctx.session_manager.get("req") is session
+    assert session.prefetch_hit_chunks == 4
+    assert session.prefetch_locked_gids == (0,)
+    assert session.get_prefetch_owners() == {}
 
 
 def test_wait_prefetch_status_timeout_returns_none_and_keeps_job():
@@ -102,6 +109,7 @@ def test_wait_prefetch_status_timeout_returns_none_and_keeps_job():
     module = _make_module(ctx)
     job = _PrefetchJob(
         handle=mock.sentinel.handle,
+        session=ctx.session_manager.get_or_create("req"),
         row_windows=(-1,),
         request_id="req",
         requested_tokens=0,

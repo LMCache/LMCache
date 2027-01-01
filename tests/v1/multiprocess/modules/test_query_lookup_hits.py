@@ -14,6 +14,7 @@ from lmcache.v1.distributed.api import (
     ipc_key_to_object_keys,
 )
 from lmcache.v1.multiprocess.modules.lookup import LookupModule
+from lmcache.v1.multiprocess.session import SessionManager
 
 # ============================================================================
 # Grouped key layout
@@ -43,10 +44,9 @@ def _captured_lookup_key_groups(
     reaching into a private helper.
     """
     ctx = MagicMock()
-    # No previous lookup to settle: ``lookup`` claims any unreleased
-    # result before ``begin_lookup`` resets it.
-    _sess = ctx.session_manager.get_or_create.return_value
-    _sess.take_prefetch_release.return_value = None
+    ctx.session_manager = SessionManager(
+        ctx.default_token_hasher, cleanup_interval=None
+    )
     ctx.default_chunk_size = 16
     ctx.event_bus.has_subscribers.return_value = False
     registration = ctx.layout_desc_registry.get_registration.return_value
@@ -110,10 +110,9 @@ def test_lookup_single_group_matches_single_group_expansion():
 def test_lookup_hashing_stops_at_key_end() -> None:
     """LOOKUP must not hash chunks beyond the IPC key's requested range."""
     ctx = MagicMock()
-    # No previous lookup to settle: ``lookup`` claims any unreleased
-    # result before ``begin_lookup`` resets it.
-    _sess = ctx.session_manager.get_or_create.return_value
-    _sess.take_prefetch_release.return_value = None
+    ctx.session_manager = SessionManager(
+        ctx.default_token_hasher, cleanup_interval=None
+    )
     ctx.default_chunk_size = 16
     ctx.event_bus.has_subscribers.return_value = False
     registration = ctx.layout_desc_registry.get_registration.return_value

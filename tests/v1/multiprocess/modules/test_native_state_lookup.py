@@ -48,6 +48,8 @@ TOKENS = tuple(range(CHUNK * 8))
 class _PresenceStorage:
     """Emulate completed L1 prefetches with real fold-selected read locks."""
 
+    is_multi_l1 = False
+
     def __init__(self, present: set[ObjectKey]) -> None:
         self.present = present
         self.locked: Counter[ObjectKey] = Counter()
@@ -119,18 +121,18 @@ def _groups() -> KVLayerGroupsManager:
     # still includes neighboring bytes in the checkpoint allocation.
     page = torch.empty(32, 1, 64, dtype=torch.uint8)
     state = torch.empty(8, 1, 128, dtype=torch.uint8)
-    aliases = [
+    aliases = (
         page,
         state.as_strided((8, 1, 32), (128, 32, 1)),
         state.as_strided((8, 1, 48), (128, 48, 1), storage_offset=48),
-    ]
+    )
     for alias in aliases:
         normalized = attempt_permute_to_contiguous_view(alias)
         assert not isinstance(normalized, list)
         assert normalized.data_ptr() == alias.data_ptr()
         assert normalized.shape == alias.shape
     manager = KVLayerGroupsManager(
-        aliases,
+        list(aliases),
         [EngineKVFormat.NL_X_NB_BS_HS] * 3,
         [
             EngineGroupInfo(0, (0,), tokens_per_block=4),
@@ -247,7 +249,6 @@ def _lookup(
     )
     storage = _PresenceStorage(present)
     ctx = SimpleNamespace(
-        get_read_owners=lambda request_id: None,
         storage_manager=storage,
         default_token_hasher=hasher,
         layout_desc_registry=registry,

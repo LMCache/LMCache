@@ -1085,11 +1085,6 @@ def lookup_module(storage_manager):
     ctx.storage_manager = storage_manager
     ctx.default_token_hasher = hasher
     ctx.session_manager = SessionManager(hasher, cleanup_interval=None)
-    # As MPCacheServerContext.get_read_owners with the unfull-chunk L1 beside
-    # the main one: the L1 owners the request's current lookup recorded.
-    ctx.get_read_owners.side_effect = lambda request_id: (
-        ctx.session_manager.get(request_id).get_prefetch_owners()
-    )
     ctx.event_bus.has_subscribers.return_value = False
     ctx.layout_desc_registry = LayoutDescRegistry()
     ctx.layout_desc_registry.register(
