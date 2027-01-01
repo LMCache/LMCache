@@ -5,9 +5,11 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 // Third Party
 #include "config.h"
@@ -43,6 +45,16 @@ size_t take_replica_count(mooncake::ConfigDict& config, const char* key,
                                 " must be a non-negative decimal integer");
   }
   return count;
+}
+
+bool take_bool(mooncake::ConfigDict& config, const char* key,
+               bool default_value) {
+  auto entry = config.extract(key);
+  if (entry.empty()) return default_value;
+  const auto& v = entry.mapped();
+  if (v == "1" || v == "true" || v == "True") return true;
+  if (v == "0" || v == "false" || v == "False") return false;
+  throw std::invalid_argument(std::string(key) + " must be true or false");
 }
 
 size_t parse_write_config(mooncake::ConfigDict& config,
@@ -141,6 +153,10 @@ MooncakeConnector::MooncakeConnector(ConfigDict config, int num_workers,
       l1_registration_(l1_registration) {
   mooncake::ConfigDict mc_config(config_.begin(), config_.end());
   const auto nof = parse_write_config(mc_config, write_config_);
+  // LMCache-side read flow control; removed before forwarding to the SDK.
+  get_chunk_keys_ =
+      take_replica_count(mc_config, "get_chunk_keys", get_chunk_keys_);
+  get_serialize_ = take_bool(mc_config, "get_serialize", get_serialize_);
   if (nof > 0 && !l1_registration.is_valid()) {
     throw std::invalid_argument("NoF replicas require a valid L1 registration");
   }
@@ -236,8 +252,10 @@ void MooncakeConnector::on_workers_stopped() { unregister_all_buffers(); }
 size_t MooncakeConnector::choose_num_tiles(Op op, size_t num_items) const {
   (void)op;
   (void)num_items;
-  // Mooncake's batch APIs already parallelize internally. Keep each LMCache
-  // batch as one tile so we do not split a single backend batch across workers.
+  // Keep each LMCache batch as one tile. Splitting a batch across workers
+  // does not help: Mooncake merges the keys of one batch that target the same
+  // segment into one transfer, and more concurrent transfers only add to the
+  // in-flight volume. Large reads are bounded in do_batch_get instead.
   return 1;
 }
 
@@ -259,8 +277,36 @@ void MooncakeConnector::do_batch_get(WorkerMooncakeConn& conn,
     }
   }
 
-  auto results =
-      conn.client->batch_get_into(req.keys, req.buf_ptrs, req.buf_lens);
+  // Bound the number of in-flight transfers. A single batch_get_into of
+  // thousands of multi-MiB keys (e.g. a 128K-token prefix) is issued as one
+  // transfer whose throughput collapses as the batch grows; issuing it as
+  // consecutive chunks of get_chunk_keys_ keys keeps the link saturated.
+  // Concurrent workers are serialized for the same reason.
+  std::unique_lock<std::mutex> lock(get_mutex_, std::defer_lock);
+  if (get_serialize_) lock.lock();
+
+  const size_t n = req.keys.size();
+  const size_t step =
+      (get_chunk_keys_ == 0 || get_chunk_keys_ >= n) ? n : get_chunk_keys_;
+  std::vector<int64_t> results;
+  if (step == n) {
+    results = conn.client->batch_get_into(req.keys, req.buf_ptrs, req.buf_lens);
+  } else {
+    results.reserve(n);
+    for (size_t begin = 0; begin < n; begin += step) {
+      const size_t end = std::min(n, begin + step);
+      std::vector<std::string> keys(req.keys.begin() + begin,
+                                    req.keys.begin() + end);
+      std::vector<void*> bufs(req.buf_ptrs.begin() + begin,
+                              req.buf_ptrs.begin() + end);
+      std::vector<size_t> lens(req.buf_lens.begin() + begin,
+                               req.buf_lens.begin() + end);
+      auto part = conn.client->batch_get_into(keys, bufs, lens);
+      ensure_batch_result_size(part, keys.size(), "batch_get_into");
+      results.insert(results.end(), part.begin(), part.end());
+    }
+  }
+  if (lock.owns_lock()) lock.unlock();
   ensure_batch_result_size(results, req.keys.size(), "batch_get_into");
 
   for (size_t i = 0; i < results.size(); ++i) {

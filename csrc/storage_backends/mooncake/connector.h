@@ -97,6 +97,13 @@ class MooncakeConnector : public ConnectorBase<WorkerMooncakeConn> {
   L1RegistrationConfig l1_registration_;
   size_t preregistered_block_size_{0};
   size_t nof_alignment_{0};
+
+  // Read-path flow control (see do_batch_get). get_chunk_keys_ == 0 disables
+  // chunking; get_serialize_ makes concurrent workers issue reads one at a
+  // time so the number of in-flight transfers stays bounded.
+  size_t get_chunk_keys_{128};
+  bool get_serialize_{true};
+  std::mutex get_mutex_;
 };
 
 }  // namespace connector
