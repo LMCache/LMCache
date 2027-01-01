@@ -282,6 +282,41 @@ def test_cachegen_encoded_bytes_and_both_decoders(
 
 
 @pytest.mark.parametrize(
+    ("ntokens", "nchannels", "max_bins"),
+    [
+        pytest.param(65536, 4, 32, id="u16-wrap-exact"),
+        pytest.param(70000, 4, 32, id="u32-numerator-overflow"),
+        pytest.param(131072, 2, 16, id="u16-wrap-twice"),
+        pytest.param(0, 2, 4, id="empty-tokens"),
+        pytest.param(65536, 128, 32, id="max-block-size-128"),
+    ],
+)
+def test_calculate_cdf_large_ntokens_and_empty(
+    backend: tuple[ModuleType, torch.device],
+    ntokens: int,
+    nchannels: int,
+    max_bins: int,
+) -> None:
+    """CDF histogram/prefix sums must not overflow uint16 or divide by zero."""
+    ops, device = backend
+    torch.manual_seed(0)
+    if ntokens == 0:
+        symbols = torch.empty((1, 0, nchannels), dtype=torch.int8, device=device)
+    else:
+        symbols = torch.randint(
+            0, max_bins, (1, ntokens, nchannels), dtype=torch.int8, device=device
+        )
+        symbols[:, :, 0] = 0
+    actual = ops.calculate_cdf(symbols, max_bins)
+    synchronize_device(device)
+    expected = torch_ops.calculate_cdf(symbols.cpu(), max_bins)
+    if ntokens == 0:
+        offsets = torch.arange(max_bins + 1, dtype=torch.int16).expand(1, nchannels, -1)
+        assert torch.equal(expected, offsets)
+    assert torch.equal(actual.cpu(), expected)
+
+
+@pytest.mark.parametrize(
     ("neox", "rotated"),
     [(True, [-3, -4, 1, 2]), (False, [-2, 1, -4, 3])],
 )

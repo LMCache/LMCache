@@ -2,6 +2,7 @@
 // MUSA port of csrc/cuda/cal_cdf.cu.
 
 #include <ATen/ATen.h>
+#include <limits>
 #include <musa_runtime.h>
 #include <torch/extension.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
@@ -12,11 +13,15 @@
 
 #define MAX_BINS_SUPPORTED 64
 
-__inline__ __device__ uint16_t normalize_cdf_value(uint16_t cdf_value,
-                                                   uint16_t max_cdf_value,
+__inline__ __device__ uint16_t normalize_cdf_value(uint32_t cdf_value,
+                                                   uint32_t max_cdf_value,
                                                    const int max_bins) {
+  if (max_cdf_value == 0) {
+    return 0;
+  }
   uint32_t MAX_UINT16_VALUE = 0xFFFF - max_bins;
-  return (uint16_t)(MAX_UINT16_VALUE * (uint32_t)cdf_value / max_cdf_value);
+  return (uint16_t)((uint64_t)MAX_UINT16_VALUE * (uint64_t)cdf_value /
+                    (uint64_t)max_cdf_value);
 }
 
 // BLOCK_SIZE should be equal to blockDim.x, and blockDim.y should be equal to 1
@@ -24,7 +29,7 @@ template <int BLOCK_SIZE, int MAXBINS, typename INPUT_ACC_T,
           typename OUTPUT_ACC_T>
 __global__ void calculate_cdf_kernel(INPUT_ACC_T input, OUTPUT_ACC_T output,
                                      const int max_bins, const int ntokens) {
-  __shared__ uint16_t hist[MAXBINS][BLOCK_SIZE];
+  __shared__ uint32_t hist[MAXBINS][BLOCK_SIZE];
 
   const int channel_id = blockIdx.x * BLOCK_SIZE + threadIdx.x;
   const int layer_id = blockIdx.y;
@@ -40,9 +45,9 @@ __global__ void calculate_cdf_kernel(INPUT_ACC_T input, OUTPUT_ACC_T output,
     hist[value + 1][threadIdx.x]++;
   }
 
-  uint16_t local_sum = 0;
+  uint32_t local_sum = 0;
   for (int i = 0; i < max_bins; i++) {
-    uint16_t value = hist[i + 1][threadIdx.x];
+    uint32_t value = hist[i + 1][threadIdx.x];
     hist[i + 1][threadIdx.x] += local_sum;
     local_sum += value;
   }
@@ -58,7 +63,8 @@ __global__ void calculate_cdf_kernel(INPUT_ACC_T input, OUTPUT_ACC_T output,
   for (int i = threadIdx.x; i < num_elements; i += BLOCK_SIZE) {
     int bin_id = i % (max_bins + 1);
     int cid = i / (max_bins + 1);
-    output[layer_id][start_channel + cid][bin_id] = hist[bin_id][cid];
+    output[layer_id][start_channel + cid][bin_id] =
+        static_cast<int16_t>(hist[bin_id][cid]);
   }
 }
 
@@ -76,7 +82,8 @@ at::Tensor calculate_cdf_musa(const at::Tensor& input, const int max_bins) {
   TORCH_CHECK(input.is_musa(), "Input must be a MUSA tensor");
   c10::musa::MUSAGuard guard(input.device());
   TORCH_CHECK(input.dim() == 3 && input.size(0) > 0 && input.size(2) > 0 &&
-                  input.size(1) > 0 && input.size(1) <= 65535,
+                  input.size(1) >= 0 &&
+                  input.size(1) <= std::numeric_limits<int>::max(),
               "Invalid input shape");
   TORCH_CHECK(max_bins > 0 && max_bins < MAX_BINS_SUPPORTED,
               "Max bins must be less than ", MAX_BINS_SUPPORTED);

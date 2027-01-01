@@ -315,7 +315,9 @@ def calculate_cdf(input_tensor: torch.Tensor, num_bins: int) -> torch.Tensor:
 
     # Compute per-(layer, channel) histogram via scatter_add.
     # Permute to [nlayers, nchannels, ntokens] then flatten first two dims.
-    input_perm = input_tensor.permute(0, 2, 1).reshape(-1, ntokens).long()
+    input_perm = (
+        input_tensor.permute(0, 2, 1).reshape(nlayers * nchannels, ntokens).long()
+    )
     src = torch.ones_like(input_perm)
     counts = torch.zeros(nlayers * nchannels, num_bins, dtype=torch.long, device=device)
     counts.scatter_add_(1, input_perm.clamp(0, num_bins - 1), src)
