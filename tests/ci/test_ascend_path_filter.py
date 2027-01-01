@@ -173,6 +173,44 @@ def test_trusted_bootstrap_refuses_execution_from_job_checkout() -> None:
     assert "refusing" in res.stderr
 
 
+@pytest.mark.parametrize(
+    ("pr", "labels", "upload"),
+    [
+        ("42", "", False),
+        ("42", "full", False),
+        ("42", "full,force-ci", False),
+        ("42", "npu-ci", False),
+        ("42", "npu", True),
+        ("42", "full,npu", True),
+        ("false", "", True),
+    ],
+)
+def test_ascend_bootstrap_requires_npu_label_for_prs(
+    tmp_path: Path, pr: str, labels: str, upload: bool
+) -> None:
+    """Only PRs explicitly labeled npu may upload the Ascend test jobs."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    agent = tmp_path / "buildkite-agent"
+    agent.write_text('#!/bin/sh\necho "$@"\n')
+    agent.chmod(0o755)
+    res = subprocess.run(
+        ["bash", str(ASCEND_DIR / "trusted-bootstrap.sh")],
+        env=_clean_env(
+            PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+            BUILDKITE_BUILD_CHECKOUT_PATH=str(tmp_path),
+            BUILDKITE_PULL_REQUEST=pr,
+            BUILDKITE_PULL_REQUEST_LABELS=labels,
+            LMCACHE_PR_BASE_MERGE="never",
+        ),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert ("pipeline upload " in res.stdout) is upload, res.stdout
+
+
 def test_pick_free_npus_selects_free_and_rejects_busy(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
