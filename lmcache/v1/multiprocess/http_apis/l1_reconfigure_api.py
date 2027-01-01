@@ -17,6 +17,7 @@ from lmcache.v1.distributed.error import L1ReconfigureError
 from lmcache.v1.multiprocess.http_apis.reconfigure_schemas import (
     OFFSET_ERROR,
     SIZE_ERROR,
+    DevicePath,
     OffsetRequest,
     SizeRequest,
     get_engine_from_request,
@@ -57,7 +58,7 @@ class L1DaxAddRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    device_path: str
+    device_path: DevicePath
     size: SizeRequest
     offset: OffsetRequest | None = None
 
@@ -70,7 +71,7 @@ class L1DaxRemoveRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    device_path: str
+    device_path: DevicePath
     mode: DevDaxRemoveMode = DevDaxRemoveMode.DRAIN
     offset: OffsetRequest | None = None
 

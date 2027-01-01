@@ -21,7 +21,7 @@ def _list_worker_sets(request: Request) -> dict[str, list[str]]:
 
 @router.delete("/worker-sets/{worker_set_id:path}", status_code=HTTPStatus.NO_CONTENT)
 def _unregister_worker_set(
-    request: Request, worker_set_id: Annotated[str, Path(min_length=1)]
+    request: Request, worker_set_id: Annotated[str, Path(min_length=1, max_length=1024)]
 ) -> Response:
     get_context(request).engine.worker_sets.unregister(worker_set_id)
     return Response(status_code=HTTPStatus.NO_CONTENT)

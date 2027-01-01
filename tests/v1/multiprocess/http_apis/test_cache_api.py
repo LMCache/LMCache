@@ -339,7 +339,7 @@ class TestDeleteObjectsEndpoint:
         assert resp.status_code == 400, resp.text
         assert sm.delete_calls == []
 
-    def test_400_when_batch_exceeds_cap(self):
+    def test_422_when_batch_exceeds_cap(self) -> None:
         sm = _sm_with(("s3", _FakeAdapter()))
         client = TestClient(_make_app(sm))
         oversized = [
@@ -347,8 +347,11 @@ class TestDeleteObjectsEndpoint:
             for i in range(MAX_DELETE_BATCH + 1)
         ]
         resp = client.request("DELETE", "/cache/objects", json={"keys": oversized})
-        assert resp.status_code == 400, resp.text
-        assert "too many keys" in resp.json()["detail"]
+        assert resp.status_code == 422, resp.text
+        error = resp.json()["detail"][0]
+        assert error["loc"] == ["body", "keys"]
+        assert error["type"] == "too_long"
+        assert "input" not in error
         assert sm.delete_calls == []
 
 

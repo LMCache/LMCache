@@ -500,31 +500,23 @@ class TestCacheChecksumsEndpoint:
         )
         assert resp.status_code == 404
 
-    def test_missing_block_ids(self, client_with_engine):
-        """400 when block_ids is empty."""
-        resp = client_with_engine.post("/cache/checksums", json={"chunk_size": 1})
-        assert resp.status_code == 400
-        assert "block_ids" in resp.json()["detail"]
-
-    def test_missing_chunk_size(self, client_with_engine):
-        """400 when chunk_size is missing (defaults to 0)."""
-        resp = client_with_engine.post("/cache/checksums", json={"block_ids": [0]})
-        assert resp.status_code == 400
-        assert "chunk_size" in resp.json()["detail"]
-
-    def test_zero_chunk_size(self, client_with_engine):
-        """400 when chunk_size is zero."""
-        resp = client_with_engine.post(
-            "/cache/checksums", json={"block_ids": [0], "chunk_size": 0}
-        )
-        assert resp.status_code == 400
-
-    def test_negative_chunk_size(self, client_with_engine):
-        """400 when chunk_size is negative."""
-        resp = client_with_engine.post(
-            "/cache/checksums", json={"block_ids": [0], "chunk_size": -1}
-        )
-        assert resp.status_code == 400
+    @pytest.mark.parametrize(
+        ("payload", "field"),
+        [
+            ({"chunk_size": 1}, "block_ids"),
+            ({"block_ids": [], "chunk_size": 1}, "block_ids"),
+            ({"block_ids": [0]}, "chunk_size"),
+            ({"block_ids": [0], "chunk_size": 0}, "chunk_size"),
+            ({"block_ids": [0], "chunk_size": -1}, "chunk_size"),
+        ],
+    )
+    def test_invalid_checksum_fields(
+        self, client_with_engine: TestClient, payload: dict[str, object], field: str
+    ) -> None:
+        """Missing or out-of-range fields fail schema validation."""
+        resp = client_with_engine.post("/cache/checksums", json=payload)
+        assert resp.status_code == 422
+        assert resp.json()["detail"][0]["loc"] == ["body", field]
 
     def test_empty_kv_caches(self, client_with_engine, mock_gpu_ctx):
         """404 when kv_tensors is empty."""

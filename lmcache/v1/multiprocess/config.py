@@ -338,6 +338,36 @@ class HTTPFrontendConfig:
     http_access_log: bool = True
     """Whether uvicorn logs one line per HTTP request."""
 
+    ssl_certfile: str | None = None
+    """PEM server certificate chain for HTTPS."""
+
+    ssl_keyfile: str | None = None
+    """PEM private key paired with the server certificate."""
+
+    ssl_ca_certs: str | None = None
+    """PEM CA bundle used to verify client certificates."""
+
+    require_client_cert: bool = False
+    """Require a trusted client certificate on every TLS connection."""
+
+    def __post_init__(self) -> None:
+        """Raise ValueError for incomplete TLS settings or unreadable files."""
+        if (self.ssl_certfile is None) != (self.ssl_keyfile is None):
+            raise ValueError("ssl_certfile and ssl_keyfile must be supplied together")
+        if self.require_client_cert and self.ssl_ca_certs is None:
+            raise ValueError("require_client_cert requires ssl_ca_certs")
+        if self.ssl_ca_certs is not None and self.ssl_certfile is None:
+            raise ValueError("ssl_ca_certs requires ssl_certfile and ssl_keyfile")
+        for name, path in (
+            ("ssl_certfile", self.ssl_certfile),
+            ("ssl_keyfile", self.ssl_keyfile),
+            ("ssl_ca_certs", self.ssl_ca_certs),
+        ):
+            if path is not None and not (
+                os.path.isfile(path) and os.access(path, os.R_OK)
+            ):
+                raise ValueError(f"{name} must be a readable file: {path}")
+
 
 DEFAULT_HTTP_FRONTEND_CONFIG = HTTPFrontendConfig()
 
@@ -923,6 +953,19 @@ def add_http_frontend_args(
             "as /metrics and health probes. Default is on."
         ),
     )
+    http_group.add_argument(
+        "--ssl-certfile", help="PEM server certificate chain for HTTPS."
+    )
+    http_group.add_argument("--ssl-keyfile", help="PEM server private key for HTTPS.")
+    http_group.add_argument(
+        "--ssl-ca-certs", help="PEM CA bundle for client certificates."
+    )
+    http_group.add_argument(
+        "--require-client-cert",
+        action="store_true",
+        help="Require mTLS on every HTTP route, including probes. Requires "
+        "--ssl-certfile, --ssl-keyfile and --ssl-ca-certs.",
+    )
     return parser
 
 
@@ -943,6 +986,10 @@ def parse_args_to_http_frontend_config(
         http_port=args.http_port,
         http_log_level=args.http_log_level,
         http_access_log=args.http_access_log,
+        ssl_certfile=args.ssl_certfile,
+        ssl_keyfile=args.ssl_keyfile,
+        ssl_ca_certs=args.ssl_ca_certs,
+        require_client_cert=args.require_client_cert,
     )
 
 

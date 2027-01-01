@@ -8,12 +8,12 @@ contract.
 
 # Standard
 from decimal import Decimal
-from typing import Protocol, TypeAlias
+from typing import Annotated, Protocol, TypeAlias
 
 # Third Party
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from pydantic import StrictInt, ValidationError
+from pydantic import Field, StrictBool, StrictInt, ValidationError
 
 SIZE_ERROR = "size must be a positive integer byte count or a string like '100GiB'"
 OFFSET_ERROR = (
@@ -21,10 +21,19 @@ OFFSET_ERROR = (
 )
 # Strict on the wire: JSON booleans and floats are schema violations (422),
 # never silently coerced into byte counts.
-SizeRequest: TypeAlias = StrictInt | str
-OffsetRequest: TypeAlias = StrictInt | str
-
 _MAX_SIZE_STRING_LEN = 64
+_MAX_BYTES = 2**63 - 1
+_SizeString: TypeAlias = Annotated[
+    str, Field(min_length=1, max_length=_MAX_SIZE_STRING_LEN)
+]
+SizeRequest: TypeAlias = Annotated[StrictInt, Field(gt=0, le=_MAX_BYTES)] | _SizeString
+OffsetRequest: TypeAlias = (
+    Annotated[StrictInt, Field(ge=0, le=_MAX_BYTES)] | _SizeString
+)
+DevicePath: TypeAlias = Annotated[str, Field(min_length=1, max_length=4096)]
+AdapterIndex: TypeAlias = Annotated[StrictInt, Field(ge=0, le=2**31 - 1)]
+ReconfigurePayload: TypeAlias = dict[str, StrictInt | StrictBool | str | None]
+
 _SIZE_UNITS = {
     "": 1,
     "b": 1,
@@ -94,7 +103,10 @@ def parse_size_string(size: str) -> int:
     elif not _is_ascii_digits(value_text):
         raise ValueError(SIZE_ERROR)
 
-    return int(Decimal(value_text) * _SIZE_UNITS[unit])
+    result = int(Decimal(value_text) * _SIZE_UNITS[unit])
+    if result > _MAX_BYTES:
+        raise ValueError(SIZE_ERROR)
+    return result
 
 
 def resolve_offset_bytes(offset: OffsetRequest) -> int:
@@ -152,7 +164,14 @@ def validation_error_response(exc: ValidationError) -> JSONResponse:
         A 422 response whose body is ``{"detail": [...]}`` -- the same outer
         response envelope FastAPI's own request validation produces.
     """
-    return JSONResponse(status_code=422, content={"detail": exc.errors()})
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": exc.errors(
+                include_input=False, include_context=False, include_url=False
+            )
+        },
+    )
 
 
 def reconfigure_error_response(exc: _ReconfigureErrorLike) -> JSONResponse:

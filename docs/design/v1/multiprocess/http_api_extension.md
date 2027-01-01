@@ -168,3 +168,24 @@ async def my_endpoint(request: Request):
     engine = request.app.state.engine
     # ... use engine ...
 ```
+
+## MP HTTP access control and JSON requests
+
+The MP listener defaults to plain HTTP. A readable `--ssl-certfile` and
+`--ssl-keyfile` pair selects HTTPS. With `--require-client-cert`, the listener
+also requires a readable `--ssl-ca-certs` bundle and verifies every client
+during TLS negotiation, including probes. Invalid combinations fail at
+configuration time. Bearer checks run after TLS and before request validation.
+The request transport and outbound clients have separate configurations.
+
+Use typed request bodies for JSON operations. The MP frontend limits the
+bytes read from each JSON request to 16 MiB, including streamed requests.
+An empty body remains valid for cache clear. A non-JSON media type returns
+415. Schema violations return 422 with a list of field errors, without
+echoing input values. Keep semantic errors in the domain services.
+
+Cache request types constrain nested keys locally so other users of the
+shared key type retain their own wire contracts. Reconfiguration parsers
+select a closed schema by backend and operation. The generic schema accepts
+an adapter index and an optional boolean `enabled` switch. Register a typed
+parser for additional backend fields.

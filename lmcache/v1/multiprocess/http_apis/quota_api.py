@@ -11,14 +11,32 @@ cleared next cycle (allowlist semantics).
 """
 
 # Standard
-from typing import Any
-import math
+from typing import Annotated, Any, Literal, TypeAlias
 
 # Third Party
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 router = APIRouter()
+
+_SaltPath: TypeAlias = Annotated[str, Path(min_length=1, max_length=128)]
+
+
+class _QuotaRequest(BaseModel):
+    """A quota in GiB whose byte count fits in a signed 64-bit integer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    limit_gb: float = Field(strict=True, ge=0, lt=2**33, allow_inf_nan=False)
+
+
+class _QuotaResponse(BaseModel):
+    """The quota accepted for a named or default salt."""
+
+    cache_salt: str
+    limit_gb: float
+    status: Literal["ok"]
 
 
 # ``cache_salt=""`` (un-salted / anonymous traffic) cannot appear in a
@@ -64,60 +82,29 @@ def _get_storage_manager(request: Request) -> Any:
     return engine.storage_manager
 
 
-@router.put("/quota/{cache_salt}")
-async def set_quota(cache_salt: str, request: Request) -> Any:
+@router.put("/quota/{cache_salt}", response_model=_QuotaResponse)
+async def set_quota(
+    cache_salt: _SaltPath, request: Request, body: _QuotaRequest
+) -> _QuotaResponse | JSONResponse:
     """Create or update a quota for the given ``cache_salt``.
 
-    Body: ``{"limit_gb": <float>}`` (required, non-negative).
+    Accept a finite JSON number in GiB and return the applied quota.
     """
     sm = _get_storage_manager(request)
     if isinstance(sm, JSONResponse):
         return sm
 
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
-    if not isinstance(body, dict) or "limit_gb" not in body:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "body must be {'limit_gb': <float>}"},
-        )
-    try:
-        limit_gb = float(body["limit_gb"])
-    except (TypeError, ValueError):
-        return JSONResponse(
-            status_code=400,
-            content={"error": "limit_gb must be numeric"},
-        )
-    if not math.isfinite(limit_gb):
-        # ``nan`` / ``inf`` would propagate to an int() cast below that
-        # raises OverflowError / ValueError (reported as a 500). Reject
-        # here so the error surfaces as a clean 400.
-        return JSONResponse(
-            status_code=400,
-            content={"error": "limit_gb must be finite"},
-        )
-    if limit_gb < 0:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "limit_gb must be non-negative"},
-        )
-
+    limit_gb = body.limit_gb
     salt = _unescape_salt(cache_salt)
     try:
         sm.quota_manager.set_quota(salt, int(limit_gb * (1024**3)))
     except ValueError as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
-    return {
-        "cache_salt": _escape_salt(salt),
-        "limit_gb": limit_gb,
-        "status": "ok",
-    }
+    return _QuotaResponse(cache_salt=_escape_salt(salt), limit_gb=limit_gb, status="ok")
 
 
 @router.get("/quota/{cache_salt}")
-async def get_quota(cache_salt: str, request: Request) -> Any:
+async def get_quota(cache_salt: _SaltPath, request: Request) -> Any:
     """Read the current quota + live usage for a single salt."""
     sm = _get_storage_manager(request)
     if isinstance(sm, JSONResponse):
@@ -136,7 +123,7 @@ async def get_quota(cache_salt: str, request: Request) -> Any:
 
 
 @router.delete("/quota/{cache_salt}")
-async def delete_quota(cache_salt: str, request: Request) -> Any:
+async def delete_quota(cache_salt: _SaltPath, request: Request) -> Any:
     """Remove a salt's quota entry.
 
     Any bytes still cached under this salt become over-budget on the

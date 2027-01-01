@@ -59,10 +59,20 @@ Server Configuration
    * - ``--http-access-log`` / ``--no-http-access-log``
      - on
      - Log one line per HTTP request, e.g. every ``/metrics`` scrape.
+   * - ``--ssl-certfile`` and ``--ssl-keyfile``
+     - unset
+     - Supply both readable PEM files to enable HTTPS on the MP listener.
+   * - ``--ssl-ca-certs``
+     - unset
+     - PEM file containing the trusted client CAs. Requires the server pair.
+   * - ``--require-client-cert``
+     - off
+     - Require a trusted client certificate on every connection, including
+       health probes. Requires all three TLS files.
    * - ``--api-key-file``
      - unset
      - Read a bearer API key from a file. Repeat the option to accept multiple
-       keys during rotation. Authentication is disabled when no CLI or
+       keys during rotation. Bearer authentication is disabled when no CLI or
        environment key source is configured.
 
 The environment variables ``LMCACHE_API_KEY_FILE`` and
@@ -92,7 +102,7 @@ All examples below assume the server is reachable at
 ``Authorization: Bearer <api-key>`` or ``X-LMCache-API-Key: <api-key>``.
 Both headers use the same accepted keys; if both are present, either valid
 key authenticates the request. The ``/`` and ``/healthcheck`` routes
-remain public for liveness and readiness probes; every other route requires a
+are exempt from the bearer check for probes. Every other route requires a
 valid key. For example:
 
 .. code-block:: bash
@@ -106,8 +116,45 @@ header as a secret in proxy and access-log configurations as well.
 
 Use a high-entropy value such as ``openssl rand -hex 32`` and restrict the key
 file so only the LMCache server process can read it. API-key authentication
-does not encrypt traffic; use TLS at a trusted reverse proxy when requests
-cross an untrusted network.
+does not encrypt traffic. Use HTTPS on this listener or at a trusted proxy.
+
+Client certificate access control
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To enable mTLS, give the listener a server certificate and private key,
+and specify which CA can issue client certificates.
+
+.. code-block:: bash
+
+    lmcache server --l1-size-gb 100 --eviction-policy LRU \
+        --ssl-certfile server.pem --ssl-keyfile server.key \
+        --ssl-ca-certs client-ca.pem --require-client-cert
+
+    curl --cacert server-ca.pem --cert client.pem --key client.key \
+        https://localhost:8080/status
+
+The client verifies the server against ``server-ca.pem``. The listener
+verifies the client against ``client-ca.pem`` before any HTTP route runs.
+Configure probes and other HTTP clients accordingly. To also require a
+bearer key on protected routes, add ``--api-key-file`` and send the key as
+shown above. Omitting ``--require-client-cert`` leaves client verification
+off. The listener settings do not configure outbound connections or gRPC.
+
+JSON request validation
+~~~~~~~~~~~~~~~~~~~~~~~
+
+For cache, quota and runtime reconfiguration bodies, send
+``Content-Type: application/json`` or an application type ending in
+``+json``. The listener returns ``415`` for other media types and ``413``
+above 16 MiB. An omitted body still selects the defaults on ``/cache/clear``.
+Unknown fields and invalid field types return ``422``. Send JSON numbers
+and booleans directly, without quotes. The ``detail`` list identifies each
+field by ``loc``, ``type`` and ``msg``.
+
+Cache requests allow up to 10,000 keys or 1,000,000 token IDs.
+Checksums accept 1 to 1,000,000 block IDs. Model names and engine IDs
+are limited to 1,024 characters, salts to 128 and tags to 64 entries.
+The world size in a token request must be between 1 and 255.
 
 Endpoint Overview
 -----------------
@@ -716,7 +763,7 @@ When ``layerwise=true``, ``chunk_checksums`` is a dict keyed by
 **HTTP status codes:**
 
 - ``200``: success.
-- ``400``: ``block_ids`` empty, or ``chunk_size`` missing or non-positive.
+- ``422``: missing or empty ``block_ids``, or missing or non-positive ``chunk_size``.
 - ``404``: ``instance_id`` not registered, or the registered KV tensors
   are empty.
 - ``501``: engine has no ``cache_contexts``, or the KV format is not
@@ -870,12 +917,11 @@ reason.
 **HTTP status codes:**
 
 - ``200``: request accepted (check ``ok``; ``false`` means the delete raised).
-- ``400``: batch exceeds the limit, or a key payload violates an
+- ``400``: a key payload violates an
   ``ObjectKey`` invariant (bad hex, ``@`` in ``model_name``, forbidden
   ``cache_salt`` character).
 - ``404``: ``adapter`` (body) does not match any configured adapter.
-- ``422``: Pydantic-level body-shape failure (missing ``keys``,
-  wrong field types).
+- ``422``: missing ``keys``, too many keys, or invalid field types.
 - ``503``: engine not initialized, or no L2 adapters configured (only when
   ``tier`` includes L2).
 
@@ -1056,12 +1102,12 @@ no ``request_id`` to poll:
 **HTTP status codes:**
 
 - ``202``: submitted (or a ``noop`` as above).
-- ``400``: ``token_ids`` exceeds the per-request cap, ``cache_salt``
+- ``400``: ``cache_salt``
   violates its invariants, or ``keys`` disagree on model, world size,
   ``cache_salt`` or ``tags`` or pack no world size in ``kv_rank``.
 - ``422``: request body fails field-level validation, supplies both or
   neither of ``keys`` / ``token_ids``, omits ``model_name`` or
-  ``world_size`` in the tokens form, or carries more than 10,000 keys.
+  ``world_size`` in the tokens form, or exceeds a key or token limit.
 - ``503``: engine not initialized, no usable layout, or an unknown or
   mismatched ``engine_id``. If registrations conflict and there is no legacy
   entry, pass ``engine_id`` to select one. An explicit ID never falls back
@@ -1182,7 +1228,7 @@ for the empty salt; see the section intro).
      - Description
    * - ``limit_gb``
      - float
-     - Required. The quota in GB. Must be finite and non-negative.
+     - Required. A finite number in GiB, at least zero and below 2^33.
 
 **Response** (``200 OK``):
 
@@ -1193,8 +1239,7 @@ for the empty salt; see the section intro).
 **HTTP status codes:**
 
 - ``200``: quota set or updated.
-- ``400``: malformed JSON, missing ``limit_gb``, non-numeric ``limit_gb``,
-  ``nan`` / ``inf``, or a negative value.
+- ``422``: malformed JSON or a missing, non-numeric or out-of-range quota.
 - ``503``: engine not initialized.
 
 **Example:**
@@ -1383,8 +1428,10 @@ a JSON object whose accepted fields depend on the backend and operation. The
 (stripped and lower-cased).
 
 For the **generic** path (any backend other than ``dax``), the body carries
-``adapter_index`` plus any backend-specific fields, which are forwarded
-verbatim to the adapter.
+an optional ``adapter_index`` and an optional boolean ``enabled``. Other
+fields require a backend-specific request parser. Device paths are limited
+to 4,096 characters. Size and offset strings are limited to 64 characters,
+and byte counts must fit in a signed 64-bit integer.
 
 For **Device-DAX** (``backend=dax``), JSON request bodies are used because DAX
 paths contain slashes. The accepted operations and fields are:

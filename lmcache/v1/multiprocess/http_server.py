@@ -2,13 +2,17 @@
 # Standard
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import TypedDict
 import argparse
 import asyncio
 import contextlib
 import dataclasses
+import ssl
 
 # Third Party
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 import httpx
 import uvicorn
 
@@ -266,8 +270,57 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("LMCache HTTP server stopped")
 
 
+class _TLSOptions(TypedDict, total=False):
+    """Uvicorn keyword arguments supplied only for an HTTPS listener."""
+
+    ssl_certfile: str
+    ssl_keyfile: str | None
+    ssl_ca_certs: str | None
+    ssl_cert_reqs: ssl.VerifyMode
+
+
+class _JSONRequestMiddleware:
+    """Check JSON media types and count bytes as FastAPI reads the body."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope["path"].startswith(
+            ("/cache/", "/quota/", "/reconfigure/")
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        media_type = (
+            Headers(scope=scope)
+            .get("content-type", "")
+            .partition(";")[0]
+            .strip()
+            .lower()
+        )
+        is_json = media_type == "application/json" or (
+            media_type.startswith("application/") and media_type.endswith("+json")
+        )
+        received = 0
+
+        async def receive_json() -> Message:
+            nonlocal received
+            message = await receive()
+            chunk = message.get("body", b"")
+            if chunk and not is_json:
+                raise HTTPException(415, "Expected an application/json body")
+            received += len(chunk)
+            if received > 16 * 1024 * 1024:
+                raise HTTPException(413, "JSON body exceeds 16 MiB")
+            return message
+
+        await self.app(scope, receive_json, send)
+
+
 app = FastAPI(title="LMCache HTTP API", version="1.0.0", lifespan=lifespan)
 app.state.http_authentication = HTTPAuthenticationConfig()
+app.add_middleware(_JSONRequestMiddleware)
 app.add_middleware(ReconfigureInstanceMiddleware)
 app.add_middleware(HTTPAuthenticationMiddleware)
 
@@ -349,17 +402,29 @@ def run_http_server(
     app.state.configs = _configs
     app.state.http_authentication = http_authentication or HTTPAuthenticationConfig()
 
+    tls_options: _TLSOptions = {}
+    if http_config.ssl_certfile is not None:
+        tls_options = _TLSOptions(
+            ssl_certfile=http_config.ssl_certfile,
+            ssl_keyfile=http_config.ssl_keyfile,
+            ssl_ca_certs=http_config.ssl_ca_certs,
+            ssl_cert_reqs=ssl.CERT_REQUIRED
+            if http_config.require_client_cert
+            else ssl.CERT_NONE,
+        )
     config = uvicorn.Config(
         app=app,
         host=http_config.http_host,
         port=http_config.http_port,
         log_level=http_config.http_log_level,
         access_log=http_config.http_access_log,
+        **tls_options,
     )
     server = uvicorn.Server(config)
 
     logger.info(
-        "Starting LMCache HTTP server on http://%s:%d",
+        "Starting LMCache HTTP server on %s://%s:%d",
+        "https" if config.is_ssl else "http",
         http_config.http_host,
         http_config.http_port,
     )
