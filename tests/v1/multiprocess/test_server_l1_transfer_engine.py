@@ -18,10 +18,15 @@ from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.server import run_cache_server
 
 
-def _storage_config(transfer_engine: str) -> StorageManagerConfig:
+def _storage_config(
+    transfer_engine: str, shm_name: str | None = None
+) -> StorageManagerConfig:
+    memory = L1MemoryManagerConfig(size_in_bytes=1 << 30, use_lazy=shm_name is None)
+    if shm_name is not None:
+        memory.shm_name = shm_name
     return StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(
-            memory_config=L1MemoryManagerConfig(size_in_bytes=1 << 30, use_lazy=True),
+            memory_config=memory,
             transfer_engine=transfer_engine,
         ),
         eviction_config=EvictionConfig(eviction_policy="LRU"),
@@ -41,6 +46,22 @@ def test_the_server_refuses_what_the_first_l1s_engine_cannot_serve(
         run_cache_server(
             MPServerConfig(port=5613, engine_type=engine_type),
             _storage_config(transfer_engine),
+            DEFAULT_OBSERVABILITY_CONFIG,
+            return_engine=True,
+            start_prometheus_http_server=False,
+        )
+
+
+@pytest.mark.parametrize("where", ["l1_entry", "server_flag"])
+def test_the_server_refuses_a_named_shm_segment_for_a_nic_dma_l1(where: str) -> None:
+    """Only the default segment name is dropped; a given one is refused."""
+    name = "lmcache_test_segment"
+    with pytest.raises(ValueError, match="transfer_engine"):
+        run_cache_server(
+            MPServerConfig(
+                port=5613, shm_name=name if where == "server_flag" else None
+            ),
+            _storage_config("nic_dma", name if where == "l1_entry" else None),
             DEFAULT_OBSERVABILITY_CONFIG,
             return_engine=True,
             start_prometheus_http_server=False,

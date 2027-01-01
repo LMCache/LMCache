@@ -23,6 +23,7 @@ from lmcache.usage_telemetry.mp_continuous import InitializeMPContinuousUsage
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.distributed.config import (
+    L1MemoryManagerConfig,
     StorageManagerConfig,
     add_storage_manager_args,
     parse_args_to_config,
@@ -339,25 +340,29 @@ def _build_server_components(
     return ServerBuildComponents(modules=modules)
 
 
-def _check_first_l1_transfer_engine(
+def _prepare_first_l1(
     mp_config: MPServerConfig, storage_manager_config: StorageManagerConfig
 ) -> None:
-    """Refuse what the first L1's transfer_engine cannot serve.
+    """Check the first L1's transfer_engine and fit the L1's memory to it.
 
-    An L1 that is not registered with the device has no host/device copies,
-    and the blend engine copies between L1 host memory and the device
-    outside the transfer engines.
+    An engine that registers the L1 itself gets plain memory, allocated at
+    once. Such an L1 has no host/device copies and no SHM segment, and the
+    blend engine copies between L1 host memory and the device outside the
+    transfer engines.
 
     Raises:
-        ValueError: If the L1 cannot choose the engine, or the blend engine
-            meets an L1 that is not registered with the device.
+        ValueError: If the L1 cannot choose the engine, or the engine cannot
+            serve the blend engine, a named SHM segment, hugepages or
+            Device-DAX.
     """
-    engine_name = storage_manager_config.l1_manager_config.transfer_engine
+    first_l1 = storage_manager_config.l1_manager_config
+    engine_name = first_l1.transfer_engine
     if not engine_name or l1_registration(engine_name).registers_with_device:
         return
-    if mp_config.engine_type == "blend":
+    if mp_config.engine_type == "blend" or mp_config.shm_name:
         raise ValueError(
-            f"--engine-type blend cannot use an L1 with transfer_engine {engine_name}"
+            "--engine-type blend and --shm-name cannot be used with an L1 "
+            f"whose transfer_engine is {engine_name}"
         )
     if mp_config.server_modules:
         logger.warning(
@@ -366,6 +371,16 @@ def _check_first_l1_transfer_engine(
             "and the device itself, such as qstore, is slow or fails on it",
             engine_name,
         )
+    # Only the default segment name is dropped: one the L1's entry gave is
+    # refused by the config.
+    memory_config = first_l1.memory_config
+    default_shm_name = L1MemoryManagerConfig(0, use_lazy=False).shm_name
+    first_l1.memory_config = replace(
+        memory_config,
+        use_lazy=False,
+        shm_name=memory_config.shm_name.replace(default_shm_name, ""),
+        register_with_device=False,
+    )
 
 
 def run_cache_server(
@@ -435,7 +450,7 @@ def _start_cache_server(
 ) -> tuple[RequestServer, MPCacheServer, EventBus]:
     # Before anything is started, so a refused configuration leaves nothing
     # to shut down.
-    _check_first_l1_transfer_engine(mp_config, storage_manager_config)
+    _prepare_first_l1(mp_config, storage_manager_config)
 
     # Before any event IPC backend is resolved (KV-cache registration), so
     # the setting is observed by every resolver in this process.
@@ -506,17 +521,6 @@ def _start_cache_server(
                 mem_cfg.shm_name = ""
 
     first_l1 = storage_manager_config.l1_manager_config
-    if first_l1.transfer_engine and not (
-        l1_registration(first_l1.transfer_engine).registers_with_device
-    ):
-        # The engine registers the whole L1 itself, at startup. The default
-        # segment name is not a request for SHM; --shm-name is, and is refused.
-        first_l1.memory_config = replace(
-            first_l1.memory_config,
-            use_lazy=False,
-            shm_name=first_l1.memory_config.shm_name if mp_config.shm_name else "",
-            register_with_device=False,
-        )
 
     if mp_config.p2p_config.is_borrowing:
         # Borrowed peer chunks are indexed by a DRAM shadow L1.
