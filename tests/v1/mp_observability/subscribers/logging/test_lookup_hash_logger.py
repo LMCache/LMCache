@@ -225,6 +225,60 @@ class TestLookupHashLoggingSubscriber:
         files = list(log_dir.glob("lookup_hashes_*.jsonl"))
         assert len(files) <= 3
 
+    @pytest.mark.parametrize("remove_before_write", [False, True])
+    def test_restart_after_rotation_in_same_second(
+        self, log_dir: Path, remove_before_write: bool
+    ) -> None:
+        """A restarted writer must leave its newest record in the retained file."""
+        config = LookupHashLogConfig(
+            output_dir=str(log_dir), rotation_max_size=1, max_files=1
+        )
+        sub = LookupHashLoggingSubscriber(config)
+        try:
+            write = sub.get_subscriptions()[EventType.MP_LOOKUP]
+            for request_id in ("first", "rotated"):
+                event = _make_event(request_id=request_id)
+                event.timestamp = 1775053825.0
+                write(event)
+        finally:
+            sub.shutdown()
+
+        restarted = LookupHashLoggingSubscriber(config)
+        try:
+            if remove_before_write:
+                # A different writer prunes the file after discovery.
+                (old,) = log_dir.glob("lookup_hashes_*.jsonl")
+                old.unlink()
+            event = _make_event(request_id="restarted")
+            event.timestamp = 1775053825.0
+            restarted.get_subscriptions()[EventType.MP_LOOKUP](event)
+        finally:
+            restarted.shutdown()
+
+        retained = list(log_dir.glob("lookup_hashes_*.jsonl"))
+        assert len(retained) == 1
+        record = json.loads(retained[0].read_text(encoding="utf-8"))
+        assert record["request_id"] == "restarted"
+
+    def test_writers_start_before_first_event(self, log_dir: Path) -> None:
+        """Writers with the same initial file count must create distinct files."""
+        config = LookupHashLogConfig(output_dir=str(log_dir))
+        first = LookupHashLoggingSubscriber(config)
+        second = LookupHashLoggingSubscriber(config)
+        try:
+            for sub, request_id in ((first, "a"), (second, "b")):
+                event = _make_event(request_id=request_id)
+                event.timestamp = 1775053825.0
+                sub.get_subscriptions()[EventType.MP_LOOKUP](event)
+        finally:
+            first.shutdown()
+            second.shutdown()
+
+        assert sorted(
+            json.loads(path.read_text(encoding="utf-8"))["request_id"]
+            for path in log_dir.glob("lookup_hashes_*.jsonl")
+        ) == ["a", "b"]
+
     def test_existing_files_discovered_on_init(
         self, log_dir: Path, bus: EventBus
     ) -> None:

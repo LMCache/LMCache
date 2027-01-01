@@ -180,19 +180,30 @@ class LookupHashLoggingSubscriber(EventSubscriber):
         return False
 
     def _rotate_file(self, now: float) -> None:
-        """Close current file and open a new one."""
+        """Open a fresh file for this timestamp without replacing an existing log."""
         if self._current_handle is not None:
             self._current_handle.close()
             self._current_handle = None
 
         time_str = _format_timestamp(now)
-        self._current_file = (
-            self.output_dir / f"lookup_hashes_{time_str}_{self._file_count:06d}.jsonl"
-        )
-        self._current_handle = open(self._current_file, "w", encoding="utf-8")
+        while True:
+            path = self.output_dir / (
+                f"lookup_hashes_{time_str}_{self._file_count:06d}.jsonl"
+            )
+            self._file_count += 1
+            # Retention can leave gaps. Never reuse a path still scheduled
+            # for deletion here, even if another writer already removed it.
+            if path in self._file_list:
+                continue
+            try:
+                # Other writers may have claimed a name since discovery.
+                self._current_handle = open(path, "x", encoding="utf-8")
+            except FileExistsError:
+                continue
+            self._current_file = path
+            break
         self._current_file_opened_at = now
         self._current_file_size = 0
-        self._file_count += 1
         self._file_list.append(self._current_file)
 
         # Enforce max file count
