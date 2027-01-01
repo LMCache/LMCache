@@ -28,11 +28,21 @@ engine connector                           server: LookupModule.lookup
   └─ 0 hits → engine prefills the prompt
 ```
 
-The trade-off: before the prefetch the server does not know the hit length.
-The policy sees the request, not the hit. Policies that need the hit length
-("serve only if ≥ N chunks hit") need a second hook inside the prefetch
-controller between its existence lookup and its L2 load phase; that is future
-work.
+Before prefetch, `KVLoadPolicy.should_load` has an upper bound on the hit.
+To use actual availability, implement `PrefetchPolicy.plan_load` in
+[`prefetch_policy.py`](../../../../lmcache/v1/distributed/storage_controllers/prefetch_policy.py).
+The controller calls it after lookup and before reserving staging buffers
+and submitting L2 reads. Lookup and locking have already happened. The
+controller releases locks for cells omitted from the returned plan.
+
+For example, for a single full-attention row with equal-size chunks,
+compare the default prefix plan with a second default plan computed with
+an empty L2 map. If L1 holds chunks 1 through 4 and L2 holds chunk 0,
+one L2 read enables a five-chunk prefix. Reading chunks 0 through 4
+entirely from L2 gives the same prefix at five times the transfer volume.
+Compare the extra usable prefix against the cost of the planned reads.
+If declining L2, return the L1-only plan. Simply clearing the L2 cells
+from the combined plan can leave unusable L1 chunks after a gap.
 
 ## What a declined lookup does
 
