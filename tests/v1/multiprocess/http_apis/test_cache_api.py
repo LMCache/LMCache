@@ -11,6 +11,7 @@ services resolved from the app context, so these inject a fake engine via
 # Standard
 from dataclasses import dataclass, field
 from typing import Optional, cast
+from unittest.mock import patch
 
 # Third Party
 from fastapi import FastAPI
@@ -481,6 +482,9 @@ class _PrefetchStorageManager:
         )
         return _PrefetchHandle(len(keys))
 
+    def abandon_prefetch_task(self, handle: _PrefetchHandle) -> None:
+        pass
+
     def query_prefetch_status(self, handle) -> PrefetchResult:
         # Every requested key was loaded from L2: one all-set row.
         n = handle.total_requested_keys
@@ -642,6 +646,21 @@ class TestPrefetchEndpoint:
             "/cache/prefetches", json=_prefetch_body([1, 2, 3, 4], tags=tags)
         )
         assert response.status_code == 422, response.text
+
+    def test_idle_warm_status_expires_while_newer_job_completes(self):
+        client = TestClient(_make_prefetch_app(_ctx(layout=object())))
+        path = "/cache/prefetches"
+        body = _prefetch_body(list(range(8)))
+        with patch(
+            "lmcache.v1.multiprocess.warm_prefetch.monotonic", create=True
+        ) as clock:
+            clock.return_value = 0
+            first = client.post(path, json=body).json()["request_id"]
+            clock.return_value = 300
+            second = client.post(path, json=body).json()["request_id"]
+            clock.return_value = 601
+            assert client.get(f"{path}/{first}").status_code == 404
+            assert client.get(f"{path}/{second}").json()["status"] == "completed"
 
     def test_status_poll_completes_then_404(self):
         ctx = _ctx(layout=object())

@@ -115,9 +115,15 @@ loops) so request handlers can issue outbound calls.
 - **Mixed versions** → upgrade the MP server first, then the coordinator.
   An older coordinator can drop the ID and an older server can ignore it,
   accepting the request with a different layout.
-- **Client abandons polling** → the server's job lingers as a small handle
-  entry (no lock held, no L1 pinned) until polled or swept — see the no-lock
-  lifecycle in `docs/source/mp/http_api.rst` (warm-prefetch endpoint).
+- **Client abandons polling** → warm job IDs expire after more than ten
+  minutes of inactivity. Each warm submit or status poll on that node
+  reclaims up to eight idle jobs. A poll checks its own ID even beyond
+  the batch. The interval matches the coordinator's default abandonment
+  window, but the node refreshes it
+  on a poll so an actively polled load can run longer. An expired ID returns
+  404. The node gives up the unclaimed controller result, including one
+  still in flight. This does not cancel the warm load or evict its L1 hits.
+  With no further requests there is no sweep and no new state accumulates.
 
 ## Scope
 

@@ -9,18 +9,21 @@ downstream reader to pin for.
 The table tracks in-flight warm prefetches: ``submit`` starts one and returns an
 opaque request id; ``poll`` reports its status (pending, then completed) and
 drops it once the load finishes. Status is observed reactively by the caller --
-there is no background polling -- and these calls do not block. A job whose
-status is never polled to completion simply lingers until a later cleanup drops
-it; since nothing is pinned, no L1 is held.
+there is no background polling -- and these calls do not block. Submits and polls
+sweep a bounded batch of jobs idle for more than ten minutes, including
+their unclaimed controller results. This does not interrupt loads or evict warmed keys.
 """
 
 # Standard
+from collections import OrderedDict
 from dataclasses import dataclass
+from time import monotonic
 import threading
 import uuid
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.prefetch import DEFAULT_PREFETCH_ABANDON_AFTER_SECONDS
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
     PrefetchHandle,
@@ -36,6 +39,9 @@ PENDING = "pending"
 COMPLETED = "completed"
 UNKNOWN = "unknown"
 
+# Reclaim faster than one new job per submit, but bound the work after a burst.
+_SWEEP_BATCH = 8
+
 
 @dataclass(frozen=True)
 class WarmStatus:
@@ -44,7 +50,7 @@ class WarmStatus:
     Attributes:
         state: ``"pending"`` (load still running), ``"completed"`` (loaded), or
             ``"unknown"`` (no such request id -- already completed-and-consumed,
-            or never submitted).
+            expired, or never submitted).
         found_keys: Keys loaded into L1 (only meaningful when ``completed``).
         total_keys: Keys originally requested (only meaningful when
             ``completed``).
@@ -69,7 +75,7 @@ class WarmPrefetchJobs:
     def __init__(self) -> None:
         """Initialize an empty table."""
         self._lock = threading.Lock()
-        self._jobs: dict[str, PrefetchHandle] = {}
+        self._jobs: OrderedDict[str, tuple[float, PrefetchHandle]] = OrderedDict()
 
     def submit(
         self,
@@ -95,7 +101,12 @@ class WarmPrefetchJobs:
         )
         request_id = uuid.uuid4().hex
         with self._lock:
-            self._jobs[request_id] = handle
+            now = monotonic()
+            expired = self._pop_expired(now - DEFAULT_PREFETCH_ABANDON_AFTER_SECONDS)
+            self._jobs[request_id] = (now, handle)
+
+        for stale in expired:
+            storage_manager.abandon_prefetch_task(stale)
         return request_id
 
     def poll(
@@ -112,10 +123,26 @@ class WarmPrefetchJobs:
         Returns:
             A :class:`WarmStatus`. The first poll that observes completion drops
             the job (and pops the controller's result bookkeeping), so later
-            polls for the same id return ``UNKNOWN``.
+            polls for the same id return ``UNKNOWN``. An id idle for more than
+            ten minutes also returns ``UNKNOWN``.
         """
+        handle = None
         with self._lock:
-            handle = self._jobs.get(request_id)
+            now = monotonic()
+            cutoff = now - DEFAULT_PREFETCH_ABANDON_AFTER_SECONDS
+            expired = self._pop_expired(cutoff)
+            # A poll can name an expired job beyond this batch.
+            entry = self._jobs.pop(request_id, None)
+            if entry is not None:
+                last_seen, candidate = entry
+                if last_seen < cutoff:
+                    expired.append(candidate)
+                else:
+                    handle = candidate
+                    self._jobs[request_id] = (now, handle)
+
+        for stale in expired:
+            storage_manager.abandon_prefetch_task(stale)
         if handle is None:
             return WarmStatus(state=UNKNOWN)
 
@@ -137,3 +164,13 @@ class WarmPrefetchJobs:
             found_keys=found_keys,
             total_keys=handle.total_requested_keys,
         )
+
+    def _pop_expired(self, cutoff: float) -> list[PrefetchHandle]:
+        """Pop idle jobs under the lock. Callers abandon results after unlocking."""
+        expired = []
+        for _ in range(_SWEEP_BATCH):
+            if not self._jobs or next(iter(self._jobs.values()))[0] >= cutoff:
+                break
+            _, (_, handle) = self._jobs.popitem(last=False)
+            expired.append(handle)
+        return expired

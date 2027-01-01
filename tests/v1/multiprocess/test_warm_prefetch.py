@@ -10,6 +10,7 @@ releases **nothing** (no ``finish_read`` — the warm holds no lock).
 # Standard
 from dataclasses import dataclass
 from typing import Optional
+from unittest.mock import Mock, patch
 
 # First Party
 from lmcache.v1.distributed.api import GroupedObjectKeys, ObjectKey, PrefetchLockMode
@@ -118,3 +119,46 @@ def test_poll_unknown_request_id():
     jobs = WarmPrefetchJobs()
     assert jobs.poll(sm, "does-not-exist").state == UNKNOWN
     assert sm.finish_called is False
+
+
+def test_pending_poll_refreshes_only_its_job() -> None:
+    """A slow load stays live while idle jobs give up their controller results."""
+    sm = Mock()
+    sm.query_prefetch_status.return_value = None
+    jobs = WarmPrefetchJobs()
+    rows = [GroupedObjectKeys(keys=[_key(0)], object_group_id=0, layout_desc=object())]
+    active, idle, fresh = (_FakeHandle(1) for _ in range(3))
+    sm.submit_prefetch_task.side_effect = [active, idle, fresh]
+    with patch("lmcache.v1.multiprocess.warm_prefetch.monotonic", create=True) as clock:
+        clock.return_value = 0
+        first = jobs.submit(sm, rows)
+        second = jobs.submit(sm, rows)
+        clock.return_value = 600
+        assert jobs.poll(sm, first).state == PENDING
+        clock.return_value = 601
+        jobs.submit(sm, rows)
+        sm.abandon_prefetch_task.assert_called_once_with(idle)
+        assert jobs.poll(sm, second).state == UNKNOWN
+        assert jobs.poll(sm, first).state == PENDING
+        sm.abandon_prefetch_task.assert_called_once_with(idle)
+
+
+def test_sweep_limits_work_without_reviving_an_expired_tail() -> None:
+    """A poll after a burst neither drains the whole backlog nor revives its ID."""
+    sm = Mock()
+    sm.query_prefetch_status.return_value = None
+    jobs = WarmPrefetchJobs()
+    rows = [GroupedObjectKeys(keys=[_key(0)], object_group_id=0, layout_desc=object())]
+    handles = [_FakeHandle(1) for _ in range(64)]
+    sm.submit_prefetch_task.side_effect = handles
+    with patch("lmcache.v1.multiprocess.warm_prefetch.monotonic", create=True) as clock:
+        clock.return_value = 0
+        ids = [jobs.submit(sm, rows) for _ in handles]
+        clock.return_value = 601
+        assert jobs.poll(sm, ids[-1]).state == UNKNOWN
+        assert 0 < sm.abandon_prefetch_task.call_count < len(handles)
+        for request_id in ids:
+            assert jobs.poll(sm, request_id).state == UNKNOWN
+    released = [call.args[0] for call in sm.abandon_prefetch_task.call_args_list]
+    assert len(released) == len(handles)
+    assert set(released) == set(handles)

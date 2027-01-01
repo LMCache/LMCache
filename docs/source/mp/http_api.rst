@@ -1102,6 +1102,10 @@ Poll a submitted warm prefetch. The warm holds no lock, so the poll only
 reports progress; the first poll that observes completion drops the job
 (exactly-once), so a later poll for the same id returns ``404``.
 
+Poll at least once every ten minutes to keep the status available. An id idle
+for longer returns ``404``. Subsequent warm submits and status polls reclaim
+expired records in batches without cancelling loads or evicting warmed keys.
+
 **Response** (``200 OK``) while the load runs:
 
 .. code-block:: json
@@ -1126,8 +1130,8 @@ transient temporary from another lookup, so claiming it as warmed could mislead.
 **HTTP status codes:**
 
 - ``200``: status reported (``pending`` or ``completed``).
-- ``404``: unknown ``request_id`` — already completed-and-consumed, or never
-  submitted.
+- ``404``: unknown ``request_id`` — already completed-and-consumed, expired,
+  or never submitted.
 - ``503``: engine not initialized.
 
 **Example:**
