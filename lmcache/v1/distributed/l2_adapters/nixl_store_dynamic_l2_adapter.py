@@ -6,8 +6,8 @@ Unlike the static ``NixlStoreL2Adapter`` which pre-allocates all storage
 files at init time, this adapter opens/registers files per operation.
 
 Atomic publish:
-- Stores DMA-write to a per-operation ``<final_path>.tmp.<uuid>`` and
-  atomically ``rename()`` to the final deterministic path on completion.
+- Each store uses DMA to write a unique ``.tmp.<uuid>`` file in the target
+  directory, then atomically renames it to the final path on success.
   This guarantees that readers (including other processes sharing the
   same directory) never observe a partially-written file.
 
