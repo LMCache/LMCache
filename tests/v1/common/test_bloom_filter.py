@@ -188,3 +188,57 @@ class TestClearAndStats:
         assert stats["size_mb"] == pytest.approx(
             bf.get_memory_usage_bytes() / 1024 / 1024
         )
+
+
+class TestValidationAndNegativeInts:
+    @pytest.mark.parametrize("expected_elements", [0, -1, -100, True, False, 1.5])
+    def test_invalid_expected_elements_raises(self, expected_elements: object) -> None:
+        with pytest.raises(ValueError, match="expected_elements"):
+            BloomFilter(
+                expected_elements=expected_elements,  # type: ignore[arg-type]
+                false_positive_rate=0.01,
+            )
+
+    @pytest.mark.parametrize(
+        "false_positive_rate",
+        [0.0, -0.5, 1.0, 1.5, float("nan"), float("inf"), float("-inf"), True, False],
+    )
+    def test_invalid_false_positive_rate_raises(
+        self, false_positive_rate: object
+    ) -> None:
+        with pytest.raises(ValueError, match="false_positive_rate"):
+            BloomFilter(
+                expected_elements=100,
+                false_positive_rate=false_positive_rate,  # type: ignore[arg-type]
+            )
+
+    def test_high_valid_false_positive_rate_clamps_size_to_at_least_one(self) -> None:
+        bf = BloomFilter(expected_elements=1, false_positive_rate=0.999)
+        assert bf.size >= 1
+        assert bf.hash_count >= 1
+        bf.add("k")
+        assert bf.contains("k")
+
+    def test_negative_integers_round_trip_without_overflow(self) -> None:
+        bf = BloomFilter(expected_elements=1000, false_positive_rate=0.01)
+        negatives = [-1, -2, -127, -128, -129, -255, -256, -257, -(10**18)]
+        for n in negatives:
+            bf.add(n)
+        for n in negatives:
+            assert bf.contains(n)
+        assert bf.item_count == len(negatives)
+        # Verify negative ints do not collide with their positive counterparts
+        # or string representations on a fresh filter.
+        fresh = BloomFilter(expected_elements=1000, false_positive_rate=0.01)
+        fresh.add(-42)
+        assert fresh.contains(-42)
+        assert not fresh.contains(42)
+        assert not fresh.contains("-42")
+
+    @pytest.mark.parametrize("bad_pos", [-1, -32, 100000])
+    def test_batch_insert_rejects_out_of_range_positions(self, bad_pos: int) -> None:
+        bf = BloomFilter(expected_elements=100, false_positive_rate=0.01)
+        with pytest.raises(ValueError, match="position"):
+            bf.add_batch_with_hashes_and_check([[0, bad_pos]])
+        assert bf.item_count == 0
+        assert bf.get_bit_set() == 0

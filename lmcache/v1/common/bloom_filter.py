@@ -17,8 +17,27 @@ class BloomFilter:
 
     def __init__(
         self, expected_elements: int = 1000000, false_positive_rate: float = 0.01
-    ):
-        self.size = self._optimal_size(expected_elements, false_positive_rate)
+    ) -> None:
+        if (
+            isinstance(expected_elements, bool)
+            or not isinstance(expected_elements, int)
+            or expected_elements <= 0
+        ):
+            raise ValueError(
+                "expected_elements must be a positive integer, "
+                f"got {expected_elements!r}"
+            )
+        if (
+            isinstance(false_positive_rate, bool)
+            or not isinstance(false_positive_rate, (int, float))
+            or not math.isfinite(false_positive_rate)
+            or not (0.0 < false_positive_rate < 1.0)
+        ):
+            raise ValueError(
+                "false_positive_rate must be strictly between 0 and 1, "
+                f"got {false_positive_rate!r}"
+            )
+        self.size = max(1, self._optimal_size(expected_elements, false_positive_rate))
         self.hash_count = self._optimal_hash_count(self.size, expected_elements)
         array_size = (self.size + 31) // 32
         self.bit_array = array.array("I", [0] * array_size)
@@ -37,11 +56,16 @@ class BloomFilter:
     def _hashes(self, item: Union[str, int]) -> list[int]:
         result = []
         if isinstance(item, int):
+            if item < 0:
+                item_bytes = item.to_bytes(
+                    (item.bit_length() + 8) // 8, "big", signed=True
+                )
+            else:
+                item_bytes = item.to_bytes(
+                    (item.bit_length() + 7) // 8, "big", signed=False
+                )
             for i in range(self.hash_count):
-                h = hashlib.sha256(
-                    item.to_bytes((item.bit_length() + 7) // 8, "big", signed=False)
-                    + i.to_bytes(4, "big")
-                ).digest()
+                h = hashlib.sha256(item_bytes + i.to_bytes(4, "big")).digest()
                 result.append(int.from_bytes(h[:4], "big") % self.size)
         else:
             for i in range(self.hash_count):
@@ -59,11 +83,25 @@ class BloomFilter:
 
         Args:
             positions_list: List of lists, where each inner list contains
-            hash positions for one item
+                hash positions for one item.
 
         Returns:
-            Number of new items that were actually added
+            Number of new items that were actually added.
+
+        Raises:
+            ValueError: If any position is not an integer in ``[0, self.size)``.
         """
+        for positions in positions_list:
+            for pos in positions:
+                if (
+                    isinstance(pos, bool)
+                    or not isinstance(pos, int)
+                    or not (0 <= pos < self.size)
+                ):
+                    raise ValueError(
+                        f"Hash position must be an integer in [0, {self.size}), "
+                        f"got {pos!r}"
+                    )
         unique_count = 0
         for positions in positions_list:
             is_new = any(
