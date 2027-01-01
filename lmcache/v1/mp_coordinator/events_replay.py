@@ -251,6 +251,7 @@ class CoordinatorTarget:
             advertise_ip=identity.ip or _LOCALHOST,
             instance_id=identity.instance_id,
             mq_port=identity.mq_port,
+            incarnation=identity.incarnation,
         )
         self._registered.add(identity.instance_id)
         if (

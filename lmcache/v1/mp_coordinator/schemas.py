@@ -139,6 +139,10 @@ class RegisterRequest(BaseModel):
         mq_port: Port of the instance's P2P gRPC listener that P2P peers
             send lookup/unlock RPCs to, reachable at the instance's ``ip``.
             Optional -- 0 when P2P is disabled.
+        incarnation: Process incarnation of the registering mp server
+            (non-negative, monotonically increasing across restarts). Optional
+            for compatibility with servers that predate incarnation-aware
+            registration.
     """
 
     instance_id: Annotated[str, StringConstraints(strip_whitespace=True)] = ""
@@ -148,6 +152,7 @@ class RegisterRequest(BaseModel):
     chunk_size: int | None = Field(default=None, ge=1)
     p2p_advertised_url: Annotated[str, StringConstraints(strip_whitespace=True)] = ""
     mq_port: int = Field(default=0, ge=0, le=65535)
+    incarnation: int | None = Field(default=None, ge=0)
 
     @field_validator("ip")
     @classmethod
