@@ -8,6 +8,9 @@ sees writes made through the original tensor.
 
 # Standard
 import os
+import shutil
+import subprocess
+import sys
 
 # Third Party
 import pytest
@@ -21,6 +24,7 @@ from lmcache.v1.platform.devices.cpu.shm import (
     shm_create_readwrite,
 )
 from lmcache.v1.platform.posix_shm import shm_unlink
+from tests.import_utils import lmcache_subprocess_env
 
 
 def test_shm_create_unlink_roundtrip():
@@ -492,26 +496,81 @@ def _shm_file_exists(shm_name: str) -> bool:
     return os.path.exists("/dev/shm/" + shm_name.lstrip("/"))
 
 
-def _create_segment_in_child_that_is_killed(counter: int) -> str:
-    """Create ``lmcache_kv_<child pid>_<counter>`` in a child killed by SIGKILL.
+_UNSHARE_PID_NS = [
+    "unshare",
+    "--user",
+    "--map-root-user",
+    "--pid",
+    "--fork",
+    "--mount-proc",
+]
+
+
+def _pid_namespace_inode() -> int | None:
+    """Return this process's PID-namespace inode, or ``None`` if unavailable."""
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return None
+
+
+def _peer_pid_namespace_supported() -> bool:
+    """Whether this host can spawn a peer PID namespace that shares ``/dev/shm``."""
+    if sys.platform != "linux" or shutil.which("unshare") is None:
+        return False
+    if _pid_namespace_inode() is None or not os.path.isdir("/dev/shm"):
+        return False
+    try:
+        proc = subprocess.run(
+            [*_UNSHARE_PID_NS, "true"],
+            capture_output=True,
+            timeout=10,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
+def _unused_pid() -> int:
+    """Return a PID that is not alive in this namespace."""
+    pid_max_path = "/proc/sys/kernel/pid_max"
+    try:
+        with open(pid_max_path) as pid_max_file:
+            candidate = int(pid_max_file.read().strip())
+    except OSError:
+        candidate = 999999
+    for pid in range(candidate, 1, -1):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return pid
+        except OSError:
+            continue
+    raise RuntimeError("no unused PID found for the SHM orphan sweep test")
+
+
+def _create_segment_in_child_that_is_killed() -> str:
+    """Create a CPU KV SHM segment in a child killed by SIGKILL.
 
     SIGKILL skips the child's exit cleanup, like a vLLM worker stopped with
-    ``--shutdown-timeout 0``, so the segment name is left behind.
+    ``--shutdown-timeout 0``, so the segment name is left behind. The child
+    uses :func:`migrate_to_shm_and_wrap` so the leftover name matches the
+    production format.
     """
-    # Standard
-    import subprocess
-    import sys
-
     code = (
-        "import os, signal\n"
-        "from lmcache.v1.platform.posix_shm import shm_create_readwrite\n"
-        "name = '/lmcache_kv_%d_" + str(counter) + "' % os.getpid()\n"
-        "shm_create_readwrite(name, 4096)\n"
-        "print(name, flush=True)\n"
+        "import os, signal, torch\n"
+        "from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap\n"
+        "src = torch.zeros(1024, dtype=torch.float32)\n"
+        "wrapper = migrate_to_shm_and_wrap(src)\n"
+        "print(wrapper.shm_name, flush=True)\n"
         "os.kill(os.getpid(), signal.SIGKILL)\n"
     )
     proc = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        env=lmcache_subprocess_env(),
     )
     assert proc.returncode == -9, proc.stderr
     return proc.stdout.strip()
@@ -527,14 +586,15 @@ def test_sweep_unlinks_segment_left_by_killed_creator():
     """A segment whose creating process was killed must be unlinked.
 
     Regression for LMCache#7859: with ``--shutdown-timeout 0`` the vLLM
-    worker is killed before it can unlink ``/dev/shm/lmcache_kv_<pid>_0``.
+    worker is killed before it can unlink its ``/dev/shm/lmcache_kv_*``
+    segment.
     """
     # First Party
     from lmcache.v1.platform.devices.cpu.shm import (
         sweep_orphaned_cpu_shm_segments,
     )
 
-    name = _create_segment_in_child_that_is_killed(0)
+    name = _create_segment_in_child_that_is_killed()
     try:
         assert _shm_file_exists(name)
         # Either this explicit sweep or the background sweeper unlinks it.
@@ -566,14 +626,9 @@ def test_sweep_keeps_segment_of_live_creator():
 def test_sweep_keeps_dead_pid_segment_mapped_by_another_process():
     """A dead-looking creator PID is not enough if another process maps it.
 
-    Covers PID reuse and PID-namespace mismatches: if a live process other
-    than the sweeper still maps the segment, its name must stay so the
-    engine can register it again.
+    Covers PID reuse: if a live process other than the sweeper still maps
+    the segment, its name must stay so the engine can register it again.
     """
-    # Standard
-    import subprocess
-    import sys
-
     # First Party
     from lmcache.v1.platform.devices.cpu.shm import (
         sweep_orphaned_cpu_shm_segments,
@@ -586,17 +641,19 @@ def test_sweep_keeps_dead_pid_segment_mapped_by_another_process():
             sys.executable,
             "-c",
             (
-                "import os, sys\n"
-                "from lmcache.v1.platform.posix_shm import shm_create_readwrite\n"
-                "name = '/lmcache_kv_%d_1' % os.getpid()\n"
-                "shm_create_readwrite(name, 4096)\n"
-                "print(name, flush=True)\n"
+                "import sys, torch\n"
+                "from lmcache.v1.platform.devices.cpu.shm import "
+                "migrate_to_shm_and_wrap\n"
+                "src = torch.zeros(1024, dtype=torch.float32)\n"
+                "wrapper = migrate_to_shm_and_wrap(src)\n"
+                "print(wrapper.shm_name, flush=True)\n"
                 "sys.stdin.read()\n"
             ),
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        env=lmcache_subprocess_env(),
     )
     mapper = None
     name = ""
@@ -620,6 +677,7 @@ def test_sweep_keeps_dead_pid_segment_mapped_by_another_process():
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,
+            env=lmcache_subprocess_env(),
         )
         assert mapper.stdout is not None
         assert mapper.stdout.readline().strip() == "mapped"
@@ -639,5 +697,173 @@ def test_sweep_keeps_dead_pid_segment_mapped_by_another_process():
             if proc is not None and proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=60)
+        if name:
+            shm_unlink(name)
+
+
+@shm_files_only
+def test_migrate_segment_name_includes_pid_namespace_when_available():
+    """Production names carry the creator PID-namespace inode when it can be read.
+
+    Format on Linux: ``/lmcache_kv_<pid_ns_inode>_<pid>_<counter>``. When
+    ``/proc/self/ns/pid`` cannot be read, the fallback is
+    ``/lmcache_kv_<pid>_<counter>``. The filename must fit in POSIX
+    ``NAME_MAX`` (255).
+    """
+    src = torch.zeros(16, dtype=torch.float32)
+    wrapper = migrate_to_shm_and_wrap(src)
+    try:
+        name = wrapper.shm_name
+        assert name.startswith("/lmcache_kv_")
+        assert len(name.lstrip("/")) <= 255
+        ns_inode = _pid_namespace_inode()
+        if ns_inode is None:
+            assert name.startswith("/lmcache_kv_%d_" % os.getpid())
+            assert name.count("_") == 3
+        else:
+            prefix = "/lmcache_kv_%d_%d_" % (ns_inode, os.getpid())
+            assert name.startswith(prefix)
+            counter = name[len(prefix) :]
+            assert counter.isdigit()
+    finally:
+        del src
+        shm_unlink(wrapper.shm_name)
+
+
+@shm_files_only
+def test_sweep_skips_segment_tagged_with_foreign_pid_namespace():
+    """A foreign PID-namespace tag is enough to keep a segment.
+
+    The encoded PID is unused in this namespace and no local process maps
+    the segment, matching a sweeper that cannot see the creator's container.
+    """
+    # First Party
+    from lmcache.v1.platform.devices.cpu.shm import (
+        sweep_orphaned_cpu_shm_segments,
+    )
+
+    ns_inode = _pid_namespace_inode()
+    if ns_inode is None:
+        pytest.skip("PID namespace inode is required to tag a foreign segment")
+    name = "/lmcache_kv_%d_%d_0" % (ns_inode + 1, _unused_pid())
+    addr = shm_create_readwrite(name, 4096)
+    try:
+        assert addr not in (0, None)
+        assert name not in sweep_orphaned_cpu_shm_segments()
+        assert _shm_file_exists(name)
+    finally:
+        shm_unlink(name)
+
+
+@shm_files_only
+def test_sweep_skips_untagged_legacy_segment_when_pid_namespace_is_known():
+    """Untagged names are not unlinked once this process knows its PID namespace.
+
+    A legacy ``/lmcache_kv_<pid>_<n>`` name does not record which namespace
+    created it, so a dead-looking PID is not proof that the creator is gone.
+    """
+    # First Party
+    from lmcache.v1.platform.devices.cpu.shm import (
+        sweep_orphaned_cpu_shm_segments,
+    )
+
+    if _pid_namespace_inode() is None:
+        pytest.skip("legacy-name skip applies only when the PID namespace is known")
+    name = "/lmcache_kv_%d_0" % _unused_pid()
+    addr = shm_create_readwrite(name, 4096)
+    try:
+        assert addr not in (0, None)
+        assert name not in sweep_orphaned_cpu_shm_segments()
+        assert _shm_file_exists(name)
+    finally:
+        shm_unlink(name)
+
+
+peer_pid_ns_only = pytest.mark.skipif(
+    not _peer_pid_namespace_supported(),
+    reason="peer PID namespaces sharing /dev/shm are required",
+)
+
+
+@shm_files_only
+@peer_pid_ns_only
+def test_sweep_in_peer_pid_namespace_keeps_live_engine_segment():
+    """A sweeper in another PID namespace must not unlink a live engine's segment.
+
+    Regression for the Docker MP layout in ``docs/source/mp/deployment.rst``:
+    LMCache and vLLM share ``/dev/shm`` with ``--ipc host`` but not a PID
+    namespace. The peer sweeper cannot see the creator PID or its ``/proc``
+    mappings, which is the case independently reproduced on PR #7864.
+    """
+    creator_code = (
+        "import os, sys, torch\n"
+        "from lmcache.v1.platform.devices.cpu.shm import migrate_to_shm_and_wrap\n"
+        # Fresh PID namespaces number processes from 1; raise the creator PID
+        # so a peer sweeper cannot treat a coincidental local PID as alive.
+        "while os.getpid() < 20:\n"
+        "    child = os.fork()\n"
+        "    if child > 0:\n"
+        "        os.waitpid(child, 0)\n"
+        "        raise SystemExit(0)\n"
+        "src = torch.arange(16, dtype=torch.float32)\n"
+        "wrapper = migrate_to_shm_and_wrap(src)\n"
+        "print(wrapper.shm_name, flush=True)\n"
+        "print(os.stat('/proc/self/ns/pid').st_ino, flush=True)\n"
+        "sys.stdin.read()\n"
+        "view = wrapper.to_tensor()\n"
+        "print(int(view.sum().item()), flush=True)\n"
+    )
+    sweeper_code = (
+        "import os, sys\n"
+        "from lmcache.v1.platform.devices.cpu.shm import "
+        "sweep_orphaned_cpu_shm_segments\n"
+        "name = sys.argv[1]\n"
+        "unlinked = sweep_orphaned_cpu_shm_segments()\n"
+        "exists = os.path.exists('/dev/shm/' + name.lstrip('/'))\n"
+        "print('kept' if exists and name not in unlinked else 'unlinked', flush=True)\n"
+        "print(os.stat('/proc/self/ns/pid').st_ino, flush=True)\n"
+    )
+    creator = subprocess.Popen(
+        [*_UNSHARE_PID_NS, sys.executable, "-c", creator_code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=lmcache_subprocess_env(),
+    )
+    name = ""
+    try:
+        assert creator.stdout is not None
+        name = creator.stdout.readline().strip()
+        creator_ns = creator.stdout.readline().strip()
+        creator_err = ""
+        if not name.startswith("/lmcache_kv_") and creator.stderr is not None:
+            creator_err = creator.stderr.read()
+        assert name.startswith("/lmcache_kv_"), creator_err
+        assert creator_ns.isdigit()
+        assert int(creator_ns) != _pid_namespace_inode()
+        sweeper = subprocess.run(
+            [*_UNSHARE_PID_NS, sys.executable, "-c", sweeper_code, name],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=lmcache_subprocess_env(),
+        )
+        assert sweeper.returncode == 0, sweeper.stderr
+        sweeper_lines = sweeper.stdout.strip().splitlines()
+        assert sweeper_lines[0] == "kept"
+        assert sweeper_lines[1] != creator_ns
+        assert _shm_file_exists(name)
+        # The creator can still reopen the same name after the peer sweep.
+        assert creator.stdin is not None
+        creator.stdin.close()
+        creator.wait(timeout=60)
+        # Teardown in a user+PID namespace can SIGSEGV after native load;
+        # the reopen result is what this regression checks.
+        assert creator.stdout.readline().strip() == str(sum(range(16)))
+    finally:
+        if creator.poll() is None:
+            creator.kill()
+            creator.wait(timeout=60)
         if name:
             shm_unlink(name)

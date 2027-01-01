@@ -15,7 +15,7 @@ any if/elif chain.
 from __future__ import annotations
 
 # Standard
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 import ctypes
 import itertools
 import os
@@ -386,11 +386,7 @@ def migrate_to_shm_and_wrap(tensor: torch.Tensor) -> CpuShmTensorWrapper:
             )
         return CpuShmTensorWrapper(tensor, hit_name, segment_nbytes=hit_nbytes)
 
-    shm_name = "%s%d_%d" % (
-        CpuShmTensorWrapper.SHM_NAME_PREFIX,
-        os.getpid(),
-        next(_CPU_SHM_COUNTER),
-    )
+    shm_name = _cpu_kv_shm_name(next(_CPU_SHM_COUNTER))
     # Perform the heavy work (syscall + copy + tensor mutation) outside
     # the lock to keep the critical section small.
     addr = shm_create_readwrite(shm_name, segment_nbytes)
@@ -474,13 +470,96 @@ def inject_stale_cache_entry_for_test(
 
 
 # ---------------------------------------------------------------------------
-# Orphaned-segment cleanup (segments whose creating process died)            #
+# Segment names and PID-namespace identity                                  #
 # ---------------------------------------------------------------------------
 
-# ``/lmcache_kv_<creator pid>_<counter>``; see ``migrate_to_shm_and_wrap``.
-_CPU_SHM_NAME_RE = re.compile(
-    r"^/?" + re.escape(CpuShmTensorWrapper.SHM_NAME_PREFIX.lstrip("/")) + r"(\d+)_\d+$"
-)
+# Linux: ``/lmcache_kv_<pid_ns_inode>_<creator pid>_<counter>``.
+# Fallback when ``/proc/self/ns/pid`` cannot be read:
+# ``/lmcache_kv_<creator pid>_<counter>``. See ``_cpu_kv_shm_name``.
+_CPU_SHM_PREFIX_RE = re.escape(CpuShmTensorWrapper.SHM_NAME_PREFIX.lstrip("/"))
+_CPU_SHM_NAME_TAGGED_RE = re.compile(r"^/?" + _CPU_SHM_PREFIX_RE + r"(\d+)_(\d+)_\d+$")
+_CPU_SHM_NAME_LEGACY_RE = re.compile(r"^/?" + _CPU_SHM_PREFIX_RE + r"(\d+)_\d+$")
+
+
+class _CpuShmName(NamedTuple):
+    """Parsed CPU KV SHM name.
+
+    Attributes:
+        pid_ns_inode: Creator PID-namespace inode, or ``None`` for a legacy
+            untagged name.
+        creator_pid: PID encoded in the name, as seen in the creator's
+            PID namespace.
+    """
+
+    pid_ns_inode: int | None
+    creator_pid: int
+
+
+def _pid_namespace_inode() -> int | None:
+    """Return the inode of this process's PID namespace, or ``None``.
+
+    Linux exposes the identifier as the inode of ``/proc/self/ns/pid``.
+    Other platforms, and Linux hosts without that procfs entry, return
+    ``None`` so callers can fall back to an untagged segment name.
+    """
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return None
+
+
+def _cpu_kv_shm_name(counter: int) -> str:
+    """Return a new CPU KV POSIX SHM name for this process.
+
+    When the PID-namespace inode is available the name is
+    ``/lmcache_kv_<pid_ns_inode>_<pid>_<counter>``. That tag lets a
+    sweeper skip segments created in another PID namespace, which is
+    required when LMCache and the engine share ``/dev/shm`` but not
+    PIDs. When the inode cannot be read, the fallback name is
+    ``/lmcache_kv_<pid>_<counter>``, which stays within macOS
+    ``PSHMNAMLEN`` (31 bytes including the leading ``/``).
+
+    Args:
+        counter: Per-process segment counter that uniquifies names
+            created by the same PID.
+
+    Returns:
+        A slash-prefixed POSIX SHM name.
+    """
+    pid = os.getpid()
+    pid_ns_inode = _pid_namespace_inode()
+    if pid_ns_inode is None:
+        return "%s%d_%d" % (CpuShmTensorWrapper.SHM_NAME_PREFIX, pid, counter)
+    return "%s%d_%d_%d" % (
+        CpuShmTensorWrapper.SHM_NAME_PREFIX,
+        pid_ns_inode,
+        pid,
+        counter,
+    )
+
+
+def _parse_cpu_shm_name(shm_name: str) -> _CpuShmName | None:
+    """Parse a CPU KV SHM name, or return ``None`` if it is not one.
+
+    Args:
+        shm_name: POSIX SHM name, with or without a leading slash.
+
+    Returns:
+        The namespace inode (if tagged) and creator PID, or ``None``
+        when ``shm_name`` is not a CPU KV segment name.
+    """
+    tagged = _CPU_SHM_NAME_TAGGED_RE.match(shm_name)
+    if tagged is not None:
+        return _CpuShmName(int(tagged.group(1)), int(tagged.group(2)))
+    legacy = _CPU_SHM_NAME_LEGACY_RE.match(shm_name)
+    if legacy is not None:
+        return _CpuShmName(None, int(legacy.group(1)))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Orphaned-segment cleanup (segments whose creating process died)            #
+# ---------------------------------------------------------------------------
 
 # How often the background sweeper looks for segments whose creator died.
 _ORPHAN_SWEEP_INTERVAL_S = 5.0
@@ -490,14 +569,6 @@ _ORPHAN_SWEEP_INTERVAL_S = 5.0
 _MAPPED_SHM_NAMES: set[str] = set()
 _ORPHAN_SWEEP_LOCK = threading.Lock()
 _orphan_sweeper: threading.Thread | None = None
-
-
-def _creator_pid_from_shm_name(shm_name: str) -> int | None:
-    """Return the PID encoded in a CPU KV SHM name, or ``None``."""
-    match = _CPU_SHM_NAME_RE.match(shm_name)
-    if match is None:
-        return None
-    return int(match.group(1))
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -576,20 +647,44 @@ def sweep_orphaned_cpu_shm_segments() -> list[str]:
 
     The creating engine normally unlinks its segments on exit, but with
     vLLM's default ``--shutdown-timeout 0`` the worker is killed before
-    that cleanup runs, leaving ``/dev/shm/lmcache_kv_<pid>_<n>`` behind
-    (LMCache#7859). A segment is unlinked only when the PID encoded in its
-    name is dead and no other process maps the segment, so segments of
-    live engines -- including engines that unregistered for sleep and will
-    register the same segment again on wake-up or heartbeat recovery --
-    are left alone. Unlinking does not disturb existing mappings.
+    that cleanup runs, leaving the segment name in ``/dev/shm``
+    (LMCache#7859). Linux names are
+    ``/lmcache_kv_<pid_ns_inode>_<pid>_<n>``. A tagged segment is
+    unlinked only when the inode matches this process's PID namespace,
+    the PID encoded in the name is dead, and no other process maps the
+    segment, so segments of live engines -- including engines that
+    unregistered for sleep and will register the same segment again on
+    wake-up or heartbeat recovery -- are left alone.
+
+    Segments tagged with a different PID-namespace inode are skipped.
+    ``os.kill`` and ``/proc`` cannot observe a creator in another
+    namespace, which is the Docker MP layout that shares ``/dev/shm``
+    across containers without sharing PIDs. Untagged legacy names
+    ``/lmcache_kv_<pid>_<n>`` are also skipped when this process can
+    read its PID-namespace inode, because the creator may live in
+    another namespace. When that inode cannot be read, untagged names
+    keep the PID-liveness and mapping checks, and tagged names are
+    skipped. Unlinking does not disturb existing mappings.
 
     Returns:
         The names of the segments unlinked by this sweep.
     """
+    current_ns_inode = _pid_namespace_inode()
     unlinked: list[str] = []
     for name in sorted(_candidate_shm_names()):
-        pid = _creator_pid_from_shm_name(name)
-        if pid is None or _pid_is_alive(pid):
+        parsed = _parse_cpu_shm_name(name)
+        if parsed is None:
+            continue
+        if parsed.pid_ns_inode is None:
+            # Untagged names do not identify a namespace. Unlink them
+            # only when this process also has no namespace inode, which
+            # is the fallback platform where every creator uses that
+            # legacy format.
+            if current_ns_inode is not None:
+                continue
+        elif current_ns_inode is None or parsed.pid_ns_inode != current_ns_inode:
+            continue
+        if _pid_is_alive(parsed.creator_pid):
             continue
         if _other_process_maps_segment(name):
             continue
