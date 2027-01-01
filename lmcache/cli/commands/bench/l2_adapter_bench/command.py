@@ -780,7 +780,7 @@ def _emit_l2_adapter_metrics(
             "Avg latency / key (ms)",
             round(r.avg_latency_per_key_ms, 3),
         )
-        if r.expected_max_hit_rate > 0 or r.expected_hit_count > 0:
+        if r.operation == "Lookup" and (r.expected_max_hit_rate > 0 or r.total_success):
             section.add(
                 "expected_max_hit_rate",
                 "Expected max hit rate",
