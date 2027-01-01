@@ -144,3 +144,16 @@ def test_hipify_wrapper_names_every_unhipified_source(
     message = str(excinfo.value)
     assert "ac_dec.cu" in message
     assert "pybind.cpp" in message
+
+
+@pytest.mark.parametrize("has_hipccl", [True, False])
+def test_rocm_include_dirs_add_hipccl_where_rocm_has_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_hipccl: bool
+) -> None:
+    """Newer rocThrust needs libhipcxx, which ROCm ships only in include/hipccl."""
+    include = tmp_path / "include"
+    (include / "hipccl" if has_hipccl else include).mkdir(parents=True)
+    monkeypatch.setenv("ROCM_PATH", str(tmp_path))
+
+    expected = [str(include), str(include / "hipccl")] if has_hipccl else [str(include)]
+    assert rocm._rocm_include_dirs() == expected
