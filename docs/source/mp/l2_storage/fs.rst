@@ -23,6 +23,13 @@ object is stored as a raw ``.data`` file whose name encodes the full
   length, no trailer) is served as a miss and left in place. Files written with
   ``"none"`` have no trailer and keep missing, so enable it on an empty
   directory.
+- ``max_capacity_gb``: declared capacity in GiB (default ``0`` = unbounded).
+  Used for usage accounting; LRU eviction at the configured watermark runs
+  only when the adapter spec also carries an ``"eviction"`` block (see
+  :doc:`index`). A capacity without an ``"eviction"`` block logs a warning at
+  startup. Usage counts the files this adapter has stored since it started:
+  files left by a previous process are not counted, so disk usage can exceed
+  the capacity.
 
 **Configuration examples:**
 
@@ -39,3 +46,5 @@ object is stored as a raw ``.data`` file whose name encodes the full
 
     # With a CRC32 check on every load
     --l2-adapter '{"type": "fs", "base_path": "/data/lmcache/l2", "checksum": "crc32"}'
+    # Capacity 3840 GiB: LRU eviction once usage passes 95% of it
+    --l2-adapter '{"type": "fs", "base_path": "/data/lmcache/l2", "max_capacity_gb": 3840, "eviction": {"eviction_policy": "LRU", "trigger_watermark": 0.95, "eviction_ratio": 0.01}}'
