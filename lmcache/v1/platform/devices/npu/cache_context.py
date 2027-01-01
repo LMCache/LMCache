@@ -7,6 +7,7 @@ from __future__ import annotations
 # Standard
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
+import array
 
 # Third Party
 import torch
@@ -488,3 +489,46 @@ class NpuCacheContext(DeviceStagingCacheContext):
     def create_dma_stream(self) -> Any:
         """Return a new stream on the device for a DMA to own."""
         return torch_dev.Stream(device=self.device_)
+
+    def stage_block_ids(
+        self, block_ids_per_group: list[list[int]]
+    ) -> list[torch.Tensor]:
+        """Stage per-group block IDs into the NPU buffer via pinned host memory.
+
+        On Ascend NPU, ``copy_(..., non_blocking=True)`` from pageable host
+        memory falls back to synchronous stream staging. Pinning the transient
+        host index buffer via the ``torch_npu`` host allocator keeps the H2D
+        copy genuinely asynchronous while preserving stream/event ordering and
+        the parent's device buffer ownership.
+
+        Args:
+            block_ids_per_group: Engine block IDs in native group order.
+
+        Returns:
+            One non-overlapping view per LMCache group of the device buffer.
+
+        Raises:
+            ValueError: If total block IDs exceed the pre-allocated buffer.
+        """
+        offsets = [0]
+        flat: array.array[int] = array.array("q")
+        for view_block_ids in block_ids_per_group:
+            flat.extend(view_block_ids)
+            offsets.append(len(flat))
+
+        total = offsets[-1]
+        if total > self.block_ids_buffer_.shape[0]:
+            raise ValueError(
+                "block ID total %d exceeds the pre-allocated buffer "
+                "size %d" % (total, self.block_ids_buffer_.shape[0])
+            )
+        if total:
+            cpu_tensor = torch.frombuffer(flat, dtype=torch.long).pin_memory(
+                device="npu"
+            )
+            self.block_ids_buffer_[:total].copy_(cpu_tensor, non_blocking=True)
+
+        return [
+            self.block_ids_buffer_[offsets[i] : offsets[i + 1]]
+            for i in range(len(block_ids_per_group))
+        ]
