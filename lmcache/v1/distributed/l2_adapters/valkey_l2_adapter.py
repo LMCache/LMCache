@@ -33,6 +33,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional, Union
 import functools
+import math
 import os
 import threading
 
@@ -136,8 +137,8 @@ def _parse_startup_nodes(raw: object) -> list[tuple[str, int]]:
             raise ValueError(
                 f"startup_nodes entry has non-integer port: {chunk!r}"
             ) from e
-        if port <= 0:
-            raise ValueError(f"startup_nodes port must be > 0, got {chunk!r}")
+        if port <= 0 or port > 65535:
+            raise ValueError(f"startup_nodes port must be in [1, 65535], got {chunk!r}")
         nodes.append((host, port))
 
     if not nodes:
@@ -267,13 +268,19 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
                 and node[0]
                 and isinstance(node[1], int)
                 and not isinstance(node[1], bool)
-                and node[1] > 0
+                and 1 <= node[1] <= 65535
             ):
                 raise ValueError(f"invalid startup_nodes entry: {node!r}")
         if isinstance(num_workers, bool) or not isinstance(num_workers, int):
             raise ValueError("num_workers must be an integer")
         if num_workers <= 0:
             raise ValueError("num_workers must be > 0")
+        if database_id is not None and (
+            isinstance(database_id, bool)
+            or not isinstance(database_id, int)
+            or database_id < 0
+        ):
+            raise ValueError("database_id must be a non-negative integer or None")
         if _KEY_SEP in key_prefix:
             raise ValueError(
                 f"key_prefix must not contain {_KEY_SEP!r}: {key_prefix!r}"
@@ -292,12 +299,27 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
                 database_id,
             )
             database_id = None
-        if max_capacity_gb < 0:
-            raise ValueError("max_capacity_gb must be >= 0")
-        if request_timeout <= 0:
-            raise ValueError("request_timeout must be > 0")
-        if connection_timeout <= 0:
-            raise ValueError("connection_timeout must be > 0")
+        if (
+            isinstance(max_capacity_gb, bool)
+            or not isinstance(max_capacity_gb, (int, float))
+            or not math.isfinite(max_capacity_gb)
+            or max_capacity_gb < 0
+        ):
+            raise ValueError("max_capacity_gb must be a finite number >= 0")
+        if (
+            isinstance(request_timeout, bool)
+            or not isinstance(request_timeout, (int, float))
+            or not math.isfinite(request_timeout)
+            or request_timeout <= 0
+        ):
+            raise ValueError("request_timeout must be a finite number > 0")
+        if (
+            isinstance(connection_timeout, bool)
+            or not isinstance(connection_timeout, (int, float))
+            or not math.isfinite(connection_timeout)
+            or connection_timeout <= 0
+        ):
+            raise ValueError("connection_timeout must be a finite number > 0")
         if ttl_seconds is not None:
             # bool is an int subclass, so reject it (True would be 1 second).
             if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
@@ -387,18 +409,47 @@ class ValkeyL2AdapterConfig(L2AdapterConfigBase):
         tls_enable = bool(d.get("tls_enable", False))
 
         database_id_raw = d.get("database_id")
-        database_id = int(database_id_raw) if database_id_raw is not None else None
+        if database_id_raw is None:
+            database_id = None
+        elif (
+            isinstance(database_id_raw, bool)
+            or not isinstance(database_id_raw, int)
+            or database_id_raw < 0
+        ):
+            raise ValueError("database_id must be a non-negative integer")
+        else:
+            database_id = database_id_raw
 
-        request_timeout = float(d.get("request_timeout", DEFAULT_REQUEST_TIMEOUT_SECS))
-        connection_timeout = float(
-            d.get("connection_timeout", DEFAULT_CONNECTION_TIMEOUT_SECS)
+        request_timeout_raw = d.get("request_timeout", DEFAULT_REQUEST_TIMEOUT_SECS)
+        if (
+            isinstance(request_timeout_raw, bool)
+            or not isinstance(request_timeout_raw, (int, float))
+            or not math.isfinite(request_timeout_raw)
+            or request_timeout_raw <= 0
+        ):
+            raise ValueError("request_timeout must be a finite number > 0")
+        request_timeout = float(request_timeout_raw)
+
+        connection_timeout_raw = d.get(
+            "connection_timeout", DEFAULT_CONNECTION_TIMEOUT_SECS
         )
+        if (
+            isinstance(connection_timeout_raw, bool)
+            or not isinstance(connection_timeout_raw, (int, float))
+            or not math.isfinite(connection_timeout_raw)
+            or connection_timeout_raw <= 0
+        ):
+            raise ValueError("connection_timeout must be a finite number > 0")
+        connection_timeout = float(connection_timeout_raw)
 
         max_capacity_raw = d.get("max_capacity_gb", 0)
-        if not isinstance(max_capacity_raw, (int, float)) or isinstance(
-            max_capacity_raw, bool
+        if (
+            isinstance(max_capacity_raw, bool)
+            or not isinstance(max_capacity_raw, (int, float))
+            or not math.isfinite(max_capacity_raw)
+            or max_capacity_raw < 0
         ):
-            raise ValueError("max_capacity_gb must be a number")
+            raise ValueError("max_capacity_gb must be a finite non-negative number")
         max_capacity_gb = float(max_capacity_raw)
 
         ttl_raw = d.get("ttl_seconds")

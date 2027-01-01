@@ -21,6 +21,7 @@ from urllib.parse import quote as url_quote
 from urllib.parse import urlencode
 import asyncio
 import ctypes
+import math
 import threading
 import xml.etree.ElementTree as ET
 
@@ -325,8 +326,13 @@ class S3L2AdapterConfig(L2AdapterConfigBase):
             return v
 
         max_cap = d.get("max_capacity_gb", 0.0)
-        if not isinstance(max_cap, (int, float)) or isinstance(max_cap, bool):
-            raise ValueError("max_capacity_gb must be a number")
+        if (
+            isinstance(max_cap, bool)
+            or not isinstance(max_cap, (int, float))
+            or not math.isfinite(max_cap)
+            or max_cap < 0
+        ):
+            raise ValueError("max_capacity_gb must be a finite non-negative number")
 
         cfg = cls(
             s3_endpoint=endpoint,
