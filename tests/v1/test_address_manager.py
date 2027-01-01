@@ -1350,6 +1350,204 @@ class TestAddressManagerEdgeCases:
         assert manager.total_allocated_size == 0
 
 
+class TestAddressManagerSizeIndex:
+    """Regression tests for dual-index best-fit lookup and index consistency."""
+
+    PAGE = 4096
+
+    def test_best_fit_selects_smallest_sufficient_block(self) -> None:
+        """allocate() picks the smallest fitting hole (lowest address on ties)."""
+        # Layout: [4p free][1p used][2p free][1p used][2p free][1p used]
+        manager = AddressManager(11 * self.PAGE, align_bytes=self.PAGE)
+        b_large = manager.allocate(4 * self.PAGE)
+        _pin1 = manager.allocate(self.PAGE)
+        b_fit1 = manager.allocate(2 * self.PAGE)
+        _pin2 = manager.allocate(self.PAGE)
+        b_fit2 = manager.allocate(2 * self.PAGE)
+        _pin3 = manager.allocate(self.PAGE)
+
+        manager.free(*b_large)
+        manager.free(*b_fit1)
+        manager.free(*b_fit2)
+        assert manager.check_consistency()
+
+        # Prefer exact 2-page holes (lowest start first) over splitting 4p.
+        assert manager.allocate(2 * self.PAGE) == b_fit1
+        assert manager.allocate(2 * self.PAGE) == b_fit2
+        assert manager.allocate(4 * self.PAGE) == b_large
+        assert manager.check_consistency()
+
+    def test_dual_index_consistency_across_coalesce_cases(self) -> None:
+        """Coalesce paths (prev, succ, both, none) and sbrk keep indices synced."""
+        manager = AddressManager(8 * self.PAGE, align_bytes=self.PAGE)
+        blocks = [manager.allocate(self.PAGE) for _ in range(8)]
+
+        # No merge: isolated blocks 1 and 5
+        manager.free(*blocks[1])
+        manager.free(*blocks[5])
+        assert manager.check_consistency()
+
+        # Merge with prev (block 2 merges into block 1)
+        manager.free(*blocks[2])
+        assert manager.check_consistency()
+
+        # Merge with succ (block 4 merges into block 5)
+        manager.free(*blocks[4])
+        assert manager.check_consistency()
+
+        # Merge with both prev [1..3) and succ [4..6) via block 3 -> [1..6) = 5 pages
+        manager.free(*blocks[3])
+        assert manager.check_consistency()
+
+        # Allocate the full coalesced 5-page region to prove size index was updated
+        addr, sz = manager.allocate(5 * self.PAGE)
+        assert (addr, sz) == (blocks[1][0], 5 * self.PAGE)
+        assert manager.check_consistency()
+
+        # Free tail block 7 and expand via sbrk -> coalesces into size index
+        manager.free(*blocks[7])
+        manager.sbrk(3 * self.PAGE)
+        assert manager.check_consistency()
+        addr2, sz2 = manager.allocate(4 * self.PAGE)
+        assert (addr2, sz2) == (blocks[7][0], 4 * self.PAGE)
+        assert manager.check_consistency()
+
+    def test_batched_allocate_skips_small_fragments_and_preserves_atomicity(
+        self,
+    ) -> None:
+        """batched_allocate skips small holes and stays atomic on OOM."""
+        # Create 200 isolated 1-page holes + one 6-page tail.
+        num_holes = 200
+        total_bytes = (num_holes * 2 + 6) * self.PAGE
+        manager = AddressManager(total_bytes, align_bytes=self.PAGE)
+        small = manager.batched_allocate(self.PAGE, num_holes * 2)
+        for i in range(0, len(small), 2):
+            manager.free(*small[i])
+        assert manager.check_consistency()
+
+        # Total free is 206 pages, enough in bytes for 4 * 2p = 8p, but only 6p is
+        # contiguous -> must fail atomically without modifying either index.
+        free_before = manager.get_free_size()
+        with pytest.raises(RuntimeError, match="no enough memory is available"):
+            manager.batched_allocate(2 * self.PAGE, 4)
+        assert manager.get_free_size() == free_before
+        assert manager.check_consistency()
+
+        # Requesting 3 * 2p = 6p succeeds by skipping all 200 1-page holes.
+        res = manager.batched_allocate(2 * self.PAGE, 3)
+        assert len(res) == 3
+        assert _no_overlap(res)
+        assert manager.check_consistency()
+
+    def test_batched_allocate_spans_multiple_hole_sizes_and_segments(self) -> None:
+        """batched_allocate carves across distinct hole sizes (2p/3p/4p) in segments."""
+        segment = 4 * self.PAGE
+        # 3 full segments (4p each) = 12p
+        manager = AddressManager(
+            12 * self.PAGE, align_bytes=self.PAGE, segment_bytes=segment
+        )
+        # Segment 0: [1p used][3p free]; Segment 1: [2p used][2p free];
+        # Segment 2: [4p free]
+        p0 = manager.allocate(self.PAGE)
+        seg0_rest = manager.allocate(3 * self.PAGE)
+        seg1_head = manager.allocate(2 * self.PAGE)
+        manager.free(*seg0_rest)
+        assert p0 == (0, self.PAGE)
+        assert seg1_head == (segment, 2 * self.PAGE)
+        assert manager.check_consistency()
+
+        # Request 4 * 2p chunks: best-fit consumes 2p (seg1@6p), 3p (seg0@1p),
+        # and 4p (seg2@8p, 10p) without crossing segment boundaries.
+        res = manager.batched_allocate(2 * self.PAGE, 4)
+        assert len(res) == 4
+        assert all(sz == 2 * self.PAGE for _, sz in res)
+        assert {addr for addr, _ in res} == {
+            self.PAGE,
+            6 * self.PAGE,
+            8 * self.PAGE,
+            10 * self.PAGE,
+        }
+        assert manager.check_consistency()
+
+    def test_check_consistency_detects_stale_size_index_key(self) -> None:
+        """In-place FreeBlock.size mutation fails check_consistency() even with
+        balanced byte totals (both order-preserving shrink and order-flipping grow)."""
+        # Case 1: single block shrunk in place with total_allocated_size compensated
+        # (total bytes remain balanced and list order is trivial, so only the exact
+        # bisect_key_left/right check catches the stale cached key).
+        mgr1 = AddressManager(10 * self.PAGE, align_bytes=self.PAGE)
+        assert mgr1.check_consistency()
+        mgr1._explicit_list[0].size -= self.PAGE
+        mgr1.total_allocated_size += self.PAGE
+        assert not mgr1.check_consistency()
+
+        # Case 2: two holes (2p at [0, 2p) and 3p at [5p, 8p), separated by 3p)
+        # where the smaller hole grows in place to 4p ([0, 4p)), flipping order
+        # without overlapping or touching the second hole while totals stay balanced.
+        mgr2 = AddressManager(8 * self.PAGE, align_bytes=self.PAGE)
+        h_small = mgr2.allocate(2 * self.PAGE)
+        _sep = mgr2.allocate(3 * self.PAGE)
+        h_large = mgr2.allocate(3 * self.PAGE)
+        mgr2.free(*h_small)
+        mgr2.free(*h_large)
+        assert mgr2.check_consistency()
+        mgr2._explicit_list[0].size += 2 * self.PAGE
+        mgr2.total_allocated_size -= 2 * self.PAGE
+        assert not mgr2.check_consistency()
+
+    def test_allocation_does_not_scan_explicit_list_on_fragmented_heap(self) -> None:
+        """allocate, batched_allocate, and fast-fail OOM never walk _explicit_list."""
+        # Third Party
+        from sortedcontainers import SortedKeyList, SortedList
+
+        class _NoScanSortedKeyList(SortedKeyList):
+            def __iter__(self) -> object:
+                raise AssertionError(
+                    "allocation path unexpectedly iterated _explicit_list"
+                )
+
+        num_holes = 500
+        total_bytes = (num_holes * 2 + 32) * self.PAGE
+        manager = AddressManager(total_bytes, align_bytes=self.PAGE)
+        blocks = manager.batched_allocate(self.PAGE, num_holes * 2)
+        for i in range(0, len(blocks), 2):
+            manager.free(*blocks[i])
+        assert manager.check_consistency()
+
+        # Wrap _explicit_list so any O(N) linear scan raises immediately.
+        no_scan = _NoScanSortedKeyList(manager._explicit_list, key=lambda x: x.start)
+        manager._explicit_list = no_scan
+
+        addr, sz = manager.allocate(8 * self.PAGE)
+        assert sz == 8 * self.PAGE
+        manager.free(addr, sz)
+
+        batch = manager.batched_allocate(8 * self.PAGE, 2)
+        assert len(batch) == 2
+        for b_addr, b_sz in batch:
+            manager.free(b_addr, b_sz)
+
+        # Fast-fail OOM (total requested > total free) must fail before touching
+        # either _explicit_list or _size_index.
+        orig_bisect = manager._size_index.bisect_key_left
+
+        def _fail_bisect(*_args: object, **_kwargs: object) -> int:
+            raise AssertionError("fast-fail OOM should not bisect _size_index")
+
+        manager._size_index.bisect_key_left = _fail_bisect  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="no enough memory is available"):
+                manager.batched_allocate(8 * self.PAGE, num_holes * 2)
+        finally:
+            manager._size_index.bisect_key_left = orig_bisect  # type: ignore[method-assign]
+
+        # Restore plain SortedList for check_consistency() iteration.
+        manager._explicit_list = SortedList(
+            list(SortedKeyList.__iter__(no_scan)), key=lambda x: x.start
+        )
+        assert manager.check_consistency()
+
+
 def _no_overlap(allocations: List[Tuple[int, int]]) -> bool:
     """
     Check that no allocations overlap.
