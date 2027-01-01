@@ -26,11 +26,11 @@ from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     TransferEngine,
     build_dma_contexts,
+    choose_l1_engine,
     get_dma_context,
     reset_l1_engine_choices,
     run_step,
     select_engine,
-    use_nic_dma_for_dram_l1,
 )
 from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
     CHUNK_BYTES,
@@ -77,7 +77,7 @@ def local(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
     monkeypatch.setattr(nic_dma.torch_dev, "device", lambda device: nullcontext())
     monkeypatch.setattr(nic_dma.torch_dev, "stream", lambda stream: nullcontext())
     cache_context: Any = FakeCacheContext(max_batch_size=2)
-    use_nic_dma_for_dram_l1(LOCAL_L1_MEMORY)
+    choose_l1_engine("nic_dma", LOCAL_L1, LOCAL_L1_MEMORY[LOCAL_L1])
     build_dma_contexts(cache_context, LOCAL_L1_TAGS)
     pool = AffinityThreadPool(1, thread_name_prefix="local-nic-test")
 
@@ -311,15 +311,13 @@ def test_an_object_of_an_l1_without_region_transfers_is_not_stored(local) -> Non
     assert local.log == [] and local.channel.tasks == []
 
 
-def test_only_a_first_l1_of_local_dram_gets_a_channel_without_a_server(
+def test_choosing_nic_dma_gives_a_local_dram_l1_a_channel_without_a_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without P2P no channel exists: one is created for the first L1. If
-    that is not local DRAM with a buffer, the later unfull-chunk L1 is not
-    taken in its place; that, and a channel without a local client, is
-    refused at startup."""
+    """Without P2P no channel exists: one is created for the L1. An L1 that
+    is not local DRAM with a buffer, a channel without a local client, and
+    an engine an L1 cannot choose are refused."""
     created: list[tuple[Any, ...]] = []
-
     channel = FakeLocalChannel([])
 
     def get_channel() -> FakeLocalChannel:
@@ -333,23 +331,36 @@ def test_only_a_first_l1_of_local_dram_gets_a_channel_without_a_server(
         "initialize_transfer_channel_context",
         lambda kind, desc, **urls: created.append((kind, desc, urls)),
     )
-    shadow = MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW)
     l1 = LOCAL_L1_MEMORY[LOCAL_L1]
-    l1_memory = {
-        LOCAL_L1: l1,
-        UNFULL_CHUNK_L1: l1,
-        SHADOW_L1: L1MemoryInfo(shadow, None, 1),
-    }
-    assert nic_dma.open_local_l1_channel(l1_memory) == LOCAL_L1
-    urls = {"listen_url": "", "advertise_url": ""}
-    assert created == [("nixl", l1.memory_desc, urls)]
-    with pytest.raises(ValueError):
-        use_nic_dma_for_dram_l1({SHADOW_L1: l1_memory[SHADOW_L1], UNFULL_CHUNK_L1: l1})
+    try:
+        choose_l1_engine("nic_dma", LOCAL_L1, l1)
+        urls = {"listen_url": "", "advertise_url": ""}
+        assert created == [("nixl", l1.memory_desc, urls)]
+        assert local_obj_engine(channel) is _LOCAL_NIC
 
-    def no_local_client() -> None:
-        raise NotImplementedError
+        shadow = MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW)
+        with pytest.raises(ValueError):
+            choose_l1_engine("nic_dma", SHADOW_L1, L1MemoryInfo(shadow, None, 1))
+        with pytest.raises(ValueError):
+            choose_l1_engine("nvme_dma", LOCAL_L1, l1)
 
-    monkeypatch.setattr(channel, "get_local_transfer_channel_client", no_local_client)
-    with pytest.raises(NotImplementedError):
-        use_nic_dma_for_dram_l1(l1_memory)
-    reset_l1_engine_choices()
+        def no_local_client() -> None:
+            raise NotImplementedError
+
+        monkeypatch.setattr(
+            channel, "get_local_transfer_channel_client", no_local_client
+        )
+        with pytest.raises(NotImplementedError):
+            choose_l1_engine("nic_dma", LOCAL_L1, l1)
+    finally:
+        reset_l1_engine_choices()
+
+
+def local_obj_engine(channel: FakeLocalChannel) -> TransferEngine:
+    """The engine of an object of LOCAL_L1 in a fresh cache context."""
+    cache_context: Any = FakeCacheContext()
+    build_dma_contexts(cache_context, LOCAL_L1_TAGS)
+    try:
+        return select_engine(cache_context, channel.local_obj(0))
+    finally:
+        cache_context.close()

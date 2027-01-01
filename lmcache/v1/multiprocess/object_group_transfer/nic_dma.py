@@ -6,7 +6,7 @@ sees its reads finish. See docs/design/v1/distributed/l2_adapters/.
 
 A store gathers a step into staging and writes it to its objects, waiting
 for both. The context moves any object through its read_many and
-write_many; open_local_l1_channel gives them to the server's DRAM L1. See
+write_many; register_local_l1 gives them to the server's DRAM L1. See
 docs/design/v1/multiprocess/object_group_transfer/nic_dma_write.md.
 """
 
@@ -14,7 +14,7 @@ docs/design/v1/multiprocess/object_group_transfer/nic_dma_write.md.
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Sequence
 import threading
 import time
 
@@ -772,31 +772,25 @@ def _write_local(
     return _LocalTransfer(client, task_id)
 
 
-def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1ManagerId:
-    """Make sure a transfer channel has the server's DRAM L1 registered, and
-    give that L1's objects their read_many and write_many through it.
+def register_local_l1(owner: L1ManagerId, info: L1MemoryInfo) -> None:
+    """Make sure a transfer channel has this DRAM L1 registered, and give
+    its objects their read_many and write_many through it.
 
-    P2P registers the same L1 when it is enabled; otherwise a nixl channel
-    without a server is created here. The server deletes it at shutdown.
+    P2P registers the server's first L1 when it is enabled; otherwise a nixl
+    channel without a server is created here. The server deletes it at
+    shutdown.
 
     Args:
-        l1_memory: The server's L1s, in write-placement order.
-
-    Returns:
-        The id of the registered L1: the server's first L1.
+        owner: The L1; the server's first.
+        info: Its description.
 
     Raises:
-        ValueError: If the first L1 is not local DRAM with a registerable
-            buffer. A later one, such as the unfull-chunk L1, is not taken
-            in its place.
+        ValueError: If the L1 is not local DRAM with a registerable buffer.
         NotImplementedError: If the existing channel has no local client.
     """
-    owner, info = next(iter(l1_memory.items()))
     memory_desc = info.memory_desc
     if info.memory_tags != _LOCAL_DRAM or memory_desc is None:
-        raise ValueError(
-            "NIC DMA needs the first L1 to be local DRAM with a registerable buffer"
-        )
+        raise ValueError("NIC DMA needs a local DRAM L1 with a registerable buffer")
     try:
         get_transfer_channel_context()
     except RuntimeError:
@@ -807,7 +801,6 @@ def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1Ma
     # target its own L1.
     get_transfer_channel_context().get_local_transfer_channel_client()
     set_l1_region_transfers(owner, _read_local, _write_local)
-    return owner
 
 
 class _Gather:

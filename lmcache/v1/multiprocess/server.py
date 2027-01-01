@@ -76,8 +76,9 @@ from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
 )
 from lmcache.v1.multiprocess.modules.management import ManagementModule
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
+    choose_l1_engine,
+    l1_registration,
     reset_l1_engine_choices,
-    use_nic_dma_for_dram_l1,
 )
 from lmcache.v1.multiprocess.transport.base import RequestServer
 from lmcache.v1.multiprocess.transport.server_factory import create_request_server
@@ -436,10 +437,6 @@ def _start_cache_server(
         and len(storage_manager_config.l1_manager_configs) == 1
     ):
         mem_cfg = storage_manager_config.l1_manager_config.memory_config
-        if mp_config.shm_name and not mem_cfg.pin_for_device:
-            raise ValueError(
-                "--shm-name cannot be used with an L1 whose transfer_engine is nic_dma"
-            )
         if mp_config.shm_name is not None:
             mem_cfg.shm_name = mp_config.shm_name
         if mem_cfg.shm_name and (mem_cfg.use_lazy or mem_cfg.devdax_path):
@@ -475,11 +472,13 @@ def _start_cache_server(
                 )
                 mem_cfg.shm_name = ""
 
-    nic_dram_l1 = storage_manager_config.l1_manager_config.transfer_engine == "nic_dma"
-    if nic_dram_l1 and mp_config.supported_transfer_mode == "engine_driven":
-        raise ValueError(
-            "An L1 with transfer_engine nic_dma needs the server-driven path; "
-            "--supported-transfer-mode is engine_driven"
+    first_l1 = storage_manager_config.l1_manager_config
+    if first_l1.transfer_engine and not (
+        l1_registration(first_l1.transfer_engine).pins_for_device
+    ):
+        # The engine registers the whole L1 itself, at startup.
+        first_l1.memory_config = replace(
+            first_l1.memory_config, use_lazy=False, pin_for_device=False
         )
 
     if mp_config.p2p_config.is_borrowing:
@@ -514,9 +513,10 @@ def _start_cache_server(
         engine = MPCacheServer(ctx, components.modules)
         startup_resources.callback(engine.close)
 
-        if nic_dram_l1:
+        if first_l1.transfer_engine:
             # After the modules: P2P has created its transfer channel by now.
-            use_nic_dma_for_dram_l1(ctx.storage_manager.describe_l1_memory())
+            owner, info = next(iter(ctx.storage_manager.describe_l1_memory().items()))
+            choose_l1_engine(first_l1.transfer_engine, owner, info)
 
         p2p_server = None
         if mp_config.p2p_config.enabled:

@@ -19,10 +19,10 @@ from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.object_group_transfer import nic_dma
 from lmcache.v1.multiprocess.object_group_transfer.engines import (
     build_dma_contexts,
+    choose_l1_engine,
     reset_l1_engine_choices,
     run_step,
     select_engine,
-    use_nic_dma_for_dram_l1,
 )
 from tests.v1.multiprocess.modules.event_ipc_test_utils import (
     FakeEventBackend,
@@ -101,7 +101,7 @@ def test_a_store_is_completed_only_after_its_write_stopped(
         run_step(engine, cache_context, gather_step(memory_objs[0], 1, log))
 
     cache_context.transfer_object_group = transfer_object_group
-    use_nic_dma_for_dram_l1(LOCAL_L1_MEMORY)
+    choose_l1_engine("nic_dma", LOCAL_L1, LOCAL_L1_MEMORY[LOCAL_L1])
     build_dma_contexts(cache_context, LOCAL_L1_TAGS)
     entry = transfer.ContextEntry(
         cache_context,

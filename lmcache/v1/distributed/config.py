@@ -363,8 +363,7 @@ class L1MemoryManagerConfig:
 
     pin_for_device: bool = True
     """ Pin the L1 buffer for host/device copies. False leaves it pageable,
-    for an L1 whose objects reach the device another way: a DRAM L1 with
-    transfer_engine nic_dma. """
+    for an L1 whose transfer engine registers the memory itself. """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
@@ -541,9 +540,8 @@ class L1ManagerConfig:
     """Per-L1 eviction settings; None inherits StorageManagerConfig defaults."""
 
     transfer_engine: str = ""
-    """How the server moves this L1's objects to and from the device; empty
-    means the engine of the L1's memory tags. A DRAM L1 accepts gpu_dma
-    (host/device copies) and nic_dma (through the NIC)."""
+    """Name of the transfer engine the server uses for this L1's objects;
+    empty means the engine of the L1's memory tags."""
 
 
 def get_configured_capacity_bytes(config: L1ManagerConfig) -> int:
@@ -651,14 +649,11 @@ class DRAML1ManagerConfig(L1ManagerConfig):
                 "transfer_engine",
             },
         )
-        engine = values.get("transfer_engine", "gpu_dma")
-        if engine not in ("gpu_dma", "nic_dma"):
-            raise ValueError("transfer_engine must be gpu_dma or nic_dma")
-        config.transfer_engine = cast(str, engine)
-        # The NIC registers the whole L1 at startup and needs no device
-        # pinning, so a nic_dma L1 is allocated at once and left unpinned.
-        nic = engine == "nic_dma"
-        use_lazy = _l1_bool(values, "use_lazy", not nic)
+        engine = values.get("transfer_engine", "")
+        if not isinstance(engine, str):
+            raise ValueError("transfer_engine must be a string")
+        config.transfer_engine = engine
+        use_lazy = _l1_bool(values, "use_lazy", True)
         hugepages = _l1_bool(values, "use_hugepages", False)
         shm_name = values.get("shm_name", "")
         if not isinstance(shm_name, str):
@@ -672,7 +667,6 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             shm_name=shm_name,
             use_hugepages=hugepages,
             mlock=_l1_bool(values, "mlock", False),
-            pin_for_device=not nic,
         )
         if hugepages:
             _check_hugepage_availability(config.memory_config.size_in_bytes)
@@ -1030,9 +1024,8 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
             Device-DAX L1 or an unsupported one is configured, or an L2
             adapter's L1 hugepage requirement cannot be met.
     """
-    if any(c.transfer_engine == "nic_dma" for c in config.l1_manager_configs[1:]):
-        # The transfer channel registers one L1, the first.
-        raise ValueError("Only the first L1 can use transfer_engine nic_dma")
+    if any(c.transfer_engine for c in config.l1_manager_configs[1:]):
+        raise ValueError("Only the first L1 can choose its transfer_engine")
     by_tag = {c.tag: c for c in config.l1_manager_configs}
     shared = [
         c

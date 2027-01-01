@@ -3,6 +3,7 @@
 # Standard
 from contextlib import nullcontext
 from typing import List, Optional, Union
+import mmap
 import threading
 
 # Third Party
@@ -72,13 +73,13 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 "registered in more than one range"
             )
 
-        self.buffer = memory_management._allocate_cpu_memory(
-            size,
-            self.numa_mapping,
-            self.shm_name,
-            use_hugepages=use_hugepages,
-            pinned=self.pinned,
-        )
+        if self.pinned:
+            self.buffer = memory_management._allocate_cpu_memory(
+                size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
+            )
+        else:
+            # The tensor keeps the mapping alive.
+            self.buffer = torch.frombuffer(mmap.mmap(-1, size), dtype=torch.uint8)
 
         self._unregistered = False
 
@@ -270,7 +271,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         if not self._unregistered:
             if torch_dev.is_available():
                 torch_dev.synchronize()
-            if self.buffer.numel() == 0:
+            if self.buffer.numel() == 0 or not self.pinned:
                 return
             memory_management._free_cpu_memory(
                 self.buffer,
@@ -278,7 +279,6 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 self.numa_mapping,
                 self.shm_name,
                 use_hugepages=self.use_hugepages,
-                pinned=self.pinned,
             )
             self._unregistered = True
 

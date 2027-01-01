@@ -64,32 +64,22 @@ def test_devdax_manager_accepts_offset_gb(tmp_path: Path) -> None:
         parse_args(_args([{**base, "offset_gb": 1e-9}]))
 
 
-def test_a_dram_l1_chooses_its_transfer_engine() -> None:
-    """Host/GPU copies unless the entry says nic_dma; such an L1 is
-    allocated at once and not pinned for the device. Only the first L1 and
-    only DRAM can take it, and it excludes lazy allocation and SHM."""
+def test_the_first_dram_l1_can_name_its_transfer_engine() -> None:
+    """Unnamed, the engine follows the L1's memory tags. Only the first L1
+    and only a DRAM entry can name one."""
     dram = {"type": "DRAM", "tag": "_default", "size_gb": 1}
-    nic = {**dram, "transfer_engine": "nic_dma"}
     (default,) = parse_args(_args([dram])).l1_manager_configs
-    assert default.transfer_engine == "gpu_dma"
-    assert default.memory_config.pin_for_device is True
+    assert default.transfer_engine == ""
 
+    nic = {**dram, "transfer_engine": "nic_dma"}
     (chosen,) = parse_args(_args([nic])).l1_manager_configs
     assert chosen.transfer_engine == "nic_dma"
-    memory = chosen.memory_config
-    assert (memory.pin_for_device, memory.use_lazy, memory.shm_name) == (
-        False,
-        False,
-        "",
-    )
 
-    second = {**nic, "tag": "second"}
+    dax = {"type": "DEVDAX", "tag": "dax", "size_gb": 1, "path": "/dev/dax0.0"}
     refused: list[list[dict[str, object]]] = [
-        [{**dram, "transfer_engine": "nvme_dma"}],
-        [{**nic, "use_lazy": True}],
-        [{**nic, "use_lazy": False, "shm_name": "lmcache_l1_pool_test"}],
-        [dram, second],
-        [{"type": "DEVDAX", "tag": "dax", "size_gb": 1, "path": "/dev/dax0.0", **nic}],
+        [{**dram, "transfer_engine": 1}],
+        [dram, {**nic, "tag": "second"}],
+        [{**dax, "transfer_engine": "nic_dma"}],
     ]
     for specs in refused:
         with pytest.raises(ValueError):

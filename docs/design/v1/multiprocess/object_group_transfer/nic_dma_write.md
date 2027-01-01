@@ -68,7 +68,7 @@ entry for both:
 | `write_many(region_id, targets)` | The write registered for the object's L1, else `NotImplementedError` | Not registered: a peer's objects cannot be written yet |
 | `can_write_many` | Whether the object's L1 has a write registered | False |
 
-`open_local_l1_channel` registers both transfers for the DRAM L1 with
+`register_local_l1` registers both transfers for the DRAM L1 with
 `set_l1_region_transfers`: one `submit_read` or `submit_write` on the channel's
 local client between the region and the objects' L1 offsets, with no lease. Such
 a transfer is cancelled after 30 s.
@@ -98,12 +98,24 @@ the NIC next to the GPU.
 serves one L1, so the choice is a key of that L1's entry:
 `--l1-manager '{"type":"DRAM","tag":"_default","size_gb":256,"transfer_engine":"nic_dma"}'`
 (`L1ManagerConfig.transfer_engine`; there is no server-wide flag, and the
-legacy `--l1-size-gb` flags cannot ask for it). Only a DRAM entry accepts the
-key, and only the first L1 may say `nic_dma`, because the transfer channel
-registers one L1. For such an L1 the server calls `use_nic_dma_for_dram_l1`
-once at startup, after P2P has created its transfer channel, which records
-`NIC_DMA` for that L1's id. Startup fails when the server-driven path is off
-(`--supported-transfer-mode engine_driven`) or `--shm-name` is set. `build_dma_contexts` and `select_engine` look an
+legacy `--l1-size-gb` flags cannot name an engine). Only a DRAM entry accepts
+the key, and only the first L1 may name an engine.
+
+The server and the config do not know the engines. Each engine an L1 can name
+has an `L1Registration` in `engines.py`:
+
+| Engine | `pins_for_device` | `register(l1 id, l1 description)` |
+|---|---|---|
+| `GPU_DMA` | True: the pinned allocation is the GPU's registration | Nothing more to do |
+| `NIC_DMA` | False | `register_local_l1`: registers the L1 with the transfer channel and gives its objects `read_many` and `write_many` |
+
+At startup the server asks `l1_registration(name).pins_for_device` before the L1
+is allocated, and after P2P has created its transfer channel calls
+`choose_l1_engine(name, id, description)`, which runs the engine's `register`
+and records the engine for that L1's id. A name without a registration is
+refused. Another engine joins by adding its registration; the server does not
+change.
+`build_dma_contexts` and `select_engine` look an
 L1's id up there before its memory tags, so the transfer modules are unchanged.
 The server forgets the choice at close. The
 unfull-chunk L1 has the same tags but is not registered with the channel, so it
@@ -145,9 +157,10 @@ KV cache. With `nic_dma` it does not: the registration counts only against the
 host's locked-memory limit and the NIC's translation entries.
 
 So a `nic_dma` L1 is not registered with the GPU; there is no separate flag.
-Parsing the entry sets `L1MemoryManagerConfig.pin_for_device = False`: the arena
-is plain anonymous memory, allocated at once (`use_lazy` defaults to false).
-Lazy allocation, SHM and hugepages are rejected for it.
+Because its registration says `pins_for_device = False`, the server sets
+`L1MemoryManagerConfig.pin_for_device = False` and turns lazy allocation off:
+the arena is plain anonymous memory, allocated at once. SHM and hugepages are
+rejected for it.
 
 Measured on one B300, L1 allocated in full, server alone:
 

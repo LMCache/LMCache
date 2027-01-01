@@ -7,7 +7,8 @@ regions hold (a full chunk, an unfull chunk) is the caller's business.
 
 # Standard
 from contextlib import ExitStack
-from typing import Hashable, Mapping, Sequence, cast
+from dataclasses import dataclass
+from typing import Callable, Hashable, Mapping, Sequence, cast
 import enum
 
 # Third Party
@@ -42,7 +43,7 @@ from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
     NicDmaContext,
     NicDmaEngine,
-    open_local_l1_channel,
+    register_local_l1,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,
@@ -205,25 +206,62 @@ def build_dma_contexts(
         rollback.pop_all()
 
 
-def use_nic_dma_for_dram_l1(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> None:
-    """Choose NIC DMA for the server's DRAM L1, for the cache contexts
-    built from now on.
+@dataclass(frozen=True)
+class L1Registration:
+    """How an engine gets at the memory of an L1 the server chose it for.
 
-    The L1 is registered with a nixl transfer channel, created here unless
-    P2P already created one. Only the first local DRAM L1 with a registerable
-    buffer is chosen; other L1s keep the engine of their memory tags.
+    Attributes:
+        pins_for_device: Whether the L1 must be allocated pinned for
+            host/device copies. False: register pins it for the engine.
+        register: Registers one L1 (its id and description) with the
+            engine, at server startup.
+    """
+
+    pins_for_device: bool
+    register: Callable[[L1ManagerId, L1MemoryInfo], None]
+
+
+# The engines an L1 can choose with transfer_engine.
+L1_REGISTRATIONS: dict[TransferEngine, L1Registration] = {
+    # The pinned allocation is the device's registration.
+    TransferEngine.GPU_DMA: L1Registration(True, lambda owner, info: None),
+    TransferEngine.NIC_DMA: L1Registration(False, register_local_l1),
+}
+
+
+def l1_registration(engine_name: str) -> L1Registration:
+    """Return how the named engine registers an L1.
 
     Args:
-        l1_memory: The server's L1s, in write-placement order.
+        engine_name: A TransferEngine value, as an L1's transfer_engine.
 
     Raises:
-        ValueError: If no local DRAM L1 has a registerable buffer.
-        NotImplementedError: If the existing transfer channel cannot
-            target its own L1.
-        RuntimeError: If nixl is not available.
+        ValueError: If no such engine exists or an L1 cannot choose it.
     """
-    owner = open_local_l1_channel(l1_memory)
-    _l1_engine_choices[owner] = TransferEngine.NIC_DMA
+    try:
+        return L1_REGISTRATIONS[TransferEngine(engine_name)]
+    except KeyError:
+        raise ValueError(f"An L1 cannot choose transfer_engine {engine_name}") from None
+
+
+def choose_l1_engine(
+    engine_name: str, l1_manager_id: L1ManagerId, l1_memory: L1MemoryInfo
+) -> None:
+    """Register an L1 with the named engine and use that engine for its
+    objects, in the cache contexts built from now on.
+
+    Args:
+        engine_name: A TransferEngine value, as the L1's transfer_engine.
+        l1_manager_id: The L1.
+        l1_memory: Its description.
+
+    Raises:
+        ValueError: If the L1 cannot choose the engine, or the engine cannot
+            register this L1.
+        NotImplementedError, RuntimeError: From the engine's registration.
+    """
+    l1_registration(engine_name).register(l1_manager_id, l1_memory)
+    _l1_engine_choices[l1_manager_id] = TransferEngine(engine_name)
 
 
 def reset_l1_engine_choices() -> None:
