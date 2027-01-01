@@ -288,16 +288,19 @@ class FSL2Adapter(L2AdapterInterface):
         # if relative_tmp_dir is set, write to a sub-dir;
         # otherwise fall back to a .tmp suffix.
         self._relative_tmp_dir: Optional[Path] = None
-        if config.relative_tmp_dir is not None:
-            self._relative_tmp_dir = Path(config.relative_tmp_dir)
+        if config.relative_tmp_dir:
+            rel_tmp_dir = Path(config.relative_tmp_dir)
             if (
-                self._relative_tmp_dir.is_absolute()
-                or ".." in self._relative_tmp_dir.parts
+                rel_tmp_dir.is_absolute()
+                or ".." in rel_tmp_dir.parts
+                or not rel_tmp_dir.parts
             ):
                 raise ValueError("Invalid relative_tmp_dir: " + config.relative_tmp_dir)
-            (self._base_path / self._relative_tmp_dir).mkdir(
-                parents=False, exist_ok=True
-            )
+            tmp_dir = self._base_path / rel_tmp_dir
+            if tmp_dir.resolve() == self._base_path.resolve():
+                raise ValueError("Invalid relative_tmp_dir: " + config.relative_tmp_dir)
+            self._relative_tmp_dir = rel_tmp_dir
+            tmp_dir.mkdir(parents=False, exist_ok=True)
 
         # I/O tuning options aligned with FSConnector
         self._read_ahead_size = config.read_ahead_size
@@ -565,6 +568,8 @@ class FSL2Adapter(L2AdapterInterface):
             tmp = self._base_path / self._relative_tmp_dir / fname
         else:
             tmp = final.with_suffix(".tmp")
+        if tmp == final:
+            raise ValueError(f"Temp path {tmp} must differ from final path {final}")
         return final, tmp
 
     # ---- O_DIRECT helpers -----------------------------------------------
