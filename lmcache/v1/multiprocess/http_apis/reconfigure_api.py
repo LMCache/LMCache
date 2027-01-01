@@ -15,6 +15,7 @@ from lmcache.v1.distributed.l2_adapters.reconfiguration import L2ReconfigureErro
 from lmcache.v1.multiprocess.http_apis.dax_reconfigure import (
     parse_dax_reconfigure_request,
 )
+from lmcache.v1.multiprocess.http_apis.error_handlers import error_response
 from lmcache.v1.multiprocess.http_apis.reconfigure_schemas import (
     get_engine_from_request,
     reconfigure_error_response,
@@ -52,10 +53,7 @@ class GenericReconfigureRequest(BaseModel):
 def _get_storage_manager(request: Request) -> _StorageManagerLike | JSONResponse:
     engine = get_engine_from_request(request)
     if engine is None:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "engine not initialized"},
-        )
+        return error_response(503, "engine not initialized")
     return cast(_EngineLike, engine).storage_manager
 
 

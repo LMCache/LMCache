@@ -6,11 +6,11 @@ import uuid
 
 # Third Party
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 # First Party
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.multiprocess.http_apis.error_handlers import error_response
 
 logger = init_logger(__name__)
 
@@ -39,9 +39,9 @@ class ReconfigureInstanceMiddleware:
             return
         expected = Headers(scope=scope).get("X-LMCache-Expected-Instance")
         if expected is not None and expected != self._instance:
-            await JSONResponse(
-                {"error": "worker changed; reconcile pooled memory offline"},
-                status_code=409,
+            await error_response(
+                409,
+                "worker changed; reconcile pooled memory offline",
                 headers={"X-LMCache-Instance": self._instance},
             )(scope, receive, send)
             return
@@ -61,6 +61,6 @@ class ReconfigureInstanceMiddleware:
             if response_started:
                 raise
             logger.exception("Runtime reconfiguration failed")
-            await JSONResponse({"error": "Internal Server Error"}, status_code=500)(
+            await error_response(500, "Internal Server Error")(
                 scope, receive, with_instance
             )

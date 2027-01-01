@@ -10,6 +10,7 @@ here into a ``{"detail": ...}`` body with the mapped status.
 """
 
 # Standard
+from collections.abc import Mapping
 from http import HTTPStatus
 
 # Third Party
@@ -30,6 +31,36 @@ _STATUS_BY_ERROR: dict[type[CacheControlError], HTTPStatus] = {
     NotFound: HTTPStatus.NOT_FOUND,
     Unavailable: HTTPStatus.SERVICE_UNAVAILABLE,
 }
+
+
+def error_response(
+    status_code: int,
+    message: str,
+    *,
+    legacy_key: str = "error",
+    extra: Mapping[str, object] | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    """Build a non-2xx JSON response with ``detail`` and a compatibility field.
+
+    Args:
+        status_code: HTTP status code for the failure response.
+        message: Human-readable error description stored under ``detail`` and
+            ``legacy_key``.
+        legacy_key: Existing field name retained for backwards compatibility
+            (``"error"`` by default, or ``"reason"`` for ``/healthcheck``).
+        extra: Optional extra top-level JSON fields (e.g. ``{"status": "unhealthy"}``).
+        headers: Optional HTTP response headers.
+
+    Returns:
+        A :class:`JSONResponse` carrying ``detail`` alongside ``legacy_key``.
+    """
+    content: dict[str, object] = {}
+    if extra is not None:
+        content.update(extra)
+    content[legacy_key] = message
+    content["detail"] = message
+    return JSONResponse(status_code=status_code, content=content, headers=headers)
 
 
 def register_error_handlers(app: FastAPI) -> None:

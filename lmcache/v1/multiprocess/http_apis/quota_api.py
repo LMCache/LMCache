@@ -18,6 +18,9 @@ import math
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+# First Party
+from lmcache.v1.multiprocess.http_apis.error_handlers import error_response
+
 router = APIRouter()
 
 
@@ -57,10 +60,7 @@ def _get_storage_manager(request: Request) -> Any:
     """
     engine = getattr(request.app.state, "engine", None)
     if engine is None:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "engine not initialized"},
-        )
+        return error_response(503, "engine not initialized")
     return engine.storage_manager
 
 
@@ -77,38 +77,26 @@ async def set_quota(cache_salt: str, request: Request) -> Any:
     try:
         body = await request.json()
     except Exception:
-        return JSONResponse(status_code=400, content={"error": "invalid JSON body"})
+        return error_response(400, "invalid JSON body")
     if not isinstance(body, dict) or "limit_gb" not in body:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "body must be {'limit_gb': <float>}"},
-        )
+        return error_response(400, "body must be {'limit_gb': <float>}")
     try:
         limit_gb = float(body["limit_gb"])
     except (TypeError, ValueError):
-        return JSONResponse(
-            status_code=400,
-            content={"error": "limit_gb must be numeric"},
-        )
+        return error_response(400, "limit_gb must be numeric")
     if not math.isfinite(limit_gb):
         # ``nan`` / ``inf`` would propagate to an int() cast below that
         # raises OverflowError / ValueError (reported as a 500). Reject
         # here so the error surfaces as a clean 400.
-        return JSONResponse(
-            status_code=400,
-            content={"error": "limit_gb must be finite"},
-        )
+        return error_response(400, "limit_gb must be finite")
     if limit_gb < 0:
-        return JSONResponse(
-            status_code=400,
-            content={"error": "limit_gb must be non-negative"},
-        )
+        return error_response(400, "limit_gb must be non-negative")
 
     salt = _unescape_salt(cache_salt)
     try:
         sm.quota_manager.set_quota(salt, int(limit_gb * (1024**3)))
     except ValueError as exc:
-        return JSONResponse(status_code=400, content={"error": str(exc)})
+        return error_response(400, str(exc))
     return {
         "cache_salt": _escape_salt(salt),
         "limit_gb": limit_gb,

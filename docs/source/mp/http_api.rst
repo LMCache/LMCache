@@ -122,10 +122,12 @@ server.
    Several handlers report failure in the response **body** rather than via a
    non-200 status code (e.g. ``DELETE /cache/objects`` returns ``200`` with ``ok=false``,
    and ``/periodic-threads-health`` returns ``200`` with ``healthy=false``).
-   The error-field name is also not uniform: ``/healthcheck`` and
-   ``/cache/clear`` use ``reason`` on failure, while ``/status``, ``/config``,
-   and ``/cache/checksums`` use ``error``. Per-endpoint details below are
-   authoritative.
+   Every non-2xx JSON response includes a ``detail`` field (matching FastAPI's
+   own ``HTTPException`` and ``422`` validation responses). Endpoints that
+   historically returned ``reason`` (``/healthcheck``) or ``error`` (``/status``,
+   ``/config``, ``/quota*``, ``/reconfigure/*``, and ``/periodic-threads*``)
+   also retain those keys for backwards compatibility. Per-endpoint details
+   below are authoritative.
 
 **Liveness and health**
 
@@ -376,7 +378,8 @@ not call into the engine to assert deeper liveness.
 
     {
       "status": "unhealthy",
-      "reason": "engine not initialized"
+      "reason": "engine not initialized",
+      "detail": "engine not initialized"
     }
 
 **HTTP status codes:**
@@ -474,7 +477,8 @@ been initialized:
 .. code-block:: json
 
     {
-      "error": "engine not initialized"
+      "error": "engine not initialized",
+      "detail": "engine not initialized"
     }
 
 **HTTP status codes:**
@@ -522,7 +526,8 @@ onto ``app.state`` yet:
 .. code-block:: json
 
     {
-      "error": "configs not initialized"
+      "error": "configs not initialized",
+      "detail": "configs not initialized"
     }
 
 **HTTP status codes:**
@@ -1775,7 +1780,10 @@ shown in the ``threads`` list above).
 
 .. code-block:: json
 
-    {"error": "Thread not found: <name>"}
+    {
+      "error": "Thread not found: <name>",
+      "detail": "Thread not found: <name>"
+    }
 
 **HTTP status codes:**
 

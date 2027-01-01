@@ -82,7 +82,10 @@ class TestConfigEndpoint:
         resp = client.get("/config")
 
         assert resp.status_code == 503
-        assert resp.json() == {"error": "configs not initialized"}
+        assert resp.json() == {
+            "error": "configs not initialized",
+            "detail": "configs not initialized",
+        }
 
     def test_response_is_indented_json(self):
         """Indented JSON renderer keeps the payload human-readable."""

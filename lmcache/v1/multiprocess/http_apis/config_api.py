@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 # First Party
 from lmcache.v1.common.json_utils import make_json_safe, safe_asdict
 from lmcache.v1.multiprocess.http_apis.dependencies import get_context
+from lmcache.v1.multiprocess.http_apis.error_handlers import error_response
 
 router = APIRouter()
 
@@ -47,10 +48,7 @@ async def config(request: Request) -> Any:
     """
     configs = getattr(request.app.state, "configs", None)
     if configs is None:
-        return JSONResponse(
-            status_code=503,
-            content={"error": "configs not initialized"},
-        )
+        return error_response(503, "configs not initialized")
     result = {}
     for name, cfg in configs.items():
         if is_dataclass(cfg) and not isinstance(cfg, type):

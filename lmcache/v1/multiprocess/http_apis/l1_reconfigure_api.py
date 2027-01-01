@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.error import L1ReconfigureError
+from lmcache.v1.multiprocess.http_apis.error_handlers import error_response
 from lmcache.v1.multiprocess.http_apis.reconfigure_schemas import (
     OFFSET_ERROR,
     SIZE_ERROR,
@@ -87,9 +88,7 @@ def _get_storage_manager(request: Request) -> _StorageManagerLike | JSONResponse
     engine = get_engine_from_request(request)
     storage_manager = getattr(engine, "storage_manager", None)
     if storage_manager is None:
-        return JSONResponse(
-            status_code=503, content={"error": "engine not initialized"}
-        )
+        return error_response(503, "engine not initialized")
     return cast(_StorageManagerLike, storage_manager)
 
 
@@ -150,11 +149,11 @@ async def l1_dax_add(
     try:
         size_bytes = resolve_size_bytes(body.size)
     except ValueError:
-        return JSONResponse(status_code=400, content={"error": SIZE_ERROR})
+        return error_response(400, SIZE_ERROR)
     try:
         offset_bytes = 0 if body.offset is None else resolve_offset_bytes(body.offset)
     except ValueError:
-        return JSONResponse(status_code=400, content={"error": OFFSET_ERROR})
+        return error_response(400, OFFSET_ERROR)
     try:
         status = await asyncio.to_thread(
             storage_manager.add_l1_devdax_device,
@@ -190,7 +189,7 @@ async def l1_dax_remove(
     try:
         offset_bytes = 0 if body.offset is None else resolve_offset_bytes(body.offset)
     except ValueError:
-        return JSONResponse(status_code=400, content={"error": OFFSET_ERROR})
+        return error_response(400, OFFSET_ERROR)
     try:
         status = await asyncio.to_thread(
             storage_manager.remove_l1_devdax_device,

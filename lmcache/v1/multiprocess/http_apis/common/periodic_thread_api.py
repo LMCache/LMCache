@@ -48,12 +48,12 @@ async def get_periodic_threads(
             thread_level = ThreadLevel(level.lower())
             threads = registry.get_by_level(thread_level)
         except ValueError:
+            message = (
+                f"Invalid level: {level}. Valid values: critical, high, medium, low"
+            )
             return JSONResponse(
                 status_code=400,
-                content={
-                    "error": f"Invalid level: {level}. "
-                    f"Valid values: critical, high, medium, low"
-                },
+                content={"error": message, "detail": message},
             )
     else:
         threads = registry.get_all()
@@ -95,9 +95,10 @@ async def get_periodic_thread(
     thread = registry.get(thread_name)
 
     if thread is None:
+        message = f"Thread not found: {thread_name}"
         return JSONResponse(
             status_code=404,
-            content={"error": f"Thread not found: {thread_name}"},
+            content={"error": message, "detail": message},
         )
 
     return JSONResponse(content=thread.get_status())
