@@ -87,8 +87,13 @@ engine_add_lmcache_server_environment server_environment
 > "$PID_FILE"
 echo "=== Launching LMCache MP server ==="
 echo "Port: $LMCACHE_PORT"
+lmcache_command=(lmcache)
+if [[ "${CI_TRACE_KV_REGISTRATION:-0}" == "1" ]]; then
+    lmcache_command=(python3 "${SCRIPT_DIR}/trace-registration.py")
+    lmcache_args+=(--grpc-server-mode aio)
+fi
 env "${server_environment[@]}" \
-    lmcache "${lmcache_args[@]}" \
+    "${lmcache_command[@]}" "${lmcache_args[@]}" \
     > "/tmp/build_${BUILD_ID}_lmcache.log" 2>&1 &
 LMCACHE_PID=$!
 echo "$LMCACHE_PID" >> "$PID_FILE"
