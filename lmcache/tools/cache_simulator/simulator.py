@@ -267,7 +267,8 @@ def simulate(
 ) -> dict[str, Any]:
     """
     Replay lookup events through an LRU cache and compute token hit-rate
-    statistics.
+    statistics. Detailed replay keeps last-seen positions only for resident
+    chunks, while reuse counts accumulate across the entire trace.
 
     Parameters
     ----------
@@ -314,6 +315,7 @@ def simulate(
 
     # ── Chunk-level (skipped in fast mode) ──────────────────────────────────
     chunk_reuse_counts: dict[str, int] = defaultdict(int)
+    track_spans = not fast and cache_capacity_chunks > 0
     chunk_last_seen: dict[str, int] = {}
     global_span_distribution: list[int] = []
     cache_position_distribution: list[int] = []
@@ -357,21 +359,23 @@ def simulate(
             # Per-hit-chunk statistics
             for i, h in enumerate(hashes[:hit_prefix]):
                 chunk_reuse_counts[h] += 1
-                if h in chunk_last_seen:
-                    global_span_distribution.append(
-                        global_chunk_index + i - chunk_last_seen[h]
-                    )
+                global_span_distribution.append(
+                    global_chunk_index + i - chunk_last_seen[h]
+                )
                 if isinstance(cache, LRUCache):
                     cache_position_distribution.append(cache.position(h))
 
         # ── Update cache ────────────────────────────────────────────────────
         for i, h in enumerate(hashes):
-            if not fast:
-                chunk_last_seen[h] = global_chunk_index + i
             if i < hit_prefix:
                 cache.access(h)
             else:
-                cache.insert(h)
+                evicted = cache.insert(h)
+                if evicted is not None and track_spans:
+                    # Reinsertion records a new position before the next hit.
+                    del chunk_last_seen[evicted]
+            if track_spans:
+                chunk_last_seen[h] = global_chunk_index + i
 
         if not fast:
             global_chunk_index += len(hashes)

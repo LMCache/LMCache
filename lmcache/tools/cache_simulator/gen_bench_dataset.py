@@ -3,25 +3,20 @@
 Convert LMCache lookup-hash JSONL logs into a ``vllm bench serve`` custom
 dataset (JSONL with ``"prompt"`` and ``"output_tokens"`` fields).
 
-The conversion preserves the **prefix-sharing structure** of the original
-requests: requests that shared a chunk hash in the lookup logs will share the
-same token prefix in the generated prompts.  This allows the synthetic
-benchmark to exercise LMCache prefix caching in the same pattern as the
-original production workload.
+The generator reuses synthetic token IDs for shared chunks before decoding
+each request to text. Re-tokenizing the resulting prompts can change token
+counts and shared prefixes, even with the same tokenizer.
 
 Algorithm
 ---------
 1. Build a *safe vocabulary*: token IDs from the tokenizer whose single-token
    round-trip is stable (``decode([id])`` re-encodes back to exactly ``[id]``).
-   Tokens that start with a leading space are preferred to avoid BPE merges at
-   chunk boundaries.
-2. For each unique chunk hash, deterministically seed an RNG from
-   ``SHA-256(hash)`` and sample ``chunk_size`` token IDs from the safe vocab.
-   The same hash always produces the same token sequence.
-3. Per request: concatenate the token sequences for each full chunk, add
-   ``tail_len = seq_len mod chunk_size`` tail tokens (unique per request so
-   they are never accidentally cached), decode the whole list to text, and
-   write ``{"prompt": <text>, "output_tokens": <N>}``.
+   Space-prefixed tokens are listed first. Sampling is uniform over the list.
+2. Seed a PRNG from ``SHA-256(hash)`` and sample ``chunk_size`` token IDs
+   for each unique chunk hash. Reuse the sequence across requests.
+3. Concatenate the chunks and use a per-request seed to sample any tokens
+   not covered by the logged hashes. Decode to text and write
+   ``{"prompt": <text>, "output_tokens": <N>}``.
 
 Usage (module mode)::
 
@@ -61,13 +56,9 @@ def build_safe_vocab(tokenizer: Any) -> list[int]:
 
         tokenizer.encode(tokenizer.decode([id]), add_special_tokens=False) == [id]
 
-    These tokens can be concatenated safely — decoding a list of safe tokens
-    and re-tokenizing it will reproduce the same token IDs as long as each
-    token starts with a leading space (preventing BPE merges at boundaries).
-
-    Tokens that begin with a space (``Ġ``, ``▁``, or ``" "``) are placed
-    first so that ``hash_to_tokens`` preferentially picks space-prefixed
-    tokens, making BPE boundary merges much less likely.
+    This check applies to each token in isolation. Re-tokenizing a decoded
+    sequence can change the token IDs. Space-prefixed entries are placed first,
+    and ``hash_to_tokens`` samples uniformly from the entire list.
 
     Args:
         tokenizer: A HuggingFace ``PreTrainedTokenizer`` or
@@ -98,7 +89,7 @@ def build_safe_vocab(tokenizer: Any) -> list[int]:
             continue
         if re_encoded != [token_id]:
             continue
-        # Prefer tokens that start with whitespace (prevents inter-chunk merges)
+        # Keep space-prefixed tokens first in the vocabulary order.
         if decoded[0] in (" ", "\u0120", "\u2581"):
             safe_with_space.append(token_id)
         else:
@@ -116,8 +107,7 @@ def build_safe_vocab(tokenizer: Any) -> list[int]:
 def hash_to_tokens(chunk_hash: str, n_tokens: int, vocab_ids: list[int]) -> list[int]:
     """Deterministically map *chunk_hash* to *n_tokens* token IDs.
 
-    The mapping is a pure function of ``chunk_hash`` and ``n_tokens`` — the
-    same inputs always produce the same output regardless of call order.
+    With the same ordered vocabulary, the mapping is independent of call order.
 
     Args:
         chunk_hash: Hex string identifying the chunk (e.g. ``"0xabcd1234"``).
@@ -147,9 +137,8 @@ def gen_bench_dataset(
     """Convert lookup-hash events into a vllm bench serve custom dataset.
 
     Each event becomes one JSONL line with fields ``"prompt"`` (text) and
-    ``"output_tokens"`` (int).  Chunk hashes are deterministically mapped to
-    token sequences so that prefix-sharing in the original workload is
-    reproduced in the synthetic prompts.
+    ``"output_tokens"`` (int). Shared chunk hashes reuse synthetic token IDs
+    before decoding. Re-tokenization can change lengths and shared prefixes.
 
     Args:
         events: Lookup-hash events as returned by
@@ -189,13 +178,10 @@ def gen_bench_dataset(
                 all_token_ids.extend(hash_cache[h])
 
             # --- Tail tokens ----------------------------------------------
-            # seq_len mod chunk_size tail tokens; always a miss in LMCache.
-            # Use a per-request unique seed so tails are never accidentally
-            # shared across requests.
+            # Sample any tokens not covered by the logged hashes.
             tail_len = seq_len - len(chunk_hashes) * chunk_size
             if tail_len > 0:
-                # Build a per-request identifier: prefer request_id, fall back
-                # to timestamp+index to ensure uniqueness.
+                # Use request_id, falling back to timestamp and output index.
                 req_id = event.get(
                     "request_id", f"{event.get('timestamp', n_written)}_{n_written}"
                 )
