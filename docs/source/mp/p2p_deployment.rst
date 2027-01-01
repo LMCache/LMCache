@@ -200,7 +200,9 @@ server's memory only after the peer confirmed that it committed it.
        eviction applies. The peer keeps evicting on its own and accepts
        later batches.
    * - Peer is down or unreachable
-     - Batches sent to it fail at the store timeout and stay local. Objects
+     - Batches already sent to it fail at the store timeout and stay local.
+       Once a lookup gets no answer from the peer, later batches fail at once
+       and stay local too, until the peer answers again. Objects
        that lived only on that peer are cache misses and are recomputed. Until
        the peer is dropped from the peer list (a few missed heartbeats), a
        request that looks an object up on it waits about 3 seconds first. The
