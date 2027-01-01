@@ -122,9 +122,11 @@ class TestServerCommandArguments:
                 "0.5",
                 "--p2p-store-timeout",
                 "12",
+                "--p2p-serve-local-l2",
             ]
         )
         config = parse_args_to_p2p_config(args)
+        assert config.serve_local_l2 is True
         assert config.enable_write is True
         assert config.write_l1_usage_threshold == 0.5
         assert config.store_timeout == 12.0
@@ -137,6 +139,7 @@ class TestServerCommandArguments:
         assert config.enable_write is False
         assert config.write_l1_usage_threshold == 0.7
         assert config.store_timeout == 30.0
+        assert config.serve_local_l2 is False
 
     def test_mp_server_args_registered(self, parser):
         args = parser.parse_args(

@@ -26,6 +26,7 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchPriority,
     PrefetchResult,
     PrefetchTaskSpec,
     ShardReplicationDesc,
@@ -153,6 +154,51 @@ def test_lookup_and_lock_submits_l1_only_and_returns_task_id():
     assert spec.fetching_policy == "full"
     # A second call gets a distinct id.
     assert controller.p2p_lookup_and_lock(keys, group_layout_descs) == 1
+
+
+def test_serve_local_l2_allows_local_storage_l2_only():
+    """With serve_local_l2 the lookup also loads from local storage L2, never from
+    remote tiers such as the P2P adapters themselves, at PEER priority so it
+    does not wait for local lookups that may wait for this peer."""
+    ctx = MagicMock()
+    _describe_p2p_l1(ctx, read_ttl_seconds=300)
+    controller = P2PController(
+        ctx, P2PConfig(serve_local_l2=True), CoordinatorConfig(), instance_id="self"
+    )
+    controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+
+    (spec,), _kwargs = ctx.storage_manager.submit_prefetch_task.call_args
+    assert spec.allowed_l2_memory_tags == frozenset(
+        {MemoryTags(MemorySegment.STORAGE, MemoryResidency.LOCAL)}
+    )
+    assert spec.allowed_l1_memory_tags == frozenset(
+        {MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)}
+    )
+    assert spec.priority == PrefetchPriority.PEER
+
+
+def test_serve_local_l2_rejects_multi_l1():
+    """An L2 load could land in an L1 peers cannot read, so serve_local_l2 needs a
+    single L1."""
+    ctx = MagicMock()
+    _describe_p2p_l1(ctx, read_ttl_seconds=300)
+    ctx.storage_manager.describe_l1_memory.return_value[L1ManagerId("other")] = (
+        MagicMock()
+    )
+    with pytest.raises(ValueError, match="single L1"):
+        P2PController(
+            ctx, P2PConfig(serve_local_l2=True), CoordinatorConfig(), instance_id="self"
+        )
+
+
+def test_serve_local_l2_rejects_a_read_ttl_within_the_timeouts():
+    """A peer's read lock must outlast its lookup and its read, so
+    serve_local_l2 needs a TTL above the lookup and load timeouts together."""
+    ctx = MagicMock()
+    _describe_p2p_l1(ctx, read_ttl_seconds=60)
+    config = P2PConfig(serve_local_l2=True, lookup_timeout=30.0, load_timeout=30.0)
+    with pytest.raises(ValueError, match="read-ttl"):
+        P2PController(ctx, config, CoordinatorConfig(), instance_id="self")
 
 
 def test_lookup_and_lock_rows_in_first_seen_order() -> None:
@@ -473,14 +519,13 @@ class _FakeClock:
 def test_abandoned_lookup_is_dropped_after_lookup_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """A lookup nobody queries is dropped once the lookup timeout passes,
-    its prefetch result is drained, and its read locks are left to the TTL."""
+    """A lookup nobody queries is dropped once the lookup timeout passes, and
+    its prefetch task is abandoned, which releases its read locks."""
     clock = _FakeClock()
     monkeypatch.setattr(p2p_controller, "time", clock)
     controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
+    handles = [MagicMock(total_requested_keys=1) for _ in range(3)]
+    ctx.storage_manager.submit_prefetch_task.side_effect = handles
     layouts = {0: _make_layout_desc()}
     abandoned = controller.p2p_lookup_and_lock([_make_key(0)], layouts)
 
@@ -488,49 +533,53 @@ def test_abandoned_lookup_is_dropped_after_lookup_timeout(
     clock.now += P2PConfig().lookup_timeout - 1
     controller.p2p_lookup_and_lock([_make_key(1)], layouts)
     assert controller.report_status()["active_p2p_lookup_jobs"] == 2
-    ctx.storage_manager.query_prefetch_status.assert_not_called()
+    ctx.storage_manager.abandon_prefetch_task.assert_not_called()
 
     # Past the timeout: the next lookup drops the abandoned job only.
     clock.now += 2
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
     controller.p2p_lookup_and_lock([_make_key(2)], layouts)
     assert controller.report_status()["active_p2p_lookup_jobs"] == 2
-    ctx.storage_manager.query_prefetch_status.assert_called_once()
-    ctx.storage_manager.finish_read.assert_not_called()
+    ctx.storage_manager.abandon_prefetch_task.assert_called_once_with(handles[0])
     assert controller.p2p_query_lookup_results(abandoned) is None
 
 
-def test_abandoned_lookup_still_running_is_kept(monkeypatch: pytest.MonkeyPatch):
-    """An expired lookup whose prefetch has not finished stays until a later
-    scan finds it finished; scans run at most once per lookup timeout."""
+def test_poll_cycle_drops_abandoned_lookups(monkeypatch: pytest.MonkeyPatch):
+    """An abandoned lookup is dropped even if no peer looks anything up again."""
     clock = _FakeClock()
     monkeypatch.setattr(p2p_controller, "time", clock)
     controller, ctx = _make_controller()
-    ctx.storage_manager.submit_prefetch_task.return_value = MagicMock(
-        total_requested_keys=1
-    )
+    controller._http_client = MagicMock()
+    controller._http_client.get.side_effect = httpx.TimeoutException("slow")
+    controller.p2p_lookup_and_lock([_make_key(0)], {0: _make_layout_desc()})
+
+    clock.now += P2PConfig().lookup_timeout + 1
+    controller._poll_cycle()
+    ctx.storage_manager.abandon_prefetch_task.assert_called_once()
+    assert controller.report_status()["active_p2p_lookup_jobs"] == 0
+
+
+def test_abandoned_lookups_are_scanned_once_per_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Within one lookup timeout of a scan, lookups do not scan again."""
+    clock = _FakeClock()
+    monkeypatch.setattr(p2p_controller, "time", clock)
+    controller, ctx = _make_controller()
     timeout = P2PConfig().lookup_timeout
     layouts = {0: _make_layout_desc()}
+    clock.now += timeout - 1
     controller.p2p_lookup_and_lock([_make_key(0)], layouts)
+    clock.now += 1
+    controller.p2p_lookup_and_lock([_make_key(1)], layouts)  # scans
 
-    # First scan: the expired job is still running, so it is kept.
-    clock.now += timeout + 1
-    ctx.storage_manager.query_prefetch_status.return_value = None
-    controller.p2p_lookup_and_lock([_make_key(1)], layouts)
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 2
-
-    # Within one timeout of that scan, lookups do not scan again.
-    ctx.storage_manager.query_prefetch_status.reset_mock()
-    ctx.storage_manager.query_prefetch_status.return_value = _result([Bitmap(1)])
+    # The first job has expired, but the last scan was too recent.
+    clock.now += timeout - 0.5
     controller.p2p_lookup_and_lock([_make_key(2)], layouts)
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 3
-    ctx.storage_manager.query_prefetch_status.assert_not_called()
+    ctx.storage_manager.abandon_prefetch_task.assert_not_called()
 
-    # The next scan finds it finished and drops only that job.
-    clock.now += timeout
+    clock.now += 0.5
     controller.p2p_lookup_and_lock([_make_key(3)], layouts)
-    assert controller.report_status()["active_p2p_lookup_jobs"] == 3
-    ctx.storage_manager.query_prefetch_status.assert_called_once()
+    ctx.storage_manager.abandon_prefetch_task.assert_called_once()
 
 
 def test_unlock_objects_calls_finish_read():
@@ -901,9 +950,14 @@ def test_p2p_config_rejects_invalid_write_settings(
 
 
 @pytest.mark.parametrize(
-    "kwargs", [{"enable_write": True}, {"transfer_engine": "mooncake_te"}]
+    "kwargs",
+    [
+        {"enable_write": True},
+        {"transfer_engine": "mooncake_te"},
+        {"serve_local_l2": True},
+    ],
 )
-def test_gdr_load_mode_rejects_writes_and_other_engines(kwargs: dict) -> None:
+def test_gdr_load_mode_rejects_excluded_options(kwargs: dict) -> None:
     with pytest.raises(ValueError, match="gdr"):
         P2PConfig(advertise_url="me:1", load_mode="gdr", **kwargs)
 

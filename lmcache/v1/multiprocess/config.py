@@ -278,13 +278,19 @@ class P2PConfig:
     """Used fraction of the local DRAM L1 at which newly written objects are
     stored into a peer instead of staying local, in (0, 1]."""
 
+    serve_local_l2: bool = False
+    """Also serve peers' lookups from this server's local L2 (storage on this
+    host): a hit there is loaded into the DRAM L1 and then read by the peer.
+    Off: peers are served from the DRAM L1 only."""
+
     def __post_init__(self) -> None:
         """Validate the write settings.
 
         Raises:
             ValueError: If the store timeout is not positive, the usage
                 threshold is outside (0, 1], or gdr is set without P2P,
-                with a transfer engine other than nixl or with writes.
+                with a transfer engine other than nixl, with writes or
+                with serve_local_l2.
         """
         if self.is_borrowing and not self.enabled:
             raise ValueError("--p2p-load-mode gdr needs --p2p-advertise-url")
@@ -292,6 +298,8 @@ class P2PConfig:
             raise ValueError("--p2p-load-mode gdr needs --p2p-transfer-engine nixl")
         if self.is_borrowing and self.enable_write:
             raise ValueError("--p2p-load-mode gdr excludes --enable-p2p-write")
+        if self.is_borrowing and self.serve_local_l2:
+            raise ValueError("--p2p-load-mode gdr excludes --p2p-serve-local-l2")
         if self.store_timeout <= 0:
             raise ValueError(f"P2P store timeout must be > 0, got {self.store_timeout}")
         if not 0 < self.write_l1_usage_threshold <= 1:
@@ -833,6 +841,16 @@ def add_p2p_args(
         "below --eviction-trigger-watermark. Default is 0.7.",
     )
     group.add_argument(
+        "--p2p-serve-local-l2",
+        action="store_true",
+        help="Also serve peers from this server's local L2 (storage on this "
+        "host, such as fs_native): a key found there is loaded into the "
+        "DRAM L1 and read by the peer, instead of the peer recomputing it. "
+        "Requires a single L1 (so it excludes --p2p-load-mode gdr) and "
+        "--l1-read-ttl-seconds above --p2p-lookup-timeout plus "
+        "--p2p-load-timeout.",
+    )
+    group.add_argument(
         "--p2p-store-timeout",
         type=float,
         default=30.0,
@@ -875,6 +893,7 @@ def parse_args_to_p2p_config(
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
         load_mode=getattr(args, "p2p_load_mode", "l1"),
+        serve_local_l2=getattr(args, "p2p_serve_local_l2", False),
     )
 
 

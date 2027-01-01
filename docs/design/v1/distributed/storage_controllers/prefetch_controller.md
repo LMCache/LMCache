@@ -146,7 +146,8 @@ adapter, both conditions hold:
   request.
 - With no request in flight and no prefetch-locked bytes, the head request is
   admitted regardless, so a request that can never fit does not block the
-  queue; its reservations then fail per cell as before (`l1_oom`).
+  queue; its reservations then fail per cell as before (`l1_oom`). A `PEER`
+  request (below) does not get this exception: it can fall back to L1 alone.
 
 Condition (1) bounds everything prefetch holds for requests that have not run
 yet. Prefetch-locked bytes must count: an engine looks up its whole waiting
@@ -166,6 +167,30 @@ count, so a burst stays inside the budget.
 Its prefix leg was charged at the worst case of the whole prompt, so it fits
 once in-flight lookups settle, provided the caller submits only what it will
 use: CacheBlend resolves overlapping matches before it submits.
+
+`PrefetchPriority.PEER` (a P2P lookup that may load from local L2,
+`--p2p-serve-local-l2`) never waits for admission budget. Each loop pass takes
+the PEER requests first: one starts like any request when no local request
+waits, no other PEER request is in flight, and the checks above admit it now
+without the idle exception; otherwise it is answered from its L1 hits alone,
+as a P2P lookup without `--p2p-serve-local-l2` is. A local request in its
+lookup phase holds budget (its lookup bytes and its L1 hits' read locks) while
+it may wait for a peer's P2P answer. If the served lookup waited for that
+budget, two instances serving each other would both stall until the
+requesters' lookup timeout. Answering from L1 at once keeps the watermark and
+leaves waiting local requests ahead of peer loads; the cost is that a busy
+instance serves fewer peer keys from L2. Under `LOCK`, what a PEER request
+loads from L2 is temporary, whatever the policy: the peer keeps its own copy,
+and retaining the objects would keep L1 above the eviction trigger, so the
+next peer load would not fit until the eviction thread ran. A requester
+unlocks its keys as soon as it reports a read failed, so the holder may free a
+temporary source while that read still runs; a one-sided read never writes the
+source, and the requester discards what it read. A lookup the requester gave
+up on is abandoned by the holder's P2P controller once it is older than the
+lookup timeout, which releases its locks and so frees the temporary objects.
+If the answer itself is lost after the holder sent it, the read TTL returns
+the lock; such an object stays in L1 as an evictable one until eviction
+reclaims it or a local read of the key finishes and frees it.
 
 The check runs at the end of every loop iteration, so a completed load (which
 wakes the loop) admits the next requests immediately. Staging held only by
@@ -203,7 +228,8 @@ afterwards.
 4. **Reserve** (`_transition_to_load_phase`). For each L2 adapter in the plan,
    `reserve_write` staging buffers in the L1 manager it loads into under a
    per-request write tag, with retention decided per key by
-   `policy.plan_l1_retention` (every key is retained under `NO_LOCK`). For an
+   `policy.plan_l1_retention` (every key is retained under `NO_LOCK`; under
+   `LOCK`, nothing a `PEER` request loads is retained). For an
    L1 the request may read, it passes `allow_resident=True`, so a key another
    request landed since the lookup is staged anyway and admission read-locks
    the resident copy.
@@ -265,7 +291,8 @@ A policy plans every L1 hit from L1; the controller relies on this to skip
 L2 for a request the L1 hits alone serve.
 
 - `"default"`: serve each needed cell from the lowest-indexed tier that holds
-  it (L1 managers before L2 adapters); everything loaded from L2 stays in L1.
+  it (L1 managers before L2 adapters); everything loaded from L2 stays in L1,
+  except what a `PEER` request loads (see Admission).
 - `"skip_l1"`: same plan; nothing loaded from L2 is retained. Temporary
   objects are deleted once the retrieve that requested them finishes.
 - `"retain"`: deprecated alias of `"default"`; logs a warning.
@@ -324,7 +351,8 @@ Gauges: `lmcache_mp.num_inflight_l2_loads`,
   key it loads, but admission of a key that landed meanwhile keeps the
   resident object as it is. If another request loaded that object as
   temporary, the cell is reported as a hit, but the object is freed when its
-  last reader releases it, so a warm prefetch can leave the key out of L1.
+  last reader releases it, so a warm prefetch can leave the key out of L1. A
+  `PEER` load is such a request under every policy.
 - **Uniform rows.** Every key group has the same number of keys.
 
 ## Contract-anchoring tests
