@@ -266,8 +266,8 @@ class StoreController(StorageControllerInterface):
         self._policy = policy
 
         # Adapters that are being drained and will be removed after all
-        # the in-flight operations are done.
-        self._draining: dict[int, threading.Event] = {}
+        # the in-flight operations are done: adapter id -> waiter events.
+        self._draining: dict[int, list[threading.Event]] = {}
 
         # Control-plane queue for runtime add/remove, used by the internal
         # loop thread
@@ -582,9 +582,13 @@ class StoreController(StorageControllerInterface):
                     # doesn't block.
                     op.done.set()
                     continue
+                waiters = self._draining.get(op.adapter_id)
+                if waiters is not None:
+                    waiters.append(op.done)
+                    continue
                 # Mark draining; routing skips it immediately. The adapter
                 # stays registered so in-flight completions still process.
-                self._draining[op.adapter_id] = op.done
+                self._draining[op.adapter_id] = [op.done]
                 logger.info(
                     "StoreController draining adapter %d (no new stores routed)",
                     op.adapter_id,
@@ -610,9 +614,10 @@ class StoreController(StorageControllerInterface):
                 poller.unregister(efd)
             except (KeyError, OSError):
                 pass
-            done = self._draining.pop(adapter_id)
+            waiters = self._draining.pop(adapter_id)
             logger.info("StoreController detached adapter %d", adapter_id)
-            done.set()
+            for done in waiters:
+                done.set()
 
     def _process_l1_changes(self) -> None:
         """Drop keys deleted from L1 from the queue, then queue the newly
