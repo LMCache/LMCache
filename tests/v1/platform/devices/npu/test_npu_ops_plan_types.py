@@ -239,3 +239,49 @@ def test_factory_desc_moves_the_baseline_bytes(
             for got, expected in zip(native_planes, reference_planes, strict=True):
                 assert torch.any(got.cpu() != 0)
                 assert torch.equal(got.cpu(), expected.cpu())
+
+
+@requires_npu
+@pytest.mark.parametrize("heads", [1, 2])
+def test_hnd_page_transfer(heads: int) -> None:
+    """Only singleton-head HND slabs have the byte order of NHD token rows."""
+    device = torch.device("npu:0")
+    fmt = F.NL_X_NB_TWO_NH_BS_HS
+    ops = _native_ops()
+    shape = (NB, 2, heads, BS, 8)
+    layers = [_fill(shape, torch.float16, device, 137 * i) for i in range(NL)]
+    desc = make_page_buffer_shape_desc(
+        list(layers),
+        fmt,
+        layer_idx=0,
+        num_layers_in_group=NL,
+        num_blocks=NB,
+        block_size=BS,
+    )
+    table = torch.tensor(
+        [t.data_ptr() for t in layers], dtype=torch.int64, device=device
+    )
+    block_ids = torch.tensor(BLOCK_IDS, dtype=torch.int64, device=device)
+    obj = torch.zeros((2, NL, CHUNK, heads * 8), dtype=torch.float16, device=device)
+
+    def transfer(direction: lmcache_native.TransferDirection) -> None:
+        ops.multi_layer_block_kv_transfer(
+            table, [obj.data_ptr()], block_ids, device, direction, desc, CHUNK, fmt, 0
+        )
+
+    if heads != 1:
+        with pytest.raises(RuntimeError, match="format 7 requires one head"):
+            transfer(D2H)
+        return
+
+    original = torch.stack([t.cpu() for t in layers])
+    transfer(D2H)
+    expected = original[:, BLOCK_IDS].permute(2, 0, 1, 3, 4, 5).reshape(obj.shape)
+    assert torch.equal(obj.cpu(), expected)
+
+    for layer in layers:
+        layer.zero_()
+    transfer(H2D)
+    restored = torch.zeros_like(original)
+    restored[:, BLOCK_IDS] = original[:, BLOCK_IDS]
+    assert torch.equal(torch.stack([t.cpu() for t in layers]), restored)

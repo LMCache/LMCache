@@ -6,9 +6,8 @@ LMCache can still store / load KV cache correctly.
 
 Currently there are four Mamba-related edits plus the sub-paged attention
 edits (fused tensor, interleaved rank-5 view, contiguous plane, and MLA),
-one per :class:`KVCacheGroupEdit` subclass below. The registry is only
-consulted when
-``kv_cache_config.has_mamba_layers``. :func:`validate_kv_cache_groups`
+one per :class:`KVCacheGroupEdit` subclass below. Only the split-plane rules
+also run on models without Mamba layers. :func:`validate_kv_cache_groups`
 additionally rejects, at startup, group specs the transfer path cannot serve
 correctly yet (see its docstring).
 
@@ -83,6 +82,7 @@ RegisteredKVCache: TypeAlias = (
 # one "head" holding the whole per-(K/V) slab is enough; head_size is derived
 # to fill the page.
 _SYNTHETIC_NUM_HEADS = 1
+_HND_LAYOUTS = ("HND", "BLHNC")
 
 # Standard-paged (non-MLA) attention kinds eligible for the sub-paged edit.
 _SUBPAGEABLE_ATTENTION_KINDS = frozenset(
@@ -250,7 +250,7 @@ def _synthetic_attention_page_view(
         (elems_per_page, 1),
         storage_offset=int(base.storage_offset()),
     )
-    if layout_hints.get("kv_layout") in ("HND", "BLHNC"):
+    if layout_hints.get("kv_layout") in _HND_LAYOUTS:
         return flat.view(num_blocks, 2, num_heads, block_size, head_size)
     return flat.reshape(num_blocks, 2, block_size, num_heads, head_size)
 
@@ -915,20 +915,55 @@ def _subpaged_plane_pair_ratio(
     return ratio
 
 
-def _dense_trailing_nhd_row(plane: torch.Tensor) -> bool:
-    """Whether ``plane`` has a dense NHD row on axes 1..3.
+def _dense_trailing_row(plane: torch.Tensor) -> bool:
+    """Whether ``plane`` has a dense kernel row on axes 1..3.
 
     Dim 0 may be gapped (interleaved K/V kernel pages); only the trailing
-    ``(kernel_block, num_heads, head_size)`` slice must be dense.
+    slice must be dense, in either NHD or HND order.
     """
     if plane.ndim != 4:
         return False
-    num_heads, head_size = int(plane.shape[2]), int(plane.shape[3])
+    inner, head_size = int(plane.shape[2]), int(plane.shape[3])
     return (
         int(plane.stride(3)) == 1
         and int(plane.stride(2)) == head_size
-        and int(plane.stride(1)) == num_heads * head_size
+        and int(plane.stride(1)) == inner * head_size
     )
+
+
+def _hnd_subpaged_planes(
+    spec: KVCacheSpec,
+    kind: KVCacheSpecKind,
+    kv_cache: RegisteredKVCache,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Expose dense HND kernel rows in the block-first order of the plane rules.
+
+    Args:
+        spec: The layer's scheduler spec.
+        kind: The resolved kind of the layer.
+        kv_cache: An HND or BLHNC registration.
+
+    Returns:
+        Two views for a sub-paged attention pair, otherwise None.
+
+    Raises:
+        ValueError: If a kernel row contains gaps.
+    """
+    if kind not in _SUBPAGEABLE_ATTENTION_KINDS or _declares_slot_compression(spec):
+        return None
+    pair = _attention_kv_plane_pair(kv_cache)
+    if pair is None:
+        return None
+    k, v = pair
+    if k.ndim != 4 or k.shape != v.shape or k.shape[2] >= spec.block_size:
+        return None
+    if not (_dense_trailing_row(k) and _dense_trailing_row(v)):
+        raise ValueError("sub-paged HND attention requires dense kernel rows")
+    # Transposing would leave a strided token axis. Whole-block transfers
+    # can keep the head-major bytes and the original dim-0 stride.
+    pages, heads, kernel, width = k.shape
+    shape = (pages, kernel, heads, width)
+    return k.view(shape), v.view(shape)
 
 
 def _is_interleaved_kernel_kv_pair(
@@ -939,7 +974,7 @@ def _is_interleaved_kernel_kv_pair(
     page_size_bytes: int,
 ) -> bool:
     """Return whether K/V are v0.30 interleaved kernel pages in one pool."""
-    if not (_dense_trailing_nhd_row(k_plane) and _dense_trailing_nhd_row(v_plane)):
+    if not (_dense_trailing_row(k_plane) and _dense_trailing_row(v_plane)):
         return False
     row_elems = int(k_plane.shape[1:].numel())
     row_bytes = row_elems * int(k_plane.element_size())
@@ -976,8 +1011,8 @@ class _SubpagedAttentionInterleavedPlaneViewEdit(KVCacheGroupEdit):
 
     That is the same opaque rank-5 page produced by
     :class:`_SubpagedAttentionViewEdit`, so registration detects
-    ``NL_X_NB_TWO_BS_NH_HS`` (format 2). Axis 1 is the first and second half
-    of each logical page, not semantic K and V. Separate dense K-only and
+    format 2 under NHD or format 7 under HND. Axis 1 splits a logical page
+    into two equal byte ranges. Separate dense K-only and
     V-only views at the scheduler block size are not possible without a copy.
 
     The tile check uses ``page_size_bytes``, the full interleaved span.
@@ -1142,6 +1177,12 @@ class _SubpagedAttentionContiguousPlaneViewEdit(KVCacheGroupEdit):
         return [k_plane.view(logical_shape), v_plane.view(logical_shape)]
 
 
+# A fixed kernel size can also sub-page dense models.
+_PLANE_EDITS: tuple[KVCacheGroupEdit, ...] = (
+    _SubpagedAttentionInterleavedPlaneViewEdit(),
+    _SubpagedAttentionContiguousPlaneViewEdit(),
+)
+
 # Rule registry, in match priority order.
 _EDITS: tuple[KVCacheGroupEdit, ...] = (
     _MambaUnifiedViewEdit(),
@@ -1149,8 +1190,7 @@ _EDITS: tuple[KVCacheGroupEdit, ...] = (
     _MambaSlicePlaneEdit(),
     _SubpagedMLAAttentionViewEdit(),
     _SubpagedAttentionViewEdit(),
-    _SubpagedAttentionInterleavedPlaneViewEdit(),
-    _SubpagedAttentionContiguousPlaneViewEdit(),
+    *_PLANE_EDITS,
 )
 
 
@@ -1163,13 +1203,13 @@ def apply_kv_cache_group_edits(
 
     Each layer is checked against the ``_EDITS`` rules (first match wins) and
     re-viewed by the matching rule; layers matching no rule pass through
-    unchanged. ``None`` configs and configs without Mamba groups are returned
-    as-is (as a dict): all current rules only apply to Mamba-hybrid models.
+    unchanged. Only the split attention plane rules apply without Mamba
+    groups. A missing config leaves every layer unchanged.
 
     Args:
         kv_cache_config: vLLM ``KVCacheConfig`` (read for per-group specs).
         kv_caches: Registered tensors keyed by layer name. Mamba entries are
-            ``[conv_state, ssm_state]`` lists; others are single tensors.
+            ``[conv_state, ssm_state]`` lists; attention uses a tensor or K/V pair.
         layout_hints: layout hints from vLLM (see :class:`LayoutHints`).
 
     Returns:
@@ -1177,24 +1217,39 @@ def apply_kv_cache_group_edits(
 
     Raises:
         ValueError: If the groups fail :func:`validate_kv_cache_groups`, or a
-            matched layer's cache layout violates its rule's invariants (see
-            each rule's ``apply``).
+            matched layout violates its invariants, or an HND sub-paged pair
+            cannot be represented at scheduler granularity.
     """
     # Backstop for connectors initialized without a kv_cache_config.
     validate_kv_cache_groups(kv_cache_config)
-    if kv_cache_config is None or not model_has_mamba_layers(kv_cache_config):
+    if kv_cache_config is None:
         return dict(kv_caches)
 
+    hybrid = model_has_mamba_layers(kv_cache_config)
+    rules = _EDITS if hybrid else _PLANE_EDITS
+    is_hnd = layout_hints.get("kv_layout") in _HND_LAYOUTS
     edited = dict(kv_caches)
     counts: Counter[str] = Counter()
     for group in kv_cache_config.kv_cache_groups:
         for name, spec in group_layer_specs(group).items():
+            if not hybrid and not isinstance(kv_caches.get(name), (list, tuple)):
+                continue
             kind = _layer_kind(group, spec)
-            for edit in _EDITS:
-                if edit.matches(spec, kv_caches[name], kind):
-                    edited[name] = edit.apply(spec, kv_caches[name], layout_hints)
+            cache = kv_caches[name]
+            planes = _hnd_subpaged_planes(spec, kind, cache) if is_hnd else None
+            if planes is not None:
+                cache = planes
+            for edit in rules:
+                if edit.matches(spec, cache, kind):
+                    edited[name] = edit.apply(spec, cache, layout_hints)
                     counts[edit.name] += 1
                     break
+            else:
+                if planes is not None:
+                    raise ValueError(
+                        f"{name}: sub-paged HND K/V planes do not tile a "
+                        f"scheduler block of {spec.block_size} tokens"
+                    )
     logger.info(
         "KV cache group edits applied: %s",
         dict(counts) if counts else "none",

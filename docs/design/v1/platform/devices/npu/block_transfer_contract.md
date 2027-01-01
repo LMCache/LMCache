@@ -17,6 +17,7 @@ host layer enforces it and rejects violations with `TORCH_CHECK`.
 | Format | Enum | `separate_plane` | Work item | LMC layout |
 |---|---|---|---|---|
 | 2 | `NL_X_NB_TWO_BS_NH_HS` | `true` | (layer, plane, block) | same LMC layout as format 16. The pointer table is one base `data_ptr()` per layer; plane `p` is `base + engine_base_offset_bytes[p]` (derived by `prepare_group`, section 6) |
+| 7 | `NL_X_NB_TWO_NH_BS_HS` with `nh == 1` | `true` | (layer, plane, block) | same addresses and LMC layout as format 2. With a single head, `[1, BS, HS]` and `[BS, 1, HS]` have identical byte order |
 | 13 | `NL_X_NB_BS_NH_CS` | `false` | (layer, block) | `[L, T, NH*CS]`, one fused K/V plane |
 | 16 | `NL_X_TWO_X_NB_BS_NH_HS` | `true` | (layer, plane, block) | `[2, L, T, NH*HS]`, K slab then V slab |
 | 17 | `NL_X_NP_X_NB_BS_ONE_HS` | `false` | (layer, block), all planes moved by one core | `[L, T, sum(payload)]` packed byte rows |
@@ -35,14 +36,14 @@ Geometry (`prepare_group`, resolved once per group):
   instance, and the by-value copy at the module boundary copies exactly that
   layout
 - `nl, nb, bs, nh, hs > 0`; `element_size in {1, 2, 4}`
-- `kv_size == 2` for formats 2 and 16, `== 1` for formats 13 and 17
+- `kv_size == 2` for formats 2, 7 and 16, `== 1` for formats 13 and 17
 - format 13 with `num_planes == 0` derives its single-plane geometry in
   `prepare_group`: `payload_bytes = nh * hs * element_size`, and
   `engine_block_stride_bytes = block_stride_elems * element_size` when an
   explicit block stride is present, otherwise `bs * payload_bytes`; explicitly
   supplied geometry is preserved
 - after geometry resolution, `1 <= num_planes <= 4`; exactly `1` for format
-  13, exactly `2` for formats 2 and 16; `nh == 1` for format 17
+  13, exactly `2` for formats 2, 7 and 16; `nh == 1` for formats 7 and 17
 - per plane: `payload_bytes > 0` and
   `AlignUp32(payload_bytes) <= ub_segment` (one aligned row of every plane
   fits one queue slot), where `ub_segment` is the host-queried UB budget
@@ -50,8 +51,8 @@ Geometry (`prepare_group`, resolved once per group):
 - per plane: `engine_block_stride_bytes >= bs * payload_bytes` (no block
   overlap) and `engine_block_stride_bytes % 32 == 0`
 - address-range probe `(nb - 1) * block_stride + bs * payload` fits int64
-- formats 2, 13 and 16: `payload_bytes == nh * hs * element_size` per plane
-- format 2: both plane base offsets are derived from the scalar descriptor
+- formats 2, 7, 13 and 16: `payload_bytes == nh * hs * element_size` per plane
+- formats 2 and 7: both plane base offsets are derived from the scalar descriptor
   (section 6), and `offset + bs * payload <= block_stride` for each plane. No
   format reads a base offset from the descriptor
 - format 17: `sum(payload_bytes) == nh * hs * element_size`
@@ -136,7 +137,7 @@ format **17**).
 
 **One pointer per layer with multiple planes:** `ptrs[layer]` only (`nl`
 entries). Plane `p` is reached at
-`ptrs[layer] + engine_base_offset_bytes[p]`. For format **2**,
+`ptrs[layer] + engine_base_offset_bytes[p]`. For formats **2** and **7**,
 `prepare_group` derives those offsets from the scalar descriptor: plane 0
 is `0`, plane 1 is
 `bs * nh * hs * element_size`, and both planes share
@@ -158,7 +159,8 @@ The Ascend MP bridge is the opposite: **`one_pointer_per_layer` with
 still copies multiple planes using `engine_base_offset_bytes`.
 
 That path is used today to move **hybrid interleaved attention** by
-registering engine enum format **2**: LMCache presents a synthetic 5D view
+registering engine enum format **2** (NHD) or **7** (HND with one synthetic
+head). LMCache presents a synthetic 5D view
 and plane offsets, even though axis 1 is **not** a faithful description of
 the bytes in vLLM-Ascend's real interleaved page. Semantic K/V fused caches
 can use the same mechanism when a single tensor owns both slabs.

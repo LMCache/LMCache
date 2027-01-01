@@ -56,11 +56,11 @@ public:
   }
 
   template <bool ToEngine> __aicore__ inline void Process() {
-    //   separate_plane_ true -> formats 2/16: disjoint LMC slabs,
+    //   separate_plane_ true -> formats 2/7/16: disjoint LMC slabs,
     //            work item = (layer, plane, block).
     //            Format 16 has one engine pointer per physical plane.
-    //            Format 2 (NL_X_NB_TWO_BS_NH_HS) uses one pointer per layer;
-    //            each plane starts at the layer base plus
+    //            Formats 2 and 7 use one pointer per layer.
+    //            Each plane starts at the layer base plus
     //            engine_base_offset_bytes.
     //   separate_plane_ false -> format 13 (one fused plane) or format 17
     //            (packed multi-plane rows), work item = (layer, block).
