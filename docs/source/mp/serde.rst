@@ -69,7 +69,8 @@ serde factory.
        per ``cache_salt``.
      - ``key_provider`` (default ``hkdf``), ``master_key_path`` (required
        for ``hkdf``), ``aes_bits`` (``128`` default, or ``256``),
-       ``max_workers`` (thread pool size, default 1)
+       ``max_workers`` (thread pool size, default 1; more than one also
+       speeds up a single load)
 
 .. warning::
 
@@ -136,6 +137,10 @@ The ``aesgcm`` serde encrypts KV bytes with AES-GCM before they land in L2
 and decrypts them on load, so a party who can read the remote storage
 (bucket / disk / RESP) cannot recover cache contents. Each tenant's data is
 encrypted under a distinct key derived from its ``cache_salt``.
+
+It needs ``cryptography>=50``. If you installed LMCache with ``--no-deps``, also
+run ``pip install 'cryptography>=50'``; with a version below 47 the server does
+not start with this serde.
 
 .. code-block:: bash
 

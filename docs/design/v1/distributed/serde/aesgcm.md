@@ -95,6 +95,31 @@ therefore derives the exact ciphertext length from **`dst`** (the KV target,
 whose byte size equals the original plaintext), not from the padded `src` —
 mirroring how `fp8` reads its length from `dst`.
 
+### Buffer ownership
+
+Both directions pass contiguous byte views to `AESGCM.encrypt_into` and
+`decrypt_into`, so the result is written straight into the destination without a
+payload-sized allocation. `cryptography>=50` is required: these methods exist
+since 47, and 50 is the first release whose AES-GCM releases the GIL, without
+which more workers bring no gain. Views are cast to native `B` format because
+allocator-backed buffers may expose a ctypes `<B` format.
+The caller keeps both buffers locked during the transform.
+
+Decryption therefore writes to the destination before the tag is checked. On an
+invalid tag or object identity the destination is zeroed and `InvalidTag` is
+raised. The prefetch controller stages the destination under its write lock and
+discards it when the load fails, so no reader sees either state. The frame
+format and per-object authentication are unchanged.
+
+### Parallel load
+
+With `max_workers > 1` the workers share the objects of one load, so a single
+request is decrypted in parallel. The load completes when its last worker leaves
+it, also after a failure, because the caller then frees the buffers. A later
+load or store may wait behind a large load. A store batch still occupies one
+worker, so a large one leaves the others for loads. Other serdes are not
+affected: the sharing is in a private subclass of `AsyncSerdeProcessor`.
+
 ## Keys: `cache_salt` is the selector, not the key
 
 `cache_salt` (public; it is cleartext in the L2 object name) selects *which*
@@ -120,7 +145,7 @@ accepts an empty `info` and derives a stable key for it.
 | `key_provider` | `hkdf` | Key source; only `hkdf` implemented |
 | `master_key_path` | — | Master-key file (required for `hkdf`) |
 | `aes_bits` | `128` | `128` or `256` |
-| `max_workers` | `1` | Serde thread-pool size |
+| `max_workers` | `1` | Serde thread-pool size; more than one also speeds up a single load |
 
 ## Deferred (future work, not this serde)
 

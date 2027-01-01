@@ -11,10 +11,13 @@ model, and residual-metadata notes.
 """
 
 # Standard
+from collections.abc import Iterator
+from dataclasses import dataclass
 import os
 import struct
 
 # Third Party
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import torch
 
@@ -22,7 +25,12 @@ import torch
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, ObjectKeyIdentity
 from lmcache.v1.distributed.serde.async_processor import AsyncSerdeProcessor
-from lmcache.v1.distributed.serde.base import Deserializer, SerdeProcessor, Serializer
+from lmcache.v1.distributed.serde.base import (
+    Deserializer,
+    SerdeProcessor,
+    SerdeTaskId,
+    Serializer,
+)
 from lmcache.v1.distributed.serde.factory import register_serde_factory
 from lmcache.v1.distributed.serde.key_provider import HkdfKeyProvider, KeyProvider
 from lmcache.v1.memory_management import MemoryObj
@@ -116,16 +124,17 @@ class AesGcmSerializer(Serializer):
         """
         dek = self._keys.get_key(key.cache_salt)
         iv = os.urandom(_IV_LEN)
-        ciphertext = AESGCM(dek).encrypt(
-            iv, bytes(src.byte_array), _associated_data(key.identity)
-        )
         # Cast to native "B": MemoryObj.byte_array is a ctypes-backed memoryview
         # with format "<B", which does not support slice assignment.
+        plaintext = memoryview(src.byte_array).cast("B")
         out = memoryview(dst.byte_array).cast("B")
+        frame_end = _HDR_LEN + len(plaintext) + _TAG_LEN
         out[0:1] = bytes((_VERSION,))
         out[1:_HDR_LEN] = iv
-        out[_HDR_LEN : _HDR_LEN + len(ciphertext)] = ciphertext
-        return _HDR_LEN + len(ciphertext)
+        AESGCM(dek).encrypt_into(
+            iv, plaintext, _associated_data(key.identity), out[_HDR_LEN:frame_end]
+        )
+        return frame_end
 
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
         """Return exact framed size: plaintext + version + IV + tag.
@@ -155,7 +164,7 @@ class AesGcmDeserializer(Deserializer):
         Args:
             src: Source byte buffer holding the stored frame (may be padded).
             dst: Destination KV buffer (write-locked); its size is the plaintext
-                length.
+                length. Zeroed if authentication fails.
             key: Object key; ``key.cache_salt`` selects the decryption key and
                 ``key.identity`` must match the key the frame was stored under.
 
@@ -167,17 +176,107 @@ class AesGcmDeserializer(Deserializer):
         """
         out = memoryview(dst.byte_array).cast("B")
         plaintext_len = len(out)
-        blob = bytes(src.byte_array)
+        blob = memoryview(src.byte_array).cast("B")
         frame_end = _HDR_LEN + plaintext_len + _TAG_LEN
         if len(blob) < frame_end or blob[0] != _VERSION:
             raise ValueError("aesgcm serde: malformed frame or unknown version")
         dek = self._keys.get_key(key.cache_salt)
-        plaintext = AESGCM(dek).decrypt(
-            blob[1:_HDR_LEN],
-            blob[_HDR_LEN:frame_end],
-            _associated_data(key.identity),
-        )
-        out[: len(plaintext)] = plaintext
+        try:
+            AESGCM(dek).decrypt_into(
+                blob[1:_HDR_LEN],
+                blob[_HDR_LEN:frame_end],
+                _associated_data(key.identity),
+                out,
+            )
+        except InvalidTag:
+            # cryptography < 51 leaves the unauthenticated plaintext in ``out``.
+            out[:] = bytes(plaintext_len)
+            raise
+
+
+@dataclass
+class _Load:
+    """A load that several workers share. The processor's lock guards it."""
+
+    task_id: SerdeTaskId
+    # (src, dst, key) of the objects no worker has taken yet
+    remaining: Iterator[tuple[MemoryObj, MemoryObj, ObjectKey]]
+    # Workers inside the load, each of which may be using its buffers
+    active_workers: int = 0
+    # False once any object failed
+    success: bool = True
+    # True once the result is stored; a worker that starts later must return
+    done: bool = False
+
+
+class _AesGcmSerdeProcessor(AsyncSerdeProcessor):
+    """Lets the workers share the objects of one load.
+
+    Stores, and every task when ``max_workers`` is 1, run as in the base class.
+    """
+
+    def __init__(
+        self, serializer: Serializer, deserializer: Deserializer, max_workers: int
+    ) -> None:
+        super().__init__(serializer, deserializer, max_workers=max_workers)
+        self._max_workers = max_workers
+
+    def submit_deserialize(
+        self,
+        src_objs: list[MemoryObj],
+        dst_objs: list[MemoryObj],
+        keys: list[ObjectKey],
+    ) -> SerdeTaskId:
+        """Share the objects of one load among up to ``max_workers`` workers."""
+        num_workers = min(len(src_objs), self._max_workers)
+        if num_workers <= 1:
+            return super().submit_deserialize(src_objs, dst_objs, keys)
+        load = _Load(self._alloc_task_id(), zip(src_objs, dst_objs, keys, strict=True))
+        self._pool.submit(self._run_load, load)
+        try:
+            for _ in range(num_workers - 1):
+                self._pool.submit(self._run_load, load)
+        except RuntimeError:
+            # The workers already submitted finish the load. Raising here would
+            # make the caller free buffers they are using.
+            logger.exception("Serde load %d runs on fewer workers", load.task_id)
+        return load.task_id
+
+    def _run_load(self, load: _Load) -> None:
+        """Decrypt objects of ``load`` until none is left.
+
+        The last worker to leave stores the result and signals the notifier. Not
+        earlier, even after a failure: the caller frees all buffers on completion.
+        """
+        with self._lock:
+            if load.done:
+                return
+            load.active_workers += 1
+        success = True
+        try:
+            while True:
+                with self._lock:
+                    item = next(load.remaining, None)
+                if item is None:
+                    break
+                self._deserializer.deserialize(*item)
+        except Exception:
+            logger.exception("Serde load %d failed", load.task_id)
+            success = False
+
+        with self._lock:
+            if not success:
+                load.success = False
+                load.remaining = iter(())
+            load.active_workers -= 1
+            if load.active_workers > 0:
+                return
+            load.done = True
+            self._completed_deserialize[load.task_id] = load.success
+        try:
+            self._deserialize_efd.notify()
+        except OSError:
+            logger.exception("Failed to signal notifier for load %d", load.task_id)
 
 
 def _create_aesgcm_serde(kwargs: dict[str, object]) -> SerdeProcessor:
@@ -188,13 +287,22 @@ def _create_aesgcm_serde(kwargs: dict[str, object]) -> SerdeProcessor:
             per-tenant provisioned keys and is not yet implemented.
         aes_bits: ``128`` (default) or ``256``.
         master_key_path: Path to the master-key file (required for ``hkdf``).
-        max_workers: Serde thread-pool size (default ``1``).
+        max_workers: Serde thread-pool size (default ``1``); more than one
+            also speeds up a single load.
 
     Raises:
         ValueError: On an unsupported ``key_provider`` / ``aes_bits``, or an
             empty ``master_key_path``.
         OSError: If ``master_key_path`` is set but cannot be read.
+        RuntimeError: If the installed ``cryptography`` is too old.
     """
+    # The documented accelerator installs use --no-deps, so pip may not have
+    # applied the version in requirements/common.txt.
+    if not hasattr(AESGCM, "encrypt_into"):
+        raise RuntimeError(
+            "aesgcm serde: the installed cryptography is too old; "
+            "run: pip install 'cryptography>=50'"
+        )
     provider_name = str(kwargs.get("key_provider", "hkdf"))
     aes_bits = int(kwargs.get("aes_bits", 128))  # type: ignore[call-overload]
     if aes_bits not in _SUPPORTED_AES_BITS:
@@ -217,7 +325,7 @@ def _create_aesgcm_serde(kwargs: dict[str, object]) -> SerdeProcessor:
         )
 
     max_workers = int(kwargs.get("max_workers", 1))  # type: ignore[call-overload]
-    return AsyncSerdeProcessor(
+    return _AesGcmSerdeProcessor(
         AesGcmSerializer(provider),
         AesGcmDeserializer(provider),
         max_workers=max_workers,
