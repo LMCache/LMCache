@@ -455,7 +455,12 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
         miss_base = miss_origin + r * per_round_miss
         keys_round: list = []
         keys_round.extend(make_object_keys(per_round_hit, key_offset=hit_base))
-        keys_round.extend(make_object_keys(per_round_miss, key_offset=miss_base))
+        # A larger previous store can cover this run's miss indices.
+        keys_round.extend(
+            make_object_keys(
+                per_round_miss, model_name="bench-lookup-miss", key_offset=miss_base
+            )
+        )
         # Split into in_flight equal-sized batches of num_keys.
         return [keys_round[i * num_keys : (i + 1) * num_keys] for i in range(in_flight)]
 
