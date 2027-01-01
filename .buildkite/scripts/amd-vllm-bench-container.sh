@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Container-side setup for the AMD vLLM + LMCache end-to-end benchmark.
+# Container-side setup for the AMD vLLM + LMCache end-to-end scenarios.
 set -euo pipefail
 
 REPO_ROOT="/workspace/LMCache"
@@ -80,4 +80,4 @@ for device_idx in range(torch.cuda.device_count()):
     )
 PY
 
-exec .buildkite/k3_tests/multiprocess/scripts/run-single-test.sh vllm_bench
+exec .buildkite/k3_tests/multiprocess/scripts/run-single-test.sh "${TEST_SCENARIO:-vllm_bench}"
