@@ -11,6 +11,7 @@ from __future__ import annotations
 
 # Standard
 from typing import TYPE_CHECKING, Optional
+import math
 import os
 
 if TYPE_CHECKING:
@@ -108,27 +109,51 @@ class AerospikeL2AdapterConfig(L2AdapterConfigBase):
             raise ValueError("set_name must be a string")
 
         num_workers = d.get("num_workers", 8)
-        if not isinstance(num_workers, int) or num_workers <= 0:
+        if (
+            isinstance(num_workers, bool)
+            or not isinstance(num_workers, int)
+            or num_workers <= 0
+        ):
             raise ValueError("num_workers must be a positive integer")
 
         read_timeout_ms = d.get("read_timeout_ms", 1000)
-        if not isinstance(read_timeout_ms, int) or read_timeout_ms <= 0:
+        if (
+            isinstance(read_timeout_ms, bool)
+            or not isinstance(read_timeout_ms, int)
+            or read_timeout_ms <= 0
+        ):
             raise ValueError("read_timeout_ms must be a positive integer")
 
         write_timeout_ms = d.get("write_timeout_ms", 2000)
-        if not isinstance(write_timeout_ms, int) or write_timeout_ms <= 0:
+        if (
+            isinstance(write_timeout_ms, bool)
+            or not isinstance(write_timeout_ms, int)
+            or write_timeout_ms <= 0
+        ):
             raise ValueError("write_timeout_ms must be a positive integer")
 
         default_ttl_seconds = d.get("default_ttl_seconds", 86400)
-        if not isinstance(default_ttl_seconds, int) or default_ttl_seconds < 0:
+        if (
+            isinstance(default_ttl_seconds, bool)
+            or not isinstance(default_ttl_seconds, int)
+            or default_ttl_seconds < 0
+        ):
             raise ValueError("default_ttl_seconds must be a non-negative integer")
 
         target_segment_bytes = d.get("target_segment_bytes", 0)
-        if not isinstance(target_segment_bytes, int) or target_segment_bytes < 0:
+        if (
+            isinstance(target_segment_bytes, bool)
+            or not isinstance(target_segment_bytes, int)
+            or target_segment_bytes < 0
+        ):
             raise ValueError("target_segment_bytes must be a non-negative integer")
 
         max_record_bytes = d.get("max_record_bytes", 0)
-        if not isinstance(max_record_bytes, int) or max_record_bytes < 0:
+        if (
+            isinstance(max_record_bytes, bool)
+            or not isinstance(max_record_bytes, int)
+            or max_record_bytes < 0
+        ):
             raise ValueError("max_record_bytes must be a non-negative integer")
 
         # A JSON null means the field is unset. str(None) would send the text
@@ -137,8 +162,13 @@ class AerospikeL2AdapterConfig(L2AdapterConfigBase):
         password = d.get("password")
 
         max_capacity_gb = d.get("max_capacity_gb", 0)
-        if not isinstance(max_capacity_gb, (int, float)) or max_capacity_gb < 0:
-            raise ValueError("max_capacity_gb must be a non-negative number")
+        if (
+            isinstance(max_capacity_gb, bool)
+            or not isinstance(max_capacity_gb, (int, float))
+            or not math.isfinite(max_capacity_gb)
+            or max_capacity_gb < 0
+        ):
+            raise ValueError("max_capacity_gb must be a finite non-negative number")
 
         return cls(
             hosts=hosts,
