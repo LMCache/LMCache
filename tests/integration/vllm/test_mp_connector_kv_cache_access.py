@@ -28,6 +28,26 @@ def kv_cache_access_cls(connector_module: ModuleType) -> Any:
     return connector_module.KVCacheAccess
 
 
+@pytest.fixture
+def cuda_platform(
+    connector_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run as on CUDA or ROCm, where vLLM can export the KV cache."""
+    monkeypatch.setattr(
+        connector_module.current_platform, "is_cuda_alike", lambda: True
+    )
+
+
+@pytest.fixture
+def non_cuda_platform(
+    connector_module: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run as on a platform where vLLM has no exportable KV cache."""
+    monkeypatch.setattr(
+        connector_module.current_platform, "is_cuda_alike", lambda: False
+    )
+
+
 def make_config(extra_config: dict[str, Any], module_path: str | None = None) -> Any:
     # Third Party
     from vllm.config import KVTransferConfig
@@ -67,9 +87,34 @@ def make_config(extra_config: dict[str, Any], module_path: str | None = None) ->
 def test_access_follows_ipc_config(
     connector_module: ModuleType,
     kv_cache_access_cls: Any,
+    cuda_platform: None,
     extra_config: dict[str, Any],
     expected: str,
 ) -> None:
+    access = connector_module.LMCacheMPConnector.kv_cache_access(
+        make_config(extra_config)
+    )
+    assert access is kv_cache_access_cls[expected]
+
+
+@pytest.mark.parametrize(
+    "extra_config, expected",
+    [
+        ({}, "LEGACY_IPC"),
+        ({"lmcache.mp.isolated_ipc": True}, "LEGACY_IPC"),
+        # An explicit value stays authoritative; vLLM reports why it cannot.
+        ({"lmcache.mp.use_vmm_api": True}, "EXPORTS_FD"),
+    ],
+)
+def test_automatic_mode_asks_for_no_export_off_cuda(
+    connector_module: ModuleType,
+    kv_cache_access_cls: Any,
+    non_cuda_platform: None,
+    extra_config: dict[str, Any],
+    expected: str,
+) -> None:
+    """vLLM offers an exportable KV cache only on CUDA and ROCm and refuses to
+    start when a connector asks for one elsewhere, so automatic mode must not."""
     access = connector_module.LMCacheMPConnector.kv_cache_access(
         make_config(extra_config)
     )
@@ -86,7 +131,7 @@ def test_returns_none_without_kv_cache_access(
 
 @pytest.mark.parametrize("wrap_in_multi_connector", [False, True])
 def test_vllm_resolves_access_from_module_path(
-    kv_cache_access_cls: Any, wrap_in_multi_connector: bool
+    kv_cache_access_cls: Any, cuda_platform: None, wrap_in_multi_connector: bool
 ) -> None:
     """vLLM loads the connector from ``kv_connector_module_path`` and asks
     it, directly or as a MultiConnector child."""
