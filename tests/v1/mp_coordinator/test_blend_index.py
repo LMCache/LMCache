@@ -16,6 +16,7 @@ import pytest
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.mp_coordinator.api import (
+    UNKNOWN_TOKEN_OFFSET,
     BlendNamespace,
     CacheEventBatch,
     CacheEventEntry,
@@ -826,3 +827,92 @@ def test_a_namespace_joining_a_bound_chunk_without_tokens_still_claims_it():
     query = np.asarray([10, 11, 12, 13], dtype=np.uint64)
     ns_b = BlendNamespace(model_name="m", cache_salt="b", world_size=1)
     assert _tuples(directory.blend_match(query, ns_b)) == [(_key(1).chunk_hash, 0, 0)]
+
+
+def test_unknown_offset_store_preserves_known_token_offset():
+    """A later store for the same content from an emitter without offsets
+    must not clobber the binding's known position: subsequent joining
+    namespaces and checkpoint restores must still index the chunk."""
+    directory = _directory()
+    tokens = [10, 11, 12, 13]
+    directory.consume(
+        _store([_key(1, cache_salt="a")], tokens, seq=1, token_offset=256)
+    )
+    directory.consume(
+        _store(
+            [_key(1, cache_salt="b")],
+            tokens,
+            seq=2,
+            token_offset=UNKNOWN_TOKEN_OFFSET,
+        )
+    )
+    directory.consume(
+        _store([_key(1, cache_salt="c")], [], seq=3, token_offset=UNKNOWN_TOKEN_OFFSET)
+    )
+
+    query = np.asarray(tokens, dtype=np.uint64)
+    expected = [(_key(1).chunk_hash, 256, 0)]
+    for salt in ("a", "b", "c"):
+        ns = BlendNamespace(model_name="m", cache_salt=salt, world_size=1)
+        assert _tuples(directory.blend_match(query, ns)) == expected
+
+    restored = _directory()
+    restored.restore(directory.capture())
+    for salt in ("a", "b", "c"):
+        ns = BlendNamespace(model_name="m", cache_salt=salt, world_size=1)
+        assert _tuples(restored.blend_match(query, ns)) == expected
+
+
+def test_backfilling_token_offset_claims_already_attached_namespaces():
+    """When a chunk's content arrived before its offset was known, a later
+    offset-bearing store must claim every namespace already attached to the
+    binding, not only the key carried by that store."""
+    directory = _directory()
+    tokens = [10, 11, 12, 13]
+    directory.consume(
+        _store(
+            [_key(1, cache_salt="a")],
+            tokens,
+            seq=1,
+            token_offset=UNKNOWN_TOKEN_OFFSET,
+        )
+    )
+    directory.consume(
+        _store([_key(1, cache_salt="b")], [], seq=2, token_offset=UNKNOWN_TOKEN_OFFSET)
+    )
+    assert directory.blend_stats().num_chunks == 0
+
+    directory.consume(
+        _store([_key(1, cache_salt="a")], tokens, seq=3, token_offset=256)
+    )
+
+    query = np.asarray(tokens, dtype=np.uint64)
+    expected = [(_key(1).chunk_hash, 256, 0)]
+    for salt in ("a", "b"):
+        ns = BlendNamespace(model_name="m", cache_salt=salt, world_size=1)
+        assert _tuples(directory.blend_match(query, ns)) == expected
+
+
+def test_replacing_content_with_unknown_offset_clears_stale_offset():
+    """Replacing a chunk's content under the same hash must not inherit the
+    superseded content's offset when the new entry reports no offset."""
+    directory = _directory()
+    directory.consume(_store([_key(1)], [10, 11, 12, 13], seq=1, token_offset=256))
+    directory.consume(
+        _store(
+            [_key(1)],
+            [20, 21, 22, 23],
+            seq=2,
+            token_offset=UNKNOWN_TOKEN_OFFSET,
+        )
+    )
+
+    assert (
+        directory.blend_match(np.asarray([10, 11, 12, 13], dtype=np.uint64), DIR_NS)
+        == []
+    )
+    assert (
+        directory.blend_match(np.asarray([20, 21, 22, 23], dtype=np.uint64), DIR_NS)
+        == []
+    )
+    assert directory.blend_stats().num_chunks == 0
