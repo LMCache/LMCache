@@ -8,6 +8,7 @@ Valkey server is required.
 """
 
 # Standard
+from contextlib import closing
 from typing import Any, Optional
 import select
 import sys
@@ -644,9 +645,180 @@ class TestDelete:
         )
         assert not any(bm.test(i) for i in range(len(keys)))
 
-    def test_delete_unknown_keys_is_noop(self, adapter):
-        # Should not raise even though the keys were never stored.
-        adapter.delete([create_object_key(999)])
+    def test_delete_after_peer_delete(self, adapter: ValkeyL2Adapter) -> None:
+        """A confirmed miss clears local usage and notifies eviction listeners."""
+        key = create_object_key(1, cache_salt="alice")
+        obj = create_memory_obj(size=4)
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        task = adapter.submit_store_task([key], [obj])
+        assert _wait_for_store(adapter, task).is_successful()
+
+        with closing(ValkeyL2Adapter(_make_config())) as peer:
+            peer.delete([key])
+
+        _SERVER.faults["delete"] = TimeoutError("reply unavailable")
+        adapter.delete([key])
+        assert adapter.get_usage().bytes_by_cache_salt == {"alice": obj.get_size()}
+        assert listener.deleted == []
+
+        del _SERVER.faults["delete"]
+        adapter.delete([key])
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == 0
+        assert usage.bytes_by_cache_salt == {}
+        assert listener.deleted == [[key]]
+
+    def test_delete_with_pending_reply_retains_charge_until_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A timed-out wait preserves usage until a retry confirms absence."""
+        key = create_object_key(1, cache_salt="alice")
+        obj = create_memory_obj(size=4)
+        listener = _RecordingListener()
+        deleted = threading.Event()
+        release_reply = threading.Event()
+        server_delete = _FakeGlideClient.delete
+
+        def delay_reply(client: _FakeGlideClient, keys: list[bytes]) -> int:
+            removed = server_delete(client, keys)
+            deleted.set()
+            release_reply.wait(timeout=5)
+            return removed
+
+        monkeypatch.setattr(_FakeGlideClient, "delete", delay_reply)
+        with closing(ValkeyL2Adapter(_make_config(request_timeout=0.2))) as adapter:
+            adapter.register_listener(listener)
+            task = adapter.submit_store_task([key], [obj])
+            assert _wait_for_store(adapter, task).is_successful()
+
+            try:
+                adapter.delete([key])
+                assert deleted.wait(timeout=5)
+                usage = adapter.get_usage()
+                assert usage.total_bytes_used == obj.get_size()
+                assert usage.bytes_by_cache_salt == {"alice": obj.get_size()}
+                assert listener.deleted == []
+            finally:
+                release_reply.set()
+
+            adapter.delete([key])
+            usage = adapter.get_usage()
+            assert usage.total_bytes_used == 0
+            assert usage.bytes_by_cache_salt == {}
+            assert listener.deleted == [[key]]
+
+    @pytest.mark.parametrize(
+        ("peer_removed", "rewrite_first"),
+        [(True, False), (False, False), (False, True)],
+        ids=["rewrite-after-miss", "rewrite-after-removal", "rewrite-before-removal"],
+    )
+    def test_delete_overlaps_same_key_store(
+        self,
+        adapter: ValkeyL2Adapter,
+        monkeypatch: pytest.MonkeyPatch,
+        peer_removed: bool,
+        rewrite_first: bool,
+    ) -> None:
+        """Usage and eviction events follow the value left by overlapping SET/DEL."""
+        key = create_object_key(1, cache_salt="alice")
+        obj = create_memory_obj(size=4)
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+
+        def store() -> None:
+            task = adapter.submit_store_task([key], [obj])
+            assert _wait_for_store(adapter, task).is_successful()
+
+        store()
+        if peer_removed:
+            with closing(ValkeyL2Adapter(_make_config())) as peer:
+                peer.delete([key])
+
+        server_delete = _FakeGlideClient.delete
+        replies: list[int] = []
+
+        def overlapping_delete(client: _FakeGlideClient, keys: list[bytes]) -> int:
+            if rewrite_first:
+                store()
+            removed = server_delete(client, keys)
+            if not rewrite_first:
+                store()
+            replies.append(removed)
+            return removed
+
+        monkeypatch.setattr(_FakeGlideClient, "delete", overlapping_delete)
+        adapter.delete([key])
+        assert replies == [0 if peer_removed else 1]
+        assert listener.stored == [[key], [key]]
+        lookup = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert _wait_for_lookup(adapter, lookup).test(0) == (not rewrite_first)
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == (0 if rewrite_first else obj.get_size())
+        assert usage.bytes_by_cache_salt == (
+            {} if rewrite_first else {"alice": obj.get_size()}
+        )
+        assert listener.deleted == ([[key]] if rewrite_first else [])
+
+    @pytest.mark.parametrize(
+        "failed_check", [False, True], ids=["rewritten", "timeout"]
+    )
+    def test_delete_with_inconclusive_recheck(
+        self,
+        adapter: ValkeyL2Adapter,
+        monkeypatch: pytest.MonkeyPatch,
+        failed_check: bool,
+    ) -> None:
+        """A superseded or failed absence check preserves accounting for retry."""
+        key = create_object_key(1, cache_salt="alice")
+        obj = create_memory_obj(size=4)
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+
+        def store(_wire_key: bytes) -> None:
+            task = adapter.submit_store_task([key], [obj])
+            assert _wait_for_store(adapter, task).is_successful()
+
+        server_exists = _FakeGlideClient.exists
+        replies: list[int] = []
+
+        def recheck(client: _FakeGlideClient, keys: list[bytes]) -> int:
+            reply = server_exists(client, keys)
+            replies.append(reply)
+            if failed_check:
+                raise TimeoutError("reply unavailable")
+            store(keys[0])
+            return reply
+
+        # A store completes just before DEL runs, so its charge needs reconciliation.
+        with monkeypatch.context() as patch:
+            patch.setitem(_SERVER.faults, "delete", store)
+            patch.setattr(_FakeGlideClient, "exists", recheck)
+            adapter.delete([key])
+
+        assert replies == [0]
+        assert len(listener.stored) == (1 if failed_check else 2)
+        assert listener.deleted == []
+        assert adapter.get_usage().bytes_by_cache_salt == {"alice": obj.get_size()}
+        adapter.delete([key])
+        assert adapter.get_usage().total_bytes_used == 0
+        assert listener.deleted == [[key]]
+
+    def test_delete_untracked_key_notifies_without_charging_bytes(
+        self, adapter: ValkeyL2Adapter
+    ) -> None:
+        """An absent key with no local size leaves other usage intact."""
+        live = create_object_key(1, cache_salt="alice")
+        absent = create_object_key(2, cache_salt="alice")
+        obj = create_memory_obj(size=4)
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        task = adapter.submit_store_task([live], [obj])
+        assert _wait_for_store(adapter, task).is_successful()
+
+        adapter.delete([absent])
+        assert adapter.get_usage().bytes_by_cache_salt == {"alice": obj.get_size()}
+        assert listener.deleted == [[absent]]
 
     def test_lock_blocks_delete(self, adapter):
         """A key pinned by an in-flight lookup must not be deleted."""
