@@ -11,6 +11,7 @@ in ``test_fake_block_pool.py``.
 # Standard
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+from weakref import ReferenceType
 
 if TYPE_CHECKING:
     # Third Party
@@ -32,14 +33,17 @@ class FakeBlock:
     block_id: int
     block_hash: bytes | None = None
     ref_cnt: int = 1
-    pool: "FakeBlockPool | None" = None
+    is_null: bool = False
+    pool: "ReferenceType[FakeBlockPool] | None" = None
+    # Track rank-walk reads separately from vLLM's optional pool reference.
+    queue_owner: "FakeBlockPool | None" = None
     _next: "FakeBlock | None" = field(default=None, repr=False)
 
     @property
     def next_free_block(self) -> "FakeBlock | None":
         """The next block in the free queue, counting the link read."""
-        if self.pool is not None:
-            self.pool.link_reads += 1
+        if self.queue_owner is not None:
+            self.queue_owner.link_reads += 1
         return self._next
 
 
@@ -52,12 +56,12 @@ class FakeFreeQueue:
     @property
     def fake_free_list_head(self) -> FakeBlock:
         """Head sentinel whose successor is the next eviction victim."""
-        head = FakeBlock(_SENTINEL_ID, pool=self._owner)
+        head = FakeBlock(_SENTINEL_ID, queue_owner=self._owner)
         previous = head
         for block in self._owner.free_list:
             previous._next = block
             previous = block
-        previous._next = FakeBlock(_SENTINEL_ID, pool=self._owner)
+        previous._next = FakeBlock(_SENTINEL_ID, queue_owner=self._owner)
         return head
 
 
@@ -73,7 +77,7 @@ class FakeBlockPool:
         self.touched: list[list[int]] = []
         self.freed: list[list[int]] = []
         for block_id in range(1, num_blocks + 1):
-            self.blocks[block_id] = FakeBlock(block_id, pool=self)
+            self.blocks[block_id] = FakeBlock(block_id, queue_owner=self)
 
     def seed_free(self, block_ids: list[int]) -> None:
         """Create hashed blocks at the tail of the free queue."""
@@ -85,7 +89,7 @@ class FakeBlockPool:
 
     def _seed(self, block_ids: list[int], free: bool) -> None:
         for block_id in block_ids:
-            block = FakeBlock(block_id, pool=self)
+            block = FakeBlock(block_id, queue_owner=self)
             block.block_hash = f"hash-{block_id}".encode()
             block.ref_cnt = 0 if free else 1
             self.blocks[block_id] = block

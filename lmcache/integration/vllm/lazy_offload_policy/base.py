@@ -114,6 +114,9 @@ class OffloadPolicy(ABC):
     connector side effect and calls these from the scheduler thread only.
     """
 
+    #: Whether a successful store should make freed blocks early eviction targets.
+    deprioritize_after_store: bool = False
+
     @abstractmethod
     def add(
         self,

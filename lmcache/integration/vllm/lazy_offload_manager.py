@@ -25,6 +25,7 @@ ones defined in ``lazy_offload_policy.base``:
 """
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
@@ -46,6 +47,7 @@ from lmcache.v1.common.logging import init_logger
 if TYPE_CHECKING:
     # Third Party
     from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.core.sched.output import SchedulerOutput
 
 logger = init_logger(__name__)
@@ -204,6 +206,9 @@ class LazyOffloadManager:
         self._gpu_block_pool: "BlockPool | None" = None
         self._policy: OffloadPolicy | None = None
         self._requests = LazyOffloadRequestRegistry()
+        self._deprioritize_blocks: Callable[[list["KVCacheBlock"]], None] | None = None
+        # A failed worker can report several steps before the last receipt.
+        self._failed_batches: set[str] = set()
         # One token ledger per request whose operations are buffered.
         self._token_ledgers: dict[str, bytearray] = {}
 
@@ -230,6 +235,11 @@ class LazyOffloadManager:
             )
         self._gpu_block_pool = gpu_block_pool
         self._policy = create_offload_policy(self._configs, gpu_block_pool)
+        if self._policy.deprioritize_after_store:
+            # Older vLLM pools only support normal free-queue placement.
+            self._deprioritize_blocks = getattr(
+                gpu_block_pool, "deprioritize_blocks", None
+            )
 
     def add_store_candidate(self, metadata: LMCacheMPRequestMetadata) -> None:
         """Buffer one STORE metadata produced by the request tracker.
@@ -291,7 +301,8 @@ class LazyOffloadManager:
 
         Failures go first, so dropping a finished request's held-back suffix
         can make it releasable by the accompanying receipt. Stale receipts in
-        ``completed_store_counts`` are filtered here.
+        ``completed_store_counts`` are filtered here. Only a successful batch
+        from the current generation may change eviction priority after unpinning.
 
         Args:
             failed_request_ids: Requests whose submitted store failed on at
@@ -311,6 +322,7 @@ class LazyOffloadManager:
                 # A reset or id reuse detached the batch: it still owns its
                 # pins, but cannot break the current prefix chain.
                 continue
+            self._failed_batches.add(request_id)
             dropped = self._require_policy().mark_store_failed(request_id)
             logger.warning(
                 "Store failed for request %s; dropped %d held-back store "
@@ -332,7 +344,12 @@ class LazyOffloadManager:
             ):
                 continue
             batch = self._requests.complete_batch(request_id)
-            pool.free_blocks([pool.blocks[block_id] for block_id in batch.block_ids])
+            failed = request_id in self._failed_batches
+            self._failed_batches.discard(request_id)
+            blocks = [pool.blocks[block_id] for block_id in batch.block_ids]
+            pool.free_blocks(blocks)
+            if not failed and not batch.orphaned:
+                self._deprioritize_stored_blocks(pool, blocks)
             if not self._require_policy().has_pending_request(
                 request_id
             ) and self._requests.can_end_session(request_id):
@@ -428,6 +445,24 @@ class LazyOffloadManager:
         """Write the policy's final counter ledger, when one was built."""
         if self._policy is not None:
             self._policy.log_final_stats()
+
+    def _deprioritize_stored_blocks(
+        self, pool: "BlockPool", blocks: list["KVCacheBlock"]
+    ) -> None:
+        """Place written-back blocks after uncached blocks and before LRU blocks."""
+        if self._deprioritize_blocks is None:
+            return
+        # free_blocks can forward to another pool, whereas deprioritize_blocks
+        # operates on this queue alone. Balance every pin, then move each block once.
+        eligible: dict[int, KVCacheBlock] = {}
+        for block in blocks:
+            if block.ref_cnt or block.is_null or block.block_hash is None:
+                continue
+            owner = getattr(block, "pool", None)
+            if owner is None or owner() is pool:
+                eligible[block.block_id] = block
+        if eligible:
+            self._deprioritize_blocks(list(eligible.values()))
 
     def _drain(
         self,

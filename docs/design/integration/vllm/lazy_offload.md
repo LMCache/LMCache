@@ -366,11 +366,22 @@ outstanding batch orphaned: its receipt still releases its pins, but its
 failure is never charged to the request generation now using the id, and the
 receipt does not end the successor's shared session prematurely.
 Overlapping emission remains a logic error because worker receipts are keyed
-only by request id. The completion receipt balances the pins with
-`free_blocks()`, returning the blocks to vLLM's own placement for a freed
-cached block. Failed stores are reported alongside completion receipts,
-allowing the scheduler to break the request's prefix chain before considering
-later chunks.
+only by request id. The final receipt balances all pins with `free_blocks()`.
+
+At pool binding, the manager selects vLLM's optional `deprioritize_blocks()`
+for `EVICTION_AWARE`. After all workers report without a failure, the
+manager moves newly free cached blocks in the bound pool behind uncached
+blocks and ahead of ordinary cached blocks. This applies to the whole
+submitted batch, including earlier chunks needed for prefix closure. It
+preserves submission order within that group. Individual LRU ranks can change.
+FIFO, orphaned batches and pools without this API keep normal placement.
+A failure on any worker breaks the live eviction-aware request's prefix
+chain and rules out reordering even if the final receipt reports success.
+
+The scheduler sees a batch outcome. L1 may skip individual keys because
+they already exist, another write holds them, or space is unavailable.
+Those cases are indistinguishable in the receipt. Eviction priority is
+therefore a hint. A later request may have to recompute a missing prefix.
 
 Configuration in `kv_connector_extra_config`:
 

@@ -15,6 +15,13 @@ count-triggered policy described in the rest of this page, remains available
 by setting ``lmcache.mp.lazy_offload_policy=FIFO``. The eviction-aware knobs
 are listed in :doc:`configuration`.
 
+When every worker reports completion without a failure, ``EVICTION_AWARE``
+places newly freed GPU cache blocks after uncached blocks and before ordinary
+cached blocks. A batch can complete even if L1 skipped some chunks, for
+example when space ran out. Later requests may need to recompute those tokens.
+``FIFO`` and vLLM versions without ``BlockPool.deprioritize_blocks()`` keep
+the usual free-queue order.
+
 Lazy offload requires vLLM prefix caching (``enable_prefix_caching=True``):
 eviction detection reads block hashes, which only exist while prefix caching
 maintains them.

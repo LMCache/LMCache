@@ -186,6 +186,9 @@ class EvictionAwareStoreQueue(OffloadPolicy):
     come due are dropped, never stored stale. Scheduler thread only.
     """
 
+    # Pinning for write-back must not renew a cached block's LRU lifetime.
+    deprioritize_after_store = True
+
     def __init__(self, config: EvictionAwarePolicyConfig, pool: "BlockPool") -> None:
         """Create an empty queue over ``pool`` with the tunables in ``config``.
 
