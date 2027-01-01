@@ -112,7 +112,7 @@ BOUNDARY_STATE_BLOCK = 900
 
 def test_mamba_tail_boundary_is_where_vllm_offered_a_boundary_state():
     tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
 
     ((meta, boundary_state_block_ids),) = (
         LMCacheMPRequestMetadata.GetUnfullChunkStoreMetadata(
@@ -136,7 +136,7 @@ def test_prompt_ending_request_also_stores_its_exact_tail():
     """A disaggregated prefill ends at its prompt: its block table describes
     exactly P, where the decode resumes."""
     tracker = _tracker(max_tokens=1)
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
 
     metas = _store_tails(tracker, {TAIL_BOUNDARY: {1: BOUNDARY_STATE_BLOCK}})
 
@@ -151,7 +151,7 @@ def test_mamba_exact_tail_is_not_stored_under_speculative_decoding():
     """With speculative decoding, an align-mode Mamba model saves only the grid
     tail: draft tokens advance its running state block past the prompt end."""
     tracker = _tracker(max_tokens=1)
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
 
     metas = _store_tails(
         tracker, {TAIL_BOUNDARY: {1: BOUNDARY_STATE_BLOCK}}, num_speculative_tokens=2
@@ -166,7 +166,7 @@ def test_attention_tails_are_stored_under_speculative_decoding():
     """An attention-only model saves both tails: draft tokens are written
     after the prompt, so the saved rows never change."""
     tracker = _tracker(max_tokens=1)
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
 
     metas = _store_tails(
         tracker, {}, boundary_state_groups=(), num_speculative_tokens=2
@@ -226,7 +226,7 @@ def test_unfull_chunk_accepts_align_mode_mamba_with_draft_tokens(
     connector.bind_gpu_block_pool(pool)
     connector._delay_free_req_ids = set()
     tracker = _tracker(max_tokens=1)
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
     scheduler_output = SimpleNamespace(
         kv_connector_block_state=SimpleNamespace(
             boundary_state_offloads={
@@ -245,14 +245,48 @@ def test_unfull_chunk_accepts_align_mode_mamba_with_draft_tokens(
 
 def test_exact_tail_waits_for_the_whole_prompt():
     tracker = _tracker(max_tokens=1)
-    tracker.increase_num_scheduled_tokens(PROMPT - 1)
+    _schedule_step(tracker, PROMPT - 1)
 
     assert [meta.op.end for meta in _store_tails(tracker, {})] == []
 
 
+def test_unaligned_apc_hit_stores_the_exact_tail():
+    """A vLLM APC hit floored to the hit alignment (208 -> 128, the LCM of the
+    block sizes, not the chunk grid) leaves the
+    scheduled-plus-hits bound short of the prompt while the engine's projected
+    position covers all of it: a request that ends at its prompt must still
+    store its grid tail and its exact tail."""
+    tracker = _tracker(max_tokens=1)
+    tracker.num_vllm_hit_tokens = 208 // CHUNK * CHUNK
+    tracker.num_lmcache_hit_tokens = CHUNK
+    tracker.num_stored_tokens = CHUNK
+    _schedule_step(tracker, PROMPT - 208, num_computed_tokens=208)
+    metas = _store_tails(tracker, {}, ())
+    assert [(meta.op.start, meta.op.end) for meta in metas] == [
+        (2 * CHUNK, TAIL_BOUNDARY),
+        (2 * CHUNK, PROMPT),
+    ]
+
+
+def test_unaligned_apc_hit_stores_the_exact_tail_with_boundary_states():
+    """The recommended Mamba-hybrid configuration (boundary-state groups, hits
+    floored to the prefix-match unit) hits the same short bound: the exact tail
+    of a prompt-ending request must still be stored."""
+    tracker = _tracker(max_tokens=1)
+    tracker.num_vllm_hit_tokens = 208 // CHUNK * CHUNK
+    tracker.num_lmcache_hit_tokens = CHUNK
+    tracker.num_stored_tokens = CHUNK
+    _schedule_step(tracker, PROMPT - 208, num_computed_tokens=208)
+    metas = _store_tails(tracker, {TAIL_BOUNDARY: {1: BOUNDARY_STATE_BLOCK}})
+    assert [(meta.op.end, meta.op.block_ids[1]) for meta in metas] == [
+        (TAIL_BOUNDARY, [BOUNDARY_STATE_BLOCK]),
+        (PROMPT, MAMBA_BLOCKS[2:]),
+    ]
+
+
 def test_mamba_tail_needs_a_hand_off_inside_the_last_chunk():
     tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
 
     # A chunk boundary, an earlier chunk, and a missing group all miss.
     hand_offs = {2 * CHUNK: {1: 1}, CHUNK + 16: {1: 2}, TAIL_BOUNDARY: {0: 3}}
@@ -262,10 +296,10 @@ def test_mamba_tail_needs_a_hand_off_inside_the_last_chunk():
 
 def test_attention_tail_boundary_is_on_the_grid_once_computed():
     tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(300)
+    _schedule_step(tracker, 300)
     assert _store_tails(tracker, {}, boundary_state_groups=()) == []
 
-    tracker.increase_num_scheduled_tokens(PROMPT - 300)
+    _schedule_step(tracker, PROMPT - 300, num_computed_tokens=300)
     (meta,) = _store_tails(tracker, {}, boundary_state_groups=())
 
     assert (meta.op.start, meta.op.end) == (2 * CHUNK, TAIL_BOUNDARY)
@@ -274,7 +308,7 @@ def test_attention_tail_boundary_is_on_the_grid_once_computed():
 
 def test_tail_is_stored_while_the_request_keeps_decoding():
     tracker = _tracker(num_tokens=PROMPT + 8)
-    tracker.increase_num_scheduled_tokens(PROMPT + 8)
+    _schedule_step(tracker, PROMPT + 8)
 
     (meta,) = _store_tails(tracker, {TAIL_BOUNDARY: {1: BOUNDARY_STATE_BLOCK}})
 
@@ -286,7 +320,7 @@ def test_tail_the_lookup_found_is_not_stored_again():
     connector.get_num_new_matched_tokens(_request(), 0)
     tracker = connector.request_trackers["req-0"]
     tracker.append_block_ids((list(range(22)), MAMBA_BLOCKS))
-    tracker.increase_num_scheduled_tokens(PROMPT - TAIL_BOUNDARY)
+    _schedule_step(tracker, PROMPT - TAIL_BOUNDARY, num_computed_tokens=TAIL_BOUNDARY)
 
     assert _store_tails(tracker, {TAIL_BOUNDARY: {1: BOUNDARY_STATE_BLOCK}}) == []
 
@@ -295,7 +329,7 @@ def test_chunk_aligned_prompt_has_no_exact_tail():
     """A prompt of whole chunks ends on a full chunk, which the full-chunk
     store covers; its grid tail is still stored."""
     tracker = _tracker(prompt_tokens=2 * CHUNK, max_tokens=1)
-    tracker.increase_num_scheduled_tokens(2 * CHUNK)
+    _schedule_step(tracker, 2 * CHUNK)
 
     metas = _store_tails(tracker, {}, boundary_state_groups=())
 
@@ -304,7 +338,7 @@ def test_chunk_aligned_prompt_has_no_exact_tail():
 
 def test_full_chunk_stores_stay_aligned():
     tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
 
     meta = LMCacheMPRequestMetadata.GetStoreMetadata(
         tracker, CHUNK, GROUP_TOKENS_PER_BLOCK
@@ -622,7 +656,7 @@ def test_boundary_state_block_is_pinned_until_the_request_is_sent():
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     connector._unfull_chunk_grid = GRID
     tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
     scheduler_output = SimpleNamespace(
         kv_connector_block_state=SimpleNamespace(
             boundary_state_offloads={
@@ -656,7 +690,7 @@ def test_connector_skips_the_mamba_exact_tail_under_speculative_decoding():
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     connector._num_speculative_tokens = 2
     tracker = _tracker(max_tokens=1)
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
     scheduler_output = SimpleNamespace(
         kv_connector_block_state=SimpleNamespace(
             boundary_state_offloads={
@@ -707,7 +741,7 @@ def test_pinned_boundary_state_block_is_released_after_a_preemption(
         connector.get_num_new_matched_tokens(request, 0)
         tracker = connector.request_trackers["req-0"]
         tracker.append_block_ids((list(range(-(-PROMPT // 16))), MAMBA_BLOCKS))
-        tracker.increase_num_scheduled_tokens(PROMPT - hit)
+        _schedule_step(tracker, PROMPT - hit, num_computed_tokens=hit)
         tracker.state = LMCacheMPRequestState.READY
         connector._add_unfull_chunk_stores(scheduler_output, tracker, metadata)
 
@@ -741,7 +775,7 @@ def _pin_a_tail(num_workers: int) -> tuple[LMCacheMPConnector, MagicMock, int]:
     connector._group_tokens_per_block = GROUP_TOKENS_PER_BLOCK
     connector._delay_free_req_ids = set()
     tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
     scheduler_output = SimpleNamespace(
         kv_connector_block_state=SimpleNamespace(
             boundary_state_offloads={
@@ -805,7 +839,7 @@ def test_scheduler_pins_wait_for_every_vllm_worker(
     pool = MagicMock(blocks={BOUNDARY_STATE_BLOCK: "boundary-state-block"})
     connector.bind_gpu_block_pool(pool)
     tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    _schedule_step(tracker, PROMPT)
     metadata = MagicMock()
     connector._add_unfull_chunk_stores(
         SimpleNamespace(
@@ -1039,6 +1073,16 @@ def _tracker(
         )
     )
     return tracker
+
+
+def _schedule_step(
+    tracker: LMCacheMPRequestTracker,
+    num_new_tokens: int,
+    num_computed_tokens: int = 0,
+) -> None:
+    """Record one scheduled step the way the connector does."""
+    tracker.increase_num_scheduled_tokens(num_new_tokens)
+    tracker.update_num_engine_computed_tokens(num_computed_tokens, num_new_tokens)
 
 
 def _store_tails(

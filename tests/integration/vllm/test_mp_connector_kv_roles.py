@@ -502,7 +502,9 @@ def test_decode_store_policy_through_scheduler(
         )
         connector.build_connector_meta(_schedule(num_tokens=6, new=True))
         # Decode finishes the partial prompt chunk and one all-output chunk.
-        metadata = connector.build_connector_meta(_schedule(num_tokens=6))
+        metadata = connector.build_connector_meta(
+            _schedule(num_tokens=6, num_computed_tokens=6)
+        )
         tracker = connector.request_trackers[request.request_id]
         assert tracker.num_stored_tokens == (12 if save_decode_cache else 4)
         if not lazy:
@@ -570,7 +572,12 @@ def test_chunked_prefill_stores_and_completion(
     mock_io.transfer.submit_store.return_value.query.return_value = False
     for step in range(3):
         metadata = scheduler.build_connector_meta(
-            _schedule(num_tokens=4, block_ids=([step + 1],), new=step == 0)
+            _schedule(
+                num_tokens=4,
+                block_ids=([step + 1],),
+                new=step == 0,
+                num_computed_tokens=step * 4,
+            )
         )
         assert isinstance(metadata, LMCacheMPConnectorMetadata)
         tracker = scheduler.request_trackers[request.request_id]

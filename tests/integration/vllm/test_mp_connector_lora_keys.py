@@ -251,6 +251,7 @@ def test_store_metadata_carries_the_lora_tag():
     )
     tracker.allocated_block_ids = {0: [0, 1]}
     tracker.num_scheduled_tokens = 8
+    tracker.num_engine_computed_tokens = 8
 
     metadata = LMCacheMPRequestMetadata.GetStoreMetadata(
         tracker, lmcache_tokens_per_chunk=4, group_tokens_per_block=[4]
@@ -306,6 +307,7 @@ def test_lazy_offload_keeps_request_configs_when_coalescing():
     for num_tokens in (4, 8):
         tracker.allocated_block_ids = {0: list(range(num_tokens // 4))}
         tracker.num_scheduled_tokens = num_tokens
+        tracker.num_engine_computed_tokens = num_tokens
         metadata = LMCacheMPRequestMetadata.GetStoreMetadata(
             tracker, lmcache_tokens_per_chunk=4, group_tokens_per_block=[4]
         )
