@@ -11,7 +11,7 @@ Happy-path round trips through ``StorageManager`` live in
 """
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 import select
 import threading
 import time
@@ -22,6 +22,7 @@ import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
+from lmcache.v1.common.attn_window import GroupKind
 from lmcache.v1.distributed.api import (
     GroupedObjectKeys,
     KeyListPage,
@@ -37,7 +38,11 @@ from lmcache.v1.distributed.internal_api import L2AdapterListener, L2StoreResult
 from lmcache.v1.distributed.l1_manager import DramL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface, L2TaskId
 from lmcache.v1.distributed.l2_adapters.serde_wrapper import SerdeL2AdapterWrapper
-from lmcache.v1.distributed.serde import SerdeProcessor, SerdeTaskId
+from lmcache.v1.distributed.serde import (
+    ObjectGroupKindResolver,
+    SerdeProcessor,
+    SerdeTaskId,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.platform import consume_fd, create_event_notifier
 import lmcache.v1.memory_management as memory_management
@@ -149,6 +154,9 @@ class FakeInnerAdapter(L2AdapterInterface):
 
         self.store_calls: list[list[ObjectKey]] = []
         self.load_calls: list[list[ObjectKey]] = []
+        self.store_sizes: list[list[int]] = []
+        self.load_sizes: list[list[int]] = []
+        self.pending_loads: list[tuple[L2TaskId, int]] = []
         self.store_submitted = threading.Event()
         self.passthrough_calls: list[tuple[str, tuple[object, ...]]] = []
         self.lookup_bitmap = Bitmap(2)
@@ -174,6 +182,7 @@ class FakeInnerAdapter(L2AdapterInterface):
         self, keys: list[ObjectKey], objects: list[MemoryObj]
     ) -> L2TaskId:
         self.store_calls.append(list(keys))
+        self.store_sizes.append([obj.get_size() for obj in objects])
         if self.fail_submit_store:
             raise RuntimeError("injected inner submit_store_task failure")
         task_id = self._new_task_id()
@@ -209,17 +218,21 @@ class FakeInnerAdapter(L2AdapterInterface):
         self, keys: list[ObjectKey], objects: list[MemoryObj]
     ) -> L2TaskId:
         self.load_calls.append(list(keys))
+        self.load_sizes.append([obj.get_size() for obj in objects])
         if self.fail_submit_load:
             raise RuntimeError("injected inner submit_load_task failure")
         task_id = self._new_task_id()
         if self.load_hits is not None:
-            bitmap = Bitmap(len(keys))
-            for index in self.load_hits:
-                bitmap.set(index)
-            with self._task_lock:
-                self._completed_load[task_id] = bitmap
-            self._load_notifier.notify()
+            self._complete_load(task_id, len(keys), self.load_hits)
+        else:
+            self.pending_loads.append((task_id, len(keys)))
         return task_id
+
+    def complete_pending_loads(self, hits: list[int]) -> None:
+        """Complete every load left pending (``load_hits is None``)."""
+        pending, self.pending_loads = self.pending_loads, []
+        for task_id, num_keys in pending:
+            self._complete_load(task_id, num_keys, hits)
 
     def query_load_result(self, task_id: L2TaskId) -> Bitmap | None:
         with self._task_lock:
@@ -259,6 +272,14 @@ class FakeInnerAdapter(L2AdapterInterface):
             self._next_id += 1
             return self._next_id
 
+    def _complete_load(self, task_id: L2TaskId, num_keys: int, hits: list[int]) -> None:
+        bitmap = Bitmap(num_keys)
+        for index in hits:
+            bitmap.set(index)
+        with self._task_lock:
+            self._completed_load[task_id] = bitmap
+        self._load_notifier.notify()
+
 
 class FakeSerde(SerdeProcessor):
     """Scriptable serde that records the keys of each submitted task.
@@ -266,8 +287,15 @@ class FakeSerde(SerdeProcessor):
     ``serialize_result`` / ``deserialize_result`` is what the matching query
     reports (``None`` = pending forever); ``fail_submit_*`` makes the submit
     call raise. Data is not transformed: these tests check task outcomes and
-    buffer lifetimes, not bytes.
+    buffer lifetimes, not bytes. ``*_kinds`` record what the installed
+    resolver returns for each key when a task starts, i.e. what a real
+    codec would see while it encodes / decodes. With ``size_by_layout``
+    each buffer is sized 4 bytes per element of its layout; with
+    ``fail_estimate`` sizing raises, as a codec does for a layout it does not
+    support. ``requires_object_group_kind`` is the opt-in under test.
     """
+
+    requires_object_group_kind = False
 
     def __init__(self) -> None:
         self.serialize_result: bool | None = True
@@ -277,6 +305,12 @@ class FakeSerde(SerdeProcessor):
 
         self.serialize_calls: list[list[ObjectKey]] = []
         self.deserialize_calls: list[list[ObjectKey]] = []
+        self.estimate_calls: list[list[ObjectKey]] = []
+        self.serialize_kinds: list[list[GroupKind | None]] = []
+        self.deserialize_kinds: list[list[GroupKind | None]] = []
+        self.size_by_layout = False
+        self.fail_estimate = False
+        self.resolver: ObjectGroupKindResolver | None = None
         self.deserialize_submitted = threading.Event()
 
         self._serialize_notifier = create_event_notifier()
@@ -299,6 +333,7 @@ class FakeSerde(SerdeProcessor):
         keys: list[ObjectKey],
     ) -> SerdeTaskId:
         self.serialize_calls.append(list(keys))
+        self.serialize_kinds.append(self._resolve_kinds(keys))
         if self.fail_submit_serialize:
             raise RuntimeError("injected submit_serialize failure")
         task_id = self._new_task_id()
@@ -319,6 +354,7 @@ class FakeSerde(SerdeProcessor):
         keys: list[ObjectKey],
     ) -> SerdeTaskId:
         self.deserialize_calls.append(list(keys))
+        self.deserialize_kinds.append(self._resolve_kinds(keys))
         if self.fail_submit_deserialize:
             raise RuntimeError("injected submit_deserialize failure")
         task_id = self._new_task_id()
@@ -336,6 +372,19 @@ class FakeSerde(SerdeProcessor):
     def estimate_serialized_size(self, layout_desc: MemoryLayoutDesc) -> int:
         return SERIALIZED_BYTES
 
+    def estimate_serialized_size_for_keys(
+        self, layout_desc: MemoryLayoutDesc, keys: Sequence[ObjectKey]
+    ) -> int:
+        self.estimate_calls.append(list(keys))
+        if self.fail_estimate:
+            raise ValueError("injected unsupported layout")
+        if self.size_by_layout:
+            return 4 * layout_desc.shapes[0].numel()
+        return SERIALIZED_BYTES
+
+    def set_object_group_kind_resolver(self, resolver: ObjectGroupKindResolver) -> None:
+        self.resolver = resolver
+
     def close(self) -> None:
         self._serialize_notifier.close()
         self._deserialize_notifier.close()
@@ -344,6 +393,10 @@ class FakeSerde(SerdeProcessor):
         with self._task_lock:
             self._next_id += 1
             return self._next_id
+
+    def _resolve_kinds(self, keys: list[ObjectKey]) -> list[GroupKind | None]:
+        resolver = self.resolver
+        return [resolver(k) if resolver is not None else None for k in keys]
 
 
 @pytest.fixture
@@ -457,6 +510,229 @@ def test_store_success_reports_inner_bytes_and_releases_temps(
     assert result.bytes_transferred() == INNER_STORED_BYTES
     assert serde.serialize_calls == [keys]
     assert inner.store_calls == [keys]
+    assert l1_usage(l1) == baseline
+
+
+# =============================================================================
+# Object group kinds
+# =============================================================================
+
+
+class LiveRegistry:
+    """Stands in for ``LayoutDescRegistry.find_object_group_kind``: every
+    group is ``kind`` until :meth:`unregister`, then unknown (``None``);
+    assigning ``kind`` models a re-registration."""
+
+    def __init__(self, kind: GroupKind) -> None:
+        self.kind: GroupKind | None = kind
+
+    def unregister(self) -> None:
+        self.kind = None
+
+    def __call__(self, key: ObjectKey) -> GroupKind | None:
+        return self.kind
+
+
+@pytest.fixture
+def registry() -> LiveRegistry:
+    return LiveRegistry("recurrent")
+
+
+@pytest.fixture
+def kind_wrapper(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    registry: LiveRegistry,
+) -> Iterator[SerdeL2AdapterWrapper]:
+    """A wrapper whose serde opts in to object group kinds."""
+    serde.requires_object_group_kind = True
+    adapter = SerdeL2AdapterWrapper(
+        inner, serde, l1, object_group_kind_resolver=registry
+    )
+    yield adapter
+    adapter.close()
+
+
+def test_store_serializes_with_group_kinds_resolved_at_submission(
+    l1: DramL1Manager,
+    serde: FakeSerde,
+    kind_wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    keys, objs = commit_objects(l1, 2)
+
+    task_id = kind_wrapper.submit_store_task(keys, objs)
+
+    assert wait_for_store_result(kind_wrapper, task_id).is_successful()
+    assert serde.serialize_kinds == [["recurrent", "recurrent"]]
+    # Sizing saw the same keys, one estimate per object group.
+    assert serde.estimate_calls == [[keys[0]]]
+
+
+def test_load_decodes_with_kinds_captured_before_worker_unregisters(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    registry: LiveRegistry,
+    kind_wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    """The last worker unregisters after the load is submitted but before the
+    deserialize runs: the codec still sees the kind captured at submission,
+    not "unknown", so a recurrent frame is never decoded as attention KV."""
+    inner.load_hits = None  # Hold the inner load until the worker is gone.
+    keys, objs = commit_objects(l1, 2)
+    baseline = l1_usage(l1)
+
+    task_id = kind_wrapper.submit_load_task(keys, objs)
+    registry.unregister()
+    inner.complete_pending_loads([0, 1])
+
+    assert wait_for_load_result(kind_wrapper, task_id).get_indices_list() == [0, 1]
+    assert serde.deserialize_kinds == [["recurrent", "recurrent"]]
+    assert l1_usage(l1) == baseline
+    # The finished task releases its pin: later lookups see the live state.
+    assert serde.resolver is not None and serde.resolver(keys[0]) is None
+
+
+@pytest.mark.parametrize("op", ["store", "load"])
+@pytest.mark.parametrize("requires_kind", [True, False])
+def test_task_of_unregistered_model_runs_only_without_kind_requirement(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    registry: LiveRegistry,
+    op: str,
+    requires_kind: bool,
+) -> None:
+    """The store controller can submit queued writes after the model's last
+    worker unregistered. A kind-aware serde cannot know their encoding, so
+    the task fails (store) or misses (load) before any serde or L2 work; a
+    serde that does not opt in never consults kinds and runs it as usual."""
+    serde.requires_object_group_kind = requires_kind
+    wrapper = SerdeL2AdapterWrapper(
+        inner, serde, l1, object_group_kind_resolver=registry
+    )
+    try:
+        inner.load_hits = [0, 1]
+        keys, objs = commit_objects(l1, 2)
+        baseline = l1_usage(l1)
+        registry.unregister()
+
+        if op == "store":
+            task_id = wrapper.submit_store_task(keys, objs)
+            ok = wait_for_store_result(wrapper, task_id).is_successful()
+        else:
+            task_id = wrapper.submit_load_task(keys, objs)
+            ok = wait_for_load_result(wrapper, task_id).popcount() == 2
+        assert ok is not requires_kind
+        reached_l2 = inner.store_calls if op == "store" else inner.load_calls
+        assert reached_l2 == ([] if requires_kind else [keys])
+        # Only a kind-aware serde gets a resolver installed.
+        assert (serde.resolver is not None) is requires_kind
+        assert l1_usage(l1) == baseline
+    finally:
+        wrapper.close()
+
+
+@pytest.mark.parametrize("op", ["store", "load"])
+def test_sizing_failure_releases_pins_for_a_later_re_registration(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    registry: LiveRegistry,
+    kind_wrapper: SerdeL2AdapterWrapper,
+    op: str,
+) -> None:
+    """Sizing raises after the task pinned its group kinds (a codec rejecting
+    an unsupported layout): the task fails cleanly and releases its pins, so
+    a later task after the model re-registers with another kind runs."""
+
+    def run(keys: list[ObjectKey], objs: list[MemoryObj]) -> bool:
+        if op == "store":
+            task_id = kind_wrapper.submit_store_task(keys, objs)
+            return wait_for_store_result(kind_wrapper, task_id).is_successful()
+        task_id = kind_wrapper.submit_load_task(keys, objs)
+        return wait_for_load_result(kind_wrapper, task_id).popcount() == len(keys)
+
+    inner.load_hits = [0, 1]
+    keys, objs = commit_objects(l1, 2)
+    baseline = l1_usage(l1)
+
+    serde.fail_estimate = True
+    assert not run(keys, objs)
+    assert inner.store_calls == [] and inner.load_calls == []
+    assert l1_usage(l1) == baseline
+
+    serde.fail_estimate = False
+    registry.kind = "attention"
+    assert run(keys, objs)
+    seen = serde.serialize_kinds if op == "store" else serde.deserialize_kinds
+    assert seen == [["attention", "attention"]]
+    assert l1_usage(l1) == baseline
+
+
+# =============================================================================
+# Mixed layouts in one task
+# =============================================================================
+
+SMALL_LAYOUT = MemoryLayoutDesc([torch.Size([256])], [torch.float32])  # 1/4 slot
+LARGE_LAYOUT = MemoryLayoutDesc([torch.Size([2048])], [torch.float32])  # 2 slots
+
+
+def reserve_small_then_large(
+    l1: DramL1Manager,
+) -> tuple[list[ObjectKey], list[MemoryObj]]:
+    """Reserve a small object followed by a larger one, the order (attention
+    KV before recurrent state) in which sizing from the first object
+    under-sizes the second."""
+    keys = [make_key(100), make_key(101)]
+    objs: list[MemoryObj] = []
+    for k, layout in zip(keys, [SMALL_LAYOUT, LARGE_LAYOUT], strict=True):
+        error, obj = l1.reserve_write([k], [False], layout)[k]
+        assert error is L1Error.SUCCESS and obj is not None
+        objs.append(obj)
+    return keys, objs
+
+
+@pytest.mark.parametrize("op", ["store", "load"])
+def test_each_temp_buffer_is_sized_for_its_own_object(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    wrapper: SerdeL2AdapterWrapper,
+    op: str,
+) -> None:
+    serde.size_by_layout = True
+    inner.load_hits = [0, 1]
+    keys, objs = reserve_small_then_large(l1)
+    expected_sizes = [[obj.get_size() for obj in objs]]
+
+    if op == "store":
+        task_id = wrapper.submit_store_task(keys, objs)
+        assert wait_for_store_result(wrapper, task_id).is_successful()
+        assert inner.store_sizes == expected_sizes
+    else:
+        task_id = wrapper.submit_load_task(keys, objs)
+        assert wait_for_load_result(wrapper, task_id).get_indices_list() == [0, 1]
+        assert inner.load_sizes == expected_sizes
+
+
+def test_load_releases_all_temps_when_one_layout_does_not_fit(
+    l1: DramL1Manager,
+    inner: FakeInnerAdapter,
+    serde: FakeSerde,
+    wrapper: SerdeL2AdapterWrapper,
+) -> None:
+    serde.size_by_layout = True
+    keys, objs = reserve_small_then_large(l1)
+    # Leave one free slot: the small temp fits, the two-slot large one does not.
+    commit_objects(l1, L1_SLOTS - 4)
+    baseline = l1_usage(l1)
+
+    task_id = wrapper.submit_load_task(keys, objs)
+
+    assert wait_for_load_result(wrapper, task_id).popcount() == 0
+    assert inner.load_calls == []
     assert l1_usage(l1) == baseline
 
 
