@@ -18,6 +18,10 @@ import torch
 # First Party
 from lmcache.v1.gpu_connector.gds_backends import opends as oa
 
+_linux_only = pytest.mark.skipif(
+    sys.platform != "linux", reason="needs posix_fallocate and /proc"
+)
+
 
 class _OpenDSError(RuntimeError):
     """Stand-in for ``opends.OpenDSError``."""
@@ -33,6 +37,7 @@ def opends(monkeypatch: pytest.MonkeyPatch) -> Mock:
     package = Mock()
     package.OpenDSError = _OpenDSError
     package.STREAM_FIXED = 0x7
+    package.get_version.return_value = (0, 5, 0)
     monkeypatch.setitem(sys.modules, "opends", package)
     return package
 
@@ -74,7 +79,7 @@ class TestPackage:
         monkeypatch.setattr(torch.version, "cuda", "12.9")
         monkeypatch.setitem(sys.modules, "opends", package)
         backend.validate_environment()
-        with pytest.raises(RuntimeError, match="OpenDS 0.3.0 or later"):
+        with pytest.raises(RuntimeError, match="OpenDS 0.5.0 or later"):
             backend.register_stream(7)
 
     def test_installed_package_has_what_the_backend_uses(
@@ -94,6 +99,7 @@ class TestPackage:
             "OpenDSFile",
             "deregister_buffer",
             "deregister_stream",
+            "get_version",
             "register_buffer",
             "register_stream",
         ):
@@ -221,29 +227,73 @@ class TestSlab:
         with pytest.raises(ValueError, match="direct-io"):
             backend.open_slab("/slabs", 4096, direct_io=False)
 
-    def test_opens_preallocated_slab_as_is(
+    def test_refuses_opends_before_leases(
         self, backend: oa.Backend, opends: Mock, tmp_path: Path
     ) -> None:
-        slab = tmp_path / "lmcache_gds_slab.bin"
-        data = os.urandom(4096)
-        slab.write_bytes(data)
-        with backend.open_slab(str(tmp_path), 4096, direct_io=True) as handle:
+        """Before 0.5.0 aisio read other data from a slab created at open."""
+        opends.get_version.return_value = (0, 4, 9)
+        with pytest.raises(RuntimeError, match="OpenDS 0.5.0 or later"):
+            backend.open_slab(str(tmp_path), 4096, direct_io=True)
+        opends.Driver.assert_not_called()
+        opends.OpenDSFile.assert_not_called()
+        assert not (tmp_path / "lmcache_gds_slab.bin").exists()
+
+    @_linux_only
+    @pytest.mark.parametrize("before", [None, 0, 2048, 4096, 8192])
+    def test_slab_gets_its_size_and_keeps_its_data(
+        self, backend: oa.Backend, opends: Mock, tmp_path: Path, before: int | None
+    ) -> None:
+        slab = tmp_path / "slabs" / "lmcache_gds_slab.bin"
+        data = os.urandom(before or 0)
+        if before is not None:
+            slab.parent.mkdir()
+            slab.write_bytes(data)
+        with backend.open_slab(str(slab.parent), 4096, direct_io=True) as handle:
             assert handle.path == str(slab)
         opends.Driver.assert_called_once_with()
         opends.OpenDSFile.assert_called_once_with(str(slab), "r+", use_direct_io=True)
         opends.OpenDSFile.return_value.close.assert_called_once_with()
-        assert slab.read_bytes() == data
+        assert slab.stat().st_size == 4096
+        assert slab.stat().st_blocks * 512 >= 4096
+        assert slab.read_bytes()[: len(data)] == data[:4096]
 
-    @pytest.mark.parametrize("slab", ["missing", "sparse", "short"])
-    def test_requires_preallocated_slab(
-        self, backend: oa.Backend, opends: Mock, tmp_path: Path, slab: str
+    @_linux_only
+    def test_sparse_slab_gets_its_blocks(
+        self, backend: oa.Backend, opends: Mock, tmp_path: Path
     ) -> None:
-        path = tmp_path / "lmcache_gds_slab.bin"
-        if slab == "sparse":
-            path.touch()
-            os.truncate(path, 4096)
-        elif slab == "short":
-            path.write_bytes(os.urandom(2048))
-        with pytest.raises(ValueError, match="preallocated 4096-byte slab"):
+        slab = tmp_path / "lmcache_gds_slab.bin"
+        slab.touch()
+        os.truncate(slab, 4096)
+        assert slab.stat().st_blocks == 0
+        backend.open_slab(str(tmp_path), 4096, direct_io=True).close()
+        assert slab.stat().st_blocks * 512 >= 4096
+
+    def test_failed_allocation_leaves_the_slab_as_it_was(
+        self,
+        backend: oa.Backend,
+        opends: Mock,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        slab = tmp_path / "lmcache_gds_slab.bin"
+        slab.write_bytes(bytes(2048))
+        no_space = Mock(side_effect=OSError("no space"))
+        monkeypatch.setattr(os, "posix_fallocate", no_space, raising=False)
+        with pytest.raises(OSError, match="no space"):
             backend.open_slab(str(tmp_path), 4096, direct_io=True)
+        assert slab.stat().st_size == 2048
         opends.OpenDSFile.assert_not_called()
+
+    @_linux_only
+    def test_slab_is_closed_before_registration(
+        self, backend: oa.Backend, opends: Mock, tmp_path: Path
+    ) -> None:
+        """OpenDS refuses a file that another descriptor has open for writing."""
+        open_files: list[str] = []
+        opends.OpenDSFile.side_effect = lambda *args, **kwargs: open_files.extend(
+            os.path.realpath(fd.path) for fd in os.scandir("/proc/self/fd")
+        )
+        with open(tmp_path / "control", "w"):
+            backend.open_slab(str(tmp_path), 4096, direct_io=True)
+        assert str(tmp_path / "control") in open_files
+        assert str(tmp_path / "lmcache_gds_slab.bin") not in open_files
