@@ -12,7 +12,6 @@ interfaces of ``lmcache_mp_connector``.
 from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 # Third Party
@@ -319,20 +318,20 @@ def test_eager_prefetch_forwards_request_configs():
             "kv_transfer_params": {"lmcache.skip_save": True},
         },
     )
-    tracker = LMCacheMPRequestTracker(request)
     scheduler_adapter = MagicMock()
-    connector = SimpleNamespace(
-        role=KVConnectorRole.SCHEDULER,
-        _eager_prefetch=True,
-        _request_snapshot_enabled=False,
-        _reserve_last_token_for_lookup=False,
-        _save_unfull_chunk=False,
-        scheduler_adapter=scheduler_adapter,
-        _get_or_create_request_tracker=MagicMock(return_value=tracker),
-    )
+    connector = LMCacheMPConnector.__new__(LMCacheMPConnector)
+    connector._role = KVConnectorRole.SCHEDULER
+    connector._eager_prefetch = True
+    connector._request_snapshot_enabled = False
+    connector._reserve_last_token_for_lookup = False
+    connector._save_unfull_chunk = False
+    connector.lazy_offload = False
+    connector.request_trackers = {}
+    connector.scheduler_adapter = scheduler_adapter
 
-    LMCacheMPConnector.on_new_request(connector, request)
+    connector.on_new_request(request)
 
+    tracker = connector.request_trackers[request.request_id]
     scheduler_adapter.maybe_submit_lookup_request.assert_called_once_with(
         request.request_id,
         packed_token_ids=pack_token_ids([1, 2, 3]),
