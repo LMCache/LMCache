@@ -461,12 +461,17 @@ Prometheus metrics for time-series data — see :doc:`observability/index`).
           }
         }
       },
+      "pending_releases": {},
       "active_prefetch_jobs": 0,
       "storage_manager": {
         "is_healthy": true,
         "...": "backend-specific fields"
       }
     }
+
+``pending_releases`` maps a device to the number of unregistered or reaped KV
+cache contexts whose GPU memory is still being released, e.g.
+``{"cuda:0": 1}``. It is empty when nothing is pending.
 
 **Response** (``503 Service Unavailable``) when the engine has not yet
 been initialized:

@@ -152,9 +152,10 @@ would free almost nothing and the next commit could run out of memory
 vLLM worker                         LMCache worker adapter          LMCache server
 -----------                         ----------------------          --------------
 sleep(): unregister_kv_caches() --> wait for in-flight transfers
-                                    UNREGISTER_KV_CACHE -------->   close wrappers:
+                                    UNREGISTER_KV_CACHE -------->   reply, then close wrappers
+                                                                    on the release thread:
                                                                     cuMemUnmap + cuMemRelease
-         release_physical()         (old chunks now freed)
+         release_physical()         (old chunks freed once the wrappers are closed)
 wake_up(): recommit()               (new chunks, same addresses)
            restore_kv_caches() ---> wrap again: new exports, fds -> import new chunks
                                     REGISTER_KV_CACHE ---------->   "Registered KV cache"
