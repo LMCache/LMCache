@@ -836,7 +836,8 @@ def test_cpu_events_keep_a_chunk_until_its_required_object_loses_all_copies(
 
 
 def test_cpu_events_refresh_a_committed_chunk_after_its_record_ages_out() -> None:
-    """Replay loss must not permanently hide a chunk when it is stored again."""
+    """Replay loss must not permanently hide a chunk when it is stored again, and
+    the eviction after that still withdraws it."""
     module, bus = _event_module(size=2)
     keys = [_event_key(i) for i in range(1, 4)]
     _bind_kv(bus, keys)
@@ -847,6 +848,13 @@ def test_cpu_events_refresh_a_committed_chunk_after_its_record_ages_out() -> Non
     _publish_kv(bus, EventType.L1_WRITE_FINISHED, l1_tag="second", keys=keys[:1])
     replay = module.read_kv_events("model", lagging.next_cursor, 8)
     assert [record.block_hashes for record in replay.events] == [[keys[0].chunk_hash]]
+
+    for l1_tag in ("_default", "second"):
+        _publish_kv(bus, EventType.L1_KEYS_EVICTED, l1_tag=l1_tag, keys=keys[:1])
+    removed = module.read_kv_events("model", replay.next_cursor, 8)
+    assert [(r.kind, r.block_hashes) for r in removed.events] == [
+        ("removed", [keys[0].chunk_hash])
+    ]
 
 
 def test_cpu_events_follow_real_l1_commit_and_delete(
