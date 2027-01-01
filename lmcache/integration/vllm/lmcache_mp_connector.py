@@ -49,6 +49,7 @@ except ImportError:
 
 
 # Third Party
+from vllm.distributed.utils import get_pp_indices
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import BlockHash, maybe_convert_block_hash
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -160,6 +161,7 @@ _DCP_LAYOUT_NAMESPACE = "##lmcache-dcp-layout-v1-"
 _REVISION_TAG_KEY = "lmcache.tag.revision"
 
 _KV_DTYPE_TAG_KEY = KV_DTYPE_TAG_NAME
+_PP_LAYOUT_TAG_KEY = "lmcache.tag.pp_layout"
 
 
 def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
@@ -189,6 +191,31 @@ def _kv_dtype_tag(vllm_config: "VllmConfig") -> str:
     if ssm_dtype not in (None, "", "auto"):
         parts.append(f"ssm:{kv_dtype_tag_code(ssm_dtype)}")
     return "|".join(parts)
+
+
+def _pp_layout_tag(vllm_config: "VllmConfig") -> str:
+    """Return the pipeline layout this engine tags its objects with.
+
+    Cache keys carry the kv rank and the world size, not how the ranks split
+    the model. TP=2 and PP=2 both have two ranks whose objects have the same
+    byte size, but rank 0 holds half the heads of every layer under TP and
+    every head of half the layers under PP.
+
+    Args:
+        vllm_config: The active vLLM configuration.
+
+    Returns:
+        The layer count of each stage, such as ``14_14``. Empty without
+        pipeline parallelism, so those engines keep their existing cache keys.
+    """
+    pp_size = vllm_config.parallel_config.pipeline_parallel_size
+    if pp_size <= 1:
+        return ""
+    num_layers = vllm_config.model_config.get_total_num_hidden_layers()
+    # Ask vLLM for the split: it applies VLLM_PP_LAYER_PARTITION, and its
+    # default for uneven layer counts can change between versions.
+    stages = [get_pp_indices(num_layers, rank, pp_size) for rank in range(pp_size)]
+    return "_".join(str(end - start) for start, end in stages)
 
 
 _MAX_LCM_EXPANSION_FACTOR = 4
@@ -736,6 +763,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # revision, so unpinned engines keep their existing cache namespace.
         self._revision_tag = _revision_cache_token(vllm_config) or ""
         self._kv_dtype_tag = _kv_dtype_tag(vllm_config)
+        self._pp_layout_tag = _pp_layout_tag(vllm_config)
 
         assert vllm_config.kv_transfer_config is not None
         self._can_store = vllm_config.kv_transfer_config.is_kv_producer
@@ -2380,6 +2408,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             new_tracker = LMCacheMPRequestTracker(request)
             self._apply_revision_tag(new_tracker)
             self._apply_kv_dtype_tag(new_tracker)
+            self._apply_pp_layout_tag(new_tracker)
             self.request_trackers[request_id] = new_tracker
         return self.request_trackers[request_id]
 
@@ -2431,6 +2460,28 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
         configs[_KV_DTYPE_TAG_KEY] = dtype_tag
         tracker.request_configs = configs
+
+    def _apply_pp_layout_tag(self, tracker: LMCacheMPRequestTracker) -> None:
+        """Send the engine's pipeline layout as an ``lmcache.tag.pp_layout`` tag.
+
+        The engine value wins over a caller-supplied one. An engine without
+        pipeline parallelism drops the caller's value, so a request cannot
+        store that engine's objects under a pipeline layout.
+        """
+        layout_tag = getattr(self, "_pp_layout_tag", "")
+        configs = dict(tracker.request_configs or {})
+        configured = configs.pop(_PP_LAYOUT_TAG_KEY, None)
+        if configured is not None and configured != layout_tag:
+            logger.warning(
+                "Request %s sets %s=%r, overriding it with the engine layout %r",
+                tracker.request_id,
+                _PP_LAYOUT_TAG_KEY,
+                configured,
+                layout_tag,
+            )
+        if layout_tag:
+            configs[_PP_LAYOUT_TAG_KEY] = layout_tag
+        tracker.request_configs = configs or None
 
     def _cleanup_request_tracker(self, request_id: str) -> None:
         """
