@@ -357,10 +357,12 @@ instead for probes that also verify the engine is initialized.
 
 Health check endpoint suitable for Kubernetes liveness and readiness
 probes. A ``200`` response means the HTTP server is alive **and** the MP
-cache engine object is wired onto ``app.state``. A ``503`` response
-indicates the engine is not yet present (still initializing, or failed to
-initialize). The check verifies that the engine attribute is set; it does
-not call into the engine to assert deeper liveness.
+cache engine object is wired onto ``app.state`` and reports no problem. A
+``503`` response indicates the engine is not yet present (still initializing,
+or failed to initialize), or that a GPU is quarantined because a KV cache
+release on it has been stuck for longer than
+``--release-stuck-timeout-seconds``. Only a server restart reclaims that
+GPU's memory.
 
 **Response** (``200 OK``):
 
@@ -379,10 +381,14 @@ not call into the engine to assert deeper liveness.
       "reason": "engine not initialized"
     }
 
+For a quarantined GPU, ``reason`` names the device, e.g. ``context release
+stuck on cuda:0 for 130s; restart the server to reclaim its device memory``.
+
 **HTTP status codes:**
 
-- ``200``: engine is wired onto ``app.state`` (healthy).
-- ``503``: engine not initialized (still starting up, or failed to initialize).
+- ``200``: engine is wired onto ``app.state`` and no GPU is quarantined.
+- ``503``: engine not initialized (still starting up, or failed to
+  initialize), or a GPU is quarantined.
 
 **Example:**
 
@@ -461,12 +467,20 @@ Prometheus metrics for time-series data — see :doc:`observability/index`).
           }
         }
       },
+      "pending_releases": {},
+      "quarantined_devices": {},
       "active_prefetch_jobs": 0,
       "storage_manager": {
         "is_healthy": true,
         "...": "backend-specific fields"
       }
     }
+
+``pending_releases`` maps a device to the number of unregistered or reaped KV
+cache contexts whose GPU memory is still being released, e.g.
+``{"cuda:0": 1}``. It is empty when nothing is pending. ``quarantined_devices``
+maps a quarantined device to the seconds its release has been stuck.
+``is_healthy`` does not reflect a quarantine; use ``/healthcheck`` for that.
 
 **Response** (``503 Service Unavailable``) when the engine has not yet
 been initialized:

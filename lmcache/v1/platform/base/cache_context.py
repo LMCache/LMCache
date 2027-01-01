@@ -16,6 +16,7 @@ from contextlib import ExitStack
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 import array
+import itertools
 import threading
 
 # Third Party
@@ -32,7 +33,7 @@ import lmcache.lmcache_native as lmcache_native
 
 if TYPE_CHECKING:
     # Standard
-    from collections.abc import Hashable, Mapping, Sequence
+    from collections.abc import Hashable, Iterator, Mapping, Sequence
 
     # First Party
     from lmcache.v1.common.buffer_registration import BufferRegistration
@@ -74,6 +75,11 @@ class BaseCacheContext(ABC):
     # A class default, so close works after a failed constructor.
     _dma_contexts: Mapping[Hashable, AttachedDMA] = MappingProxyType({})
 
+    # Shared by all contexts, so a token never names another context's import.
+    # A release is looked up by instance ID, which a new context may have
+    # taken over while the old one is still draining its stream.
+    _import_tokens: ClassVar[Iterator[int]] = itertools.count()
+
     def __init__(
         self,
         *,
@@ -95,7 +101,6 @@ class BaseCacheContext(ABC):
         # Imported worker events, held until the stream wait queued on each
         # has been consumed (see hold_imported_event / release_imported_event).
         self._held_imports: dict[int, object] = {}
-        self._next_import_token = 0
         self._held_imports_lock = threading.Lock()
 
     def hold_imported_event(self, event: object) -> int:
@@ -109,11 +114,10 @@ class BaseCacheContext(ABC):
             event: The imported event.
 
         Returns:
-            The token that releases this import.
+            The token that releases this import, unique in this process.
         """
         with self._held_imports_lock:
-            token = self._next_import_token
-            self._next_import_token += 1
+            token = next(self._import_tokens)
             self._held_imports[token] = event
             return token
 
