@@ -256,15 +256,16 @@ with `bitmap.test(i) == True` are deserialized, and the wrapper
 reports the same bitmap to the controller (zeroed if deserialize
 itself fails).
 
-## Homogeneity Invariant
+## Mixed Layout Batches
 
-`_alloc_temp_buffers` sizes temps from `objects[0].get_shapes() /
-get_dtypes()` under the assumption that **all MemoryObjs in one
-submit share a single layout**. The store controller already
-shape-groups keys before calling `submit_store_task`; the prefetch
-controller uses a single `layout_desc` per request for all write
-reservations. The wrapper enforces the invariant with an explicit
-`raise ValueError` to catch future regressions.
+A submit can carry objects from several `(shape, dtype)` layouts, for
+example a prefetch loading full-attention and sliding-window object groups
+in one call. `_alloc_temp_buffers` buckets the keys by
+`(tuple(obj.get_shapes()), tuple(obj.get_dtypes()))` and resolves one
+`serialized_layout_desc` per distinct layout, so every temp buffer is sized
+for its own group instead of for `objects[0]`. Allocation stays
+all-or-nothing: if any bucket cannot reserve all its keys, every temp
+reserved so far is released.
 
 ## Threading Model
 
