@@ -57,6 +57,11 @@ class _FakeHyperPodClient:
         self.put_cancelled = False
         self._put_loop: asyncio.AbstractEventLoop | None = None
         self._put_gate: asyncio.Event | None = None
+        self.block_acquire = False
+        self.acquire_started = threading.Event()
+        self.acquire_cancelled = False
+        self._acquire_loop: asyncio.AbstractEventLoop | None = None
+        self._acquire_gate: asyncio.Event | None = None
         type(self).instance = self
 
     @staticmethod
@@ -64,8 +69,18 @@ class _FakeHyperPodClient:
         return SageMakerHyperPodClient.normalize_url(url, use_https=use_https)
 
     def release_put(self) -> None:
-        if self._put_loop is not None and self._put_gate is not None:
-            self._put_loop.call_soon_threadsafe(self._put_gate.set)
+        if self._put_loop is None or self._put_gate is None:
+            return
+        if self._put_loop.is_closed():
+            return
+        self._put_loop.call_soon_threadsafe(self._put_gate.set)
+
+    def release_acquire(self) -> None:
+        if self._acquire_loop is None or self._acquire_gate is None:
+            return
+        if self._acquire_loop.is_closed():
+            return
+        self._acquire_loop.call_soon_threadsafe(self._acquire_gate.set)
 
     async def put(self, key: str, data: memoryview) -> bool:
         if self.block_put:
@@ -82,6 +97,16 @@ class _FakeHyperPodClient:
         return True
 
     async def acquire_lease(self, key: str) -> SageMakerHyperPodLease | None:
+        if self.block_acquire:
+            self._acquire_loop = asyncio.get_running_loop()
+            self._acquire_gate = asyncio.Event()
+        self.acquire_started.set()
+        try:
+            if self._acquire_gate is not None:
+                await self._acquire_gate.wait()
+        except asyncio.CancelledError:
+            self.acquire_cancelled = True
+            raise
         if key in self.raise_acquire_keys:
             raise RuntimeError(f"injected acquire failure for {key}")
         data = self.data.get(key)
@@ -830,3 +855,174 @@ def test_client_arena_mapping_is_read_only_on_linux() -> None:
     finally:
         shm.close()
         shm.unlink()
+
+
+def _make_adapter() -> SageMakerHyperPodL2Adapter:
+    return SageMakerHyperPodL2Adapter(
+        SageMakerHyperPodL2AdapterConfig(url="sagemaker-hyperpod://127.0.0.1:9200")
+    )
+
+
+def test_submit_after_close_completes_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Submits after close() record a failed/miss result instead of raising
+    ValueError from notifying an event notifier that close() already closed."""
+    # First Party
+    import lmcache.v1.distributed.l2_adapters.sagemaker_hyperpod_l2_adapter as mod
+
+    monkeypatch.setattr(mod, "SageMakerHyperPodClient", _FakeHyperPodClient)
+    adapter = _make_adapter()
+    adapter.close()
+    keys = [_key(1)]
+    objs: list[MemoryObj] = [_memory_obj()]
+
+    store_id = adapter.submit_store_task(keys, objs)
+    store = adapter.pop_completed_store_tasks()[store_id]
+    assert not store.is_successful()
+
+    lookup_id = adapter.submit_lookup_and_lock_task(keys, {})
+    lookup = adapter.query_lookup_and_lock_result(lookup_id)
+    assert lookup is not None and not lookup.test(0)
+
+    load_id = adapter.submit_load_task(keys, objs)
+    load = adapter.query_load_result(load_id)
+    assert load is not None and not load.test(0)
+
+
+def test_store_submit_racing_close_does_not_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store that passed the closed check before close() began must not
+    raise RuntimeError('Event loop is closed') and must still complete."""
+    # Standard
+    import asyncio
+
+    # First Party
+    import lmcache.v1.distributed.l2_adapters.sagemaker_hyperpod_l2_adapter as mod
+
+    monkeypatch.setattr(mod, "SageMakerHyperPodClient", _FakeHyperPodClient)
+    adapter = _make_adapter()
+    entered = threading.Event()
+    release = threading.Event()
+    real_schedule = asyncio.run_coroutine_threadsafe
+
+    def gated(coro, loop):
+        if coro.cr_code.co_name == "_store":
+            entered.set()
+            assert release.wait(10)
+        return real_schedule(coro, loop)
+
+    monkeypatch.setattr(mod.asyncio, "run_coroutine_threadsafe", gated)
+    outcome: dict[str, object] = {}
+
+    def submit() -> None:
+        try:
+            outcome["id"] = adapter.submit_store_task([_key(1)], [_memory_obj()])
+        except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+            outcome["err"] = exc
+
+    submitter = threading.Thread(target=submit)
+    submitter.start()
+    assert entered.wait(5)
+    closer = threading.Thread(target=adapter.close)
+    closer.start()
+    # Give close() time to reach the loop shutdown while the submit is paused.
+    time.sleep(0.3)
+    release.set()
+    submitter.join(10)
+    closer.join(10)
+
+    assert "err" not in outcome, outcome.get("err")
+    task_id = outcome["id"]
+    assert task_id in adapter.pop_completed_store_tasks()
+
+
+@pytest.mark.parametrize("op", ["store", "lookup", "load"])
+def test_close_completes_submit_paused_before_future_is_tracked(
+    monkeypatch: pytest.MonkeyPatch,
+    op: str,
+) -> None:
+    """close() must still cancel and complete a submit whose coroutine is
+    already scheduled even if the submit thread has not returned yet.
+
+    The submit accounting is released as soon as the coroutine is scheduled.
+    If that wakeup happens before the future is tracked, close() can snapshot
+    an empty in-flight set, stop the loop, and leave the blocked I/O without
+    a completion callback.
+    """
+    # First Party
+    import lmcache.v1.distributed.l2_adapters.sagemaker_hyperpod_l2_adapter as mod
+
+    monkeypatch.setattr(mod, "SageMakerHyperPodClient", _FakeHyperPodClient)
+    adapter = _make_adapter()
+    client = _FakeHyperPodClient.instance
+    assert client is not None
+    if op == "store":
+        client.block_put = True
+        started = client.put_started
+    else:
+        client.block_acquire = True
+        started = client.acquire_started
+
+    scheduled = threading.Event()
+    resume_submit = threading.Event()
+    real_end_submit = adapter._end_submit
+
+    def gated_end_submit() -> None:
+        # Hold the submit thread after it drops the in-flight submission
+        # count so close() can race the later future tracking.
+        real_end_submit()
+        scheduled.set()
+        assert resume_submit.wait(10)
+
+    adapter._end_submit = gated_end_submit  # type: ignore[method-assign]
+    outcome: dict[str, object] = {}
+    keys = [_key(1)]
+    objs: list[MemoryObj] = [_memory_obj()]
+
+    def submit() -> None:
+        try:
+            if op == "store":
+                outcome["id"] = adapter.submit_store_task(keys, objs)
+            elif op == "lookup":
+                outcome["id"] = adapter.submit_lookup_and_lock_task(keys, {})
+            else:
+                outcome["id"] = adapter.submit_load_task(keys, objs)
+        except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+            outcome["err"] = exc
+
+    submitter = threading.Thread(target=submit)
+    submitter.start()
+    try:
+        assert scheduled.wait(5)
+        assert started.wait(5)
+        closer = threading.Thread(target=adapter.close)
+        closer.start()
+        closer.join(10)
+        assert not closer.is_alive(), "close() did not finish"
+        resume_submit.set()
+        submitter.join(10)
+        assert not submitter.is_alive()
+        assert "err" not in outcome, outcome.get("err")
+        task_id = outcome["id"]
+        assert isinstance(task_id, int)
+        if op == "store":
+            assert task_id in adapter.pop_completed_store_tasks()
+            assert client.put_cancelled
+        elif op == "lookup":
+            lookup = adapter.query_lookup_and_lock_result(task_id)
+            assert lookup is not None
+            assert client.acquire_cancelled
+        else:
+            loaded = adapter.query_load_result(task_id)
+            assert loaded is not None
+            assert client.acquire_cancelled
+    finally:
+        resume_submit.set()
+        if client.block_put:
+            client.release_put()
+        if client.block_acquire:
+            client.release_acquire()
+        submitter.join(10)
+        adapter.close()
