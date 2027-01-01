@@ -16,6 +16,7 @@ import ctypes
 import errno
 import fcntl
 import os
+import threading
 import time
 
 # Third Party
@@ -288,3 +289,34 @@ class TestStoreLoad:
         )
         bitmap = _wait(lambda: adapter.query_lookup_and_lock_result(task_id), "lookup")
         assert bitmap.test(0)
+
+
+def test_overlapping_load_preserves_indices(
+    adapter: FSL2Adapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys = [_key(bytes([i])) for i in range(11)]
+    paths = [adapter._key_to_path(key) for key in keys]
+    buffers = [_Buf(bytes(_SIZE)) for _ in keys]
+    released = threading.Event()
+
+    def read(path: Path, dst: memoryview) -> int:
+        i = paths.index(path)
+        if i == 0:
+            assert released.wait(timeout=2)
+        if i == 1:
+            released.set()
+        if i == 2:
+            raise FileNotFoundError
+        if i == 3:
+            return _SIZE - 1
+        if i == 4:
+            raise OSError(errno.EIO, "read error")
+        dst[:] = bytes([i + 1]) * _SIZE
+        return _SIZE
+
+    monkeypatch.setattr(adapter, "_read_with_odirect", read)
+    task = adapter.submit_load_task(keys, cast("list[MemoryObj]", buffers))
+    bitmap = _wait(lambda: adapter.query_load_result(task), "load")
+    assert bitmap.get_indices_list() == [0, 1, 5, 6, 7, 8, 9, 10]
+    for i in bitmap.get_indices_list():
+        assert buffers[i].byte_array == bytes([i + 1]) * _SIZE

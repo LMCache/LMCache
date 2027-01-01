@@ -24,6 +24,7 @@ except ImportError:
 import torch
 
 # First Party
+from lmcache.integration.vllm.experimental.prefix_policy import PrefixRoute
 from lmcache.integration.vllm.utils import (
     apply_lora_tag,
     apply_mm_hashes_to_token_ids,
@@ -106,6 +107,9 @@ class LMCacheMPRequestTracker:
 
     # Whether a STORE was sent to the workers since this tracker was created.
     store_scheduled: bool = False
+
+    # Frozen at admission. Continuation blocks inherit this restriction.
+    prefix_route: PrefixRoute = PrefixRoute.DENSE
 
     # Staging load operation -- save vllm and lmcache hit tokens during lookup
     num_vllm_hit_tokens: int = 0

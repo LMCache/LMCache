@@ -836,7 +836,9 @@ class FSL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        for i, key in enumerate(keys):
+
+        async def load_one(i: int) -> None:
+            key = keys[i]
             file_path = self._key_to_path(key)
             try:
                 dst_buf: Union[bytes, memoryview] = objects[i].byte_array
@@ -865,7 +867,7 @@ class FSL2Adapter(L2AdapterInterface):
                             file_path.name,
                             num_read,
                         )
-                    continue
+                    return
 
                 # Standard async path with optional
                 # read-ahead
@@ -893,11 +895,11 @@ class FSL2Adapter(L2AdapterInterface):
                             expected,
                             num_read,
                         )
-                        continue
+                        return
                     if self._use_crc32 and not await self._loop.run_in_executor(
                         None, self._crc32_matches, file_path, dst_buf
                     ):
-                        continue
+                        return
 
                     bitmap.set(i)
                     logger.debug(
@@ -906,13 +908,25 @@ class FSL2Adapter(L2AdapterInterface):
                         num_read,
                     )
             except FileNotFoundError:
-                continue
+                return
             except Exception:
                 logger.exception(
                     "FSL2Adapter failed to load %s",
                     file_path,
                 )
-                continue
+                return
+
+        # The caller reserves a separate destination for each key. Keep
+        # direct reads in flight without queuing the whole request on the
+        # shared executor. Only the event loop updates the result bitmap.
+        if self._use_odirect and len(keys) > 1:
+            width = 8
+            for start in range(0, len(keys), width):
+                batch = range(start, min(start + width, len(keys)))
+                await asyncio.gather(*(load_one(i) for i in batch))
+        else:
+            for i in range(len(keys)):
+                await load_one(i)
 
         loaded_keys = [keys[i] for i in bitmap.get_indices_list()]
         if loaded_keys:
