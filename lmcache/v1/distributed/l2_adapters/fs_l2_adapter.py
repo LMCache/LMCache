@@ -284,17 +284,28 @@ class FSL2Adapter(L2AdapterInterface):
         self._base_path = Path(base)
         self._base_path.mkdir(parents=True, exist_ok=True)
 
-        # Temp-file strategy aligned with FSConnector:
-        # if relative_tmp_dir is set, write to a sub-dir;
-        # otherwise fall back to a .tmp suffix.
+        # Temp-file strategy aligned with FSConnector, the native connector and
+        # fsck: if relative_tmp_dir names a sub-directory, write staging files
+        # there; otherwise fall back to a .tmp suffix next to the final file.
+        # An empty value means "not configured" in both of the other readers --
+        # the C++ connector tests `!relative_tmp_dir.empty()` and
+        # fs_integrity.fsck tests `if tmp_dir:` -- so it must mean that here too.
+        # Read as a directory it made the staging path equal the final path,
+        # which drops the atomic rename: a partial file becomes visible at the
+        # committed name, a load misses on the short read, and the next store
+        # skips the key because the path already exists.
         self._relative_tmp_dir: Optional[Path] = None
-        if config.relative_tmp_dir is not None:
-            self._relative_tmp_dir = Path(config.relative_tmp_dir)
-            if (
-                self._relative_tmp_dir.is_absolute()
-                or ".." in self._relative_tmp_dir.parts
-            ):
+        if config.relative_tmp_dir:
+            relative_tmp_dir = Path(config.relative_tmp_dir)
+            if relative_tmp_dir.is_absolute() or ".." in relative_tmp_dir.parts:
                 raise ValueError("Invalid relative_tmp_dir: " + config.relative_tmp_dir)
+            if not relative_tmp_dir.parts:
+                # "." and "./" name base_path itself, which is not a staging dir.
+                raise ValueError(
+                    "Invalid relative_tmp_dir: must name a sub-directory of "
+                    "base_path, not base_path itself: " + config.relative_tmp_dir
+                )
+            self._relative_tmp_dir = relative_tmp_dir
             (self._base_path / self._relative_tmp_dir).mkdir(
                 parents=False, exist_ok=True
             )
