@@ -16,6 +16,7 @@ from __future__ import annotations
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from typing import TYPE_CHECKING, Literal, cast
 import threading
 
@@ -533,6 +534,13 @@ class KeyDirectory(
         insertion order and is not stable across mutations, so pages of
         a changing directory may skip or repeat keys.
 
+        Without a filter (``tier`` is ``all``, ``instance_id`` and
+        ``backend`` are empty) the call skips ``offset`` keys and reads
+        only the requested page, so a caller that wants the key count
+        alone can ask for ``limit=1``. With a filter it visits every
+        record while it holds the directory lock, which blocks lookups
+        and ingest for the whole scan.
+
         Args:
             tier: Keep placements on this tier (``all`` keeps every tier).
             instance_id: Keep placements reported by this instance
@@ -555,9 +563,21 @@ class KeyDirectory(
             raise ValueError(f"offset must be >= 0 (got {offset})")
         if limit < 0:
             raise ValueError(f"limit must be >= 0 (got {limit})")
+        page: dict[ObjectKey, list[Placement]] = {}
+        if tier == Tier.ALL and not instance_id and not backend:
+            # Every record holds at least one placement, so without a
+            # filter every key matches: the count is the directory size
+            # and only the page's records are read under the lock.
+            with self._lock:
+                total = len(self._directory)
+                if offset < total:
+                    for key, record in islice(
+                        self._directory.items(), offset, offset + limit
+                    ):
+                        page[key] = list(record.placements)
+            return total, page
         with self._lock:
             total = 0
-            page: dict[ObjectKey, list[Placement]] = {}
             for key, record in self._directory.items():
                 placements = [
                     p

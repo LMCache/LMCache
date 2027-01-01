@@ -251,7 +251,9 @@ matching placements, recency, `access_count`, and `num_tokens` — a
 cheap indicator of whether the chunk's tokens are known. Full token ids
 are deliberately not inlined (a page repeats each chunk across its
 ranks/groups; fetch content via `/directory/lookup` for exactly the keys
-that need it).
+that need it). Without a filter, `total` is the directory size and the
+call reads only the requested page, so `limit=1` is a cheap key count.
+With a filter, the call scans every record under the directory lock.
 - `GET /directory/stats` — key/placement counts, per-tier placement counts and
 reported logical bytes, per-instance L1 key counts (the fencing index), and the
 blend-index counts; per-key L2 detail lives on the keys listing endpoint.

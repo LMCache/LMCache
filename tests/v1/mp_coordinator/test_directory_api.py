@@ -425,6 +425,16 @@ def test_list_keys_endpoint_filters_and_paginates():
         assert page["total"] == 2
         assert len(page["keys"]) == 1
 
+        count_only = client.get(
+            "/directory/keys", params={"offset": 0, "limit": 1}
+        ).json()
+        assert count_only["total"] == 2
+        assert [row["key"]["chunk_hash_hex"] for row in count_only["keys"]] == ["aa"]
+        assert count_only["keys"][0] == by_hash["aa"]
+
+        past_end = client.get("/directory/keys", params={"offset": 5}).json()
+        assert past_end == {"total": 2, "keys": []}
+
         assert client.get("/directory/keys", params={"offset": -1}).status_code == 422
 
 

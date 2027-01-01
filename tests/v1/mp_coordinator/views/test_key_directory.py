@@ -6,6 +6,7 @@ comparison) is the gate's job -- see ``test_event_gate.py``."""
 
 # Standard
 from dataclasses import FrozenInstanceError
+from typing import Any
 
 # Third Party
 import numpy as np
@@ -487,6 +488,118 @@ def test_list_keys_paginates_with_stable_total():
     assert len(first) == 2
     assert len(rest) == 1
     assert set(first) | set(rest) == {_key(1), _key(2), _key(3)}
+
+
+def _listing_directory() -> KeyDirectory:
+    """Five keys stored in order 1..5; key 2 is deleted and key 4 is
+    fenced away, so keys 1, 3, 5 remain. Key 1 holds an L1 and an L2
+    placement, key 3 an L1 from node-a, key 5 an L1 from node-c."""
+    directory = KeyDirectory()
+    directory.consume(_batch(seq=1, keys=[_key(1), _key(2), _key(3)]))
+    directory.consume(_batch(instance_id="node-b", seq=1, keys=[_key(4)]))
+    directory.consume(_batch(instance_id="node-c", seq=1, keys=[_key(5)]))
+    directory.consume(_batch(seq=2, tier=Tier.L2, backend="fs", keys=[_key(1)]))
+    directory.consume(_batch(seq=3, event_type=CacheEventType.DELETE, keys=[_key(2)]))
+    directory.fence_instance("node-b")
+    return directory
+
+
+@pytest.mark.parametrize(
+    ("offset", "limit", "expected_hashes"),
+    [
+        (0, 1000, [1, 3, 5]),
+        (0, 1, [1]),
+        (1, 1, [3]),
+        (1, 5, [3, 5]),
+        (2, 1, [5]),
+        (0, 0, []),
+        (2, 0, []),
+        (3, 1, []),
+        (100, 10, []),
+    ],
+)
+def test_list_keys_without_filters_pages_every_key_in_insertion_order(
+    offset: int, limit: int, expected_hashes: list[int]
+):
+    directory = _listing_directory()
+
+    total, page = directory.list_keys(offset=offset, limit=limit)
+
+    assert total == directory.stats().num_keys == 3
+    assert list(page) == [_key(h) for h in expected_hashes]
+    for key, placements in page.items():
+        # Unfiltered rows carry every placement of the key.
+        assert (
+            sorted(placements, key=lambda p: (p.instance_id, p.tier.value, p.backend))
+            == (directory.lookup([key])[0])
+        )
+    if _key(1) in page:
+        assert [(p.tier, p.backend) for p in page[_key(1)]] == [
+            (Tier.L1, "dram"),
+            (Tier.L2, "fs"),
+        ]
+
+
+def test_list_keys_on_empty_directory():
+    directory = KeyDirectory()
+
+    assert directory.list_keys() == (0, {})
+    assert directory.list_keys(offset=0, limit=1) == (0, {})
+    assert directory.list_keys(offset=5, limit=1) == (0, {})
+    assert directory.list_keys(tier=Tier.L1) == (0, {})
+
+
+@pytest.mark.parametrize(
+    ("filters", "offset", "limit", "expected_total", "expected_hashes"),
+    [
+        ({"tier": Tier.L1}, 0, 1000, 3, [1, 3, 5]),
+        ({"tier": Tier.L1}, 1, 1, 3, [3]),
+        ({"tier": Tier.L1}, 3, 1, 3, []),
+        ({"tier": Tier.L1}, 0, 0, 3, []),
+        ({"tier": Tier.L2}, 0, 1, 1, [1]),
+        ({"instance_id": "node-a"}, 1, 1000, 2, [3]),
+        ({"instance_id": "node-c"}, 0, 1, 1, [5]),
+        ({"instance_id": "node-b"}, 0, 1, 0, []),
+        ({"backend": "fs"}, 0, 1000, 1, [1]),
+        ({"backend": "dram"}, 2, 1, 3, [5]),
+        ({"tier": Tier.L2, "instance_id": "node-c"}, 0, 1000, 0, []),
+    ],
+)
+def test_list_keys_with_filters_counts_and_pages_matching_keys(
+    filters: dict[str, Any],
+    offset: int,
+    limit: int,
+    expected_total: int,
+    expected_hashes: list[int],
+):
+    directory = _listing_directory()
+
+    total, page = directory.list_keys(offset=offset, limit=limit, **filters)
+
+    assert total == expected_total
+    assert list(page) == [_key(h) for h in expected_hashes]
+    for placements in page.values():
+        assert placements
+        assert all(
+            p.tier == filters.get("tier", p.tier)
+            and p.instance_id == filters.get("instance_id", p.instance_id)
+            and p.backend == filters.get("backend", p.backend)
+            for p in placements
+        )
+
+
+def test_list_keys_page_is_a_copy_of_directory_state():
+    directory = _listing_directory()
+    _, page = directory.list_keys()
+
+    # Neither side sees the other's later changes.
+    directory.consume(_batch(seq=4, tier=Tier.L2, backend="s3", keys=[_key(3)]))
+    page[_key(1)].clear()
+
+    assert len(page[_key(3)]) == 1
+    _, fresh = directory.list_keys()
+    assert len(fresh[_key(1)]) == 2
+    assert len(fresh[_key(3)]) == 2
 
 
 def test_list_keys_rejects_negative_paging():
