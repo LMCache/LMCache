@@ -9,7 +9,8 @@ The command exercises the full store / retrieve data path:
 
     For each request:
       1. LOOKUP   — submit prefix lookup (void reply)
-      2. QUERY_PREFETCH_STATUS — poll by request_id until done
+      2. WAIT_PREFETCH_STATUS — block by request_id until done, or report
+         a timeout once the deadline passes
       3. RETRIEVE — for the hit portion (if any)
       4. STORE    — for the miss portion
       5. CHECKSUM — verify retrieved chunks in reader buffers
