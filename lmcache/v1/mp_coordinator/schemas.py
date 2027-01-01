@@ -556,7 +556,8 @@ class DirectoryKeyPlacements(BaseModel):
         key: The resolved key, echoed back.
         placements: Known placements; empty when the directory knows
             nothing about the key.
-        token_ids: The chunk's token ids; empty when unknown.
+        token_ids: The chunk's token ids; empty when unknown, and always
+            empty in a reply to the tokens form of ``/directory/lookup``.
         access_count: ``ACCESS`` entries applied to the key since its
             creation.
     """

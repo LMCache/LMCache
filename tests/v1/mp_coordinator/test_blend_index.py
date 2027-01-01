@@ -598,7 +598,7 @@ def test_chunk_with_unreported_offset_is_not_fragment_matchable():
     )
 
     # Content known, but with no position it cannot be indexed.
-    assert directory.get_token_ids([_key(1).chunk_hash]) == [(10, 11, 12, 13)]
+    assert directory.get_token_ids([_key(1).chunk_hash]) == [[10, 11, 12, 13]]
     assert directory.blend_stats().num_chunks == 0
     assert (
         directory.blend_match(np.asarray([10, 11, 12, 13], dtype=np.uint64), DIR_NS)
@@ -634,7 +634,7 @@ def test_blend_lookup_is_off_until_enabled():
         == []
     )
     # The token binding itself is still recorded for introspection.
-    assert directory.get_token_ids([_key(1).chunk_hash]) == [(10, 11, 12, 13)]
+    assert directory.get_token_ids([_key(1).chunk_hash]) == [[10, 11, 12, 13]]
 
 
 def test_enabling_does_not_retroactively_index_earlier_stores():

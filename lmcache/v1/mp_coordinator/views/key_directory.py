@@ -451,23 +451,27 @@ class KeyDirectory(
             == key
         ]
 
-    def get_token_ids(self, chunk_hashes: list[bytes]) -> list[tuple[int, ...]]:
+    def get_token_ids(self, chunk_hashes: list[bytes]) -> list[list[int]]:
         """Return the known token ids for each requested chunk hash.
 
         Args:
             chunk_hashes: ``ObjectKey.chunk_hash`` values to look up.
 
         Returns:
-            One token-id tuple per hash, in request order — empty for
-            unknown chunks.
+            One new token-id list per hash, in request order — empty for
+            unknown chunks. The caller owns the lists.
         """
         with self._lock:
-            return [
-                tuple(binding.token_ids.tolist())
+            # Only read the array references here. A binding's array is
+            # read-only and is replaced, never changed in place, so the
+            # per-token conversion below is safe without the lock.
+            arrays = [
+                binding.token_ids
                 if (binding := self._token_bindings.get(chunk_hash)) is not None
-                else ()
+                else None
                 for chunk_hash in chunk_hashes
             ]
+        return [array.tolist() if array is not None else [] for array in arrays]
 
     def get_access_counts(self, keys: list[ObjectKey]) -> list[int]:
         """Return the number of ``ACCESS`` entries applied to each key.

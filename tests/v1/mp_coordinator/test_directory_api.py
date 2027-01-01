@@ -197,6 +197,26 @@ def test_lookup_tokens_roundtrip():
         assert placement["size_bytes"] == 64
 
 
+def test_lookup_tokens_form_omits_token_ids_and_keys_form_returns_them():
+    """The tokens form does not send back the token ids the caller sent: a
+    128k-token prompt would get them all back as a megabyte of JSON. The keys
+    form still returns them, since a chunk hash cannot be turned back into
+    tokens."""
+    body = _lookup_tokens_body(256)
+    with _client() as client:
+        key = client.post("/directory/lookup", json=body).json()["results"][0]["key"]
+        entry = {"key": key, "size_bytes": 64, "token_ids": body["token_ids"]}
+        _post_events(client, [_batch(entries=[entry])])
+
+        [by_tokens] = client.post("/directory/lookup", json=body).json()["results"]
+        [by_keys] = _lookup(client, [key])["results"]
+
+    assert by_tokens["placements"]
+    assert by_tokens["token_ids"] == []
+    assert by_keys["placements"] == by_tokens["placements"]
+    assert by_keys["token_ids"] == body["token_ids"]
+
+
 def test_lookup_tokens_selects_only_the_requested_tags():
     tags = {"adapter": "A"}
     with _client() as client:
@@ -264,7 +284,7 @@ def test_store_entry_with_tokens_populates_bindings():
         assert data == {"applied": 1, "duplicates": 0, "stale": 0}
 
         key_directory = client.app.state.ctx.views.get(KeyDirectory)
-        assert key_directory.get_token_ids([bytes.fromhex("aa")]) == [(1, 2, 3)]
+        assert key_directory.get_token_ids([bytes.fromhex("aa")]) == [[1, 2, 3]]
 
 
 def test_lookup_returns_the_chunks_token_ids():
