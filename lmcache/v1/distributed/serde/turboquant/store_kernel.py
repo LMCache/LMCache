@@ -381,8 +381,19 @@ def triton_turboquant_store(
 
     # ── FP8 PATH: in-kernel FP8 cast + scatter via fp8 kernel ──
     if key_fp8:
-        k_flat = key.reshape(NH, D).contiguous()
-        v_flat = value.reshape(NH, D).contiguous()
+        # Triton's in-kernel FP8 cast only accepts fp16/bf16/fp32 across
+        # SM80+ (float8_e4m3fn on SM80/SM86, float8_e5m2, and float64 fail
+        # compilation); promote other floating-point dtypes to fp32 first.
+        k_flat = (
+            key.reshape(NH, D).contiguous()
+            if key.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            else key.float().reshape(NH, D).contiguous()
+        )
+        v_flat = (
+            value.reshape(NH, D).contiguous()
+            if value.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            else value.float().reshape(NH, D).contiguous()
+        )
 
         fp8_e4b15 = _use_fp8_e4b15(key.device.index or 0)
 
