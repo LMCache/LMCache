@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """
-Unit tests for store policy interface, DefaultStorePolicy and P2PStorePolicy.
+Unit tests for store policy interface, DefaultStorePolicy, P2PStorePolicy and
+NoWriteL2StorePolicy.
 
 Tests are written against the StorePolicy contract defined in store_policy.py.
 """
@@ -18,11 +19,13 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
+from lmcache.v1.distributed.config import parse_args
 from lmcache.v1.distributed.internal_api import L1ManagerInterface
 from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
 from lmcache.v1.distributed.l2_adapters.p2p_l2_adapter import P2PL2AdapterConfig
 from lmcache.v1.distributed.storage_controllers.store_policy import (
     DefaultStorePolicy,
+    NoWriteL2StorePolicy,
     create_store_policy,
 )
 from lmcache.v1.distributed.storage_controllers.utils import L2AdapterDescriptor
@@ -262,3 +265,39 @@ class TestP2PStorePolicyDeletions:
         result = policy.select_l1_deletions(keys, adapter)
 
         assert result == (keys if deleted else [])
+
+
+# =============================================================================
+# NoWriteL2StorePolicy Tests
+# =============================================================================
+
+
+class TestNoWriteL2StorePolicy:
+    """The ``no_write_l2`` policy writes nothing to L2 and keeps L1."""
+
+    def test_registered_under_no_write_l2(self):
+        policy = create_store_policy("no_write_l2", [])
+
+        assert isinstance(policy, NoWriteL2StorePolicy)
+
+    def test_stores_and_deletes_nothing_at_write_time(self):
+        policy = create_store_policy("no_write_l2", [])
+        keys = [make_object_key(i) for i in range(3)]
+        adapters = [make_descriptor(0), make_descriptor(1)]
+
+        assert policy.select_store_targets(keys, adapters) == {}
+        assert policy.select_l1_deletions(keys, adapters[0]) == []
+
+    def test_selected_by_the_command_line(self):
+        config = parse_args(
+            [
+                "--l1-size-gb",
+                "1",
+                "--eviction-policy",
+                "LRU",
+                "--l2-store-policy",
+                "no_write_l2",
+            ]
+        )
+
+        assert config.store_policy == "no_write_l2"

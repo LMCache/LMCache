@@ -46,6 +46,7 @@ that controller's loop thread, so a policy may keep plain (unlocked) state.
 | `default` | `DefaultStorePolicy` | every key to every adapter | none |
 | `skip_l1` | `BufferOnlyStorePolicy` | every key to every adapter | every key, after any successful store |
 | `p2p` | `P2PStorePolicy` | see below | keys stored into a peer |
+| `no_write_l2` | `NoWriteL2StorePolicy` | none | none |
 
 Select one with `--l2-store-policy`. A new policy is a module in
 `storage_controllers/` that calls `register_store_policy(name, cls)` at
