@@ -36,14 +36,15 @@ _ELEMENT_SIZE_TO_DTYPE: dict[int, torch.dtype] = {
 
 
 def _reinterpret_same_width(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
-    """View a 1-byte *src* as *dst*'s 1-byte dtype.
+    """View a same-width *src* as *dst*'s dtype.
 
-    Staging tensors may be ``float8_e4m3fn`` while engine pages are ``uint8``;
+    Engine pages and staging tensors may carry different dtypes of the same
+    width, such as ``uint8``/``float8_e4m3fn`` or ``float16``/``bfloat16``;
     ``index_copy_`` rejects the mismatch and ``copy_`` may convert (or, on
-    some backends, bit-reinterpret) the packed bytes (LMCache/LMCache#6617).
-    Only 1-byte dtypes are reinterpreted; wider dtypes are returned unchanged
-    so a real ``float16``/``bfloat16`` mismatch is left to the exact
-    ``shape_desc.dtype`` contract instead of being silently reinterpreted.
+    some backends, bit-reinterpret) the KV bytes (LMCache/LMCache#6617).
+    Equal-width dtypes are treated as raw bytes; different-width dtypes are
+    left unchanged so the existing downstream ``copy_``/``index_copy_``
+    behavior is preserved.
     Every call site passes a view whose last dim has stride 1
     (``reshape``/``permute`` of a contiguous buffer, or a last-dim slice), so
     this ``view`` stays zero-copy.
@@ -53,13 +54,13 @@ def _reinterpret_same_width(src: torch.Tensor, dst: torch.Tensor) -> torch.Tenso
         dst: Destination tensor; only ``dtype`` is used.
 
     Returns:
-        *src* viewed as ``dst.dtype`` when both are 1-byte and differ,
-        otherwise *src* unchanged.
+        *src* viewed as ``dst.dtype`` when both have the same element size and
+        differ, otherwise *src* unchanged.
 
     Raises:
         RuntimeError: If *src* cannot be viewed with *dst*'s dtype.
     """
-    if src.dtype == dst.dtype or src.element_size() != 1 or dst.element_size() != 1:
+    if src.dtype == dst.dtype or src.element_size() != dst.element_size():
         return src
     return src.view(dst.dtype)
 
