@@ -184,24 +184,44 @@ class MPServerConfig:
     server_modules: list[ExtServerModuleSpec] = field(default_factory=list)
     """Out-of-tree ``DiscoverableModule`` classes to import explicitly."""
 
+    persist_unfull_chunks: bool = False
+    """Back the unfull-chunk L1 with a local disk cache."""
+
+    unfull_chunk_dir: str = ""
+    """Dedicated directory for persisted MP tails. Unused unless enabled."""
+
+    unfull_chunk_max_bytes: int = 1 << 30
+    """Disk budget for committed tail files, including headers."""
+
+    unfull_chunk_ttl_seconds: float = 0
+    """Disk idle lifetime in seconds. Zero disables expiry."""
+
     @property
     def enable_dedup_content(self) -> bool:
         """Deprecated alias of :attr:`enable_dedup_content_fingerprint`."""
         return self.enable_dedup_content_fingerprint
 
     def __post_init__(self) -> None:
-        """Validate the chunk size and worker-reaping timeouts.
+        """Validate chunk size, optional disk storage and worker-reaping timeouts.
 
         Raises:
             ValueError: If the chunk size is not positive, a timeout is
                 non-finite, the reap timeout is negative or a non-zero value
                 below the 30 s floor, the registration grace is below the
-                reap timeout, or gdr is combined with the sync gRPC server.
+                reap timeout, gdr is combined with the sync gRPC server,
+                or tail persistence lacks a directory or a compatible transfer mode.
         """
         reap = self.worker_reap_timeout_seconds
         grace = self.worker_registration_grace_seconds
         if self.chunk_size < 1:
             raise ValueError(f"chunk size must be positive; got {self.chunk_size}")
+        if self.persist_unfull_chunks:
+            if not self.unfull_chunk_dir:
+                raise ValueError("--persist-unfull-chunks requires --unfull-chunk-dir")
+            if self.supported_transfer_mode == "engine_driven":
+                raise ValueError(
+                    "--persist-unfull-chunks requires LMCache-driven transfer"
+                )
         if self.grpc_server_workers < 1:
             raise ValueError(
                 f"grpc server workers must be >= 1; got {self.grpc_server_workers}"
@@ -481,6 +501,29 @@ def add_mp_server_args(
         "Default is 256.",
     )
     mp_group.add_argument(
+        "--persist-unfull-chunks",
+        action="store_true",
+        help="Persist MP tails on local disk. Requires --unfull-chunk-dir "
+        "and a positive --unfull-chunk-l1-size-gb. Off by default.",
+    )
+    mp_group.add_argument(
+        "--unfull-chunk-dir",
+        default="",
+        help="Dedicated local directory for persisted unfull chunks.",
+    )
+    mp_group.add_argument(
+        "--unfull-chunk-max-bytes",
+        type=int,
+        default=MPServerConfig.unfull_chunk_max_bytes,
+        help="LRU disk budget for persisted tails including headers (default 1 GiB).",
+    )
+    mp_group.add_argument(
+        "--unfull-chunk-ttl-seconds",
+        type=float,
+        default=0,
+        help="Expire idle tails on disk after this many seconds (default 0, disabled).",
+    )
+    mp_group.add_argument(
         "--null-block-id",
         type=int,
         default=0,
@@ -729,6 +772,10 @@ def parse_args_to_mp_server_config(
         host=args.host,
         port=args.port,
         chunk_size=args.chunk_size,
+        persist_unfull_chunks=args.persist_unfull_chunks,
+        unfull_chunk_dir=args.unfull_chunk_dir,
+        unfull_chunk_max_bytes=args.unfull_chunk_max_bytes,
+        unfull_chunk_ttl_seconds=args.unfull_chunk_ttl_seconds,
         null_block_id=args.null_block_id,
         max_workers=base,
         max_gpu_workers=max_gpu,
