@@ -93,6 +93,19 @@ def test_main_rejects_unknown_flag() -> None:
         _serve(["--not-a-flag"])
 
 
+def test_main_applies_allowed_peer_host_flags() -> None:
+    _, config, _ = _serve(
+        [
+            "--allowed-peer-host",
+            "10.0.0.1",
+            "--allowed-peer-host",
+            "peer-1.internal",
+        ]
+    )
+
+    assert config.allowed_peer_hosts == ("10.0.0.1", "peer-1.internal")
+
+
 def test_main_selects_kafka_event_source() -> None:
     _, config, _ = _serve(
         [

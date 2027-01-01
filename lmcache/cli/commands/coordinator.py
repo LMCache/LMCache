@@ -292,6 +292,18 @@ class CoordinatorCommand(BaseCommand):
                 "/healthz. Cannot be combined with --public-endpoint."
             ),
         )
+        parser.add_argument(
+            "--allowed-peer-host",
+            dest="allowed_peer_host",
+            action="append",
+            default=None,
+            metavar="HOST",
+            help=(
+                "Optional peer-host allowlist for POST /instances. Repeat for "
+                "several hosts. When configured, both ip and the hostname of "
+                "any non-empty p2p_advertised_url must be listed."
+            ),
+        )
 
     def execute(self, args: argparse.Namespace) -> None:
         """Build the coordinator config and serve the app with uvicorn.
@@ -374,6 +386,9 @@ class CoordinatorCommand(BaseCommand):
         public_endpoints = _resolve_public_endpoints(args)
         if public_endpoints is not None:
             fields["public_endpoints"] = public_endpoints
+        allowed_peer_hosts = tuple(getattr(args, "allowed_peer_host", None) or ())
+        if allowed_peer_hosts:
+            fields["allowed_peer_hosts"] = allowed_peer_hosts
         extra_config = _parse_extra_config(args.extra_config)
         if extra_config is not None:
             fields["extra_config"] = extra_config

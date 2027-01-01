@@ -9,10 +9,63 @@ defaults below.
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import ipaddress
 
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS
 from lmcache.v1.multiprocess.config import DEFAULT_KAFKA_CACHE_EVENT_TOPIC
+
+URL_HOST_DELIMITERS = frozenset("/\\:?#@[]")
+
+
+def validate_peer_host(value: str, *, field_name: str = "host") -> str:
+    """Validate a bare IP address or resolver host name without URL syntax.
+
+    Args:
+        value: A bare IPv4 address, IPv6 address, or resolver host name.
+        field_name: Name included in ``ValueError`` messages.
+
+    Returns:
+        The unchanged address after validation.
+
+    Raises:
+        ValueError: If ``value`` is empty/whitespace or contains URL delimiters
+            or control characters.
+    """
+    if not value or not value.strip():
+        raise ValueError(f"{field_name} must be non-empty")
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        if any(
+            char in URL_HOST_DELIMITERS
+            or char.isspace()
+            or ord(char) < 0x20
+            or ord(char) == 0x7F
+            for char in value
+        ):
+            raise ValueError(
+                f"{field_name} must be a bare IP address or host name without URL "
+                "delimiters"
+            ) from None
+    return value
+
+
+def normalize_peer_host(value: str) -> str:
+    """Normalize an IP address or hostname for allowlist comparison.
+
+    Args:
+        value: Bare IP address or hostname.
+
+    Returns:
+        Compressed lowercase IP representation for IPs, or stripped lowercase
+        hostname otherwise.
+    """
+    stripped = value.strip()
+    try:
+        return ipaddress.ip_address(stripped).compressed.lower()
+    except ValueError:
+        return stripped.lower()
 
 
 @dataclass(frozen=True)
@@ -129,6 +182,10 @@ class MPCoordinatorConfig:
             does not affect it.
         http_access_log: Whether the HTTP server logs one line per request,
             including heartbeats and polled endpoints.
+        allowed_peer_hosts: Optional allowlist of bare IP addresses or hostnames
+            permitted to register via ``POST /instances`` (checked against both
+            ``ip`` and any non-empty ``p2p_advertised_url`` hostname). An empty
+            tuple (the default) preserves unrestricted registration.
     """
 
     host: str = "127.0.0.1"
@@ -146,6 +203,7 @@ class MPCoordinatorConfig:
     checkpoint_interval: float = 60.0
     metadata_path: str = ""
     public_endpoints: tuple[str, ...] | None = None
+    allowed_peer_hosts: tuple[str, ...] = ()
     extra_config: Mapping[str, object] = field(default_factory=dict)
     timeout_keep_alive: int = 10
     metrics_enabled: bool = True
@@ -196,3 +254,5 @@ class MPCoordinatorConfig:
                     f"public endpoint {endpoint!r} must be an absolute path "
                     "starting with '/'"
                 )
+        for peer_host in self.allowed_peer_hosts:
+            validate_peer_host(peer_host, field_name="allowed_peer_hosts entry")

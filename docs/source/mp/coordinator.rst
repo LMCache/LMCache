@@ -116,6 +116,13 @@ keeps the default below.
      - off
      - Require a valid API key for every HTTP path, including ``/healthz``.
        Cannot be combined with ``--public-endpoint``.
+   * - ``--allowed-peer-host HOST``
+     - *(empty)*
+     - Optional peer-host allowlist for ``POST /instances``. Repeat the flag
+       for several bare IPs or hostnames. When unset, any valid host can
+       register; when configured, both ``ip`` and the hostname of any
+       non-empty ``p2p_advertised_url`` must appear in the allowlist or
+       registration is rejected with HTTP ``403``.
    * - ``--extra-config``
      - (empty)
      - JSON object of settings the core flags do not name, read by whichever
