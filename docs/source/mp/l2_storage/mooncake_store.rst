@@ -58,6 +58,13 @@ list:
     MOONCAKE_LIB_DIR="/path/to/mooncake/lib;/path/to/dependency/lib" \
     python -m pip install -e . --no-build-isolation --verbose
 
+For a source-built SDK, inspect its ``compile_commands.json`` entry for
+``real_client.cpp`` to identify the include directories and compiler definitions
+used by that build. Pass matching ``-D`` definitions through ``CPPFLAGS`` when
+building LMCache: options such as ``WITH_METRICS`` and ``USE_URING`` can affect
+types exposed by the SDK headers. Do not reuse a flag list from a different SDK
+build.
+
 **Troubleshooting extension loading:**
 
 Before starting a server, check the extension in the same Python environment:
@@ -77,7 +84,9 @@ Before starting a server, check the extension in the same Python environment:
 - ``undefined symbol``: check that the loaded Mooncake libraries match the headers,
   ABI-affecting compiler definitions and dependency versions used to build the
   extension. Rebuild against the matching SDK; adding include paths alone does not
-  repair a binary mismatch.
+  repair a binary mismatch. Also check that the SDK's shared libraries link their
+  own dependencies: unresolved symbols from a static dependency can survive the
+  SDK build and only surface when Python imports the extension.
 
 The adapter's startup error includes the original import failure and preserves it
 as the chained exception, so a missing module can be distinguished from a dynamic
