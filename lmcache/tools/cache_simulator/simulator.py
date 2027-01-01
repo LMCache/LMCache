@@ -127,6 +127,13 @@ def load_lookup_events(
     -------
     list[dict]
         Events sorted by ``timestamp`` ascending.
+
+    Raises
+    ------
+    ValueError
+        If a record with an explicit ``timestamp`` has a non-numeric or
+        non-finite value.  Records without ``timestamp`` default to 0 when
+        sorted.
     """
     all_events: list[dict[str, Any]] = []
 
@@ -161,6 +168,22 @@ def load_lookup_events(
                             continue
                         if model is not None and event.get("model_name") != model:
                             continue
+                        if "timestamp" in event:
+                            timestamp = event["timestamp"]
+                            valid = not isinstance(timestamp, bool) and isinstance(
+                                timestamp, (int, float)
+                            )
+                            if valid:
+                                try:
+                                    valid = math.isfinite(timestamp)
+                                except OverflowError:
+                                    # JSON ints beyond the float range.
+                                    valid = False
+                            if not valid:
+                                raise ValueError(
+                                    f"{f}:{lineno}: invalid timestamp "
+                                    f"{timestamp!r}: expected a finite number"
+                                )
                         all_events.append(event)
             except OSError as exc:
                 warnings.warn(
