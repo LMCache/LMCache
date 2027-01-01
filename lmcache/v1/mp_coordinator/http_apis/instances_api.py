@@ -131,10 +131,12 @@ async def list_instances(request: Request) -> Any:
     """List all registered mp servers.
 
     Returns:
-        ``{"instances": [ {instance_id, ip, http_port, ...}, ... ]}``.
+        ``{"instances": [ {lmcache_server_id, ip, http_port, ...}, ... ]}``;
+        each row repeats the id as ``instance_id``, its old name.
     """
     instances = [
         {
+            "lmcache_server_id": instance.instance_id,
             "instance_id": instance.instance_id,
             "ip": instance.ip,
             "http_port": instance.http_port,

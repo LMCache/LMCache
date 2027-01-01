@@ -467,7 +467,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         if target is None:
             raise HTTPException(
                 status_code=404,
-                detail=f"no MP server registered with instance_id={body.instance_id!r}",
+                detail=f"no MP server registered as {body.instance_id!r}",
             )
         optional_tags = (
             controller.resolve_token_delete_optional_tags(body.optional_tags_override)

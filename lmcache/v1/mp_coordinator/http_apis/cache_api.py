@@ -66,7 +66,7 @@ async def request_prefetch(body: PrefetchRequest, request: Request) -> PrefetchR
         prefetch.record_unknown_server()
         raise HTTPException(
             status_code=404,
-            detail=f"no MP server registered with instance_id={body.instance_id!r}",
+            detail=f"no MP server registered as {body.instance_id!r}",
         )
 
     try:
@@ -117,7 +117,7 @@ async def get_prefetch_status(
     if target is None:
         raise HTTPException(
             status_code=404,
-            detail=f"no MP server registered with instance_id={instance_id!r}",
+            detail=f"no MP server registered as {instance_id!r}",
         )
 
     try:

@@ -428,6 +428,13 @@ Each endpoint is documented below. Success is ``200`` unless noted, and
 ``{cache_salt}`` uses the ``_default`` sentinel for the empty salt. The wire
 types live in ``lmcache/v1/mp_coordinator/schemas.py``.
 
+.. note::
+
+   ``lmcache_server_id`` is the new name of an MP server's ``instance_id``, which
+   the server's own API uses for an engine worker. Request bodies and the
+   ``/directory/keys`` filter take either name and answer ``422`` when both are
+   sent with different values. Replies about one server carry both.
+
 .. tip::
 
    The read-only endpoints below can be read without ``curl`` and ``jq``.
