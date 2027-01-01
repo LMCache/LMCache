@@ -1468,7 +1468,21 @@ class UnifiedLMCacheMPConnector:
             self._lookups.pop(operation.request_id, None)
 
     def free_lookup_locks(self, request_id: str, start: int, end: int) -> None:
-        """Release one lookup-locked prefix range before retrieve submission."""
+        """Release one lookup-locked prefix range before retrieve submission.
+
+        Args:
+            request_id: Request that owns the lookup locks.
+            start: Inclusive token offset matching ``operation.lock_start``.
+            end: Exclusive token offset to release, clamped to the lookup's
+                ``total_hit_tokens``. Whole chunks in
+                ``[floor(start), floor(end))`` are unlocked on the server so
+                any chunk straddled by an earlier mid-chunk release is freed
+                once completed.
+
+        Raises:
+            RuntimeError: If the lookup has not completed or ``start`` does not
+                match ``operation.lock_start``.
+        """
         operation = self._lookups.get(request_id)
         if operation is None or not operation.locks_held:
             return
@@ -1483,13 +1497,15 @@ class UnifiedLMCacheMPConnector:
         if start >= end:
             return
 
-        # The server releases an unfull chunk at any unaligned end, and this
-        # lookup's chunk-aligned hit locked none: send whole chunks only. The
-        # chunk holding ``end`` stays locked for the retrieve.
+        # The server expects chunk-aligned [start, end) boundaries and treats
+        # an unaligned end as an unfull chunk this aligned lookup never locked.
+        # Floor both endpoints so any chunk straddled by an earlier mid-chunk
+        # release is unlocked on the first release that completes it.
+        release_start = start // self.chunk_size * self.chunk_size
         release_end = end // self.chunk_size * self.chunk_size
-        if self.is_lookup_leader and start < release_end:
+        if self.is_lookup_leader and release_start < release_end:
             key = self._create_key(
-                operation, start=start, end=release_end, worker_id=None
+                operation, start=release_start, end=release_end, worker_id=None
             )
             future = self._req_client.free_lookup_locks(key, self.kv_world_size)
             self._unlock_futures.setdefault(request_id, []).append(future)
