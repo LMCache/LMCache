@@ -58,8 +58,12 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             self.shm_name = kwargs.get("shm_name", None)
 
         self.size = size
+        # False: a pageable arena that no device pins.
+        self.pinned = kwargs.get("pinned", True)
 
-        segment_bytes = memory_management.pinned_pool_segment_bytes(size)
+        segment_bytes = (
+            memory_management.pinned_pool_segment_bytes(size) if self.pinned else None
+        )
         if use_paging and segment_bytes is not None:
             # Pages are laid out back to back, so one could lie across a
             # boundary between two host registrations.
@@ -69,7 +73,11 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             )
 
         self.buffer = memory_management._allocate_cpu_memory(
-            size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
+            size,
+            self.numa_mapping,
+            self.shm_name,
+            use_hugepages=use_hugepages,
+            pinned=self.pinned,
         )
 
         self._unregistered = False
@@ -270,6 +278,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 self.numa_mapping,
                 self.shm_name,
                 use_hugepages=self.use_hugepages,
+                pinned=self.pinned,
             )
             self._unregistered = True
 

@@ -361,8 +361,20 @@ class L1MemoryManagerConfig:
     mlock: bool = False
     """ mlock the L1 buffer so compaction cannot migrate it (ROCm and XPU). """
 
+    pin_for_device: bool = True
+    """ Pin the L1 buffer for host/device copies. False leaves it pageable,
+    for an L1 whose objects reach the device another way (NIC DMA). """
+
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
+
+        if not self.pin_for_device and (
+            self.use_lazy or self.shm_name or self.use_hugepages or self.devdax_path
+        ):
+            raise ValueError(
+                "An L1 that is not pinned for the device needs --no-l1-use-lazy "
+                "and no SHM, hugepages or Device-DAX"
+            )
 
         if self.devdax_path is not None:
             self.devdax_path = self.devdax_path.strip()
@@ -1126,6 +1138,16 @@ def add_storage_manager_args(
         help="Whether to use lazy loading for L1 memory. (Default is True)",
     )
     memory_group.add_argument(
+        "--l1-pin-for-device",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Pin the L1 memory for host/device copies (default). "
+            "--no-l1-pin-for-device leaves it pageable and allocates it all "
+            "at once; use it with --dram-l1-transfer-engine nic_dma."
+        ),
+    )
+    memory_group.add_argument(
         "--l1-init-size-gb",
         type=int,
         default=20,
@@ -1491,7 +1513,15 @@ def parse_args_to_config(
             raise
 
     devdax_offset = int(getattr(args, "l1_devdax_offset_gb", 0.0) * (1 << 30))
-    if shm_name is None:
+    if not getattr(args, "l1_pin_for_device", True):
+        memory_config = L1MemoryManagerConfig(
+            size_in_bytes=int(args.l1_size_gb * (1 << 30)),
+            use_lazy=False,
+            align_bytes=args.l1_align_bytes,
+            shm_name=shm_name or "",
+            pin_for_device=False,
+        )
+    elif shm_name is None:
         memory_config = L1MemoryManagerConfig(
             size_in_bytes=int(args.l1_size_gb * (1 << 30)),
             use_lazy=use_lazy,

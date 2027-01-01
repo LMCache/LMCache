@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import cache, wraps
 from typing import Any, Callable, Optional, Sequence, Tuple
 import ctypes
+import mmap
 import os
 import threading
 
@@ -106,11 +107,29 @@ class PinnedAllocFree:
         self.free_fn(ptr, *self.free_args)
 
 
+# Pageable arenas by address; the mapping is the allocation.
+_pageable_arenas: dict[int, mmap.mmap] = {}
+
+
+def _alloc_pageable_ptr(size: int) -> int:
+    """Map size bytes of anonymous memory that no device pins."""
+    arena = mmap.mmap(-1, size)
+    ptr = ctypes.addressof(ctypes.c_char.from_buffer(arena))
+    _pageable_arenas[ptr] = arena
+    return ptr
+
+
+def _free_pageable_ptr(ptr: int) -> None:
+    """Forget a pageable arena; it is unmapped once its views are gone."""
+    _pageable_arenas.pop(ptr, None)
+
+
 def _resolve_pinned_alloc_free(
     numa_mapping: Optional[NUMAMapping] = None,
     shm_name: Optional[str] = None,
     size: Optional[int] = None,
     use_hugepages: bool = False,
+    pinned: bool = True,
 ) -> PinnedAllocFree:
     """Resolve the alloc/free function pair based on memory type.
 
@@ -118,6 +137,13 @@ def _resolve_pinned_alloc_free(
         A PinnedAllocFree with the resolved functions and their extra
         arguments.  Call ``ptr = resolved.alloc()`` and ``resolved.free(ptr)``.
     """
+    if not pinned:
+        return PinnedAllocFree(
+            alloc_fn=_alloc_pageable_ptr,
+            alloc_args=(size,),
+            free_fn=_free_pageable_ptr,
+            free_args=(),
+        )
     if shm_name:
         if use_hugepages:
             raise ValueError("Hugepages are not supported with shared memory (shm)")
@@ -196,6 +222,7 @@ def _allocate_cpu_memory(
     numa_mapping: Optional[NUMAMapping] = None,
     shm_name: Optional[str] = None,
     use_hugepages: bool = False,
+    pinned: bool = True,
 ) -> torch.Tensor:
     if size == 0:
         return torch.empty(0, dtype=torch.uint8)
@@ -205,6 +232,7 @@ def _allocate_cpu_memory(
         shm_name,
         size,
         use_hugepages,
+        pinned,
     )
 
     try:
@@ -248,6 +276,7 @@ def _free_cpu_memory(
     numa_mapping: Optional[NUMAMapping] = None,
     shm_name: Optional[str] = None,
     use_hugepages: bool = False,
+    pinned: bool = True,
 ) -> None:
     if torch_dev.is_available():
         torch_dev.synchronize()
@@ -257,6 +286,7 @@ def _free_cpu_memory(
         shm_name,
         size,
         use_hugepages,
+        pinned,
     )
     resolved.free(buffer.data_ptr())
 
