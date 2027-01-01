@@ -4,6 +4,7 @@
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -57,6 +59,35 @@ std::filesystem::path make_temporary_path(
   candidate += ".tmp." + std::to_string(next_temporary_id.fetch_add(
                              1, std::memory_order_relaxed));
   return candidate;
+}
+
+// Logical block size of the disk holding `path`, or 0 if there is no such disk
+// (network and FUSE filesystems) or sysfs does not report it.
+size_t device_logical_block_size(const std::filesystem::path& path) {
+  struct stat info{};
+  if (::stat(path.c_str(), &info) != 0) return 0;
+  const std::string device = "/sys/dev/block/" +
+                             std::to_string(major(info.st_dev)) + ":" +
+                             std::to_string(minor(info.st_dev));
+  // A partition has no queue/ of its own; its parent disk does.
+  for (const char* queue : {"/queue", "/../queue"}) {
+    std::ifstream file(device + queue + "/logical_block_size");
+    size_t size = 0;
+    if (file >> size) return size;
+  }
+  return 0;
+}
+
+// Address and length alignment required of direct-I/O buffers under `path`.
+// f_bsize is the preferred I/O size, not the direct-I/O requirement: 3FS
+// reports 2 MiB and NFS its wsize, while both accept 4096-byte alignment.
+// Cap it at 4096, which covers 512 and 4096-byte sectors, or at the disk's
+// logical block size if that is larger.
+size_t direct_io_alignment(const std::filesystem::path& path,
+                           size_t filesystem_block_size) {
+  constexpr size_t kDefaultAlignment = 4096;
+  return std::min(filesystem_block_size,
+                  std::max(kDefaultAlignment, device_logical_block_size(path)));
 }
 
 void check_nixl(nixl_status_t status, const std::string& operation) {
@@ -292,7 +323,8 @@ class NixlFileStorage final : public NixlStorageStrategy {
       throw std::runtime_error("statvfs failed for NIXL file_path: " +
                                std::string(std::strerror(errno)));
     }
-    direct_io_alignment_ = static_cast<size_t>(filesystem_info.f_bsize);
+    direct_io_alignment_ = direct_io_alignment(
+        base_path_, static_cast<size_t>(filesystem_info.f_bsize));
   }
 
   void store(nixlAgent& agent, nixlBackendH* backend,

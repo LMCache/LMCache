@@ -152,14 +152,23 @@ that aligned FILE transfers can use direct I/O. `use_direct_io: "true"`
 requests direct I/O for eligible FILE buffers; it neither guarantees nor
 requires it for every buffer.
 
-Eligibility is decided per buffer before registration. The strategy reads the
-target filesystem's direct-I/O alignment from `statvfs(file_path).f_bsize`,
-and a buffer is eligible only when both its address and its byte length are
-exact multiples of that alignment. Eligible buffers are registered with NIXL's
-path-mode `direct` flag; an address- or length-misaligned buffer automatically
-falls back to buffered I/O for that descriptor instead of raising an alignment
-error. One batched request may therefore mix `direct` and buffered FILE
-descriptors:
+Eligibility is decided per buffer before registration. A buffer is eligible only
+when both its address and its byte length are exact multiples of the required
+alignment, `min(f_bsize, max(4096, logical block size))`:
+
+- `f_bsize` from `statvfs(file_path)` is the preferred I/O size, not the
+  direct-I/O requirement. 3FS reports 2 MiB and NFS its `wsize`, while both
+  accept 4096-byte alignment. Without the cap, L1 slots aligned to the default
+  4096 bytes silently use buffered I/O there.
+- The cap is normally 4096. If the disk's logical block size (read from sysfs)
+  is larger, the cap is that size instead, because the disk would reject direct
+  I/O with smaller alignment. Filesystems without a local disk, such as 3FS and
+  NFS, use 4096.
+
+Eligible buffers are registered with NIXL's path-mode `direct` flag; an address-
+or length-misaligned buffer automatically falls back to buffered I/O for that
+descriptor instead of raising an alignment error. One batched request may
+therefore mix `direct` and buffered FILE descriptors:
 
 ```text
 rw,create,sync,direct:<tmp>    (eligible store buffer)
