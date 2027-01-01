@@ -71,7 +71,8 @@ def main():
     for i, context_length in enumerate(
         map(int, (s.strip() for s in args.context_lengths.split(",")))
     ):
-        number_of_his = context_length * hi_multiplier // 10_000
+        # Convert target tokens to repetitions using the measured tokens per 10k.
+        number_of_his = context_length * 10_000 // hi_multiplier
         # break the prefix with the enumeration
         prompt = f"{i}" + "hi" * number_of_his
         ttft = query_and_measure_ttft(prompt)
