@@ -534,7 +534,8 @@ def test_mamba_page_view_skips_slice_strided_list(edits):
     assert edits._MambaSlicePlaneEdit().matches(spec, caches)
 
 
-def test_mamba_slice_planes_on_slice_strided_list(edits):
+@pytest.mark.parametrize("container", [list, tuple])
+def test_mamba_slice_planes_on_slice_strided(edits, container):
     """Slice-strided conv/ssm are re-viewed as two uint8 format-17 planes.
 
     End-to-end through ``apply_kv_cache_group_edits``: each state keeps its
@@ -546,7 +547,9 @@ def test_mamba_slice_planes_on_slice_strided_list(edits):
     config = _Config(
         kv_cache_groups=[_Group(layer_names=["mamba.0"], kv_cache_spec=spec)]
     )
-    edited = edits.apply_kv_cache_group_edits(config, {"mamba.0": caches}, {})
+    edited = edits.apply_kv_cache_group_edits(
+        config, {"mamba.0": container(caches)}, {}
+    )
     planes = edited["mamba.0"]
     assert isinstance(planes, list)
     assert len(planes) == 2
@@ -665,7 +668,8 @@ def test_flash_attention_hybrid_needs_no_attention_edit(edits):
     assert edited["attn.0"].shape[2] == LOGICAL_BLOCK_SIZE
 
 
-def test_mamba_page_view_handles_nonzero_storage_offset(edits):
+@pytest.mark.parametrize("container", [list, tuple])
+def test_mamba_page_view_handles_nonzero_storage_offset(edits, container):
     """Packed page view must not require conv to start at storage offset zero.
 
     vLLM-Ascend v0.30 places hybrid Mamba state after other layers in one pool;
@@ -675,8 +679,14 @@ def test_mamba_page_view_handles_nonzero_storage_offset(edits):
     prefix_elems = 64
     caches, page_bytes, storage = _mamba_kv_cache(prefix_elems)
     spec = _mamba_spec(page_bytes)
-    assert edits._MambaPageViewEdit().matches(spec, caches)
-    viewed = edits._MambaPageViewEdit().apply(spec, caches, {})
+    config = _Config(
+        kv_cache_groups=[_Group(layer_names=["mamba.0"], kv_cache_spec=spec)]
+    )
+    edited = edits.apply_kv_cache_group_edits(
+        config, {"mamba.0": container(caches)}, {}
+    )
+    viewed = edited["mamba.0"]
+    assert isinstance(viewed, torch.Tensor)
 
     elems_per_page = page_bytes // storage.element_size()
     assert viewed.dtype == storage.dtype

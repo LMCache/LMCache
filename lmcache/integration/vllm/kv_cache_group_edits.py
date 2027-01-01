@@ -277,7 +277,7 @@ class KVCacheGroupEdit(ABC):
         Args:
             spec: The layer's vLLM KV cache spec (from its group).
             kv_cache: The layer's registered cache value -- a tensor, or a
-                list of tensors for Mamba layers.
+                list or tuple of tensors for Mamba layers.
             kind: The layer's kind; read from the spec when omitted, which
                 needs vLLM before vllm-project/vllm#61452.
         """
@@ -330,7 +330,7 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
         # passes through; apply re-strides only the packed layout.
         return (
             _spec_kind(spec, kind) == KVCacheSpecKind.MAMBA
-            and isinstance(kv_cache, list)
+            and isinstance(kv_cache, (list, tuple))
             and bool(kv_cache)
             and kv_cache[0].stride(0) * kv_cache[0].element_size()
             == spec.page_size_bytes
@@ -347,9 +347,9 @@ class _MambaPageViewEdit(KVCacheGroupEdit):
         # is one full page; it may start at a non-zero storage offset when the
         # pool is shared across layers. Re-striding covers the whole page, ssm
         # and pad included, without including bytes before that offset.
-        if not isinstance(kv_cache, list) or not kv_cache:
+        if not isinstance(kv_cache, (list, tuple)) or not kv_cache:
             raise ValueError(
-                f"expected a Mamba [conv_state, ssm_state] tensor list, "
+                f"expected a Mamba [conv_state, ssm_state] tensor list or tuple, "
                 f"got {type(kv_cache).__name__}"
             )
         conv_state = kv_cache[0]
@@ -425,7 +425,7 @@ class _MambaSlicePlaneEdit(KVCacheGroupEdit):
     ) -> bool:
         if (
             _spec_kind(spec, kind) != KVCacheSpecKind.MAMBA
-            or not isinstance(kv_cache, list)
+            or not isinstance(kv_cache, (list, tuple))
             or not kv_cache
             or not all(isinstance(state, torch.Tensor) for state in kv_cache)
         ):
@@ -450,9 +450,9 @@ class _MambaSlicePlaneEdit(KVCacheGroupEdit):
         kv_cache: RegisteredKVCache,
         _layout_hints: LayoutHints,
     ) -> list[torch.Tensor]:
-        if not isinstance(kv_cache, list) or not kv_cache:
+        if not isinstance(kv_cache, (list, tuple)) or not kv_cache:
             raise ValueError(
-                f"expected a Mamba [conv_state, ssm_state] tensor list, "
+                f"expected a Mamba [conv_state, ssm_state] tensor list or tuple, "
                 f"got {type(kv_cache).__name__}"
             )
         num_blocks = {int(state.shape[0]) for state in kv_cache}
@@ -1169,7 +1169,7 @@ def apply_kv_cache_group_edits(
     Args:
         kv_cache_config: vLLM ``KVCacheConfig`` (read for per-group specs).
         kv_caches: Registered tensors keyed by layer name. Mamba entries are
-            ``[conv_state, ssm_state]`` lists; others are single tensors.
+            lists or tuples of conv and SSM state tensors (vLLM-Ascend).
         layout_hints: layout hints from vLLM (see :class:`LayoutHints`).
 
     Returns:
