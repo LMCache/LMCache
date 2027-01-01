@@ -77,6 +77,11 @@ class ObservabilityConfig:
     """Configuration for lookup hash file logging.  Disabled by default
     (empty ``output_dir``)."""
 
+    cache_event_log_path: str = ""
+    """JSONL file to append key-level cache events to (see
+    :mod:`lmcache.v1.mp_observability.subscribers.logging.cache_event_log`).
+    Empty (the default) disables it."""
+
     gc_monitor: GCMonitorConfig = field(default_factory=GCMonitorConfig)
     """Configuration for CPython garbage-collection timing.  Disabled by
     default.  The monitor logs directly rather than publishing events, so it
@@ -214,6 +219,14 @@ def add_observability_args(
             "Fraction of chunks/blocks to track for lifecycle histograms "
             "(0, 1.0]. Counters always count all events. Default is 0.01 (1%%)."
         ),
+    )
+    group.add_argument(
+        "--cache-event-log-path",
+        type=str,
+        default="",
+        help="Append key-level cache events (lookups, L1 and L2 puts, hits "
+        "and removals) to this JSONL file for offline analysis. Empty string "
+        "(default) disables it.",
     )
 
     # Lookup hash logging config
@@ -355,6 +368,7 @@ def parse_args_to_observability_config(
             rotation_max_size=args.lookup_hash_log_rotation_max_size,
             max_files=args.lookup_hash_log_max_files,
         ),
+        cache_event_log_path=args.cache_event_log_path,
         gc_monitor=GCMonitorConfig(
             enabled=args.enable_gc_monitor,
             min_pause_ms=args.gc_monitor_min_pause_ms,
@@ -389,6 +403,12 @@ def parse_args_to_observability_config(
 
     if config.extra_logging_interval <= 0:
         raise ValueError("--extra-logging-interval must be > 0.")
+
+    if config.cache_event_log_path and not config.enabled:
+        raise ValueError(
+            "--cache-event-log-path requires the observability EventBus; "
+            "remove --disable-observability."
+        )
 
     return config
 
@@ -568,6 +588,16 @@ def init_observability(
         )
 
         bus.register_subscriber(LookupHashLoggingSubscriber(obs_config.lookup_hash_log))
+
+    if obs_config.cache_event_log_path:
+        # First Party
+        from lmcache.v1.mp_observability.subscribers.logging.cache_event_log import (
+            CacheEventLogSubscriber,
+        )
+
+        bus.register_subscriber(
+            CacheEventLogSubscriber(obs_config.cache_event_log_path)
+        )
 
     # Extra-stats logging (independent of the logging_enabled flag — it has
     # its own enable gate).
