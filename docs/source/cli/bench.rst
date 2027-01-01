@@ -1868,6 +1868,7 @@ Final summary (one section per exercised operation):
    Keys / round:                     96
    Total keys:                       96
    Total success:                    96
+   Data moved (MB):                  24.0
    Duration avg (ms):                46.19
    ...
    Throughput avg (MB/s):            519.62
@@ -1892,6 +1893,16 @@ throughput statistics; the keys it issued still count toward
 count toward ``Total success``. When ``Rounds timed out`` is non-zero,
 read the duration and throughput figures as describing the rounds that
 completed.
+
+``Data moved (MB)`` is the payload transferred in the rounds that completed,
+and throughput is computed from it. The benchmark uses the same keys on every
+run, so a second store run against the same storage finds them already there.
+An adapter that skips existing keys, such as ``fs``, then writes nothing and
+the store throughput is ``0``; use empty storage to measure writes. In the same
+way, ``--only load`` against storage that was never filled moves nothing. A
+round that moved nothing is left out of the throughput statistics, and whenever
+less than the full payload moved, a warning on stderr gives both amounts. The
+store figure relies on the byte count that the adapter reports.
 
 For ``Lookup``, three additional fields are reported when
 ``--lookup-max-hit-rate`` is non-zero or some keys were found:

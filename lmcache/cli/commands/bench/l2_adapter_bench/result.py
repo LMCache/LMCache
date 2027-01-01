@@ -41,6 +41,11 @@ class BenchResult:
     ``timed_out_rounds`` rather than appended to ``round_durations``. Its
     partial ``success_counts`` entry is still recorded and it still counts
     toward ``attempted_rounds``, so key accounting is unchanged.
+
+    ``round_bytes_moved[r]`` is the payload that completed round moved, aligned
+    with ``round_durations``. It is below ``total_data_bytes_per_round`` when a
+    store skips keys the backend already holds, or a load does not find its keys.
+    A round that moved nothing gives no throughput sample.
     """
 
     operation: str
@@ -55,6 +60,9 @@ class BenchResult:
 
     # Timeout count for the rounds represented by this result.
     timed_out_rounds: int = 0
+
+    # Payload bytes moved by each completed round, aligned with round_durations.
+    round_bytes_moved: list[int] = field(default_factory=list, init=False)
 
     # Lookup-specific metadata (left as defaults for store/load).
     expected_max_hit_rate: float = 0.0
@@ -125,15 +133,17 @@ class BenchResult:
 
     @property
     def per_round_throughput_mbps(self) -> list[float]:
+        """MB/s of each completed round that moved data, from the bytes it moved."""
         if self.data_size_bytes <= 0:
             return []
-        bytes_per_round = self.total_data_bytes_per_round
         out: list[float] = []
-        for d in self.round_durations:
+        for moved, d in zip(self.round_bytes_moved, self.round_durations, strict=True):
+            if moved == 0:
+                continue
             if d <= 0:
                 out.append(float("inf"))
             else:
-                out.append((bytes_per_round / _MB) / d)
+                out.append((moved / _MB) / d)
         return out
 
     @property

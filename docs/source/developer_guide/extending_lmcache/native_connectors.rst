@@ -431,6 +431,11 @@ The factory validates the first 6 methods at creation time and raises ``TypeErro
 any are missing. ``submit_batch_delete`` is **optional** -- if absent, the adapter's
 ``delete()`` method will be a no-op (eviction will not remove keys from the backend).
 
+The last item of a completion tuple holds per-key results. For a store it is optional:
+``True`` for a key that was written, ``False`` for a key that was skipped because the backend
+already holds it. Only written keys then count as bytes written to L2. With ``None`` or an
+empty list, the first store of each key in this process counts.
+
 Configuration
 ~~~~~~~~~~~~~
 
