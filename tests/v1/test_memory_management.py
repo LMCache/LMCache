@@ -1184,3 +1184,71 @@ def test_uvm_rejects_conflicting_host_backing(
             shm_name=shm_name,
             numa_mapping=numa_mapping,
         )
+
+
+def test_paged_allocator_batched_free_ignores_invalidated_in_stats() -> None:
+    """Invalidated entries skipped by ``batched_free`` must not be subtracted
+    from ``num_active_allocations`` or ``total_allocated_size``."""
+    page_bytes = 256
+    shape = torch.Size([page_bytes])
+    buffer = torch.zeros(4 * page_bytes, dtype=torch.uint8)
+    allocator = PagedTensorMemoryAllocator(
+        tensor=buffer,
+        shapes=[shape],
+        dtypes=[torch.uint8],
+        fmt=MemoryFormat.BINARY_BUFFER,
+    )
+
+    objs = allocator.batched_allocate(
+        shape, torch.uint8, batch_size=3, fmt=MemoryFormat.BINARY_BUFFER
+    )
+    assert objs is not None and len(objs) == 3
+    assert allocator.num_active_allocations == 3
+    assert allocator.total_allocated_size == 3 * page_bytes
+
+    objs[0].invalidate()
+    allocator.batched_free(objs)
+
+    assert allocator.num_active_allocations == 1
+    assert allocator.total_allocated_size == page_bytes
+    assert allocator.address_manager.get_free_size() == 3 * page_bytes
+    assert allocator.memcheck()
+
+    # All three non-invalidated pages were recycled and remain allocatable.
+    live_batch = allocator.batched_allocate(
+        shape, torch.uint8, batch_size=3, fmt=MemoryFormat.BINARY_BUFFER
+    )
+    assert live_batch is not None and len(live_batch) == 3
+    assert (
+        allocator.allocate(shape, torch.uint8, fmt=MemoryFormat.BINARY_BUFFER) is None
+    )
+    allocator.batched_free(live_batch)
+    assert allocator.num_active_allocations == 1
+    assert allocator.total_allocated_size == page_bytes
+    assert allocator.address_manager.get_free_size() == 3 * page_bytes
+    assert allocator.memcheck()
+
+
+def test_paged_allocator_batched_free_all_invalidated_is_noop() -> None:
+    """Freeing a batch containing only invalidated entries must leave stats
+    and accounting intact."""
+    page_bytes = 256
+    shape = torch.Size([page_bytes])
+    buffer = torch.zeros(2 * page_bytes, dtype=torch.uint8)
+    allocator = PagedTensorMemoryAllocator(
+        tensor=buffer,
+        shapes=[shape],
+        dtypes=[torch.uint8],
+        fmt=MemoryFormat.BINARY_BUFFER,
+    )
+
+    obj = allocator.allocate(shape, torch.uint8, fmt=MemoryFormat.BINARY_BUFFER)
+    assert obj is not None
+    obj.invalidate()
+
+    allocator.batched_free([obj])
+
+    assert allocator.num_active_allocations == 1
+    assert allocator.total_allocated_size == page_bytes
+    assert allocator.address_manager.get_free_size() == page_bytes
+    assert allocator.memcheck()

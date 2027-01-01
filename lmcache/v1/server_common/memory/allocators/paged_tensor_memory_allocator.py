@@ -270,6 +270,7 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
         if not memory_objs:
             return
 
+        num_freed_blocks = 0
         for memory_obj in memory_objs:
             if not memory_obj.is_valid():
                 logger.warning("Trying to free an invalidated MemoryObj")
@@ -280,9 +281,9 @@ class PagedTensorMemoryAllocator(MemoryAllocatorInterface):
                 memory_obj.raw_data = self.paged_buffers[page_idx]
 
             self.free_blocks.append(memory_obj)
+            num_freed_blocks += 1
 
-        if update_stats:
-            num_freed_blocks = len(memory_objs)
+        if update_stats and num_freed_blocks > 0:
             # TODO (Jiayi): need a flag to drop these debug ops
             # NOTE (Jiayi): the following code is not thread-safe but
             # is tolerable as this is only used for debugging purposes.
