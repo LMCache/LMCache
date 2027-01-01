@@ -143,6 +143,7 @@ module lmcache/v1/distributed/internal_api.py
     @property def l1_manager_id(self) -> L1ManagerId doc=1c352faff4a5
     def memcheck(self) -> bool doc=2c5959793146
     def register_listener(self, listener: L1ManagerListener) -> None doc=b9df81adca52
+    def release_write_back_holds(self, keys: list[ObjectKey]) -> None doc=005dba44fb38
     def report_status(self) -> dict doc=9cea68e9e25d
     def reserve_read(self, keys: list[ObjectKey], read_locks: int=1) -> dict[ObjectKey, L1OperationResult] doc=4c051ee144f9
     def reserve_write(self, keys: list[ObjectKey], is_temporary: list[bool], layout_desc: MemoryLayoutDesc, tag: str='', *, allow_resident: bool=False) -> dict[ObjectKey, L1OperationResult] doc=54993ab709f0
@@ -151,6 +152,7 @@ module lmcache/v1/distributed/internal_api.py
     def unregister_listener(self, listener: L1ManagerListener) -> None doc=6149fce8c63d
     def unsafe_read(self, keys: list[ObjectKey]) -> dict[ObjectKey, L1OperationResult] doc=9e7fe97c0c2f
   frozen class L1ManagerListener(EventListener) doc=f331d4c03baf
+    holds_written_keys: bool = False
     @abstractmethod def on_l1_keys_accessed(self, keys: list[ObjectKey]) doc=5884e884b9a4
     @abstractmethod def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) doc=3565ff2631d9
     @abstractmethod def on_l1_keys_finish_write_and_reserve_read(self, keys: list[ObjectKey]) doc=feb1074ed3d0
