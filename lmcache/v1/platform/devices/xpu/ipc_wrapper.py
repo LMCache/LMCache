@@ -27,6 +27,7 @@ from lmcache.v1.common.logging import init_logger
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper
 from lmcache.v1.platform.devices.xpu.ipc_wire import XpuIPCData
 from lmcache.v1.platform.ipc_policy import is_isolated_ipc
+from lmcache.v1.platform.torch_ops.ipc import preopen_ipc_mapping
 
 logger = init_logger(__name__)
 
@@ -357,11 +358,22 @@ class XpuIPCWrapper(DeviceIPCWrapper):
 
         # Slot 0 of the handle is the producer's ordinal; substitute the
         # locally resolved one and pass the remaining opaque slots through
-        # verbatim, exactly as the CUDA wrapper does.
+        # verbatim, exactly as the CUDA wrapper does. Opening the mapping
+        # first, with the GIL released, lets torch reuse it from its cache.
+        memory_handle = self.handle[1]
         try:
-            storage = torch.UntypedStorage._new_shared_device(  # type: ignore[attr-defined]
-                device_index, *self.handle[1:]
+            mapping = (
+                preopen_ipc_mapping(self.device_type, device_index, memory_handle)
+                if memory_handle
+                else None
             )
+            try:
+                storage = torch.UntypedStorage._new_shared_device(  # type: ignore[attr-defined]
+                    device_index, *self.handle[1:]
+                )
+            finally:
+                if mapping is not None:
+                    mapping.close()
         except RuntimeError as exc:
             raise RuntimeError(
                 f"XPU IPC import failed: {exc}. Please check the ptrace "

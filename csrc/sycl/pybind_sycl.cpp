@@ -7,6 +7,10 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/torch.h>
+#include <torch/version.h>
+
+#include <memory>
+#include <string>
 
 #include "../kv_transfer_types.h"
 #include "cachegen_kernels_sycl.h"
@@ -16,12 +20,69 @@
 
 namespace py = pybind11;
 
+// c10::getDeviceAllocator appeared in torch 2.8. Its getIpcDevPtr, which
+// _new_shared_device calls, is newer and detected below.
+#if TORCH_VERSION_MAJOR > 2 || \
+    (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 8)
+  #define LMCACHE_XPU_IPC_PREOPEN 1
+  #include <c10/core/CachingDeviceAllocator.h>
+  #include <c10/core/DeviceGuard.h>
+
+  #include <type_traits>
+  #include <utility>
+
+namespace {
+
+template <typename Allocator, typename = void>
+struct HasIpcDevPtr : std::false_type {};
+
+template <typename Allocator>
+struct HasIpcDevPtr<
+    Allocator, std::void_t<decltype(std::declval<Allocator&>().getIpcDevPtr(
+                   std::declval<std::string>()))>> : std::true_type {};
+
+struct XpuIpcMapping {
+  std::shared_ptr<void> mapping;
+};
+
+template <typename Allocator>
+std::shared_ptr<void> open_ipc_mapping(Allocator* allocator,
+                                       const std::string& handle) {
+  if constexpr (HasIpcDevPtr<Allocator>::value) {
+    return allocator->getIpcDevPtr(handle);
+  } else {
+    return nullptr;
+  }
+}
+
+XpuIpcMapping preopen_xpu_ipc_mapping(c10::DeviceIndex device_index,
+                                      const std::string& handle) {
+  const c10::DeviceGuard device_guard(c10::Device(c10::kXPU, device_index));
+  // Use the allocator that _new_shared_device uses, so its IPC cache finds
+  // this mapping. The cache holds a weak reference; keep the mapping alive
+  // until Torch's storage takes its own reference.
+  return {open_ipc_mapping(c10::getDeviceAllocator(c10::kXPU), handle)};
+}
+
+}  // namespace
+#endif
+
 // TransferDirection / EngineKVFormat enums are owned and registered exclusively
 // by the `lmcache_native` module (csrc/lmcache_native/pybind.cpp).
 // Re-registering them here under a different module triggers pybind11's "type
 // already registered" error, so xpu_ops accepts them as plain ints and casts.
 // Same convention as csrc/cuda/pybind.cpp (cuda_ops).
 PYBIND11_MODULE(xpu_ops, m) {
+#ifdef LMCACHE_XPU_IPC_PREOPEN
+  py::class_<XpuIpcMapping>(m, "_XpuIpcMapping")
+      .def(
+          "close", [](XpuIpcMapping& mapping) { mapping.mapping.reset(); },
+          py::call_guard<py::gil_scoped_release>());
+  m.def("preopen_ipc_mapping", &preopen_xpu_ipc_mapping,
+        py::arg("device_index"), py::arg("handle"),
+        py::call_guard<py::gil_scoped_release>());
+#endif
+
   m.def(
       "multi_layer_block_kv_transfer",
       [](const torch::Tensor& paged_buffer_ptrs_tensor,

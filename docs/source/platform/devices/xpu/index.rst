@@ -35,6 +35,14 @@ Use the engine-driven compatibility path instead:
    unset LMCACHE_XPU_HANDLE_TRANSFER
    export LMCACHE_MP_TRANSFER_MODE=engine_driven
 
+When the LMCache server imports a worker's KV cache, ``lmcache.xpu_ops``
+first opens the memory mapping with the GIL released, through the XPU device
+allocator that ``_new_shared_device`` uses, so that call finds the mapping in
+the allocator's IPC cache. PyTorch still constructs the storage and owns its
+IPC reference counting. Without the native helper, or with a torch build whose
+device allocator lacks ``getIpcDevPtr``, ``_new_shared_device`` opens the
+mapping itself.
+
 Deployment precondition
 -----------------------
 
