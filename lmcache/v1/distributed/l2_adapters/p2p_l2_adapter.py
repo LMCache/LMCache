@@ -290,11 +290,16 @@ class _PeerHealth:
         with self._lock:
             if self._healthy:
                 return True
-            if self._probing:
+            if self._probing or self._closed:
                 return False
             self._probing = True
         # Outside the lock: a probe that is already done runs its callback here.
-        self._send_probe().add_done_callback(self._on_probe_done)
+        try:
+            self._send_probe().add_done_callback(self._on_probe_done)
+        except Exception:
+            logger.exception("P2P peer %s probe failed to launch", self._peer_url)
+            with self._lock:
+                self._probing = False
         return False
 
     def close(self) -> None:
@@ -340,8 +345,17 @@ class _PeerHealth:
             with self._lock:
                 self._probing = False
             return
+        except Exception:
+            with self._lock:
+                self._probing = False
+                closed = self._closed
+            if not closed:
+                logger.exception("P2P peer %s probe failed", self._peer_url)
+            return
         with self._lock:
             self._probing = False
+            if self._closed:
+                return
             self._healthy = True
         logger.info("P2P peer %s answered a probe; looking it up again", self._peer_url)
 

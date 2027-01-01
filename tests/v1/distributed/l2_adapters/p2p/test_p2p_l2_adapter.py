@@ -1640,3 +1640,65 @@ def test_closing_with_a_lookup_in_flight_logs_no_error(caplog, monkeypatch):
         ack.resolve(exc=MPServerUnavailableError("CANCELLED", "channel closed"))
         assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert adapter.report_status()["is_healthy"] is True
+
+
+def test_unexpected_probe_error_does_not_wedge_probing():
+    """A probe failing with an error outside REQUEST_FAILURES must still clear
+    the in-flight probe state so subsequent lookups can probe and recover."""
+    probes = [_PendingFuture(), _PendingFuture()]
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(
+            exc=MPServerUnavailableError("UNAVAILABLE", "peer down")
+        )
+        req_client.probe.side_effect = probes
+        adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        assert adapter.report_status()["is_healthy"] is False
+
+        adapter.submit_lookup_and_lock_task([_key(1)], {0: _LAYOUT})
+        assert req_client.probe.call_count == 1
+        probes[0].resolve(exc=RuntimeError("unexpected transport error"))
+
+        adapter.submit_lookup_and_lock_task([_key(2)], {0: _LAYOUT})
+        assert req_client.probe.call_count == 2
+        probes[1].resolve()
+        assert adapter.report_status()["is_healthy"] is True
+
+
+def test_sync_probe_launch_error_does_not_wedge_probing():
+    """A synchronous failure while launching a probe must clear the in-flight
+    probe flag so the next lookup retries and can recover."""
+    answered = _PendingFuture()
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(
+            exc=MPServerUnavailableError("UNAVAILABLE", "peer down")
+        )
+        req_client.probe.side_effect = [RuntimeError("launch failed"), answered]
+        adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        assert adapter.report_status()["is_healthy"] is False
+
+        adapter.submit_lookup_and_lock_task([_key(1)], {0: _LAYOUT})
+        assert req_client.probe.call_count == 1
+
+        adapter.submit_lookup_and_lock_task([_key(2)], {0: _LAYOUT})
+        assert req_client.probe.call_count == 2
+        answered.resolve()
+        assert adapter.report_status()["is_healthy"] is True
+
+
+def test_late_probe_completion_after_close_does_not_mark_healthy():
+    """A probe answer arriving after the adapter has closed must not mark the
+    peer healthy again."""
+    probe = _PendingFuture()
+    with _adapter() as (adapter, req_client, *_):
+        req_client.p2p_lookup_and_lock.return_value = _FakeFuture(
+            exc=MPServerUnavailableError("UNAVAILABLE", "peer down")
+        )
+        req_client.probe.return_value = probe
+        adapter.submit_lookup_and_lock_task([_key(0)], {0: _LAYOUT})
+        adapter.submit_lookup_and_lock_task([_key(1)], {0: _LAYOUT})
+        assert req_client.probe.call_count == 1
+        assert adapter.report_status()["is_healthy"] is False
+
+        adapter.close()
+        probe.resolve()
+        assert adapter.report_status()["is_healthy"] is False
