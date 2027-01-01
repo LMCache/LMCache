@@ -6,7 +6,9 @@ from collections.abc import Iterator, Sequence
 from typing import cast
 from unittest.mock import MagicMock
 import argparse
+import gc
 import time
+import weakref
 
 # Third Party
 import pytest
@@ -279,6 +281,8 @@ def test_borrow_read_locks_without_allocating(shadow: ShadowL1Manager) -> None:
     last finish_read ends the lease."""
     lease = Lease()
     view = _lend(shadow, lease, read_locks=2)
+    shadow.track_prefetch_locked([KEY])
+    assert shadow.get_prefetch_locked_bytes() == 0
     assert view.get_l1_manager() == shadow.l1_manager_id
     assert shadow.unsafe_read([KEY])[KEY] == (L1Error.SUCCESS, view)
     assert shadow.get_memory_usage() == (0, 0)
@@ -501,13 +505,21 @@ def test_reserve_write_sweeps_a_view_whose_read_ttl_lapsed(
     assert shadow_1s.finish_read([KEY])[KEY] == L1Error.KEY_IN_WRONG_STATE
     assert lease.releases == 0
     other = ObjectKey(chunk_hash=b"next", model_name="shadow", kv_rank=0)
-    _lend(shadow_1s, Lease(), key=other)
+    other_lease = Lease()
+    lease_ref = weakref.ref(other_lease)
+    _lend(shadow_1s, other_lease, key=other)
+    shadow_1s.track_prefetch_locked([other])
+    del other_lease
     assert lease.releases == 1
     assert shadow_1s.unsafe_read([KEY])[KEY][0] == L1Error.KEY_NOT_EXIST
     time.sleep(1.2)
     third = ObjectKey(chunk_hash=b"third", model_name="shadow", kv_rank=0)
     _stage(shadow_1s, key=third)  # any reservation sweeps
     assert shadow_1s.unsafe_read([other])[other][0] == L1Error.KEY_NOT_EXIST
+    # Check the lease before a byte query could prune stale tracking entries.
+    gc.collect()
+    assert lease_ref() is None
+    assert shadow_1s.get_prefetch_locked_bytes() == 0
 
 
 def test_expired_write_reservation_is_reclaimed(shadow_1s: ShadowL1Manager) -> None:
