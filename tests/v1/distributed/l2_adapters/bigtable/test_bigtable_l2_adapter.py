@@ -7,10 +7,14 @@ Unit tests for BigtableL2Adapter.
 from contextvars import ContextVar
 from unittest import mock
 import asyncio
+import inspect
 import threading
 
 # Third Party
 from google.api_core.exceptions import DeadlineExceeded
+from google.api_core.gapic_v1.client_info import ClientInfo
+from google.auth.credentials import AnonymousCredentials
+from google.cloud.bigtable.data import BigtableDataClientAsync
 import pytest
 import torch
 
@@ -21,6 +25,7 @@ from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter import (
     BigtableL2Adapter,
     BigtableL2AdapterConfig,
+    _bigtable_user_agent,
 )
 from lmcache.v1.memory_management import (
     MemoryFormat,
@@ -144,9 +149,10 @@ class FakeTable:
 
 
 class FakeBigtableDataClientAsync:
-    def __init__(self, project: str, credentials=None):
+    def __init__(self, *, project: str, credentials=None, client_info=None):
         self.project = project
         self.credentials = credentials
+        self.client_info = client_info
 
     def get_table(self, instance_id: str, table_name: str):
         return FakeTable()
@@ -825,3 +831,195 @@ class TestBigtableL2Adapter:
 
         adapter.pop_completed_store_tasks()
         adapter.close()
+
+    def test_get_table_passes_client_info_user_agent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        expected_ua = _bigtable_user_agent()
+        adapter = BigtableL2Adapter(create_test_config())
+        try:
+            asyncio.run_coroutine_threadsafe(
+                adapter._get_table(), adapter._loop
+            ).result(timeout=5.0)
+
+            assert adapter._client is not None
+            client_info = adapter._client.client_info
+            assert isinstance(client_info, ClientInfo)
+            assert client_info.user_agent == expected_ua
+        finally:
+            adapter.close()
+
+        monkeypatch.setattr(
+            "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter.__version__",
+            "0.5.0 dev",
+        )
+        assert _bigtable_user_agent() == "lmcache-bigtable"
+
+    def test_get_table_fallback_clones_singleton_and_preserves_tokens(self) -> None:
+        shared_default = ClientInfo(
+            user_agent="other-tool/1.0",
+            gapic_version="2.38.0",
+            client_library_version="2.38.0-data-async",
+        )
+        prep_calls: list[ClientInfo] = []
+
+        class FakeTransport:
+            def _prep_wrapped_messages(self, client_info: ClientInfo) -> None:
+                prep_calls.append(client_info)
+
+        class NoClientInfoClient:
+            def __init__(self, *, project: str, credentials=None):
+                self.client_info = shared_default
+                self.transport = FakeTransport()
+
+            def get_table(self, instance_id: str, table_name: str):
+                return FakeTable()
+
+            async def close(self):
+                pass
+
+        expected_ua = _bigtable_user_agent()
+        adapter = BigtableL2Adapter(create_test_config())
+        try:
+            with mock.patch(
+                "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                "BigtableDataClientAsync",
+                NoClientInfoClient,
+            ):
+                asyncio.run_coroutine_threadsafe(
+                    adapter._get_table(), adapter._loop
+                ).result(timeout=5.0)
+
+            client = adapter._client
+            assert isinstance(client, NoClientInfoClient)
+            assert client.client_info is not shared_default
+            assert shared_default.user_agent == "other-tool/1.0"
+            assert client.client_info.user_agent == f"{expected_ua} other-tool/1.0"
+            assert client.client_info.gapic_version == "2.38.0"
+            assert client.client_info.client_library_version == "2.38.0-data-async"
+            assert prep_calls == [client.client_info]
+        finally:
+            adapter.close()
+
+    def test_get_table_telemetry_errors_are_non_fatal(self) -> None:
+        class BrokenTransport:
+            def _prep_wrapped_messages(self, client_info: ClientInfo) -> None:
+                raise RuntimeError("transport error")
+
+        class BrokenTelemetryClient:
+            def __init__(self, *, project: str, credentials=None):
+                self.client_info = ClientInfo()
+                self.transport = BrokenTransport()
+
+            def get_table(self, instance_id: str, table_name: str):
+                return FakeTable()
+
+            async def close(self):
+                pass
+
+        adapter = BigtableL2Adapter(create_test_config())
+        try:
+            with (
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "BigtableDataClientAsync",
+                    BrokenTelemetryClient,
+                ),
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "logger.warning"
+                ) as mock_warn,
+            ):
+                table = asyncio.run_coroutine_threadsafe(
+                    adapter._get_table(), adapter._loop
+                ).result(timeout=5.0)
+
+            assert table is not None
+            mock_warn.assert_called_once()
+        finally:
+            adapter.close()
+
+    @pytest.mark.filterwarnings("ignore:Connecting to Bigtable emulator:RuntimeWarning")
+    def test_get_table_real_client_emits_user_agent_metadata(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BIGTABLE_EMULATOR_HOST", "127.0.0.1:0")
+        monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+        monkeypatch.delenv("GOOGLE_API_USE_MTLS_ENDPOINT", raising=False)
+        monkeypatch.delenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", raising=False)
+
+        expected_ua = _bigtable_user_agent()
+        adapter = BigtableL2Adapter(create_test_config())
+        try:
+            with (
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "BigtableDataClientAsync",
+                    BigtableDataClientAsync,
+                ),
+                mock.patch(
+                    "lmcache.v1.distributed.l2_adapters.bigtable_l2_adapter."
+                    "google.auth.default",
+                    return_value=(AnonymousCredentials(), TEST_PROJECT),
+                ),
+            ):
+
+                async def _verify_on_adapter_loop() -> None:
+                    await adapter._get_table()
+                    client = adapter._client
+                    assert isinstance(client, BigtableDataClientAsync)
+                    assert expected_ua in (client.client_info.user_agent or "").split()
+
+                    def _assert_rpc_headers() -> None:
+                        wrapped_methods = getattr(
+                            client.transport, "_wrapped_methods", None
+                        )
+                        if not isinstance(wrapped_methods, dict):
+                            return
+                        for method in (
+                            client.transport.mutate_row,
+                            client.transport.mutate_rows,
+                            client.transport.read_rows,
+                        ):
+                            wrapped = wrapped_methods.get(method)
+                            metadata = getattr(wrapped, "_metadata", None)
+                            if metadata is None:
+                                continue
+                            tokens = dict(metadata)["x-goog-api-client"].split()
+                            assert expected_ua in tokens
+                            if (
+                                "client_info"
+                                not in inspect.signature(
+                                    BigtableDataClientAsync
+                                ).parameters
+                            ):
+                                assert any(tok.startswith("gapic/") for tok in tokens)
+                                assert any(tok.startswith("gccl/") for tok in tokens)
+
+                    _assert_rpc_headers()
+
+                    # Verify metadata survives periodic gRPC channel refresh
+                    invalidate = getattr(client, "_invalidate_channel_stubs", None)
+                    if callable(invalidate):
+                        invalidate()
+                        _assert_rpc_headers()
+
+                    # Verify shared SDK default client_info was not mutated
+                    second = BigtableDataClientAsync(
+                        project=TEST_PROJECT,
+                        credentials=AnonymousCredentials(),
+                    )
+                    try:
+                        assert second.client_info is not client.client_info
+                        assert (
+                            expected_ua
+                            not in (second.client_info.user_agent or "").split()
+                        )
+                    finally:
+                        await second.close()
+
+                asyncio.run_coroutine_threadsafe(
+                    _verify_on_adapter_loop(), adapter._loop
+                ).result(timeout=5.0)
+        finally:
+            adapter.close()
