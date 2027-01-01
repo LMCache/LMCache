@@ -116,14 +116,13 @@ class WarmPrefetchJobs:
         """
         with self._lock:
             handle = self._jobs.get(request_id)
-        if handle is None:
-            return WarmStatus(state=UNKNOWN)
+            if handle is None:
+                return WarmStatus(state=UNKNOWN)
 
-        result = storage_manager.query_prefetch_status(handle)
-        if result is None:
-            return WarmStatus(state=PENDING)
+            result = storage_manager.query_prefetch_status(handle)
+            if result is None:
+                return WarmStatus(state=PENDING)
 
-        with self._lock:
             self._jobs.pop(request_id, None)
         found_keys = sum(row.popcount() for row in result.hit_cells)
         logger.info(
