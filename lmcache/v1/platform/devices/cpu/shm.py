@@ -15,11 +15,13 @@ any if/elif chain.
 from __future__ import annotations
 
 # Standard
-from typing import ClassVar
+from typing import ClassVar, NamedTuple
 import ctypes
 import itertools
 import os
+import re
 import threading
+import time
 import weakref
 
 # Third Party
@@ -193,6 +195,7 @@ class CpuShmTensorWrapper(DeviceIPCWrapper):
         if self.nbytes == 0:
             return torch.empty(self.shape, dtype=self.dtype)
         addr = shm_map_readwrite(self.shm_name, self.nbytes)
+        _track_mapped_shm_segment(self.shm_name)
         # ``torch.frombuffer`` requires a writable buffer; build one
         # via ctypes so the resulting torch tensor shares storage
         # with the SHM mapping (zero copy across processes).
@@ -213,8 +216,16 @@ class CpuShmTensorWrapper(DeviceIPCWrapper):
         # ``UntypedStorage`` is shared across views, so finalizing on it
         # only fires once every view is also dropped.
         storage = out.untyped_storage()
-        _CPU_SHM_KEEP_ALIVE[id(storage)] = flat
-        weakref.finalize(storage, _release_shm_segment, id(storage), addr, self.nbytes)
+        # ``torch.frombuffer`` does not keep the exported ctypes buffer
+        # alive by itself, so ``buf`` must outlive every tensor view of
+        # the mapping. Hand it to the storage finalizer instead of
+        # pinning ``flat`` in a process-wide dict: ``flat`` shares
+        # storage with ``out``, so a dict entry holding ``flat`` would
+        # keep the storage alive and the finalizer (the only code that
+        # unmaps) could never run (LMCache#7859). The finalizer holds
+        # ``buf`` without referencing the storage, so it fires once the
+        # last view of the storage is dropped.
+        weakref.finalize(storage, _release_shm_segment, buf, addr, self.nbytes)
         return out
 
 
@@ -249,22 +260,22 @@ _CPU_SHM_LOCK = threading.Lock()
 _CPU_SHM_COUNTER = itertools.count()
 
 
-# Process-level registry that pins the base ``flat`` buffer of every live
-# ``to_tensor()`` mmap until its storage is finalized. Keyed by ``id(storage)``,
-# which is stable across views because PyTorch caches the storage Python
-# wrapper (so reshape / slicing returns the same ``UntypedStorage`` object).
-_CPU_SHM_KEEP_ALIVE: dict[int, torch.Tensor] = {}
-
-
-def _release_shm_segment(storage_id: int, addr: int, nbytes: int) -> None:
-    """Drop the pinned base buffer and ``munmap`` the mapping.
+def _release_shm_segment(buf: object, addr: int, nbytes: int) -> None:
+    """``munmap`` a mapping created by ``to_tensor``.
 
     Invoked by ``weakref.finalize`` on the tensor's ``UntypedStorage`` once
     every view of the mapping is gone, so views (e.g. ``reshape`` returning
     a new tensor without ``_lmcache_shm_buf``) cannot trigger a premature
     unmap that would turn into a use-after-free in the next read.
+
+    Args:
+        buf: The ctypes buffer exported to ``torch.frombuffer``. Held by
+            the finalizer until this callback runs so it outlives every
+            view of the mapping.
+        addr: Base address of the mapping.
+        nbytes: Length of the mapping.
     """
-    _CPU_SHM_KEEP_ALIVE.pop(storage_id, None)
+    del buf
     shm_munmap(addr, nbytes)
 
 
@@ -375,11 +386,7 @@ def migrate_to_shm_and_wrap(tensor: torch.Tensor) -> CpuShmTensorWrapper:
             )
         return CpuShmTensorWrapper(tensor, hit_name, segment_nbytes=hit_nbytes)
 
-    shm_name = "%s%d_%d" % (
-        CpuShmTensorWrapper.SHM_NAME_PREFIX,
-        os.getpid(),
-        next(_CPU_SHM_COUNTER),
-    )
+    shm_name = _cpu_kv_shm_name(next(_CPU_SHM_COUNTER))
     # Perform the heavy work (syscall + copy + tensor mutation) outside
     # the lock to keep the critical section small.
     addr = shm_create_readwrite(shm_name, segment_nbytes)
@@ -460,3 +467,261 @@ def inject_stale_cache_entry_for_test(
             stale_shm_name,
             0,
         )
+
+
+# ---------------------------------------------------------------------------
+# Segment names and PID-namespace identity                                  #
+# ---------------------------------------------------------------------------
+
+# Linux: ``/lmcache_kv_<pid_ns_inode>_<creator pid>_<counter>``.
+# Fallback when ``/proc/self/ns/pid`` cannot be read:
+# ``/lmcache_kv_<creator pid>_<counter>``. See ``_cpu_kv_shm_name``.
+_CPU_SHM_PREFIX_RE = re.escape(CpuShmTensorWrapper.SHM_NAME_PREFIX.lstrip("/"))
+_CPU_SHM_NAME_TAGGED_RE = re.compile(r"^/?" + _CPU_SHM_PREFIX_RE + r"(\d+)_(\d+)_\d+$")
+_CPU_SHM_NAME_LEGACY_RE = re.compile(r"^/?" + _CPU_SHM_PREFIX_RE + r"(\d+)_\d+$")
+
+
+class _CpuShmName(NamedTuple):
+    """Parsed CPU KV SHM name.
+
+    Attributes:
+        pid_ns_inode: Creator PID-namespace inode, or ``None`` for a legacy
+            untagged name.
+        creator_pid: PID encoded in the name, as seen in the creator's
+            PID namespace.
+    """
+
+    pid_ns_inode: int | None
+    creator_pid: int
+
+
+def _pid_namespace_inode() -> int | None:
+    """Return the inode of this process's PID namespace, or ``None``.
+
+    Linux exposes the identifier as the inode of ``/proc/self/ns/pid``.
+    Other platforms, and Linux hosts without that procfs entry, return
+    ``None`` so callers can fall back to an untagged segment name.
+    """
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return None
+
+
+def _cpu_kv_shm_name(counter: int) -> str:
+    """Return a new CPU KV POSIX SHM name for this process.
+
+    When the PID-namespace inode is available the name is
+    ``/lmcache_kv_<pid_ns_inode>_<pid>_<counter>``. That tag lets a
+    sweeper skip segments created in another PID namespace, which is
+    required when LMCache and the engine share ``/dev/shm`` but not
+    PIDs. When the inode cannot be read, the fallback name is
+    ``/lmcache_kv_<pid>_<counter>``, which stays within macOS
+    ``PSHMNAMLEN`` (31 bytes including the leading ``/``).
+
+    Args:
+        counter: Per-process segment counter that uniquifies names
+            created by the same PID.
+
+    Returns:
+        A slash-prefixed POSIX SHM name.
+    """
+    pid = os.getpid()
+    pid_ns_inode = _pid_namespace_inode()
+    if pid_ns_inode is None:
+        return "%s%d_%d" % (CpuShmTensorWrapper.SHM_NAME_PREFIX, pid, counter)
+    return "%s%d_%d_%d" % (
+        CpuShmTensorWrapper.SHM_NAME_PREFIX,
+        pid_ns_inode,
+        pid,
+        counter,
+    )
+
+
+def _parse_cpu_shm_name(shm_name: str) -> _CpuShmName | None:
+    """Parse a CPU KV SHM name, or return ``None`` if it is not one.
+
+    Args:
+        shm_name: POSIX SHM name, with or without a leading slash.
+
+    Returns:
+        The namespace inode (if tagged) and creator PID, or ``None``
+        when ``shm_name`` is not a CPU KV segment name.
+    """
+    tagged = _CPU_SHM_NAME_TAGGED_RE.match(shm_name)
+    if tagged is not None:
+        return _CpuShmName(int(tagged.group(1)), int(tagged.group(2)))
+    legacy = _CPU_SHM_NAME_LEGACY_RE.match(shm_name)
+    if legacy is not None:
+        return _CpuShmName(None, int(legacy.group(1)))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Orphaned-segment cleanup (segments whose creating process died)            #
+# ---------------------------------------------------------------------------
+
+# How often the background sweeper looks for segments whose creator died.
+_ORPHAN_SWEEP_INTERVAL_S = 5.0
+
+# Segments this process mapped through ``to_tensor``. Used where ``/dev/shm``
+# cannot be listed (e.g. macOS). Entries are dropped once unlinked.
+_MAPPED_SHM_NAMES: set[str] = set()
+_ORPHAN_SWEEP_LOCK = threading.Lock()
+_orphan_sweeper: threading.Thread | None = None
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Best-effort liveness check for ``pid`` in this PID namespace.
+
+    Unknown outcomes (e.g. the process belongs to another user) count as
+    alive so a segment is never unlinked on a guess.
+    """
+    if pid <= 0:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def _mapped_shm_path(shm_name: str) -> str:
+    return "/dev/shm/" + shm_name.lstrip("/")
+
+
+def _other_process_maps_segment(shm_name: str) -> bool:
+    """Whether a process other than this one maps ``shm_name``.
+
+    The creating engine keeps its segment mapped for as long as its KV
+    cache tensors live, even after unregistering (sleep) and even when
+    its PID as seen from this process differs (PID namespaces) or was
+    reused. Such a segment must keep its name so the engine can register
+    it again. Returns ``False`` where ``/proc`` cannot be listed.
+    """
+    if not os.path.isdir("/proc/self"):
+        return False
+    target = _mapped_shm_path(shm_name)
+    me = str(os.getpid())
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return False
+    for entry in pids:
+        if not entry.isdigit() or entry == me:
+            continue
+        try:
+            with open("/proc/%s/maps" % entry) as maps:
+                for line in maps:
+                    fields = line.rstrip("\n").split(" ", 5)
+                    if (
+                        len(fields) == 6
+                        and fields[5].strip().removesuffix(" (deleted)") == target
+                    ):
+                        return True
+        except OSError:
+            # Exited meanwhile, or not inspectable.
+            continue
+    return False
+
+
+def _candidate_shm_names() -> set[str]:
+    """Collect CPU KV SHM segment names visible to this process."""
+    with _ORPHAN_SWEEP_LOCK:
+        names = set(_MAPPED_SHM_NAMES)
+    try:
+        names.update(
+            "/" + entry
+            for entry in os.listdir("/dev/shm")
+            if entry.startswith(CpuShmTensorWrapper.SHM_NAME_PREFIX.lstrip("/"))
+        )
+    except OSError:
+        pass
+    return names
+
+
+def sweep_orphaned_cpu_shm_segments() -> list[str]:
+    """Unlink CPU KV SHM segments whose creating process is gone.
+
+    The creating engine normally unlinks its segments on exit, but with
+    vLLM's default ``--shutdown-timeout 0`` the worker is killed before
+    that cleanup runs, leaving the segment name in ``/dev/shm``
+    (LMCache#7859). Linux names are
+    ``/lmcache_kv_<pid_ns_inode>_<pid>_<n>``. A tagged segment is
+    unlinked only when the inode matches this process's PID namespace,
+    the PID encoded in the name is dead, and no other process maps the
+    segment, so segments of live engines -- including engines that
+    unregistered for sleep and will register the same segment again on
+    wake-up or heartbeat recovery -- are left alone.
+
+    Segments tagged with a different PID-namespace inode are skipped.
+    ``os.kill`` and ``/proc`` cannot observe a creator in another
+    namespace, which is the Docker MP layout that shares ``/dev/shm``
+    across containers without sharing PIDs. Untagged legacy names
+    ``/lmcache_kv_<pid>_<n>`` are also skipped when this process can
+    read its PID-namespace inode, because the creator may live in
+    another namespace. When that inode cannot be read, untagged names
+    keep the PID-liveness and mapping checks, and tagged names are
+    skipped. Unlinking does not disturb existing mappings.
+
+    Returns:
+        The names of the segments unlinked by this sweep.
+    """
+    current_ns_inode = _pid_namespace_inode()
+    unlinked: list[str] = []
+    for name in sorted(_candidate_shm_names()):
+        parsed = _parse_cpu_shm_name(name)
+        if parsed is None:
+            continue
+        if parsed.pid_ns_inode is None:
+            # Untagged names do not identify a namespace. Unlink them
+            # only when this process also has no namespace inode, which
+            # is the fallback platform where every creator uses that
+            # legacy format.
+            if current_ns_inode is not None:
+                continue
+        elif current_ns_inode is None or parsed.pid_ns_inode != current_ns_inode:
+            continue
+        if _pid_is_alive(parsed.creator_pid):
+            continue
+        if _other_process_maps_segment(name):
+            continue
+        shm_unlink(name)
+        unlinked.append(name)
+        with _ORPHAN_SWEEP_LOCK:
+            _MAPPED_SHM_NAMES.discard(name)
+            _MAPPED_SHM_NAMES.discard(name.lstrip("/"))
+    if unlinked:
+        logger.info(
+            "Unlinked %d CPU KV SHM segment(s) whose creator exited: %s",
+            len(unlinked),
+            unlinked,
+        )
+    return unlinked
+
+
+def _orphan_sweep_loop() -> None:
+    while True:
+        time.sleep(_ORPHAN_SWEEP_INTERVAL_S)
+        try:
+            sweep_orphaned_cpu_shm_segments()
+        except Exception:  # pragma: no cover - keep the sweeper alive
+            logger.debug("CPU KV SHM orphan sweep failed", exc_info=True)
+
+
+def _track_mapped_shm_segment(shm_name: str) -> None:
+    """Remember a segment mapped by ``to_tensor`` and start the sweeper."""
+    global _orphan_sweeper
+    if not shm_name:
+        return
+    with _ORPHAN_SWEEP_LOCK:
+        _MAPPED_SHM_NAMES.add(shm_name)
+        if _orphan_sweeper is None:
+            _orphan_sweeper = threading.Thread(
+                target=_orphan_sweep_loop,
+                name="lmcache-cpu-shm-orphan-sweeper",
+                daemon=True,
+            )
+            _orphan_sweeper.start()
