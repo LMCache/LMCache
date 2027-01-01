@@ -25,10 +25,27 @@ def create_l1_manager(config: L1ManagerConfig) -> L1ManagerInterface:
         A new, open L1 manager.
 
     Raises:
+        RuntimeError: If DRAM-RUST is selected without the Rust extension.
         ValueError: If both the GDS slab and a Device-DAX path are configured,
             no L1 medium backs a shadow's segment, or the medium's memory
             configuration is invalid.
     """
+    # First Party
+    from lmcache.v1.distributed.config import RustDRAML1ManagerConfig
+
+    if isinstance(config, RustDRAML1ManagerConfig):
+        m = config.memory_config
+        if config.gds_l1_config or m.devdax_path:
+            raise ValueError("DRAM-RUST requires DRAM")
+        if m.use_lazy or m.shm_name or m.use_hugepages or m.mlock:
+            raise ValueError("Rust DRAM requires a fixed private pool")
+        try:
+            # First Party
+            from lmcache.v1.distributed._rust_core import RustDramL1Manager
+        except ImportError as exc:
+            raise RuntimeError("Build LMCache with LMCACHE_BUILD_RUST_CORE=1") from exc
+        return RustDramL1Manager(config)
+
     if isinstance(config, ShadowL1ManagerConfig):
         return ShadowL1Manager(config)
     if config.gds_l1_config is not None:
