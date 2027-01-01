@@ -89,6 +89,30 @@ marks it unhealthy.
 QUERY_PREFETCH_STATUS replies in flight. It never waits on a query that a
 reply handled during that wait re-sent. LOOKUP acks are never waited for.
 
+## Concurrent restores of the same prefix
+
+With `lmcache.mp.shared_prefix_wait_ms` enabled, a follower can defer its
+first LOOKUP while another request restores all complete chunks before
+the last prompt token. The boundary, vLLM block hash, cache salt and
+LMCache identity tags must match. Preempted and resumable requests use
+independent lookups. Eager prefetch disables the wait.
+
+A full allocation or an ended full store leaves a single-use scheduling
+hint. It holds no KV or read locks. Each hint table is bounded to twice
+the configured sequence limit. A stale hint may delay a follower only
+until the earlier of the configured deadline and 16 ms after the owner's
+lookup started. This covers a typical local L1 lookup without spending
+a long transfer budget on an unresolved lookup. A full hit with allocated
+GPU blocks allows the rest of the original budget. Deadlines are checked
+on scheduler polls. A follower never joins a second attempt.
+
+Only vLLM can publish readable blocks. A follower can omit an empty
+lookup when the owner completed successfully and vLLM confirms exact
+local coverage of all eligible full chunks. A shorter local prefix,
+an unfull tail that can be loaded, lazy offload or decode-cache storage
+uses the ordinary lookup path. An eviction or failed write can invalidate
+a hint without making stale data readable.
+
 ## Threading
 
 Replies are handled on whichever thread completes the future: a gRPC callback

@@ -1763,3 +1763,411 @@ def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
     else:
         assert values == {2.0}
         assert forward_was_done
+
+
+def _prefix_connector(wait_ms: int, eager: bool = False) -> LMCacheMPConnector:
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "lmcache.mp.shared_prefix_wait_ms": wait_ms,
+                "lmcache.mp.eager_prefetch": eager,
+            },
+        )
+    )
+    # EngineCore publishes the resolved stride on the scheduler KV config.
+    config.cache_config.hash_block_size = None
+    layout = KVCacheConfig(num_blocks=64, kv_cache_tensors=[], kv_cache_groups=[])
+    layout.hash_block_size = 4
+    return LMCacheMPConnector(config, KVConnectorRole.SCHEDULER, layout)
+
+
+@pytest.mark.parametrize("wait_ms, expected", [(0, 4), (500, 1)])
+@pytest.mark.parametrize("replay_window", [0, 4])
+def test_shared_external_prefix_uses_published_gpu_blocks(
+    mock_io: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    wait_ms: int,
+    expected: int,
+    replay_window: int,
+) -> None:
+    monkeypatch.setattr(
+        connector_mod, "get_prefix_replay_tokens", lambda _: replay_window
+    )
+    connector = _prefix_connector(wait_ms)
+    mock_io.scheduler.check_lookup_result.return_value = 12 if replay_window else 8
+    requests = [_request(str(i)) for i in range(4)]
+    try:
+        for i, req in enumerate(requests):
+            blocks = MagicMock(get_block_ids=lambda i=i: ([10 * i + 1, 10 * i + 2],))
+            req.block_hashes = [b"a", b"b", bytes([i])]
+            tokens, _ = connector.get_num_new_matched_tokens(req, 0)
+            if tokens is not None:
+                assert tokens == 8
+                connector.update_state_after_alloc(req, blocks, tokens)
+        metadata = connector.build_connector_meta(_schedule())
+        assert len(metadata.requests) == expected
+        if wait_ms:
+            assert [r.request_id for r in metadata.requests] == ["0"]
+            # Engine publishes the owner's transfer; followers adopt its local hit.
+            for req in requests[1:]:
+                assert connector.get_num_new_matched_tokens(req, 8) == (0, False)
+                connector.update_state_after_alloc(req, blocks, 0)
+            assert not connector.build_connector_meta(_schedule()).requests
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        "cancel",
+        "failed_load",
+        "deadline",
+        "different_prefix",
+        "different_salt",
+        "different_tag",
+    ],
+)
+def test_shared_prefix_followers_can_make_independent_progress(
+    mock_io: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    connector = _prefix_connector(500)
+    mock_io.scheduler.check_lookup_result.return_value = 8
+    owner, follower = _request("owner"), _request("follower")
+    owner.block_hashes = [b"a", b"b", b"c"]
+    follower.block_hashes = [b"a", b"x" if event == "different_prefix" else b"b", b"d"]
+    if event == "different_salt":
+        follower.cache_salt = "tenant"
+    if event == "different_tag":
+        follower.sampling_params = SamplingParams(
+            extra_args={"kv_transfer_params": {"lmcache.tag.tenant": "other"}}
+        )
+    now = [100.0]
+    monkeypatch.setattr(connector_mod.time, "monotonic", lambda: now[0])
+    blocks = MagicMock(get_block_ids=lambda: ([1, 2],))
+    try:
+        assert connector.get_num_new_matched_tokens(owner, 0) == (8, True)
+        connector.update_state_after_alloc(owner, blocks, 8)
+        assert len(connector.build_connector_meta(_schedule()).requests) == 1
+        if event in {"cancel", "failed_load", "deadline"}:
+            assert connector.get_num_new_matched_tokens(follower, 0)[0] is None
+            if event == "cancel":
+                connector.request_finished(owner, [1, 2])
+            elif event == "failed_load":
+                assert connector.get_num_new_matched_tokens(owner, 0) == (0, False)
+            else:
+                now[0] += 0.501
+        assert connector.get_num_new_matched_tokens(follower, 0) == (8, True)
+        connector.update_state_after_alloc(follower, blocks, 8)
+        assert len(connector.build_connector_meta(_schedule()).requests) == 1
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_deferred_prefix_lookup_holds_no_read_locks(
+    mock_io: SimpleNamespace, cancel: bool
+) -> None:
+    """A waiting follower has no lookup to pin, free or repoll on cancellation."""
+    connector = _prefix_connector(500)
+    adapter = mock_io.scheduler
+    adapter.check_lookup_result.return_value = 8
+    adapter.maybe_submit_lookup_request.return_value = True
+    owner, follower, sibling = (_request(name) for name in ("o", "f", "s"))
+    for req in (owner, follower, sibling):
+        req.block_hashes = [b"a", b"b", b"c"]
+    blocks = MagicMock(get_block_ids=lambda: ([1, 2],))
+    try:
+        assert connector.get_num_new_matched_tokens(owner, 0) == (8, True)
+        connector.update_state_after_alloc(owner, blocks, 8)
+        for _ in range(3):
+            assert connector.get_num_new_matched_tokens(follower, 4) == (None, False)
+        assert adapter.check_lookup_result.call_count == 1
+        assert adapter.maybe_submit_lookup_request.call_count == 1
+        if not cancel:
+            assert connector.get_num_new_matched_tokens(follower, 8) == (0, False)
+            connector.update_state_after_alloc(follower, blocks, 0)
+        connector.request_finished(follower, [])
+        if cancel:
+            adapter.free_lookup_locks.assert_not_called()
+        else:
+            adapter.free_lookup_locks.assert_called_once()
+            assert adapter.free_lookup_locks.call_args.kwargs["request_id"] == "f"
+        assert connector.get_num_new_matched_tokens(sibling, 0) == (None, False)
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize("hit", [0, 4])
+def test_matching_lookups_proceed_on_pending_or_short_hit(
+    mock_io: SimpleNamespace, hit: int
+) -> None:
+    connector = _prefix_connector(500)
+    adapter = mock_io.scheduler
+    owner, follower, later = (_request(name) for name in ("o", "f", "later"))
+    for req in (owner, follower, later):
+        req.block_hashes = [b"a", b"b", b"c"]
+    adapter.check_lookup_result.return_value = None
+    try:
+        assert connector.get_num_new_matched_tokens(owner, 0) == (None, True)
+        assert connector.get_num_new_matched_tokens(follower, 0) == (None, True)
+        adapter.check_lookup_result.return_value = hit
+        assert connector.get_num_new_matched_tokens(owner, 0) == (hit, bool(hit))
+        adapter.check_lookup_result.return_value = None
+        assert connector.get_num_new_matched_tokens(later, 0) == (None, True)
+        assert connector.get_num_new_matched_tokens(follower, 0) == (None, True)
+        assert adapter.check_lookup_result.call_args.args[0] == "f"
+    finally:
+        connector.shutdown()
+
+
+def test_wait_uses_first_allocated_full_hit(mock_io: SimpleNamespace) -> None:
+    """An unresolved request cannot block or retire another request's restore."""
+    connector = _prefix_connector(500)
+    adapter = mock_io.scheduler
+    slow, hit, early, late = (_request(rid) for rid in ("slow", "hit", "early", "late"))
+    for req in (slow, hit, early, late):
+        req.block_hashes = [b"a", b"b", b"c"]
+    adapter.check_lookup_result.side_effect = lambda rid: 8 if rid == "hit" else None
+    try:
+        assert connector.get_num_new_matched_tokens(slow, 0) == (None, True)
+        assert connector.get_num_new_matched_tokens(hit, 0) == (8, True)
+        assert connector.get_num_new_matched_tokens(early, 0) == (None, True)
+        connector.update_state_after_alloc(
+            hit, MagicMock(get_block_ids=lambda: ([1, 2],)), 8
+        )
+        connector.request_finished(slow, [])
+        # An in-flight lookup continues, while a fresh arrival can wait.
+        assert connector.get_num_new_matched_tokens(early, 0) == (None, True)
+        assert connector.get_num_new_matched_tokens(late, 0) == (None, False)
+        adapter.check_lookup_result.side_effect = None
+        adapter.check_lookup_result.return_value = 8
+        assert connector.get_num_new_matched_tokens(late, 8) == (0, False)
+    finally:
+        connector.shutdown()
+
+
+def test_deferred_prefix_lookup_preserves_eager_arrivals(
+    mock_io: SimpleNamespace,
+) -> None:
+    connector = _prefix_connector(500, eager=True)
+    adapter = mock_io.scheduler
+    adapter.check_lookup_result.return_value = None
+    try:
+        for rid in ("a", "b"):
+            request = _request(rid)
+            request.block_hashes = [b"a", b"b", b"c"]
+            connector.on_new_request(request)
+            assert connector.get_num_new_matched_tokens(request, 0) == (None, True)
+        assert adapter.check_lookup_result.call_count == 2
+    finally:
+        connector.shutdown()
+
+
+def test_pending_lookup_polls_do_not_rebuild_the_request(
+    mock_io: SimpleNamespace,
+) -> None:
+    """A pending owner only polls the RPC it has already submitted."""
+    connector = _prefix_connector(50)
+    adapter = mock_io.scheduler
+    owner = _request()
+    owner.block_hashes = [b"a", b"b", b"c"]
+    adapter.check_lookup_result.side_effect = [None, None, 8]
+    try:
+        assert connector.get_num_new_matched_tokens(owner, 0) == (None, True)
+        assert connector.get_num_new_matched_tokens(owner, 0) == (None, True)
+        assert connector.get_num_new_matched_tokens(owner, 0) == (8, True)
+        adapter.maybe_submit_lookup_request.assert_called_once()
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize(
+    "end", ["publish", "cancel", "short", "deadline", "salt", "slow", "allocated"]
+)
+def test_warm_repeated_lookup_is_bounded_and_falls_back(
+    mock_io: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    """A previous hit can delay another query, never authorize KV reuse."""
+    now = [12.0]
+    monkeypatch.setattr(connector_mod.time, "monotonic", lambda: now[0])
+    connector = _prefix_connector(500 if end in ("slow", "allocated") else 50)
+    adapter = mock_io.scheduler
+    requests = [_request(label) for label in ("warm", "owner", "peer", "later")]
+    for i, req in enumerate(requests):
+        req.block_hashes = [b"a", b"b", bytes([i])]
+    warm, owner, peer, later = requests
+    try:
+        adapter.check_lookup_result.return_value = 8
+        assert connector.get_num_new_matched_tokens(warm, 0) == (8, True)
+        blocks = MagicMock(get_block_ids=lambda: ([1, 2],))
+        connector.update_state_after_alloc(warm, blocks, 8)
+        connector.build_connector_meta(_schedule())
+        connector.update_connector_output(KVConnectorOutput(finished_recving={"warm"}))
+        connector.request_finished(warm, [1, 2])
+        adapter.check_lookup_result.return_value = None
+        assert connector.get_num_new_matched_tokens(owner, 0) == (None, True)
+        adapter.maybe_submit_lookup_request.reset_mock()
+        if end == "salt":
+            peer.cache_salt = "other-tenant"
+            assert connector.get_num_new_matched_tokens(peer, 0) == (None, True)
+            adapter.maybe_submit_lookup_request.assert_called_once()
+            return
+        assert connector.get_num_new_matched_tokens(peer, 0) == (None, False)
+        adapter.maybe_submit_lookup_request.assert_not_called()
+        if end == "slow":
+            # A stale store hint cannot serialize followers behind a slow lookup.
+            now[0] += 0.017
+            assert connector.get_num_new_matched_tokens(peer, 0) == (None, True)
+            adapter.maybe_submit_lookup_request.assert_called_once()
+            return
+        if end in ("publish", "allocated"):
+            adapter.check_lookup_result.return_value = 8
+            assert connector.get_num_new_matched_tokens(owner, 0) == (8, True)
+            connector.update_state_after_alloc(owner, blocks, 8)
+            assert len(connector.build_connector_meta(_schedule()).requests) == 1
+            if end == "allocated":
+                now[0] += 0.100
+                assert connector.get_num_new_matched_tokens(peer, 0) == (None, False)
+            assert connector.get_num_new_matched_tokens(peer, 8) == (0, False)
+            connector.update_state_after_alloc(peer, blocks, 0)
+            assert not connector.build_connector_meta(_schedule()).requests
+            return
+        if end == "cancel":
+            connector.request_finished(owner, [])
+        elif end == "deadline":
+            now[0] += 0.051
+        elif end == "short":
+            adapter.check_lookup_result.return_value = 4
+            assert connector.get_num_new_matched_tokens(owner, 0) == (4, True)
+            adapter.check_lookup_result.return_value = None
+            assert connector.get_num_new_matched_tokens(later, 0) == (None, True)
+        adapter.check_lookup_result.return_value = 8
+        assert connector.get_num_new_matched_tokens(peer, 0) == (8, True)
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["published", "pending", "extra_chunk", "shrink", "expired", "invalid", "error"],
+)
+def test_published_follower_skips_only_a_fully_covered_lookup(
+    mock_io: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """The engine hit must independently cover the entire published restore."""
+    now = [10.0]
+    monkeypatch.setattr(connector_mod.time, "monotonic", lambda: now[0])
+    connector = _prefix_connector(500)
+    adapter = mock_io.scheduler
+    adapter.check_lookup_result.return_value = 8
+    adapter.maybe_submit_lookup_request.return_value = True
+    owner, follower = _request("source"), _request("peer")
+    for req in (owner, follower):
+        req.block_hashes = [b"a", b"b", b"c"]
+        if case != "extra_chunk":
+            req.all_token_ids = list(range(10))
+            req.num_prompt_tokens = 10
+    blocks = MagicMock(get_block_ids=lambda: ([1, 2],))
+    try:
+        assert connector.get_num_new_matched_tokens(owner, 0) == (8, True)
+        connector.update_state_after_alloc(owner, blocks, 8)
+        assert len(connector.build_connector_meta(_schedule()).requests) == 1
+        assert connector.get_num_new_matched_tokens(follower, 0) == (None, False)
+        if case != "pending":
+            output = KVConnectorOutput(finished_recving={"source"})
+            if case == "error":
+                if not hasattr(output, "failed_recving"):
+                    pytest.skip("Request-level KV errors require a newer vLLM")
+                output.failed_recving = {"source"}
+            if case == "invalid":
+                output.invalid_block_ids = {1}
+            connector.update_connector_output(output)
+        if case == "expired":
+            now[0] += 1
+        adapter.maybe_submit_lookup_request.reset_mock()
+        adapter.check_lookup_result.return_value = None
+        if case in ("pending", "extra_chunk", "expired", "invalid", "error"):
+            assert connector.get_num_new_matched_tokens(follower, 8) == (None, True)
+            adapter.maybe_submit_lookup_request.assert_called_once()
+            return
+        assert connector.get_num_new_matched_tokens(follower, 8) == (0, False)
+        adapter.maybe_submit_lookup_request.assert_not_called()
+        if case == "shrink":
+            connector.request_finished(owner, [])
+            adapter.check_lookup_result.return_value = 0
+            assert connector.get_num_new_matched_tokens(follower, 0) == (0, False)
+            adapter.maybe_submit_lookup_request.assert_called_once()
+            connector.update_state_after_alloc(follower, blocks, 0)
+            meta = connector.build_connector_meta(
+                _schedule("peer", 8, ([1, 2],), new=True)
+            )
+            assert len(meta.requests) == 1
+            assert meta.requests[0].direction == "STORE"
+            return
+        connector.update_state_after_alloc(follower, blocks, 0)
+        meta = connector.build_connector_meta(
+            _schedule("peer", 2, ([1, 2, 3],), new=True, num_computed_tokens=8)
+        )
+        assert not meta.requests
+        adapter.free_lookup_locks.assert_not_called()
+    finally:
+        connector.shutdown()
+
+
+@pytest.mark.parametrize(
+    "case", ["complete", "pending", "abort", "partial", "salt", "tag"]
+)
+def test_first_replay_after_store_only_defers_a_matching_peer(
+    mock_io: SimpleNamespace, case: str
+) -> None:
+    """An ended full store may defer a lookup, never authorize a load."""
+    connector = _prefix_connector(500)
+    writer, owner, peer = (_request(name) for name in ("writer", "owner", "peer"))
+    for req in (writer, owner, peer):
+        req.block_hashes = [b"a", b"b", b"c"]
+    adapter = mock_io.scheduler
+    try:
+        adapter.check_lookup_result.return_value = 0
+        assert connector.get_num_new_matched_tokens(writer, 0) == (0, False)
+        ids = [1] if case == "partial" else [1, 2, 3]
+        connector.update_state_after_alloc(
+            writer, MagicMock(get_block_ids=lambda: (ids,)), 0
+        )
+        meta = connector.build_connector_meta(
+            _schedule("writer", len(ids) * 4, (ids,), new=True)
+        )
+        assert [m.direction for m in meta.requests] == ["STORE"]
+        writer.status = (
+            RequestStatus.FINISHED_ABORTED
+            if case == "abort"
+            else RequestStatus.FINISHED_STOPPED
+        )
+        assert connector.request_finished(writer, ids)[0]
+        if case != "pending":
+            connector.update_connector_output(
+                KVConnectorOutput(finished_sending={"writer"})
+            )
+        adapter.check_lookup_result.return_value = None
+        assert connector.get_num_new_matched_tokens(owner, 0) == (None, True)
+        if case == "salt":
+            peer.cache_salt = "tenant"
+        if case == "tag":
+            peer.sampling_params = SamplingParams(
+                extra_args={"kv_transfer_params": {"lmcache.tag.tenant": "other"}}
+            )
+        adapter.maybe_submit_lookup_request.reset_mock()
+        if case == "complete":
+            assert connector.get_num_new_matched_tokens(peer, 0) == (None, False)
+            adapter.maybe_submit_lookup_request.assert_not_called()
+            # An eviction or a failed write invalidates this single-use hint.
+            adapter.check_lookup_result.return_value = 0
+            assert connector.get_num_new_matched_tokens(owner, 0) == (0, False)
+            adapter.maybe_submit_lookup_request.reset_mock()
+            adapter.check_lookup_result.return_value = None
+        assert connector.get_num_new_matched_tokens(peer, 0) == (None, True)
+        adapter.maybe_submit_lookup_request.assert_called_once()
+    finally:
+        connector.shutdown()

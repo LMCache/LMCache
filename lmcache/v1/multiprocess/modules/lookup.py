@@ -863,7 +863,8 @@ class LookupModule(DiscoverableModule, EngineModule):
             )
         )
         if session is None:
-            logger.warning("Session %s not found, skipping touch", request_id)
+            # A GPU-only prefix hit can own L0 blocks without a LOOKUP.
+            logger.debug("No session to touch for request %s", request_id)
             return
         if session.lookup_ipc_key is None:
             logger.warning(
