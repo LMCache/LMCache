@@ -71,9 +71,39 @@ excluding it from usable capacity. Adapter shutdown still cleans up other
 devices and event notifiers; explicit cleanup retries retain the failed mapping.
 Controller state is in memory: after controller loss, stop/fence the original
 worker and reconcile its provider grants offline before releasing anything.
-This small API adds no scheduling policy, background loop, or persistent
-recovery service. It is separate from the shared-region ``lmcache memory``
+This API starts no background loop or persistent recovery service.
+It is separate from the shared-region ``lmcache memory``
 object service. Provider and hardware qualification remain deployment-specific.
+
+Opt-in L1 pressure policy
+-------------------------
+
+The experimental Python helper below manages one extra private DAX range
+across a fixed set of workers. Run it from one deployment loop. Give it
+exclusive control of the workers' L1 hotplug operations and keep the HTTP
+clients open. No server flag or background task enables it.
+
+.. code-block:: python
+
+   from lmcache.v1.memory_orchestrator._pressure import _L1PressurePolicy
+
+   # pool and the two authenticated httpx clients belong to the deployment.
+   poll = _L1PressurePolicy(pool, {"a": client_a, "b": client_b}, 1 << 30)
+   for counts in failure_samples:  # e.g. {"a": 12, "b": 0}
+       poll(counts)
+
+Supply cumulative integer allocation-failure counts at regular intervals.
+For DAX-only L1 workers, sum
+``lmcache_mp_l1_allocation_failure_chunks_total{during="l1_store"}`` over
+models per worker. This counter has no L1 tag. For mixed L1s supply
+DAX-specific counts. A missing worker breaks the streak and raises
+``ValueError``. The first sample establishes a baseline.
+
+Two full observations with increasing counts trigger growth. Three quiet
+observations with usage fitting the original capacity trigger drain.
+Continue polling while draining. Live keys can delay removal indefinitely.
+The helper propagates errors and retains ownership across retries. Follow
+the recovery rules above on uncertain hotplug or controller loss.
 
 Online workload-pressure test
 -----------------------------

@@ -43,6 +43,22 @@ agent, scheduler, new RPC protocol, persistent journal or automatic restart
 recovery is added. On controller loss, fence the worker and reconcile retained
 provider grants offline. See the MP private-memory-pooling guide for usage.
 
+### Optional private L1 pressure policy
+
+One deployment loop owns a fixed group of workers and budgets one extra
+range for the group. Each poll supplies cumulative L1 allocation failures.
+The policy reads instance-fenced DAX status. Two consecutive full samples
+with new failures trigger growth. When several workers qualify together,
+the largest recent failure increase wins, with configuration order breaking
+ties. Three consecutive polls without new failures and with usage fitting
+the original capacity trigger drain. Provider rounding counts in full.
+
+The policy records the worker and request ID before grow. It retries an
+unresolved acquisition with that same ID. During removal only shrink can
+run, including release-only retries. Only RELEASED clears ownership.
+An ambiguous hotplug result stays fenced by the controller. Fresh pressure
+must build before another grant. No policy state lives in the serving path.
+
 ## Scope
 
 `lmcache memory` is one process per shared memory region. It owns the
