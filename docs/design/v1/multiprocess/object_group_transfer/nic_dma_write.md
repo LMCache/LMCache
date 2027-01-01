@@ -9,7 +9,7 @@ Two users sit on it:
 
 | User | State | Target of the write |
 |---|---|---|
-| Offload to the server's own DRAM L1 | In this change, opt-in with `--dram-l1-transfer-engine nic_dma` | The local L1, through the channel's local client |
+| Offload to the server's own DRAM L1 | In this change, opt-in per L1: `"transfer_engine": "nic_dma"` in its `--l1-manager` entry | The local L1, through the channel's local client |
 | GDR write to a peer | Not implemented, see [GDR write](#gdr-write-to-a-peer) | A peer's L1 |
 
 Why the local L1: a NIC registration of host memory costs no GPU memory, while
@@ -94,13 +94,16 @@ the NIC next to the GPU.
 
 ### Engine choice
 
-`ENGINE_BY_MEMORY_TAGS` still maps `(DRAM, LOCAL)` to `GPU_DMA`. With the flag, the
-server calls `use_nic_dma_for_dram_l1` once at startup, after P2P has created its
-transfer channel. It records `NIC_DMA` for one L1 id: the server's first
-L1, which must be local DRAM with a registerable buffer; otherwise startup
-fails, so a Device-DAX or GDS first L1 does not send the unfull-chunk L1 over
-the NIC. The flag is ignored, with a warning, when the server-driven path is
-off (`--supported-transfer-mode engine_driven`). `build_dma_contexts` and `select_engine` look an
+`ENGINE_BY_MEMORY_TAGS` still maps `(DRAM, LOCAL)` to `GPU_DMA`. An engine always
+serves one L1, so the choice is a key of that L1's entry:
+`--l1-manager '{"type":"DRAM","tag":"_default","size_gb":256,"transfer_engine":"nic_dma"}'`
+(`L1ManagerConfig.transfer_engine`; there is no server-wide flag, and the
+legacy `--l1-size-gb` flags cannot ask for it). Only a DRAM entry accepts the
+key, and only the first L1 may say `nic_dma`, because the transfer channel
+registers one L1. For such an L1 the server calls `use_nic_dma_for_dram_l1`
+once at startup, after P2P has created its transfer channel, which records
+`NIC_DMA` for that L1's id. Startup fails when the server-driven path is off
+(`--supported-transfer-mode engine_driven`) or `--shm-name` is set. `build_dma_contexts` and `select_engine` look an
 L1's id up there before its memory tags, so the transfer modules are unchanged.
 The server forgets the choice at close. The
 unfull-chunk L1 has the same tags but is not registered with the channel, so it
@@ -141,14 +144,10 @@ With `gpu_dma` that GPU memory comes out of what the engine can give its running
 KV cache. With `nic_dma` it does not: the registration counts only against the
 host's locked-memory limit and the NIC's translation entries.
 
-So with `nic_dma` the L1 is not registered with the GPU; there is no separate
-flag. At startup the
-server calls `unpin_first_dram_l1`, which sets
-`L1MemoryManagerConfig.pin_for_device = False`: the arena is plain anonymous
-memory, allocated at once (lazy allocation is turned off) and without SHM. An
-L1 on GDS, Device-DAX, hugepages or an SHM segment the operator asked for
-(`--no-l1-use-lazy` with `--shm-name`) is not changed and stays pinned, with a
-warning.
+So a `nic_dma` L1 is not registered with the GPU; there is no separate flag.
+Parsing the entry sets `L1MemoryManagerConfig.pin_for_device = False`: the arena
+is plain anonymous memory, allocated at once (`use_lazy` defaults to false).
+Lazy allocation, SHM and hugepages are rejected for it.
 
 Measured on one B300, L1 allocated in full, server alone:
 

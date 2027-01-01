@@ -363,8 +363,8 @@ class L1MemoryManagerConfig:
 
     pin_for_device: bool = True
     """ Pin the L1 buffer for host/device copies. False leaves it pageable,
-    for an L1 whose objects reach the device another way (NIC DMA); set by
-    unpin_first_dram_l1. """
+    for an L1 whose objects reach the device another way: a DRAM L1 with
+    transfer_engine nic_dma. """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
@@ -540,6 +540,11 @@ class L1ManagerConfig:
     eviction: "EvictionConfig | None" = None
     """Per-L1 eviction settings; None inherits StorageManagerConfig defaults."""
 
+    transfer_engine: str = ""
+    """How the server moves this L1's objects to and from the device; empty
+    means the engine of the L1's memory tags. A DRAM L1 accepts gpu_dma
+    (host/device copies) and nic_dma (through the NIC)."""
+
 
 def get_configured_capacity_bytes(config: L1ManagerConfig) -> int:
     """Return the boot-configured capacity of an L1 in bytes.
@@ -637,9 +642,23 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             defaults,
             read_ttl,
             write_ttl,
-            {"use_lazy", "init_size_gb", "shm_name", "use_hugepages", "mlock"},
+            {
+                "use_lazy",
+                "init_size_gb",
+                "shm_name",
+                "use_hugepages",
+                "mlock",
+                "transfer_engine",
+            },
         )
-        use_lazy = _l1_bool(values, "use_lazy", True)
+        engine = values.get("transfer_engine", "gpu_dma")
+        if engine not in ("gpu_dma", "nic_dma"):
+            raise ValueError("transfer_engine must be gpu_dma or nic_dma")
+        config.transfer_engine = cast(str, engine)
+        # The NIC registers the whole L1 at startup and needs no device
+        # pinning, so a nic_dma L1 is allocated at once and left unpinned.
+        nic = engine == "nic_dma"
+        use_lazy = _l1_bool(values, "use_lazy", not nic)
         hugepages = _l1_bool(values, "use_hugepages", False)
         shm_name = values.get("shm_name", "")
         if not isinstance(shm_name, str):
@@ -653,6 +672,7 @@ class DRAML1ManagerConfig(L1ManagerConfig):
             shm_name=shm_name,
             use_hugepages=hugepages,
             mlock=_l1_bool(values, "mlock", False),
+            pin_for_device=not nic,
         )
         if hugepages:
             _check_hugepage_availability(config.memory_config.size_in_bytes)
@@ -994,36 +1014,6 @@ def with_shadow_l1(
     return replace(config, l1_manager_configs=[*config.l1_manager_configs, shadow])
 
 
-def unpin_first_dram_l1(config: StorageManagerConfig, keep_shm: bool) -> bool:
-    """Leave the first L1 unpinned for the device, if it is plain DRAM.
-
-    For an L1 whose objects do not move by host/device copies. The L1 is then
-    allocated at once, without SHM. An L1 on GDS, Device-DAX or hugepages is
-    left as it is.
-
-    Args:
-        config: The storage manager configuration; its first L1 is changed.
-        keep_shm: Also leave an L1 on a usable SHM segment as it is.
-
-    Returns:
-        Whether the first L1 is now unpinned.
-    """
-    first = config.l1_manager_config
-    memory = first.memory_config
-    shm_in_use = keep_shm and bool(memory.shm_name) and not memory.use_lazy
-    if (
-        first.gds_l1_config is not None
-        or memory.devdax_path
-        or memory.use_hugepages
-        or shm_in_use
-    ):
-        return False
-    memory.use_lazy = False
-    memory.shm_name = ""
-    memory.pin_for_device = False
-    return True
-
-
 def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     """Validate storage manager configuration.
 
@@ -1040,6 +1030,9 @@ def validate_storage_manager_config(config: StorageManagerConfig) -> None:
             Device-DAX L1 or an unsupported one is configured, or an L2
             adapter's L1 hugepage requirement cannot be met.
     """
+    if any(c.transfer_engine == "nic_dma" for c in config.l1_manager_configs[1:]):
+        # The transfer channel registers one L1, the first.
+        raise ValueError("Only the first L1 can use transfer_engine nic_dma")
     by_tag = {c.tag: c for c in config.l1_manager_configs}
     shared = [
         c

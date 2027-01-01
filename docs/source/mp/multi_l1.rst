@@ -68,8 +68,23 @@ TTLs must be positive integers. Unknown fields are rejected.
    * - ``DRAM``
      - ``use_lazy`` (true), ``init_size_gb`` (20, capped at capacity),
        ``shm_name`` (empty), ``use_hugepages`` (false), ``mlock`` (false,
-       see :doc:`configuration`). Shared memory and
-       hugepages require eager allocation. Shared-memory names must be unique.
+       see :doc:`configuration`), ``transfer_engine`` (``gpu_dma``). Shared
+       memory and hugepages require eager allocation. Shared-memory names
+       must be unique.
+
+       ``transfer_engine`` is how the server-driven path moves KV between
+       GPU memory and this L1: ``gpu_dma`` uses host/GPU copies, ``nic_dma``
+       uses RDMA reads and writes through the NIC. The L1 is pinned in host
+       memory either way. ``gpu_dma`` registers it with the GPU, whose page
+       table takes GPU memory (about 2 MiB per GiB of L1 measured on CUDA);
+       ``nic_dma`` registers it with the NIC only, which takes none, so the
+       locked-memory limit must allow the L1 size. A ``nic_dma`` L1 is
+       allocated at once (``use_lazy`` defaults to false) and cannot use
+       ``shm_name`` or ``use_hugepages``. Only the first L1 can use it; it
+       needs ``nixl``, a NIC that can register GPU memory, and a transfer
+       mode other than ``engine_driven``. Stores then wait for each write.
+       Example:
+       ``--l1-manager '{"type":"DRAM","tag":"_default","size_gb":256,"transfer_engine":"nic_dma"}'``.
    * - ``DEVDAX``
      - Required ``path``; optional ``offset_gb`` (0), the offset into the
        device where the mapping starts, so several servers can share one

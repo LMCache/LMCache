@@ -147,19 +147,6 @@ Source: ``lmcache/v1/multiprocess/config.py``
        so workers of either device type can connect without manual
        configuration.
        Choices: ``lmcache_driven``, ``engine_driven``, ``auto``.
-   * - ``--dram-l1-transfer-engine``
-     - ``gpu_dma``
-     - How the server-driven path moves KV between GPU memory and the DRAM
-       L1. ``gpu_dma`` (default) uses host/GPU copies. ``nic_dma`` uses RDMA
-       reads and writes through the NIC; it needs ``nixl`` and a NIC that can
-       register GPU memory, and stores then wait for each write.
-       The L1 is pinned in host memory either way. ``gpu_dma`` registers it
-       with the GPU, whose page table takes GPU memory (about 2 MiB per GiB
-       of L1 measured on CUDA). With ``nic_dma`` a plain DRAM L1 is
-       registered with the NIC only, which takes no GPU memory; it is then allocated at once, as with
-       ``--no-l1-use-lazy``, and without SHM. An L1 on hugepages, Device-DAX,
-       GDS, or ``--no-l1-use-lazy`` with ``--shm-name`` stays pinned.
-       Choices: ``gpu_dma``, ``nic_dma``.
    * - ``--isolated-ipc`` / ``--no-isolated-ipc``
      - ``false``
      - Assume engine workers and this server run in containers that share

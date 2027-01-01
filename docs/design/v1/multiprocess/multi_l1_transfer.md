@@ -134,7 +134,7 @@ ENGINE_BY_MEMORY_TAGS = {
     (CXL,  SHADOW): GPU_DMA,    # a borrow from shared CXL memory: host pointer
 }
 # The server can choose another engine for a single L1 id:
-# --dram-l1-transfer-engine nic_dma gives the DRAM L1 NIC_DMA.
+# "transfer_engine": "nic_dma" in a DRAM L1's entry gives it NIC_DMA.
 
 def select_engine(cache_context, memory_obj) -> TransferEngine:
     l1_manager_id = memory_obj.get_l1_manager()     # stamped at reserve

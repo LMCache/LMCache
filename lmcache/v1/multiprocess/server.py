@@ -26,7 +26,6 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
     parse_args_to_config,
-    unpin_first_dram_l1,
     with_shadow_l1,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
@@ -437,6 +436,10 @@ def _start_cache_server(
         and len(storage_manager_config.l1_manager_configs) == 1
     ):
         mem_cfg = storage_manager_config.l1_manager_config.memory_config
+        if mp_config.shm_name and not mem_cfg.pin_for_device:
+            raise ValueError(
+                "--shm-name cannot be used with an L1 whose transfer_engine is nic_dma"
+            )
         if mp_config.shm_name is not None:
             mem_cfg.shm_name = mp_config.shm_name
         if mem_cfg.shm_name and (mem_cfg.use_lazy or mem_cfg.devdax_path):
@@ -472,24 +475,12 @@ def _start_cache_server(
                 )
                 mem_cfg.shm_name = ""
 
-    nic_dram_l1 = mp_config.dram_l1_transfer_engine == "nic_dma"
+    nic_dram_l1 = storage_manager_config.l1_manager_config.transfer_engine == "nic_dma"
     if nic_dram_l1 and mp_config.supported_transfer_mode == "engine_driven":
-        logger.warning(
-            "--dram-l1-transfer-engine nic_dma is ignored: the server-driven "
-            "path is off (--supported-transfer-mode engine_driven)"
+        raise ValueError(
+            "An L1 with transfer_engine nic_dma needs the server-driven path; "
+            "--supported-transfer-mode is engine_driven"
         )
-        nic_dram_l1 = False
-    if nic_dram_l1:
-        # The NIC moves the L1's objects, so the L1 need not be pinned for
-        # the device; pinning takes device memory in proportion to its size.
-        # Only an SHM segment the operator asked for keeps the L1 pinned.
-        if not unpin_first_dram_l1(
-            storage_manager_config, keep_shm=bool(mp_config.shm_name)
-        ):
-            logger.warning(
-                "The DRAM L1 stays pinned for the device: it uses GDS, "
-                "Device-DAX, hugepages or SHM"
-            )
 
     if mp_config.p2p_config.is_borrowing:
         # Borrowed peer chunks are indexed by a DRAM shadow L1.

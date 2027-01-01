@@ -14,7 +14,7 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `maybe_execute_unfull_chunk_transfer`, `run_step`, `settle`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan for a run, and the direct copy for the unfull chunk |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes; `NvmeDmaContext`, which stages every batch through `run_step` |
-| `nic_dma.py` | `NicDmaContext`: reads objects a peer owns into its own staging slots and queues their kernels after the reads landed; `NicDmaEngine`: the thread that watches those reads; with `--dram-l1-transfer-engine nic_dma` also the server's own DRAM L1, which it can store too |
+| `nic_dma.py` | `NicDmaContext`: reads objects a peer owns into its own staging slots and queues their kernels after the reads landed; `NicDmaEngine`: the thread that watches those reads; with `"transfer_engine": "nic_dma"` in the DRAM L1 entry also the server's own DRAM L1, which it can store too |
 | `dispatch.py` | `transfer_kv_per_object_group`: gives each run to its engine's context, else stages it per batch |
 | `unfull_chunk.py` | the request's trailing unfull chunk |
 

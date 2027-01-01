@@ -157,13 +157,6 @@ def test_transport_defaults_to_grpc():
     assert MPServerConfig().transport == "grpc"
 
 
-def test_the_dram_l1_uses_host_gpu_copies_unless_nic_dma_is_chosen():
-    assert _parse_mp([]).dram_l1_transfer_engine == "gpu_dma"
-    assert MPServerConfig().dram_l1_transfer_engine == "gpu_dma"
-    chosen = _parse_mp(["--dram-l1-transfer-engine", "nic_dma"])
-    assert chosen.dram_l1_transfer_engine == "nic_dma"
-
-
 def test_null_block_id_defaults_to_zero():
     assert _parse_mp([]).null_block_id == 0
     assert MPServerConfig().null_block_id == 0

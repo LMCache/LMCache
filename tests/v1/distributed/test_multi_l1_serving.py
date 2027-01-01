@@ -64,6 +64,38 @@ def test_devdax_manager_accepts_offset_gb(tmp_path: Path) -> None:
         parse_args(_args([{**base, "offset_gb": 1e-9}]))
 
 
+def test_a_dram_l1_chooses_its_transfer_engine() -> None:
+    """Host/GPU copies unless the entry says nic_dma; such an L1 is
+    allocated at once and not pinned for the device. Only the first L1 and
+    only DRAM can take it, and it excludes lazy allocation and SHM."""
+    dram = {"type": "DRAM", "tag": "_default", "size_gb": 1}
+    nic = {**dram, "transfer_engine": "nic_dma"}
+    (default,) = parse_args(_args([dram])).l1_manager_configs
+    assert default.transfer_engine == "gpu_dma"
+    assert default.memory_config.pin_for_device is True
+
+    (chosen,) = parse_args(_args([nic])).l1_manager_configs
+    assert chosen.transfer_engine == "nic_dma"
+    memory = chosen.memory_config
+    assert (memory.pin_for_device, memory.use_lazy, memory.shm_name) == (
+        False,
+        False,
+        "",
+    )
+
+    second = {**nic, "tag": "second"}
+    refused: list[list[dict[str, object]]] = [
+        [{**dram, "transfer_engine": "nvme_dma"}],
+        [{**nic, "use_lazy": True}],
+        [{**nic, "use_lazy": False, "shm_name": "lmcache_l1_pool_test"}],
+        [dram, second],
+        [{"type": "DEVDAX", "tag": "dax", "size_gb": 1, "path": "/dev/dax0.0", **nic}],
+    ]
+    for specs in refused:
+        with pytest.raises(ValueError):
+            parse_args(_args(specs))
+
+
 def test_backend_config_subclasses_and_removed_affinity_tag(tmp_path: Path) -> None:
     specs = [
         {"type": "DRAM", "tag": "_default", "size_gb": 1},
