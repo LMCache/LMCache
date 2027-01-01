@@ -7,6 +7,9 @@ Eviction policies for L1 cache management
 from lmcache.v1.distributed.eviction_policy.arc import (
     ARCEvictionPolicy,
 )
+from lmcache.v1.distributed.eviction_policy.compute_aware import (
+    ComputeAwareEvictionPolicy,
+)
 from lmcache.v1.distributed.eviction_policy.factory import (
     CreateEvictionPolicy,
 )
@@ -25,6 +28,7 @@ from lmcache.v1.distributed.eviction_policy.noop import (
 
 __all__ = [
     "ARCEvictionPolicy",
+    "ComputeAwareEvictionPolicy",
     "FIFOEvictionPolicy",
     "LRUEvictionPolicy",
     "NoOpEvictionPolicy",
