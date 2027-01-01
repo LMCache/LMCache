@@ -253,10 +253,8 @@ class CoordinatorTarget:
             mq_port=identity.mq_port,
         )
         self._registered.add(identity.instance_id)
-        if (
-            self._heartbeat_interval > 0
-            and identity.instance_id not in self._heartbeats
-        ):
+        if self._heartbeat_interval > 0:
+            await self._stop_heartbeat(identity.instance_id)
             self._heartbeats[identity.instance_id] = asyncio.create_task(
                 self._heartbeat(identity.instance_id)
             )
@@ -335,6 +333,8 @@ class CoordinatorTarget:
                     instance_id,
                 )
                 self._registered.discard(instance_id)
+                if self._heartbeats.get(instance_id) is asyncio.current_task():
+                    self._heartbeats.pop(instance_id, None)
                 return
 
     async def _stop_heartbeat(self, instance_id: str) -> None:
