@@ -47,6 +47,7 @@ from lmcache.v1.distributed.l2_adapters.base import (
 )
 from lmcache.v1.distributed.l2_adapters.config import (
     L2AdapterConfigBase,
+    _json_bool,
     register_l2_adapter_type,
 )
 from lmcache.v1.distributed.l2_adapters.factory import (
@@ -132,7 +133,7 @@ class FaultInjectL2AdapterConfig(L2AdapterConfigBase):
 
         inner_cls = get_l2_adapter_config_class(inner_type)
         inner_config = inner_cls.from_dict(inner)
-        inner_config.shared = bool(inner.get("shared", False))
+        inner_config.shared = _json_bool(inner, "shared", False)
         inner_config.eviction_config = cls._parse_eviction_config(inner)
         inner_config.persist_config = cls._parse_persist_config(inner)
         inner_config.serde_config = cls._parse_serde_config(inner)
