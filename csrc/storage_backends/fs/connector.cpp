@@ -242,9 +242,15 @@ void FSConnector::do_single_set(WorkerFSConn& conn, const std::string& key,
 }
 
 bool FSConnector::do_single_exists(WorkerFSConn& conn, const std::string& key) {
-  std::string filename = key_to_filename(key);
-  auto file_path = conn.base_path / filename;
-  return std::filesystem::exists(file_path);
+  // A file that cannot be checked misses alone: the rest of the batch goes on.
+  std::error_code ec;
+  bool found =
+      std::filesystem::exists(conn.base_path / key_to_filename(key), ec);
+  if (ec) {
+    fprintf(stderr, "[LMCache EXISTS] key %s failed: %s\n", key.c_str(),
+            ec.message().c_str());
+  }
+  return found;
 }
 
 DeleteResult FSConnector::do_single_delete_result(WorkerFSConn& conn,
