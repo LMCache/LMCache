@@ -243,14 +243,15 @@ def test_overlap_slot_reuse_is_bit_exact(n_chunks, max_batch, fmt_key, repeat):
 
 
 @pytest.mark.parametrize(
-    "fmt,axes,head_size",
+    "fmt,axes,head_size,block_stride_elems",
     [
-        (lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS, (0, 1, 2, 3, 4), 16),
-        (lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS, (1, 0, 2, 3, 4), 16),
-        (lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS, (0, 1, 3, 2, 4), 16),
-        (lmcache_native.EngineKVFormat.NL_X_NB_TWO_NH_BS_HS, (1, 0, 3, 2, 4), 16),
-        (lmcache_native.EngineKVFormat.NL_X_NB_BS_HS, (0, 1, 2, 3, 4), 576),
-        (lmcache_native.EngineKVFormat.NL_X_NB_BS_HS, (0, 1, 2, 3, 4), 66),
+        (lmcache_native.EngineKVFormat.NL_X_TWO_NB_BS_NH_HS, (0, 1, 2, 3, 4), 16, 0),
+        (lmcache_native.EngineKVFormat.NL_X_NB_TWO_BS_NH_HS, (1, 0, 2, 3, 4), 16, 0),
+        (lmcache_native.EngineKVFormat.NL_X_TWO_NB_NH_BS_HS, (0, 1, 3, 2, 4), 16, 0),
+        (lmcache_native.EngineKVFormat.NL_X_NB_TWO_NH_BS_HS, (1, 0, 3, 2, 4), 16, 0),
+        (lmcache_native.EngineKVFormat.NL_X_NB_BS_HS, (0, 1, 2, 3, 4), 576, 0),
+        (lmcache_native.EngineKVFormat.NL_X_NB_BS_HS, (0, 1, 2, 3, 4), 66, 0),
+        (lmcache_native.EngineKVFormat.NL_X_NB_BS_HS, (0, 1, 2, 3, 4), 66, 271),
     ],
     ids=(
         "flash-attn-nhd",
@@ -259,10 +260,14 @@ def test_overlap_slot_reuse_is_bit_exact(n_chunks, max_batch, fmt_key, repeat):
         "flashinfer-hnd",
         "mla-576",
         "mla-66",
+        "mla-66-padded",
     ),
 )
 def test_scatter_only_writes_mapped_tokens(
-    fmt: lmcache_native.EngineKVFormat, axes: tuple[int, ...], head_size: int
+    fmt: lmcache_native.EngineKVFormat,
+    axes: tuple[int, ...],
+    head_size: int,
+    block_stride_elems: int,
 ) -> None:
     """Scatter two chunks into permuted pages with a skipped slot and a short tail."""
     device = torch.device(torch_device_type)
@@ -297,7 +302,27 @@ def test_scatter_only_writes_mapped_tokens(
     pages = [layer.permute(axes) for layer in expected.unbind(1)]
     if mla:
         pages = [layer.squeeze(0).squeeze(-2) for layer in pages]
-    actual = [torch.full(page.shape, -1, device=device, dtype=_DTYPE) for page in pages]
+    padded_page_storage = []
+    if mla and block_stride_elems > 0:
+        actual = []
+        for page in pages:
+            storage = torch.full(
+                (blocks, block_stride_elems),
+                -1,
+                device=device,
+                dtype=_DTYPE,
+            )
+            padded_page_storage.append(storage)
+            actual.append(
+                storage.as_strided(
+                    page.shape,
+                    (block_stride_elems, heads * head_size, 1),
+                )
+            )
+    else:
+        actual = [
+            torch.full(page.shape, -1, device=device, dtype=_DTYPE) for page in pages
+        ]
     ptrs = torch.tensor([page.data_ptr() for page in actual], device=device)
     spec = cuda_ops.CBGroupSpec(
         paged_kv_ptrs=ptrs.data_ptr(),
@@ -310,6 +335,7 @@ def test_scatter_only_writes_mapped_tokens(
         page_buffer_size=blocks * block_size,
         block_size=block_size,
         head_size=head_size,
+        block_stride_elems=block_stride_elems,
         slot_mapping_base=mapping.data_ptr(),
         slot_mapping_capacity=mapping.numel(),
         cos_sin_cache=0,
@@ -332,3 +358,8 @@ def test_scatter_only_writes_mapped_tokens(
     torch_dev.synchronize()
     for page, reference in zip(actual, pages, strict=True):
         assert torch.equal(page.view(torch.int16), reference.view(torch.int16))
+    if padded_page_storage:
+        tight_block_elems = block_size * heads * head_size
+        for storage in padded_page_storage:
+            padding = storage[:, tight_block_elems:]
+            assert torch.equal(padding, torch.full_like(padding, -1))
