@@ -17,6 +17,7 @@ import time
 
 # Third Party
 from opentelemetry import metrics
+from sortedcontainers import SortedDict
 
 # First Party
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -127,6 +128,11 @@ class L1LifecycleSubscriber(EventSubscriber):
         self._shadow: dict[tuple[str | None, object], _L1ChunkState] = {}
         # (L1 tag, key) -> eviction timestamp (waiting for reuse).
         self._evicted_at: dict[tuple[str | None, object], float] = {}
+        # Producers may enqueue out of timestamp order. Group keys from the
+        # same event so expiry never compares keys or scans unexpired entries.
+        self._evictions_by_time: SortedDict[float, set[tuple[str | None, object]]] = (
+            SortedDict()
+        )
 
     def get_subscriptions(self) -> dict[EventType, EventCallback]:
         return {
@@ -158,6 +164,10 @@ class L1LifecycleSubscriber(EventSubscriber):
             # Check if this is a reuse of an evicted chunk.
             evict_time = self._evicted_at.pop(identity, None)
             if evict_time is not None:
+                pending = self._evictions_by_time[evict_time]
+                pending.remove(identity)
+                if not pending:
+                    del self._evictions_by_time[evict_time]
                 gap = min(now - evict_time, self._max_evict_reuse_wait)
                 self._evict_reuse_gap_hist.record(gap, attributes=attrs)
 
@@ -193,6 +203,7 @@ class L1LifecycleSubscriber(EventSubscriber):
                 self._idle_hist.record(now - state.last_access_time, attributes=attrs)
                 # Start tracking eviction-to-reuse gap (only for sampled).
                 self._evicted_at[identity] = now
+                self._evictions_by_time.setdefault(now, set()).add(identity)
         self._sweep_stale_evictions(now)
 
     def _should_sample(self, key: object) -> bool:
@@ -200,15 +211,15 @@ class L1LifecycleSubscriber(EventSubscriber):
 
     def _sweep_stale_evictions(self, now: float) -> None:
         """Report T and discard evicted entries older than max_evict_reuse_wait."""
-        stale = [
-            key
-            for key, evict_time in self._evicted_at.items()
-            if now - evict_time >= self._max_evict_reuse_wait
-        ]
-        for identity in stale:
-            self._evicted_at.pop(identity, None)
-            tag = identity[0]
-            self._evict_reuse_gap_hist.record(
-                self._max_evict_reuse_wait,
-                attributes={"l1_tag": tag} if tag is not None else None,
-            )
+        while self._evictions_by_time:
+            evict_time, pending = self._evictions_by_time.peekitem(0)
+            if now - evict_time < self._max_evict_reuse_wait:
+                break
+            del self._evictions_by_time[evict_time]
+            for identity in pending:
+                del self._evicted_at[identity]
+                tag = identity[0]
+                self._evict_reuse_gap_hist.record(
+                    self._max_evict_reuse_wait,
+                    attributes={"l1_tag": tag} if tag is not None else None,
+                )

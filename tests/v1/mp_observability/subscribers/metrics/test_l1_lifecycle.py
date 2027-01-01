@@ -360,3 +360,60 @@ def test_same_key_lifetimes_are_separate_for_each_l1() -> None:
         if point.attributes.get("l1_tag") in ("owner-life-a", "owner-life-b")
     }
     assert lifetimes == {"owner-life-a": 6, "owner-life-b": 9}
+
+
+def test_fresh_evictions_do_not_require_a_full_age_scan() -> None:
+    """An unrelated write should check only the earliest pending expiry."""
+    callbacks = L1LifecycleSubscriber(sample_rate=1.0).get_subscriptions()
+    keys = _make_keys("waiting", 128)
+    for kind, timestamp in (
+        (EventType.L1_WRITE_FINISHED, 1.0),
+        (EventType.L1_KEYS_EVICTED, 2.0),
+    ):
+        callbacks[kind](
+            Event(event_type=kind, metadata={"keys": keys}, timestamp=timestamp)
+        )
+
+    checks = 0
+
+    class Clock(float):
+        def __sub__(self, other: float) -> float:
+            nonlocal checks
+            checks += 1
+            return float(self) - other
+
+    write = EventType.L1_WRITE_FINISHED
+    callbacks[write](
+        Event(event_type=write, metadata={"keys": ["another"]}, timestamp=Clock(3))
+    )
+    assert checks <= 1
+
+
+def test_eviction_reuse_cancels_only_its_own_deadline() -> None:
+    """Out-of-order evictions, tied timestamps and a repeated key across L1s."""
+    callbacks = L1LifecycleSubscriber(
+        sample_rate=1.0, max_evict_reuse_wait=10
+    ).get_subscriptions()
+    metric = "lmcache_mp.l1_chunk_evict_reuse_gap"
+    before = _get_histogram_count(metric)
+
+    def send(kind: EventType, tag: str, keys: list[str], ts: float) -> None:
+        callbacks[kind](
+            Event(event_type=kind, metadata={"keys": keys, "l1_tag": tag}, timestamp=ts)
+        )
+
+    write = EventType.L1_WRITE_FINISHED
+    evict = EventType.L1_KEYS_EVICTED
+    send(write, "a", ["x", "y"], 100)
+    send(write, "b", ["x"], 101)
+    send(evict, "a", ["x", "y"], 105)
+    send(evict, "b", ["x"], 103)
+    send(write, "a", ["x"], 106)
+    send(evict, "a", ["x"], 108)
+    send(write, "a", ["trigger"], 113)
+    assert _get_histogram_count(metric) == before + 2
+    send(write, "a", ["trigger"], 115)
+    assert _get_histogram_count(metric) == before + 3
+    send(write, "a", ["x"], 116)
+    send(write, "a", ["trigger"], 120)
+    assert _get_histogram_count(metric) == before + 4
