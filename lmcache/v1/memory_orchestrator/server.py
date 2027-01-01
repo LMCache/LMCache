@@ -75,6 +75,21 @@ def _positive_float(text: str) -> float:
     return value
 
 
+def _nonnegative_float(text: str) -> float:
+    """Parse a non-negative, finite number flag value; zero disables the option."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative number, got {text!r}"
+        ) from None
+    if not (value >= 0 and math.isfinite(value)):
+        raise argparse.ArgumentTypeError(
+            f"expected a non-negative number, got {text!r}"
+        )
+    return value
+
+
 def _alignment_bytes(text: str) -> int:
     """Parse a power-of-two byte count with an optional K/M/G (1024-based) suffix."""
     match = _SIZE_RE.fullmatch(text)
@@ -135,6 +150,7 @@ class OrchestratorConfig:
     state_dir: Path
     max_workers: int
     write_ttl_seconds: float = 600.0
+    read_lease_ttl_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -332,6 +348,14 @@ def add_orchestrator_args(parser: argparse.ArgumentParser) -> None:
         "extents stay consumed. Default is %(default)s seconds.",
     )
     group.add_argument(
+        "--read-lease-ttl-seconds",
+        type=_nonnegative_float,
+        default=0.0,
+        help="Read lease lifetime; 0 disables expiry. Expired leases become "
+        "stale and release their count; extents are not reclaimed. Default is "
+        "%(default)s seconds.",
+    )
+    group.add_argument(
         "--listen",
         type=_listen_address,
         default="0.0.0.0:7700",
@@ -385,6 +409,7 @@ def parse_args_to_orchestrator_config(args: argparse.Namespace) -> OrchestratorC
         state_dir=args.state_dir,
         max_workers=args.max_workers,
         write_ttl_seconds=args.write_ttl_seconds,
+        read_lease_ttl_seconds=args.read_lease_ttl_seconds,
     )
 
 
@@ -446,6 +471,7 @@ def serve(config: OrchestratorConfig) -> int:
         region_epoch=secrets.randbelow(MAX_UINT64) + 1,
         reset_required=mode is _StartMode.RESET_REQUIRED,
         write_ttl_seconds=config.write_ttl_seconds,
+        read_lease_ttl_seconds=config.read_lease_ttl_seconds,
     )
     executor = ThreadPoolExecutor(
         max_workers=config.max_workers, thread_name_prefix="memory-orchestrator"

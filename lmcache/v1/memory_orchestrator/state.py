@@ -97,6 +97,14 @@ class _ObjectRecord:
 
 
 @dataclass
+class _LeaseRecord:
+    """A live read lease: the object it was issued for and its expiry."""
+
+    key: WireObjectKey
+    deadline: float | None  # None when read lease TTL is disabled.
+
+
+@dataclass
 class _ClientRecord:
     """The registered incarnation of one client_id and what it holds."""
 
@@ -104,8 +112,8 @@ class _ClientRecord:
     register_result: RegisterResult
     # Live write token -> key of the WRITING object it may finish or abort.
     writes: dict[bytes, WireObjectKey] = field(default_factory=dict)
-    # Live read lease -> key of the VALID object it was issued for.
-    leases: dict[bytes, WireObjectKey] = field(default_factory=dict)
+    # Live read lease -> its record; expired leases are removed lazily.
+    leases: dict[bytes, _LeaseRecord] = field(default_factory=dict)
     # Completed tokens and the call that completed each, oldest first, so a
     # repeated call is answered OK again. Bounded to the newest 65536.
     completed: OrderedDict[bytes, _TokenOp] = field(default_factory=OrderedDict)
@@ -136,6 +144,10 @@ class RegionState:
         write_ttl_seconds: Positive, finite lifetime of a write reservation.
             Expiry is checked on key and write-token access; expired tokens
             become stale and their extents remain consumed.
+        read_lease_ttl_seconds: Nonnegative, finite lifetime of a read lease.
+            Zero (the default) disables expiry. Expiry is checked on state
+            access; an expired lease becomes stale and stops counting toward
+            ``usage().read_leases``, without reclaiming its extent.
 
     Raises:
         ValueError: An argument violates the constraints above.
@@ -153,6 +165,7 @@ class RegionState:
         region_epoch: int,
         reset_required: bool,
         write_ttl_seconds: float = 600.0,
+        read_lease_ttl_seconds: float = 0.0,
     ) -> None:
         if alignment_bytes <= 0 or alignment_bytes & (alignment_bytes - 1):
             raise ValueError(
@@ -171,6 +184,8 @@ class RegionState:
             raise ValueError(f"region_epoch must be a nonzero uint64: {region_epoch}")
         if not (write_ttl_seconds > 0 and math.isfinite(write_ttl_seconds)):
             raise ValueError("write_ttl_seconds must be positive and finite")
+        if not (read_lease_ttl_seconds >= 0 and math.isfinite(read_lease_ttl_seconds)):
+            raise ValueError("read_lease_ttl_seconds must be nonnegative and finite")
         self._contract = RegionContract(
             region_id=region_id,
             region_epoch=region_epoch,
@@ -183,6 +198,7 @@ class RegionState:
         )
         self._lock = threading.Lock()
         self._write_ttl_seconds = write_ttl_seconds
+        self._read_lease_ttl_seconds = read_lease_ttl_seconds
         # Guarded by self._lock: WRITING and VALID objects (a CONSUMED object
         # leaves the index), client_id -> registered incarnation, the bump
         # pointer that never decreases, the VALID bytes and CONSUMED count.
@@ -196,9 +212,24 @@ class RegionState:
         """Return the immutable region contract, including ``reset_required``."""
         return self._contract
 
+    def _expire_leases_locked(self) -> None:
+        """Drop expired read leases; caller holds ``self._lock``."""
+        if self._read_lease_ttl_seconds <= 0:
+            return
+        now = monotonic()
+        for client in self._clients.values():
+            expired = [
+                token
+                for token, lease in client.leases.items()
+                if lease.deadline is not None and lease.deadline <= now
+            ]
+            for token in expired:
+                del client.leases[token]
+
     def usage(self) -> RegionUsage:
-        """Return counters, including pending writes until lazy expiry consumes them."""
+        """Return counters; expired writes and read leases are processed lazily."""
         with self._lock:
+            self._expire_leases_locked()
             clients = self._clients.values()
             writing = sum(len(client.writes) for client in clients)
             return RegionUsage(
@@ -278,6 +309,7 @@ class RegionState:
             previous = self._clients.get(env.client_id)
             if previous is not None and previous.incarnation == env.client_incarnation:
                 return previous.register_result
+            self._expire_leases_locked()
             retired_writes = released_leases = 0
             if previous is not None:
                 retired_writes, released_leases = self._retire(previous)
@@ -363,6 +395,7 @@ class RegionState:
                     continue
                 raise StateError(_INVALID_ARGUMENT, f"entry {index}: {problem}")
 
+            self._expire_leases_locked()
             alignment = self._contract.alignment_bytes
             grants = [WriteGrantResult(WriteStatus.OUT_OF_SPACE)] * len(entries)
             absent: list[int] = []
@@ -477,6 +510,12 @@ class RegionState:
                         f"entry {index}: reader_count must be in "
                         f"[1, {_MAX_READER_COUNT}], got {entry.reader_count}",
                     )
+            self._expire_leases_locked()
+            lease_deadline = (
+                monotonic() + self._read_lease_ttl_seconds
+                if self._read_lease_ttl_seconds > 0
+                else None
+            )
             grants: list[ReadGrantResult] = []
             for entry in entries:
                 record = self._get_object(entry.key)
@@ -490,7 +529,7 @@ class RegionState:
                         for _ in range(entry.reader_count)
                     )
                     for lease in leases:
-                        client.leases[lease] = entry.key
+                        client.leases[lease] = _LeaseRecord(entry.key, lease_deadline)
                     grants.append(
                         ReadGrantResult(
                             ReadStatus.READ_GRANTED,
@@ -506,7 +545,8 @@ class RegionState:
         """Release read leases.
 
         A live lease of this client incarnation is released and yields ``OK``;
-        idempotency and staleness follow ``finish_write``.
+        expired or unknown leases yield ``STALE_TOKEN``; idempotency for
+        already-finished leases follows ``finish_write``.
 
         Args:
             env: Envelope of a registered client incarnation.
@@ -537,6 +577,7 @@ class RegionState:
         """
         with self._lock:
             client = self._registered_client(env)
+            self._expire_leases_locked()
             aborted_writes, released_leases = self._retire(client)
             del self._clients[env.client_id]
             logger.info(
@@ -572,6 +613,7 @@ class RegionState:
         with self._lock:
             self._registered_client(env)
             self._check_batch_size(len(keys))
+            self._expire_leases_locked()
             statuses: list[DeleteStatus] = []
             for key in keys:
                 record = self._get_object(key)
@@ -601,6 +643,7 @@ class RegionState:
         """
         with self._lock:
             self._registered_client(env)
+            self._expire_leases_locked()
             published = [
                 (key, record)
                 for key, record in self._objects.items()
@@ -638,6 +681,7 @@ class RegionState:
         with self._lock:
             client = self._registered_client(env)
             self._check_batch_size(len(tokens))
+            self._expire_leases_locked()
             live = client.leases if op is _TokenOp.FINISH_READ else client.writes
             statuses: list[TokenStatus] = []
             for token in tokens:

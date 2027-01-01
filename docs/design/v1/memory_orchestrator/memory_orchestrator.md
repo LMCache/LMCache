@@ -153,7 +153,10 @@ extent. A write reservation expires after `--write-ttl-seconds`
 (default 600). Key and write-token access lazily consume expired reservations
 under the state lock. Their tokens become stale and a later store gets a fresh
 extent. Usage counters reflect expiry once processed; idle records are not
-swept. Committed objects and read leases do not expire.
+swept. Committed objects never expire. Read leases expire after
+`--read-lease-ttl-seconds` when that flag is nonzero (default 0 disables
+expiry); an expired lease becomes stale and stops counting toward
+`usage.read_leases`, without reclaiming its extent.
 
 ## Failure semantics
 
@@ -163,7 +166,7 @@ reader.
 | Failure | Behaviour |
 | --- | --- |
 | `ReserveWrite` reply lost | Same-request retries replay the cached grant without renewing its deadline. If retries fail or the reply leaves the replay window, lazy write expiry unblocks the key |
-| Client dies mid-write or holding leases | Its writes expire lazily; its read leases stay counted until it re-registers under its `client_id` or a reset |
+| Client dies mid-write or holding leases | Its writes expire lazily; its read leases stay counted until it re-registers under its `client_id`, a reset, or (with `--read-lease-ttl-seconds`) their TTL expires |
 | `FinishWrite` reply lost | The client reports its store failed; if the commit landed, a later `ReserveWrite` sees `EXISTS_VALID` |
 | Orchestrator restarts | The startup marker survives, so it comes up `RESET_REQUIRED` with a new epoch and refuses every request but `DescribeRegion` (which reports it) until an offline reset |
 | Second orchestrator for a region | Refused while the marker names a live process |
@@ -172,7 +175,8 @@ reader.
 Write expiry does not prove a remote DMA stopped: the old extent remains
 consumed, and late completion or client cleanup cannot affect a replacement
 reservation. Set the TTL above the expected transfer and RPC duration; slow
-writes may expire too. Read lease TTL and client fencing are deferred.
+writes may expire too. Read lease TTL is optional (`--read-lease-ttl-seconds`,
+default disabled); client fencing and extent reclamation are deferred.
 Reset is offline: stop every client, stop the orchestrator, remove
 `<state-dir>/<region-id>.marker`, start
 both again. A clean stop with no clients deletes the marker itself.
@@ -192,7 +196,9 @@ lmcache memory --region-id pool-a --capacity-gb 512 --alignment 2M \
 
 `--visibility-mode` (`software_fenced` for memory several hosts share without
 cache coherence, `coherent` for one host) is advertised to clients and must
-match theirs; `--max-batch-entries` caps one RPC (default 4096).
+match theirs; `--max-batch-entries` caps one RPC (default 4096);
+`--read-lease-ttl-seconds` (default 0, disabled) makes read leases expire,
+and expired leases become stale without reclaiming their extents.
 
 ## Code map and tests
 

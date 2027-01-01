@@ -133,6 +133,9 @@ class TestConstruction:
             {"write_ttl_seconds": -1},
             {"write_ttl_seconds": float("nan")},
             {"write_ttl_seconds": float("inf")},
+            {"read_lease_ttl_seconds": -1},
+            {"read_lease_ttl_seconds": float("nan")},
+            {"read_lease_ttl_seconds": float("inf")},
         ],
     )
     def test_invalid_arguments_raise(self, overrides):
@@ -396,6 +399,50 @@ class TestReads:
         commit(state, env, "k")
         batch = [read("k"), read("k", reader_count)]
         assert_refused("INVALID_ARGUMENT", state.reserve_read, env, batch)
+        assert state.usage().read_leases == 0
+
+
+class TestReadLeaseExpiry:
+    @pytest.fixture
+    def clock(self, monkeypatch: pytest.MonkeyPatch) -> Mock:
+        clock = Mock(return_value=100.0)
+        monkeypatch.setattr("lmcache.v1.memory_orchestrator.state.monotonic", clock)
+        return clock
+
+    def test_disabled_by_default(
+        self, state: RegionState, env: Envelope, clock: Mock
+    ) -> None:
+        commit(state, env, "k")
+        lease = state.reserve_read(env, [read("k")])[0].leases[0]
+        clock.return_value = 1e9
+        assert state.usage().read_leases == 1
+        assert state.finish_read(env, [lease]) == [TokenStatus.OK]
+
+    def test_lease_expires_and_late_finish_is_stale(self, clock: Mock) -> None:
+        state = make_state(read_lease_ttl_seconds=1.0)
+        env = register(state)
+        commit(state, env, "k")
+        leases = state.reserve_read(env, [read("k", 2)])[0].leases
+        clock.return_value = 100.9
+        assert state.usage().read_leases == 2
+        assert state.finish_read(env, [leases[0]]) == [TokenStatus.OK]
+        assert state.usage().read_leases == 1
+        clock.return_value = 101.0
+        assert state.usage().read_leases == 0
+        assert state.finish_read(env, [leases[1]]) == [TokenStatus.STALE_TOKEN]
+
+    def test_dead_client_leases_expire_without_released_count(
+        self, clock: Mock
+    ) -> None:
+        state = make_state(read_lease_ttl_seconds=1.0)
+        env = register(state)
+        commit(state, env, "k")
+        state.reserve_read(env, [read("k", 2)])
+        clock.return_value = 101.0
+        result = state.register_client(
+            envelope(incarnation=2), FINGERPRINT, CAPACITY, MODE
+        )
+        assert result.released_leases == 0
         assert state.usage().read_leases == 0
 
 
