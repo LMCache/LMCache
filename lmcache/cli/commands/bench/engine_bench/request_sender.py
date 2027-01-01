@@ -36,18 +36,19 @@ def _normalize_url(engine_url: str) -> str:
 
 
 def _extract_content(chunk: object, completions_mode: bool) -> str:
-    """Return non-empty text from a completion or chat streaming chunk.
+    """Return assistant content text from a completion or chat streaming chunk.
 
-    Chat chunks fall back to ``reasoning_content`` and then ``reasoning``
-    when ``content`` is empty. Ported from Tensormesh-Benchmark
-    ``streaming_utils.py``.
+    Only reads ``choice.text`` in completions mode and ``delta.content`` in
+    chat mode. Separate ``reasoning_content`` and ``reasoning`` fields are
+    read by :func:`_extract_reasoning` so they do not enter content-only
+    callbacks.
 
     Args:
         chunk: An OpenAI-compatible streaming response chunk.
         completions_mode: Whether the chunk uses the legacy completions API.
 
     Returns:
-        The chunk's text, or an empty string when it contains no text.
+        The chunk's assistant content text, or an empty string when absent.
     """
     choices = getattr(chunk, "choices", None)
     if not choices:
@@ -59,18 +60,41 @@ def _extract_content(chunk: object, completions_mode: bool) -> str:
         text = getattr(choice, "text", None)
         return text if text is not None else ""
 
-    # Chat mode: delta.content, with fallback for reasoning_content
     delta = getattr(choice, "delta", None)
     if delta is None:
         return ""
     content = getattr(delta, "content", None)
-    if content:
-        return content
-    # Fallback for reasoning models
+    return content if content else ""
+
+
+def _extract_reasoning(chunk: object, completions_mode: bool) -> str:
+    """Return separate reasoning text from a chat streaming chunk.
+
+    Reads ``delta.reasoning_content`` and falls back to ``delta.reasoning``.
+    Always returns ``""`` in legacy completions mode.
+
+    Args:
+        chunk: An OpenAI-compatible streaming response chunk.
+        completions_mode: Whether the chunk uses the legacy completions API.
+
+    Returns:
+        The chunk's reasoning text, or an empty string when absent.
+    """
+    if completions_mode:
+        return ""
+
+    choices = getattr(chunk, "choices", None)
+    if not choices:
+        return ""
+
+    delta = getattr(choices[0], "delta", None)
+    if delta is None:
+        return ""
+
     for attr in ("reasoning_content", "reasoning"):
-        fallback = getattr(delta, attr, None)
-        if fallback:
-            return fallback
+        reasoning = getattr(delta, attr, None)
+        if reasoning:
+            return reasoning
     return ""
 
 
@@ -111,7 +135,9 @@ class RequestSender:
         """
         self._model = model
         self._completions_mode = completions_mode
-        self._on_finished = list(on_finished)
+        self._on_finished: list[tuple[OnFinishedCallback, bool]] = [
+            (cb, True) for cb in on_finished
+        ]
         self._ignore_eos = ignore_eos
         self._extra_body = dict(extra_body)
 
@@ -135,9 +161,22 @@ class RequestSender:
             timeout=None,
         )
 
-    def add_on_finished_callback(self, callback: OnFinishedCallback) -> None:
-        """Register a callback to be invoked when a request finishes."""
-        self._on_finished.append(callback)
+    def add_on_finished_callback(
+        self,
+        callback: OnFinishedCallback,
+        *,
+        include_reasoning: bool = True,
+    ) -> None:
+        """Register a callback to be invoked when a request finishes.
+
+        Args:
+            callback: Invoked with ``(result, text)`` once streaming finishes.
+            include_reasoning: When ``True`` (default), ``text`` falls back to
+                separate ``reasoning_content`` and ``reasoning`` fields for
+                deltas where assistant ``content`` is empty. When ``False``,
+                ``text`` contains assistant content only.
+        """
+        self._on_finished.append((callback, include_reasoning))
 
     async def send_request(
         self,
@@ -151,7 +190,8 @@ class RequestSender:
         content or reasoning text, decode speed, and total latency. Extracts
         token counts from server usage reports.
         After collecting the result, invokes all registered
-        ``on_finished`` callbacks.
+        ``on_finished`` callbacks with full or content-only text according to
+        each callback's ``include_reasoning`` setting.
 
         Args:
             request_id: Identifier included in the result and callbacks.
@@ -166,6 +206,7 @@ class RequestSender:
         first_token_time = 0.0
         first_chunk_time = 0.0
         tokens: list[str] = []
+        content_tokens: list[str] = []
         num_input_tokens = 0
         num_output_tokens = 0
 
@@ -187,10 +228,15 @@ class RequestSender:
                         num_output_tokens = ct
 
                 content = _extract_content(chunk, self._completions_mode)
-                if content:
+                chunk_text = content or _extract_reasoning(
+                    chunk, self._completions_mode
+                )
+                if chunk_text:
                     if not first_token_time:
                         first_token_time = time.time()
-                    tokens.append(content)
+                    tokens.append(chunk_text)
+                if content:
+                    content_tokens.append(content)
 
             finish_time = time.time()
             if first_token_time == 0.0 and num_output_tokens > 0:
@@ -225,6 +271,7 @@ class RequestSender:
                 error="",
             )
             response_text = "".join(tokens)
+            content_text = "".join(content_tokens)
 
         except Exception as e:
             finish_time = time.time()
@@ -242,14 +289,15 @@ class RequestSender:
                 error=str(e),
             )
             response_text = ""
+            content_text = ""
             logger.debug(
                 "Request %s failed: %s",
                 request_id,
                 e,
             )
 
-        for cb in self._on_finished:
-            cb(result, response_text)
+        for cb, include_reasoning in self._on_finished:
+            cb(result, response_text if include_reasoning else content_text)
 
         return result
 

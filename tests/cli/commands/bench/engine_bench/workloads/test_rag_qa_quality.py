@@ -4,6 +4,7 @@
 # Standard
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 import json
 
@@ -11,8 +12,10 @@ import json
 import pytest
 
 # First Party
+from lmcache.cli.commands.bench.engine_bench import request_sender
 from lmcache.cli.commands.bench.engine_bench.config import WarmupPolicy
 from lmcache.cli.commands.bench.engine_bench.quality import alignment
+from lmcache.cli.commands.bench.engine_bench.request_sender import RequestSender
 from lmcache.cli.commands.bench.engine_bench.stats import RequestResult
 from lmcache.cli.commands.bench.engine_bench.workloads import rag_qa_quality
 from lmcache.cli.commands.bench.engine_bench.workloads.rag_qa_quality import (
@@ -449,6 +452,116 @@ class TestStep:
             pass
         assert sender.send_request.await_count == 2
         assert [s.sample_id for s in workload._aggregator.scores()] == ["s0", "s1"]
+
+
+class TestSeparateReasoningScoring:
+    @pytest.mark.parametrize(
+        (
+            "thought",
+            "reply",
+            "finish_reason",
+            "expected_parsed",
+            "expected_answer",
+            "expected_f1",
+        ),
+        [
+            ("<answer>Paris</answer>", "Rome", "stop", False, "", None),
+            (
+                "Format: <answer>...",
+                "<answer>Paris</answer>",
+                "stop",
+                True,
+                "Paris",
+                1.0,
+            ),
+            ("<answer>Paris</answer>", "", "length", False, "", None),
+            (
+                "<answer>Berlin</answer>",
+                "Example <answer>Rome</answer>. Final: <answer>Paris</answer>",
+                "stop",
+                True,
+                "Paris",
+                1.0,
+            ),
+        ],
+    )
+    def test_reasoning_tags_do_not_affect_rag_qa_quality_scores(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        thought: str,
+        reply: str,
+        finish_reason: str,
+        expected_parsed: bool,
+        expected_answer: str,
+        expected_f1: float | None,
+    ) -> None:
+        """Separate reasoning deltas must neither grant credit nor spoil answers."""
+        monkeypatch.setattr(alignment, "_FILLER_VOCAB_SIZE", 200)
+        monkeypatch.setattr(
+            rag_qa_quality, "try_load_tokenizer", lambda _name: make_fake_tokenizer()
+        )
+
+        async def _stream(*_args, **_kwargs):
+            yield SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="", reasoning_content=thought),
+                        finish_reason=None,
+                    )
+                ],
+                usage=None,
+            )
+            yield SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content=reply or None),
+                        finish_reason=finish_reason,
+                    )
+                ],
+                usage=None,
+            )
+            yield SimpleNamespace(
+                choices=[],
+                usage=SimpleNamespace(prompt_tokens=100, completion_tokens=12),
+            )
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create = AsyncMock(side_effect=_stream)
+        mock_client.close = AsyncMock()
+        monkeypatch.setattr(
+            request_sender, "AsyncOpenAI", MagicMock(return_value=mock_client)
+        )
+
+        output = tmp_path / "out.json"
+        config = RagQaQualityConfig.resolve(
+            dataset=_write_dataset(tmp_path, _RECORDS[:1]),
+            num_samples=1,
+            max_output_length=64,
+            doc_align_tokens=_CHUNK,
+            template_kwargs={},
+            output_path=str(output),
+        )
+        sender = RequestSender("http://localhost:8000", "fake-model")
+        workload = RagQaQualityWorkload(
+            config=config,
+            request_sender=sender,
+            stats_collector=MagicMock(),
+            progress_monitor=MagicMock(),
+            model_name="fake-model",
+            seed=7,
+        )
+        # Match engine_bench/command.py wiring: full callback stays registered.
+        sender.add_on_finished_callback(workload.request_finished)
+        workload.run(WarmupPolicy.SKIP)
+
+        payload = json.loads(output.read_text())
+        sample = payload["per_sample"][0]
+        assert sample["parsed"] is expected_parsed
+        assert sample["answer"] == expected_answer
+        assert sample["f1"] == expected_f1
+        assert sample["num_output_tokens"] == 12
+        assert sample["ttft"] >= 0.0
 
 
 # ---------------------------------------------------------------------------
