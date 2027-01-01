@@ -9,6 +9,7 @@ defaults below.
 # Standard
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import math
 
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS
@@ -160,16 +161,22 @@ class MPCoordinatorConfig:
         """Validate timing parameters.
 
         Raises:
-            ValueError: If a timing parameter is non-positive/negative, the
-                HTTP log level is unknown, or a public endpoint is not an
-                absolute path.
+            ValueError: If a timing parameter is non-finite or
+                non-positive/negative, the HTTP log level is unknown, or a
+                public endpoint is not an absolute path.
         """
-        if self.instance_timeout <= 0:
-            raise ValueError("instance_timeout must be positive")
-        if self.health_check_interval < 0:
-            raise ValueError("health_check_interval must be non-negative")
-        if self.eviction_check_interval < 0:
-            raise ValueError("eviction_check_interval must be non-negative")
+        if not math.isfinite(self.instance_timeout) or self.instance_timeout <= 0:
+            raise ValueError("instance_timeout must be finite and positive")
+        if (
+            not math.isfinite(self.health_check_interval)
+            or self.health_check_interval < 0
+        ):
+            raise ValueError("health_check_interval must be finite and non-negative")
+        if (
+            not math.isfinite(self.eviction_check_interval)
+            or self.eviction_check_interval < 0
+        ):
+            raise ValueError("eviction_check_interval must be finite and non-negative")
         if not 0.0 <= self.eviction_ratio <= 1.0:
             raise ValueError("eviction_ratio must be between 0.0 and 1.0")
         if not 0.0 < self.trigger_watermark <= 1.0:
@@ -182,8 +189,8 @@ class MPCoordinatorConfig:
             raise ValueError("hash_algorithm must be a non-empty string")
         if self.blend_probe_stride < 1:
             raise ValueError("blend_probe_stride must be positive")
-        if self.checkpoint_interval < 0:
-            raise ValueError("checkpoint_interval must be non-negative")
+        if not math.isfinite(self.checkpoint_interval) or self.checkpoint_interval < 0:
+            raise ValueError("checkpoint_interval must be finite and non-negative")
         if self.timeout_keep_alive <= 0:
             raise ValueError("timeout_keep_alive must be positive")
         if self.http_log_level not in HTTP_LOG_LEVELS:
