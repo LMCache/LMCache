@@ -4,6 +4,7 @@ Unit tests for BigtableL2Adapter.
 """
 
 # Standard
+from contextlib import closing
 from contextvars import ContextVar
 from unittest import mock
 import asyncio
@@ -11,6 +12,7 @@ import threading
 
 # Third Party
 from google.api_core.exceptions import DeadlineExceeded
+from google.cloud.bigtable.data import TableAsync
 import pytest
 import torch
 
@@ -148,7 +150,10 @@ class FakeBigtableDataClientAsync:
         self.project = project
         self.credentials = credentials
 
-    def get_table(self, instance_id: str, table_name: str):
+    def get_table(
+        self, instance_id: str, table_name: str, *, app_profile_id: str | None = None
+    ) -> FakeTable:
+        """Return the in-memory table for the requested Bigtable profile."""
         return FakeTable()
 
     async def close(self):
@@ -258,6 +263,49 @@ class TestBigtableL2Adapter:
         adapter = create_l2_adapter(cfg)
         assert isinstance(adapter, BigtableL2Adapter)
         adapter.close()
+
+    @pytest.mark.parametrize("layer_group_size", [0, 1])
+    @pytest.mark.parametrize("app_profile_id", [None, "cache-profile"])
+    def test_app_profile_applies_to_table(
+        self, layer_group_size: int, app_profile_id: str | None
+    ) -> None:
+        """Both write modes and deletes use the profile bound to the table."""
+        cfg = create_test_config()
+        cfg.app_profile_id = app_profile_id
+        cfg.num_layers = 2
+        cfg.layer_group_size = layer_group_size
+        key = create_test_key(1)
+        source = create_test_memory_obj(42, 8)
+
+        # Enforce the SDK signatures while keeping the round trip in memory.
+        backend = FakeTable()
+        table = mock.create_autospec(TableAsync, instance=True)
+        table.mutate_row.side_effect = backend.mutate_row
+        table.bulk_mutate_rows.side_effect = backend.bulk_mutate_rows
+        table.read_row.side_effect = backend.read_row
+        with (
+            mock.patch.object(
+                FakeBigtableDataClientAsync, "get_table", return_value=table
+            ) as get_table,
+            closing(BigtableL2Adapter(cfg)) as adapter,
+        ):
+            task = adapter.submit_store_task([key], [source])
+            assert wait_for_event(adapter.get_store_event_fd())
+            assert adapter.pop_completed_store_tasks()[task].is_successful()
+            assert get_table.call_args.kwargs.get("app_profile_id") == app_profile_id
+
+            dest = create_test_memory_obj(0, 8)
+            task = adapter.submit_load_task([key], [dest])
+            assert wait_for_event(adapter.get_load_event_fd())
+            loaded = adapter.query_load_result(task)
+            assert loaded is not None and loaded.test(0)
+            assert torch.equal(dest.tensor, source.tensor)
+
+            adapter.delete([key])
+            task = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+            assert wait_for_event(adapter.get_lookup_and_lock_event_fd())
+            hits = adapter.query_lookup_and_lock_result(task)
+            assert hits is not None and not hits.test(0)
 
     def test_store_and_load_successful_store_enables_correct_load(self):
         cfg = create_test_config()

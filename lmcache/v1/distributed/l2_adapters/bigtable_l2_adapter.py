@@ -21,6 +21,7 @@ from google.cloud.bigtable.data import (
     DeleteAllFromRow,
     RowMutationEntry,
     SetCell,
+    TableAsync,
     row_filters,
 )
 import google.api_core.exceptions as google_exceptions
@@ -374,8 +375,8 @@ class BigtableL2Adapter(L2AdapterInterface):
     # Lazy client initialization
     # ------------------------------------------------------------------
 
-    async def _get_table(self):
-        """Lazily build and return TableAsync instance."""
+    async def _get_table(self) -> TableAsync:
+        """Lazily open the table with the configured app profile for all requests."""
         if self._table is not None:
             return self._table
 
@@ -396,7 +397,9 @@ class BigtableL2Adapter(L2AdapterInterface):
             credentials=credentials,
         )
         self._table = self._client.get_table(
-            self._config.instance_id, self._config.table_name
+            self._config.instance_id,
+            self._config.table_name,
+            app_profile_id=self._config.app_profile_id,
         )
         return self._table
 
@@ -672,6 +675,7 @@ class BigtableL2Adapter(L2AdapterInterface):
     ) -> None:
         """Internal coroutine to write a batch of keys and objects to Bigtable.
 
+        Uses the table's app profile for both sharded and unsharded writes.
         Applies sharding if enabled and filters out oversized payloads.
         Rejecting any payload fails the task, while valid writes still
         contribute to usage accounting and stored-key notifications.
@@ -689,10 +693,6 @@ class BigtableL2Adapter(L2AdapterInterface):
 
         try:
             table = await self._get_table()
-            kwargs = {}
-            if self._config.app_profile_id:
-                kwargs["app_profile_id"] = self._config.app_profile_id
-
             sharding_enabled = self._config.layer_group_size > 0
 
             indexed = []
@@ -777,7 +777,6 @@ class BigtableL2Adapter(L2AdapterInterface):
                                     rk,
                                     mutations,
                                     operation_timeout=(self._config.write_timeout_sec),
-                                    **kwargs,
                                 )
                             except Exception as e:
                                 return e
@@ -799,7 +798,6 @@ class BigtableL2Adapter(L2AdapterInterface):
                                         operation_timeout=(
                                             self._config.write_timeout_sec
                                         ),
-                                        **kwargs,
                                     )
                                 )
                             results = await asyncio.gather(
@@ -834,7 +832,6 @@ class BigtableL2Adapter(L2AdapterInterface):
                             res = await table.bulk_mutate_rows(
                                 batch,
                                 operation_timeout=self._config.write_timeout_sec,
-                                **kwargs,
                             )
                             return res if res is not None else [None] * len(batch)
                         except Exception as e:
@@ -1166,7 +1163,7 @@ class BigtableL2Adapter(L2AdapterInterface):
     async def _execute_delete(
         self, keys: list[ObjectKey]
     ) -> tuple[list[ObjectKey], list[int]]:
-        """Run DELETE row mutations for each key."""
+        """Delete rows using the table's app profile."""
         deleted_keys: list[ObjectKey] = []
         deleted_sizes: list[int] = []
 
@@ -1184,15 +1181,10 @@ class BigtableL2Adapter(L2AdapterInterface):
                 indexed.append((key, key_str))
 
             if entries:
-                kwargs = {}
-                if self._config.app_profile_id:
-                    kwargs["app_profile_id"] = self._config.app_profile_id
-
                 # Bulk mutate row deletions
                 results = await table.bulk_mutate_rows(
                     entries,
                     operation_timeout=self._config.write_timeout_sec,
-                    **kwargs,
                 )
 
                 if results is None:
