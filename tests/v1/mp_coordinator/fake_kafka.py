@@ -57,6 +57,19 @@ class FakeKafkaException(Exception):
     """Stands in for ``confluent_kafka.KafkaException``."""
 
 
+class FakeKafkaError:
+    """Stands in for ``confluent_kafka.KafkaError`` events."""
+
+    _PARTITION_EOF = -191
+
+    def __init__(self, code: int) -> None:
+        self._code = code
+
+    def code(self) -> int:
+        """Return the Kafka error code."""
+        return self._code
+
+
 @dataclass(frozen=True)
 class FakeKafkaRecord:
     """One record as the fake broker retained it.
@@ -406,6 +419,7 @@ def install_fake_confluent_kafka(
         consumer_factory: Called in place of ``confluent_kafka.Consumer``.
     """
     module = types.ModuleType("confluent_kafka")
+    module.__dict__["KafkaError"] = FakeKafkaError
     module.__dict__["KafkaException"] = FakeKafkaException
     module.__dict__["OFFSET_BEGINNING"] = OFFSET_BEGINNING
     if producer_factory is not None:
