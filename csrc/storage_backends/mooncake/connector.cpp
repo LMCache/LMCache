@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -143,6 +144,11 @@ MooncakeConnector::MooncakeConnector(ConfigDict config, int num_workers,
   const auto nof = parse_write_config(mc_config, write_config_);
   if (nof > 0 && !l1_registration.is_valid()) {
     throw std::invalid_argument("NoF replicas require a valid L1 registration");
+  }
+  if (l1_registration.is_valid() &&
+      l1_registration.size >
+          std::numeric_limits<std::uintptr_t>::max() - l1_registration.base) {
+    throw std::invalid_argument("L1 arena address range overflows uintptr_t");
   }
 
   // Create a RealClient via the static factory.
@@ -347,19 +353,27 @@ void MooncakeConnector::ensure_registered(const void* buf, size_t len) {
     throw std::runtime_error("Mooncake preregistered block size is invalid");
   }
 
+  constexpr auto max_addr = std::numeric_limits<std::uintptr_t>::max();
   const auto registered_begin = l1_registration_.base;
-  const auto registered_end = registered_begin + l1_registration_.size;
   const auto buf_begin = reinterpret_cast<std::uintptr_t>(buf);
-  const auto buf_end = buf_begin + len;
-
-  if (buf_begin < registered_begin || buf_end > registered_end) {
+  if (len > max_addr - buf_begin) {
+    throw std::runtime_error("Buffer address range overflows uintptr_t");
+  }
+  if (buf_begin < registered_begin) {
     throw std::runtime_error(
         "Buffer is outside of preregistered L1 region; Mooncake lazy "
         "registration is disabled");
   }
 
   const auto relative_begin = buf_begin - registered_begin;
-  const auto relative_end = (buf_end - 1) - registered_begin;
+  if (relative_begin > l1_registration_.size ||
+      len > l1_registration_.size - relative_begin) {
+    throw std::runtime_error(
+        "Buffer is outside of preregistered L1 region; Mooncake lazy "
+        "registration is disabled");
+  }
+
+  const auto relative_end = relative_begin + (len - 1);
   const size_t left_region = relative_begin / preregistered_block_size_;
   const size_t right_region = relative_end / preregistered_block_size_;
 
