@@ -16,7 +16,7 @@ namespace connector {
 // a TCP session (one per thread) implementing RESP2
 /*
 key optimizations include:
-1. preset batch_chunk_num_bytes (allows not parsing for \r\n byte-by-byte)
+1. preset batch_chunk_num_bytes for validating bulk string sizes
 2. scatter/gather sending of data (with pre-allocated buffers)
 3. zero copy (no bounce buffers)
 */
