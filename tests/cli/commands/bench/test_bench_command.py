@@ -2,6 +2,7 @@
 """Tests for the BenchCommand CLI wiring and orchestrator."""
 
 # Standard
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 import argparse
 import io
@@ -352,6 +353,28 @@ class TestExportConfig:
         assert data["workload"] == "long-doc-qa"
         assert data["tokens_per_gb_kvcache"] == 50000
         assert "lmcache_url" not in data
+
+    def test_export_config_with_saved_workload(self, tmp_path: Path) -> None:
+        """Apply overrides to a saved workload and exit before sending requests."""
+        saved = tmp_path / "saved.json"
+        saved.write_text('{"workload": "long-doc-qa", "kv_cache_volume": 5}')
+        exported = tmp_path / "exported.json"
+        args = _make_args(
+            config=str(saved),
+            workload=None,
+            kv_cache_volume=10,
+            export_config=str(exported),
+        )
+
+        with patch(
+            "lmcache.cli.commands.bench.engine_bench.command.RequestSender",
+            side_effect=AssertionError("Export must not start the benchmark"),
+        ):
+            run_engine_bench(BenchCommand(), args)
+
+        data = json.loads(exported.read_text())
+        assert data["workload"] == "long-doc-qa"
+        assert data["kv_cache_volume"] == 10
 
     def test_max_output_length_rejected_for_unsupported_workload(
         self,
