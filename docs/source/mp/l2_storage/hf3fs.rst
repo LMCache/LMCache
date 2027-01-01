@@ -176,7 +176,84 @@ before populating a cache: a connector only finds files written in its own
 layout.
 
 
-**Unit Tests**
+**Experimental: direct KVCache tables on 3FS vnext**
+
+Use this separate ``native_plugin`` only with a provisioned 3FS KVCache
+cluster. It bypasses FUSE and stores the full LMCache key as an independent
+root in a dedicated table. It cannot read existing ``.data`` files or FUSE
+BlobDir objects. Switching back to ``hf3fs`` uses the file cache again.
+
+Install the `3FS KVCache SDK <https://github.com/deepseek-ai/3FS/blob/vnext/src/client/kvcache/lib/README.md>`_
+with the default allocator. Set ``SDK`` to the prefix containing
+``include/KvCacheLib.h`` and ``lib/libhf3fs_kvcache.so``. From the LMCache
+checkout, build with a C++20 compiler matching the SDK's C++ ABI and the
+serving Python environment's ``pybind11``:
+
+.. code-block:: bash
+
+    c++ -O2 -std=c++20 -shared -fPIC -fvisibility=hidden -pthread \
+        $(python -m pybind11 --includes) -I"$SDK/include" \
+        csrc/storage_backends/hf3fs/kvcache.cpp \
+        -L"$SDK/lib" -Wl,-rpath,"$SDK/lib" -lhf3fs_kvcache \
+        -o "_hf3fs_kvcache$(python3-config --extension-suffix)"
+    export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+
+For the Linux x86-64 vnext build tested here (``1ef19c8``, Clang 18),
+preload the SDK's packaged jemalloc **before starting the Python process**.
+Without it, multi-key I/O crashed on an aligned store in the SDK's transaction
+coroutine even though module import and in-memory tests passed. Linking the
+plugin with an rpath does not select the process allocator. Validate this
+with your serving stack; do not combine competing allocator preloads.
+
+.. code-block:: bash
+
+    export LD_PRELOAD="$SDK/lib/libjemalloc.so.2"
+
+Configure one plugin per process. ``launcher`` points to the local launcher
+TOML; ``table`` must exist in the ``KVCACHE`` config published by mgmtd.
+The SDK manages network devices and table placement. No mount is needed.
+Use the SDK's non-NUMA executor configuration: the plugin registers buffers
+with NUMA node ``-1``, which per-node executors reject.
+
+.. code-block:: bash
+
+    --l2-adapter '{
+      "type": "native_plugin",
+      "module_path": "_hf3fs_kvcache",
+      "class_name": "_Client",
+      "adapter_params": {
+        "launcher": "/etc/3fs/kvcache_launcher.toml",
+        "table": "lmcache",
+        "slot_bytes": 8388608,
+        "batch_size": 4,
+        "num_workers": 1
+      }
+    }'
+
+Each data worker registers ``slot_bytes * batch_size`` bytes on first use
+(32 MiB here). ``batch_size`` bounds the number of reads or writes in one
+SDK call, not the number of keys in an LMCache request. Set ``slot_bytes``
+for the largest payload; with erasure coding reserve at least
+``ceil(payload_bytes / k) * (k + m)`` bytes for k data and m parity fragments.
+Check the largest layout before enabling EC or changing table configuration.
+An undersized slot can fail a store **after** the SDK has made a previous
+value invisible. Do not assume a failed overwrite preserves the old value.
+The table also controls when a key can be overwritten. With vnext's default
+``overwrite_existing_after`` of 30 seconds, an immediate second store fails
+and leaves the committed value readable. No local key index is used: a key
+may be evicted between lookup and load.
+
+To test without a cluster, rebuild the same source with
+``-DLMCACHE_HF3FS_KVCACHE_TEST`` and change the output module name to
+``_hf3fs_kvcache_test``. This build uses the SDK's process-local in-memory
+table only. Run the following test with that module on the Python path:
+
+.. code-block:: bash
+
+    LMCACHE_TEST_HF3FS_KVCACHE=1 python -m pytest -q \
+        tests/v1/distributed/l2_adapters/hf3fs/test_kvcache.py
+
+**File connector tests**
 
 The hf3fs tests are gated on 3FS extension availability and 3FS storage
 cluster accessibility:
