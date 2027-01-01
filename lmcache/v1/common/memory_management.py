@@ -11,7 +11,6 @@ from typing import (
     NewType,
     Optional,
     Protocol,
-    Self,
     Sequence,
     Tuple,
     Union,
@@ -19,6 +18,7 @@ from typing import (
 import abc
 
 # Third Party
+from typing_extensions import Self
 import torch
 
 # First Party
@@ -51,7 +51,7 @@ class PendingRead(Protocol):
         ...
 
 
-RegionTransfer = Callable[[int, Sequence[tuple[Any, int]]], PendingRead]
+RegionTransfer = Callable[[int, Sequence[tuple["MemoryObj", int]]], PendingRead]
 """(region_id, targets): start one transfer between a registered local
 device region and the (object, region offset) targets."""
 

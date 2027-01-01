@@ -472,7 +472,14 @@ def _start_cache_server(
                 )
                 mem_cfg.shm_name = ""
 
-    if mp_config.dram_l1_transfer_engine == "nic_dma":
+    nic_dram_l1 = mp_config.dram_l1_transfer_engine == "nic_dma"
+    if nic_dram_l1 and mp_config.supported_transfer_mode == "engine_driven":
+        logger.warning(
+            "--dram-l1-transfer-engine nic_dma is ignored: the server-driven "
+            "path is off (--supported-transfer-mode engine_driven)"
+        )
+        nic_dram_l1 = False
+    if nic_dram_l1:
         # The NIC moves the L1's objects, so the L1 need not be pinned for
         # the device; pinning takes device memory in proportion to its size.
         # Only an SHM segment the operator asked for keeps the L1 pinned.
@@ -516,7 +523,7 @@ def _start_cache_server(
         engine = MPCacheServer(ctx, components.modules)
         startup_resources.callback(engine.close)
 
-        if mp_config.dram_l1_transfer_engine == "nic_dma":
+        if nic_dram_l1:
             # After the modules: P2P has created its transfer channel by now.
             use_nic_dma_for_dram_l1(ctx.storage_manager.describe_l1_memory())
 

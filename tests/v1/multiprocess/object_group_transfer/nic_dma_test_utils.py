@@ -204,6 +204,8 @@ class FakeLocalChannel(FakeTransport):
         self._results: dict[int, bool] = {}
         # Set to have query_status raise.
         self.status_raises = False
+        # Whether cancel can stop a task.
+        self.cancellable = False
 
     def get_local_transfer_channel_client(self) -> "FakeLocalChannel":
         return self
@@ -249,7 +251,9 @@ class FakeLocalChannel(FakeTransport):
             )
 
     def cancel(self, task_id: int) -> bool:
-        return False
+        if self.cancellable:
+            self.finish(task_id, False)
+        return self.cancellable
 
     def finish(self, task_id: int, succeeded: bool) -> None:
         """Stop a task; on success its bytes moved."""

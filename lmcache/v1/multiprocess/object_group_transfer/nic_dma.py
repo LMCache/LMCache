@@ -74,8 +74,6 @@ LOCAL_TRANSFER_TIMEOUT_S = 30.0
 # A store waits this long for a free staging half and for its write, which
 # is cancelled earlier: past it the write is unconfirmed.
 _STORE_WAIT_S = 35.0
-# Pause between a store's polls of its write or of a busy staging half.
-_STORE_POLL_S = 20e-6
 _LOCAL_DRAM = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
 
 
@@ -308,8 +306,8 @@ class NicDmaContext(DMAContext):
             NotImplementedError: If a store's objects have no write_many.
             RuntimeError: Outside retrieve_dma_contexts, or after close; or
                 if a store's write failed or no staging half frees up.
-            ValueError: If an object and its region differ in size, or the
-                step does not fit half the slots.
+            ValueError: If an object and its region differ in size, or a
+                retrieve step does not fit half the slots.
             UnconfirmedDMAError: If a store's write may still be running.
         """
         if step.direction != lmcache_native.TransferDirection.H2D:
@@ -423,7 +421,14 @@ class NicDmaContext(DMAContext):
                 lambda: all(w.reads_settled() and w.kernels_finished() for w in waves),
                 settled.set,
             )
-            settled.wait()
+            # A read of this server's own L1 has no lease to outlive it:
+            # one the transport never reports stopped must not hold close.
+            unleased = any(
+                not objs or not all(obj.source for obj in objs)
+                for wave in waves
+                for _, objs in wave.reads
+            )
+            settled.wait(_STORE_WAIT_S if unleased else None)
         try:
             stopped = all(not wave.retired and wave.reads_stopped() for wave in waves)
         except Exception:
@@ -693,7 +698,7 @@ class NicDmaContext(DMAContext):
                     raise UnconfirmedDMAError(
                         "A write from staging may still be running"
                     )
-                time.sleep(_STORE_POLL_S)
+                time.sleep(_POLL_MIN_S)
             if not write.succeeded():
                 raise RuntimeError("Cannot write the staged chunks to their objects")
         except Exception:
@@ -704,7 +709,14 @@ class NicDmaContext(DMAContext):
             self._retire(store)
             raise
         with self._lock:
-            self._free_half(store)
+            try:
+                self._free_half(store)
+            except Exception:
+                # The freed half started a waiting retrieve's next wave; the
+                # store itself is written.
+                logger.exception("A NIC DMA wave failed")
+                if self._retrieve is not None:
+                    self._fail(self._retrieve)
 
     def _take_half(self) -> _Wave:
         """Take a free staging half, waiting for a retrieve to leave one."""
@@ -724,21 +736,39 @@ class NicDmaContext(DMAContext):
                 )
             if stuck or time.monotonic() > deadline:
                 raise RuntimeError("No NIC staging half is free for a store")
-            time.sleep(_STORE_POLL_S)
+            time.sleep(_POLL_MIN_S)
 
 
-def _start_local(
-    write: bool, region_id: int, targets: Sequence[tuple[MemoryObj, int]]
-) -> PendingRead:
-    """Start a read from, or a write to, objects of the server's own L1 and
-    a registered region, through the channel's local client."""
-    client = get_transfer_channel_context().get_local_transfer_channel_client()
+def _local_addresses(
+    targets: Sequence[tuple[MemoryObj, int]],
+) -> tuple[list[TransferChannelAddress], list[TransferChannelAddress]]:
+    """Return the targets' addresses in the region and in the L1."""
     staging, l1 = [], []
     for obj, offset in targets:
         staging.append(TransferChannelAddress(offset, obj.get_size()))
         l1.append(TransferChannelAddress(obj.shm_offset, obj.get_size()))
-    submit = client.submit_write if write else client.submit_read
-    task_id = submit(staging, l1, local_region=region_id)
+    return staging, l1
+
+
+def _read_local(
+    region_id: int, targets: Sequence[tuple[MemoryObj, int]]
+) -> PendingRead:
+    """Start reading objects of the server's own L1 into a registered
+    region, through the channel's local client."""
+    client = get_transfer_channel_context().get_local_transfer_channel_client()
+    staging, l1 = _local_addresses(targets)
+    task_id = client.submit_read(staging, l1, local_region=region_id)
+    return _LocalTransfer(client, task_id)
+
+
+def _write_local(
+    region_id: int, targets: Sequence[tuple[MemoryObj, int]]
+) -> PendingRead:
+    """Start writing a registered region to objects of the server's own L1,
+    through the channel's local client."""
+    client = get_transfer_channel_context().get_local_transfer_channel_client()
+    staging, l1 = _local_addresses(targets)
+    task_id = client.submit_write(staging, l1, local_region=region_id)
     return _LocalTransfer(client, task_id)
 
 
@@ -753,32 +783,31 @@ def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1Ma
         l1_memory: The server's L1s, in write-placement order.
 
     Returns:
-        The id of the registered L1: the first local DRAM L1 with a buffer.
+        The id of the registered L1: the server's first L1.
 
     Raises:
-        ValueError: If no local DRAM L1 has a registerable buffer.
+        ValueError: If the first L1 is not local DRAM with a registerable
+            buffer. A later one, such as the unfull-chunk L1, is not taken
+            in its place.
         NotImplementedError: If the existing channel has no local client.
     """
-    for owner, info in l1_memory.items():
-        memory_desc = info.memory_desc
-        if info.memory_tags != _LOCAL_DRAM or memory_desc is None:
-            continue
-        try:
-            get_transfer_channel_context()
-        except RuntimeError:
-            initialize_transfer_channel_context(
-                "nixl", memory_desc, listen_url="", advertise_url=""
-            )
-        # Fail at startup, not at the first transfer, on a channel that
-        # cannot target its own L1.
-        get_transfer_channel_context().get_local_transfer_channel_client()
-        set_l1_region_transfers(
-            owner,
-            partial(_start_local, False),
-            partial(_start_local, True),
+    owner, info = next(iter(l1_memory.items()))
+    memory_desc = info.memory_desc
+    if info.memory_tags != _LOCAL_DRAM or memory_desc is None:
+        raise ValueError(
+            "NIC DMA needs the first L1 to be local DRAM with a registerable buffer"
         )
-        return owner
-    raise ValueError("NIC DMA needs a local DRAM L1 with a registerable buffer")
+    try:
+        get_transfer_channel_context()
+    except RuntimeError:
+        initialize_transfer_channel_context(
+            "nixl", memory_desc, listen_url="", advertise_url=""
+        )
+    # Fail at startup, not at the first transfer, on a channel that cannot
+    # target its own L1.
+    get_transfer_channel_context().get_local_transfer_channel_client()
+    set_l1_region_transfers(owner, _read_local, _write_local)
+    return owner
 
 
 class _Gather:
@@ -820,13 +849,10 @@ class _LocalTransfer:
                 return True
             try:
                 result = self._client.query_status(self._task_id)
-            except KeyError:
-                # The client was closed, which released the transfer.
-                self._succeeded = False
-                return True
             except Exception:
-                # Transport errors vary. The transfer may still run, so it
-                # is finished only if the transport can cancel it.
+                # Transport errors vary, and a closed client no longer knows
+                # the task. The transfer may still run, so it is finished
+                # only if the transport can cancel it.
                 if not self._query_failed:
                     self._query_failed = True
                     logger.exception("Cannot query a local NIC transfer")

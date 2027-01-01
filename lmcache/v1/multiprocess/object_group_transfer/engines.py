@@ -79,6 +79,8 @@ ENGINE_BY_MEMORY_TAGS: dict[MemoryTags, TransferEngine] = {
 
 
 # The L1s the server gave another engine than that of their memory tags.
+# Process-wide, like the transfer channel: one server per process sets it at
+# start and resets it at close.
 _l1_engine_choices: dict[L1ManagerId, TransferEngine] = {}
 
 

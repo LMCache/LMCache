@@ -49,7 +49,11 @@ retrieve's, grouped by `source`. A store step whose objects report
 | The transport cannot report the write's state | The write is cancelled; if the transport does not confirm the cancel, as above: `UnconfirmedDMAError`. |
 | No half frees up in 35 s, or both halves are held by stores that failed | `RuntimeError`, in the second case at once. A retrieve is then reported failed and its blocks are recomputed. |
 
-`close` waits for a store's gather before it releases the staging.
+`close` waits for a store's gather and write before it releases the staging. A
+read or write of the server's own L1 has no lease that ends the wait, so `close`
+waits at most 35 s for one the transport never reports stopped, and then leaves
+the staging registered. A status query that raises, including on a closed
+client, does not count as stopped.
 
 ## Local DRAM L1
 
@@ -92,8 +96,11 @@ the NIC next to the GPU.
 
 `ENGINE_BY_MEMORY_TAGS` still maps `(DRAM, LOCAL)` to `GPU_DMA`. With the flag, the
 server calls `use_nic_dma_for_dram_l1` once at startup, after P2P has created its
-transfer channel. It records `NIC_DMA` for one L1 id: the first local DRAM
-L1 with a registerable buffer. `build_dma_contexts` and `select_engine` look an
+transfer channel. It records `NIC_DMA` for one L1 id: the server's first
+L1, which must be local DRAM with a registerable buffer; otherwise startup
+fails, so a Device-DAX or GDS first L1 does not send the unfull-chunk L1 over
+the NIC. The flag is ignored, with a warning, when the server-driven path is
+off (`--supported-transfer-mode engine_driven`). `build_dma_contexts` and `select_engine` look an
 L1's id up there before its memory tags, so the transfer modules are unchanged.
 The server forgets the choice at close. The
 unfull-chunk L1 has the same tags but is not registered with the channel, so it

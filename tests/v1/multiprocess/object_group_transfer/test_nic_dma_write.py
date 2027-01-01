@@ -4,6 +4,7 @@ writes only after its gather kernels finished and returns only after the
 write; a retrieve is read like a peer's object."""
 
 # Standard
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, Iterator
@@ -87,9 +88,19 @@ def local(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         step = gather_step(obj, fill, log)
         return on_worker(lambda: run_step(_LOCAL_NIC, cache_context, step))
 
+    def retrieve(chunks: list[int], done: list[DMAFlushResult]) -> None:
+        """Retrieve the L1 chunks, two per step; done gets the result."""
+        with retrieve_dma_contexts() as contexts:
+            for first in range(0, len(chunks), 2):
+                objs = [channel.local_obj(chunk) for chunk in chunks[first : first + 2]]
+                run_step(_LOCAL_NIC, cache_context, chunk_step(objs, log))
+            contexts.flush(DMAFlushResult.OK, done.append)
+
     yield SimpleNamespace(
         log=log,
         channel=channel,
+        events=events,
+        retrieve=retrieve,
         synchronized=synchronized,
         cache_context=cache_context,
         on_worker=on_worker,
@@ -166,6 +177,76 @@ def test_a_write_not_known_to_have_stopped_is_unconfirmed_and_keeps_its_half(
     assert len(local.channel.tasks) == 2
 
 
+def test_a_write_cancelled_at_its_deadline_fails_the_store(
+    local, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The transport stopped it, so the store is failed, not unconfirmed."""
+    monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
+    local.channel.cancellable = True
+    with pytest.raises(RuntimeError) as failure:
+        local.store(local.channel.local_obj(0), 1).result(timeout=5)
+    assert not isinstance(failure.value, UnconfirmedDMAError)
+
+
+def test_a_store_waits_for_a_half_while_a_retrieve_holds_both(local) -> None:
+    done: list[DMAFlushResult] = []
+    local.on_worker(lambda: local.retrieve([0, 1, 2, 3], done)).result(timeout=5)
+    first, second = local.channel.wait_for_tasks(2)
+    stored = local.store(local.channel.local_obj(8), 5)
+    time.sleep(_SETTLE_S)
+    assert len(local.channel.tasks) == 2 and not stored.done()
+
+    local.channel.finish(first, True)
+    wait_until(lambda: bool(local.events))
+    local.events[0].complete = True
+    local.channel.finish(local.channel.wait_for_tasks(3)[2], True)
+    stored.result(timeout=5)
+    assert local.channel.tasks[2][0] == "write"
+    local.channel.finish(second, True)
+
+
+def test_a_waiting_retrieve_wave_starts_when_a_store_frees_its_half(local) -> None:
+    stored = local.store(local.channel.local_obj(8), 5)
+    (write,) = local.channel.wait_for_tasks(1)
+    done: list[DMAFlushResult] = []
+    # Off the worker, which the store holds.
+    local.retrieve([0, 1, 2, 3], done)
+    local.channel.wait_for_tasks(2)
+    time.sleep(_SETTLE_S)
+    assert len(local.channel.tasks) == 2
+
+    local.channel.finish(write, True)
+    stored.result(timeout=5)
+    assert local.channel.tasks[local.channel.wait_for_tasks(3)[2]][0] == "read"
+
+
+@pytest.mark.parametrize("write_stops", [True, False])
+def test_close_waits_for_a_store_but_not_for_a_write_that_never_stops(
+    local, monkeypatch: pytest.MonkeyPatch, write_stops: bool
+) -> None:
+    """Close releases the staging once the write stopped. One the transport
+    never reports stopped holds close only for a bounded time, and its
+    staging stays registered."""
+    if not write_stops:
+        monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(nic_dma, "_STORE_WAIT_S", 0.1)
+    stored = local.store(local.channel.local_obj(0), 1)
+    (write,) = local.channel.wait_for_tasks(1)
+    closing = ThreadPoolExecutor(1)
+    closed = closing.submit(local.cache_context.close)
+    if write_stops:
+        time.sleep(_SETTLE_S)
+        assert not closed.done() and local.channel.regions
+        local.channel.finish(write, True)
+        stored.result(timeout=5)
+    else:
+        with pytest.raises(UnconfirmedDMAError):
+            stored.result(timeout=5)
+    closed.result(timeout=5)
+    closing.shutdown()
+    assert bool(local.channel.regions) is not write_stops
+
+
 def test_a_store_whose_gather_fails_submits_no_write(local) -> None:
     local.synchronized[0] = lambda: 1 / 0
     with pytest.raises(ZeroDivisionError):
@@ -230,12 +311,13 @@ def test_an_object_of_an_l1_without_region_transfers_is_not_stored(local) -> Non
     assert local.log == [] and local.channel.tasks == []
 
 
-def test_the_first_registerable_local_dram_l1_gets_a_channel_without_a_server(
+def test_only_a_first_l1_of_local_dram_gets_a_channel_without_a_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without P2P no channel exists: one is created for the L1. A shadow L1
-    and the later unfull-chunk L1 are passed over. With no such L1, or a
-    channel that has no local client, the choice is refused at startup."""
+    """Without P2P no channel exists: one is created for the first L1. If
+    that is not local DRAM with a buffer, the later unfull-chunk L1 is not
+    taken in its place; that, and a channel without a local client, is
+    refused at startup."""
     created: list[tuple[Any, ...]] = []
 
     channel = FakeLocalChannel([])
@@ -254,15 +336,15 @@ def test_the_first_registerable_local_dram_l1_gets_a_channel_without_a_server(
     shadow = MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW)
     l1 = LOCAL_L1_MEMORY[LOCAL_L1]
     l1_memory = {
-        SHADOW_L1: L1MemoryInfo(shadow, None, 1),
         LOCAL_L1: l1,
         UNFULL_CHUNK_L1: l1,
+        SHADOW_L1: L1MemoryInfo(shadow, None, 1),
     }
     assert nic_dma.open_local_l1_channel(l1_memory) == LOCAL_L1
     urls = {"listen_url": "", "advertise_url": ""}
     assert created == [("nixl", l1.memory_desc, urls)]
     with pytest.raises(ValueError):
-        use_nic_dma_for_dram_l1({SHADOW_L1: l1_memory[SHADOW_L1]})
+        use_nic_dma_for_dram_l1({SHADOW_L1: l1_memory[SHADOW_L1], UNFULL_CHUNK_L1: l1})
 
     def no_local_client() -> None:
         raise NotImplementedError

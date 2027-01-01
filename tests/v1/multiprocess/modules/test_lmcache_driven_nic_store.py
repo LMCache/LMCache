@@ -5,7 +5,7 @@ kernels and the write, and only then queues the completion."""
 # Standard
 from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Iterator, cast
 import time
 
 # Third Party
@@ -38,6 +38,13 @@ from tests.v1.multiprocess.object_group_transfer.nic_dma_test_utils import (
     FakeLocalChannel,
     gather_step,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_engine_choice() -> Iterator[None]:
+    """The choice is process-wide: forget it however the test ends."""
+    yield
+    reset_l1_engine_choices()
 
 
 @pytest.mark.parametrize(
@@ -124,4 +131,3 @@ def test_a_store_is_completed_only_after_its_write_stopped(
         channel.finish(0, False)
         entry.close()
         pool.shutdown()
-        reset_l1_engine_choices()
