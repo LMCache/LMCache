@@ -10,7 +10,9 @@ bad request.
 """
 
 # Standard
+from collections.abc import Callable
 from dataclasses import dataclass, field
+import time
 
 # Third Party
 import pytest
@@ -24,6 +26,15 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
     Tier,
 )
+from lmcache.v1.distributed.config import (
+    EvictionConfig,
+    L1ManagerConfig,
+    L1MemoryManagerConfig,
+    StorageManagerConfig,
+)
+from lmcache.v1.distributed.l2_adapters.config import L2AdaptersConfig
+from lmcache.v1.distributed.l2_adapters.mock_l2_adapter import MockL2AdapterConfig
+from lmcache.v1.distributed.storage_manager import StorageManager
 from lmcache.v1.multiprocess.cache_control import key_resolver
 from lmcache.v1.multiprocess.cache_control.errors import (
     InvalidRequest,
@@ -113,6 +124,73 @@ def test_a_prefetch_warms_every_object_group():
         assert {key.object_group_id for key in row.keys} == {row.object_group_id}
     total = sum(len(row.keys) for row in storage.rows)
     assert total == CHUNKS * 2 * len(layouts)  # chunks * ranks * groups
+
+
+def _real_storage_manager() -> StorageManager:
+    return StorageManager(
+        StorageManagerConfig(
+            l1_manager_config=L1ManagerConfig(
+                memory_config=L1MemoryManagerConfig(
+                    size_in_bytes=8 * 1024 * 1024, use_lazy=False
+                ),
+            ),
+            eviction_config=EvictionConfig(eviction_policy="LRU"),
+            l2_adapter_config=L2AdaptersConfig(
+                adapters=[MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)]
+            ),
+        )
+    )
+
+
+def _wait_for(predicate: Callable[[], bool], timeout: float = 10.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_a_prefetch_of_a_windowed_model_loads_the_chunks_its_lookup_needs():
+    """The full fetch refuses windowed rows, so the warm uses a prefix fetch:
+    every chunk of the full-attention group, and only the last chunk of a
+    group with a one-chunk window. A warm pins nothing, so each loaded chunk
+    is evictable."""
+    layouts = {0: _layout(8), 1: _layout(8)}
+    registry = _Registry(layouts, AttnWindowDesc(num_chunks_in_sw=[-1, 1]))
+    planner, recorded = _service(registry)
+    _submit(planner, world_size=1)
+
+    sm = _real_storage_manager()
+    try:
+        keys = [key for row in recorded.rows for key in row.keys]
+        written, owners = sm.reserve_write(keys, layouts[0])
+        sm.finish_write(list(written), owners)
+        _, adapter = sm.l2_adapters()[0]
+        assert _wait_for(
+            lambda: all(
+                adapter.debug_has_key(key) and sm.l1_managers()[0].is_key_evictable(key)
+                for key in keys
+            )
+        )
+        sm.clear()
+
+        service = PrefetchService(
+            _Engine(context=_Context(registry), storage_manager=sm)
+        )
+        request_id = _submit(service, world_size=1)["request_id"]
+        replies = []
+        assert _wait_for(
+            lambda: replies.append(service.status(request_id))
+            or replies[-1]["status"] == "completed"
+        )
+
+        assert replies[-1]["found_keys"] == CHUNKS + 1
+        assert replies[-1]["total_keys"] == CHUNKS * len(layouts)
+        l1 = sm.l1_managers()[0]
+        assert [l1.is_key_evictable(key) for key in keys] == [True, True, False, True]
+    finally:
+        sm.close()
 
 
 def test_a_registered_group_without_a_layout_is_a_bad_request():
