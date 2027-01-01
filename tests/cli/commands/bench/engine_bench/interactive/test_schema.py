@@ -36,7 +36,7 @@ class TestConfigItemStructure:
                 )
 
     def test_all_input_types_valid(self) -> None:
-        valid = {"text", "int", "float", "bool", "choice"}
+        valid = {"text", "int", "float", "bool", "choice", "list"}
         for item in ALL_ITEMS:
             assert item.input_type in valid, (
                 f"{item.key} has unknown input_type {item.input_type!r}"
@@ -133,11 +133,6 @@ class TestWorkloadFlagsAreReachable:
         "ktp_",
     )
 
-    # Optional pass-throughs that predate this check and are never
-    # dereferenced unconditionally, so their absence degrades rather than
-    # crashes. Listed explicitly so a NEW omission still fails.
-    KNOWN_ABSENT = {"rag_output", "rag_template_kwargs"}
-
     def _cli_flags(self) -> set[str]:
         # Standard
         import argparse
@@ -155,7 +150,7 @@ class TestWorkloadFlagsAreReachable:
 
     def test_every_workload_flag_has_a_schema_entry(self) -> None:
         schema_keys = {i.key for i in ALL_ITEMS}
-        missing = self._cli_flags() - schema_keys - self.KNOWN_ABSENT
+        missing = self._cli_flags() - schema_keys
         assert not missing, (
             f"workload flags registered in command.py but absent from the "
             f"interactive schema: {sorted(missing)}. --config and interactive "

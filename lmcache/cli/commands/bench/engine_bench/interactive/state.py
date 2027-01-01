@@ -20,6 +20,14 @@ from lmcache.cli.commands.bench.engine_bench.interactive.schema import (
     ConfigItem,
 )
 
+
+def _copy_value(value: Any) -> Any:
+    """Return a shallow copy of list values so defaults and state never alias."""
+    if isinstance(value, list):
+        return list(value)
+    return value
+
+
 # Keys that exist on argparse.Namespace but are NOT part of the interactive
 # config item registry (operational flags, handled separately).
 _OUTPUT_KEYS = ("output_dir", "seed", "no_csv", "export_csv", "json", "quiet")
@@ -43,8 +51,13 @@ CLI_CARRYOVER_ATTRS = (
 _INTERACTIVE_ONLY_KEYS = {"has_lmcache"}
 
 # Keys excluded from exported JSON configs.  These are either
-# environment-specific (engine_url, lmcache_url) or interactive-only.
-_EXPORT_EXCLUDED_KEYS = _INTERACTIVE_ONLY_KEYS | {"engine_url", "lmcache_url"}
+# environment-specific (engine_url, lmcache_url), per-run output paths
+# (rag_output), or interactive-only.
+_EXPORT_EXCLUDED_KEYS = _INTERACTIVE_ONLY_KEYS | {
+    "engine_url",
+    "lmcache_url",
+    "rag_output",
+}
 
 # Mapping from ConfigItem.key to the argparse attribute name when they differ.
 # Most keys match directly; these are the exceptions.
@@ -62,6 +75,7 @@ _ARGPARSE_NONE_MEANS_UNSET = {
     "model",
     "lmcache_url",
     "tokens_per_gb_kvcache",
+    "rag_output",
 }
 
 
@@ -86,7 +100,7 @@ class InteractiveState:
         return self._values.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
-        self._values[key] = value
+        self._values[key] = _copy_value(value)
 
     def unset(self, key: str) -> None:
         """Remove a key so it counts as unset again (used when stepping back)."""
@@ -94,7 +108,7 @@ class InteractiveState:
 
     @property
     def values(self) -> dict[str, Any]:
-        return dict(self._values)
+        return {k: _copy_value(v) for k, v in self._values.items()}
 
     # ------------------------------------------------------------------
     # Readiness checks
@@ -184,7 +198,7 @@ class InteractiveState:
             if not self._condition_met(item):
                 continue
             if item.default is not None:
-                self._values[item.key] = item.default
+                self._values[item.key] = _copy_value(item.default)
 
     # ------------------------------------------------------------------
     # Conversion: CLI args ↔ InteractiveState
@@ -209,7 +223,7 @@ class InteractiveState:
             # For keys where argparse default is None, any non-None value
             # means the user set it.
             if attr in _ARGPARSE_NONE_MEANS_UNSET:
-                state._values[item.key] = value
+                state.set(item.key, value)
                 continue
             # For keys with real argparse defaults, we can't easily tell
             # if the user typed --kv-cache-volume 100 vs it being the
@@ -219,11 +233,11 @@ class InteractiveState:
             # set to the default.
             if item.default is not None and value == item.default:
                 continue
-            state._values[item.key] = value
+            state.set(item.key, value)
 
         # Derive has_lmcache from lmcache_url if provided via CLI
         if state.is_set("lmcache_url"):
-            state._values["has_lmcache"] = True
+            state.set("has_lmcache", True)
 
         return state
 
@@ -246,9 +260,11 @@ class InteractiveState:
             # This prevents lmcache_url's default from leaking when
             # has_lmcache is not set.
             if item.key in self._values:
-                value = self._values[item.key]
+                value = _copy_value(self._values[item.key])
             elif self._condition_met(item):
-                value = item.default
+                value = _copy_value(item.default)
+            elif item.input_type == "list":
+                value = []
             else:
                 value = None
             setattr(ns, attr, value)
@@ -277,18 +293,23 @@ class InteractiveState:
         """Serialize to a JSON-compatible dict for config export.
 
         Excludes environment-specific keys (``engine_url``,
-        ``lmcache_url``) and interactive-only keys so the exported
-        config is portable and works without an LMCache server.
+        ``lmcache_url``), per-run output paths (``rag_output``), and
+        interactive-only keys so the exported config is portable and
+        works without an LMCache server.
         """
         self.fill_defaults()
-        return {k: v for k, v in self._values.items() if k not in _EXPORT_EXCLUDED_KEYS}
+        return {
+            k: _copy_value(v)
+            for k, v in self._values.items()
+            if k not in _EXPORT_EXCLUDED_KEYS
+        }
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "InteractiveState":
         """Load from a saved config JSON dict."""
         state = cls()
         for key, value in data.items():
-            state._values[key] = value
+            state.set(key, value)
         return state
 
     def save_json(self, path: str) -> None:
@@ -306,8 +327,20 @@ class InteractiveState:
 
     def merge_cli_args(self, args: argparse.Namespace) -> None:
         """Merge CLI args on top of existing state (CLI args win)."""
+        old_workload = self._values.get("workload")
         cli_state = InteractiveState.from_cli_args(args)
-        self._values.update(cli_state._values)
+        for key, value in cli_state.values.items():
+            self.set(key, value)
+        new_workload = self._values.get("workload")
+        if old_workload is not None and new_workload != old_workload:
+            for item in ALL_ITEMS:
+                if (
+                    item.condition is not None
+                    and item.condition({"workload": old_workload})
+                    and not item.condition({"workload": new_workload})
+                    and not cli_state.is_set(item.key)
+                ):
+                    self._values.pop(item.key, None)
 
     # ------------------------------------------------------------------
     # Summary
@@ -322,7 +355,9 @@ class InteractiveState:
             if not self._condition_met(item):
                 continue
             value = self._values.get(item.key, item.default)
-            if value is None or value == "":
+            if isinstance(value, list):
+                display = ", ".join(str(v) for v in value) if value else "(not set)"
+            elif value is None or value == "":
                 if item.key == "model":
                     display = "(auto-detect)"
                 elif item.key == "lmcache_url":

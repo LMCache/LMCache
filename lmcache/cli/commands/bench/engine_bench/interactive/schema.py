@@ -40,7 +40,7 @@ class ConfigItem:
         display_name: Heading shown in the prompt.
         description: One-sentence explanation shown below the heading.
         input_type: One of ``"text"``, ``"int"``, ``"float"``, ``"bool"``,
-            ``"choice"``.
+            ``"choice"``, ``"list"``.
         default: Default value.  ``None`` means required (no default).
         required: If True, this item must have a value before the benchmark
             can start.
@@ -53,7 +53,7 @@ class ConfigItem:
     key: str
     display_name: str
     description: str
-    input_type: str  # "text", "int", "float", "bool", "choice"
+    input_type: str  # "text", "int", "float", "bool", "choice", "list"
     default: Any = None
     required: bool = False
     choices: list[tuple[str, str]] = field(default_factory=list)
@@ -567,6 +567,31 @@ ALL_ITEMS: list[ConfigItem] = [
         ),
         input_type="int",
         default=DEFAULT_DOC_ALIGN_TOKENS,
+        condition=_workload_is("rag-qa-quality"),
+        phase=PHASE_WORKLOAD,
+    ),
+    ConfigItem(
+        key="rag_template_kwargs",
+        display_name="Chat template kwargs",
+        description=(
+            "Chat-template variables as comma-separated KEY=VALUE pairs "
+            "(e.g. enable_thinking=false, reasoning_effort=high). "
+            "Leave empty to use the model's template default."
+        ),
+        input_type="list",
+        default=[],
+        condition=_workload_is("rag-qa-quality"),
+        phase=PHASE_WORKLOAD,
+    ),
+    ConfigItem(
+        key="rag_output",
+        display_name="Per-sample results file",
+        description=(
+            "Destination for the per-sample results JSON. "
+            "Leave empty to write <output-dir>/rag_qa_quality.json."
+        ),
+        input_type="text",
+        default=None,
         condition=_workload_is("rag-qa-quality"),
         phase=PHASE_WORKLOAD,
     ),
