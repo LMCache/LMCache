@@ -151,7 +151,19 @@ per-operation instead of pre-allocating them at init. This enables:
 
 For both flat and sharded layouts, a non-empty ``cache_salt`` is appended to
 the filename as ``@<cache_salt>`` before ``.bin``. An empty salt retains the
-legacy filename.
+legacy filename. Salt characters outside ``[A-Za-z0-9._-]`` are
+percent-encoded (``dynamo-cache-salt:t1`` becomes ``dynamo-cache-salt%3At1``),
+because some NAS exports reject characters such as ``:`` and ``?`` in file
+names; a salt made only of those characters keeps its name. A name too long
+for the filesystem (255 bytes, including the ``.tmp.<32 hex>`` suffix of an
+in-flight store) is stored as ``l-<sha256>.bin`` instead.
+
+.. note::
+
+   Releases before the encoding wrote non-portable salts verbatim. On a
+   filesystem that accepted those names, their files are no longer found
+   after an upgrade (a one-time cache miss) and stay on disk until the cache
+   directory is cleared.
 
 **Optional fields (for persist):**
 
