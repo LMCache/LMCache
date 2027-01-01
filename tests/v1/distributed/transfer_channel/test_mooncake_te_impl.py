@@ -4,6 +4,9 @@
 # Standard
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import Mock
+import threading
+import weakref
 
 # Third Party
 import pytest
@@ -211,6 +214,34 @@ def _sample_addresses(
         TransferChannelAddress(offset=(i + 1) * 512, size=256) for i in range(count)
     ]
     return local, remote
+
+
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_scatter_waits_for_inflight_sibling(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    engine = _FakeModernMooncakeEngine()
+    # The batch API consumes the handle when one object fails before its sibling.
+    monkeypatch.setattr(engine, "transfer_check_status", lambda _: -2)
+    failed, pending = Mock(drained=True), Mock(drained=False)
+    failed.drain.return_value.value = -1
+    pending.drain.return_value.value = -2
+    submit = Mock(side_effect=[failed, pending])
+    monkeypatch.setattr(engine, f"submit_scatter_{operation}", submit, raising=False)
+    client = _make_client(engine)
+    local, remote = _sample_addresses(2)
+    task = getattr(client, f"submit_{operation}")(local, remote)
+
+    result = client.query_status(task)
+    assert not result.is_finished()
+    assert result.succeeded_mask == []
+
+    pending.drained = True
+    pending.drain.return_value.value = 0
+    result = client.query_status(task)
+    assert result.is_finished()
+    assert result.succeeded_mask == [False, True]
+    failed.drain.assert_called_once_with(0)
 
 
 # =========================================================
@@ -571,3 +602,48 @@ def test_validation_errors_and_close_invalidates_pending_tasks() -> None:
 
     with pytest.raises(KeyError):
         client.query_status(task_id)
+
+
+def test_close_returns_while_ticket_is_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _FakeModernMooncakeEngine()
+    ticket = Mock(drained=False)
+    peer_done, drained = threading.Event(), threading.Event()
+
+    def drain(timeout_ms: int) -> None:
+        if peer_done.wait(timeout_ms / 1000):
+            ticket.drained = True
+            drained.set()
+
+    ticket.drain.side_effect = drain
+    # A stalled first transfer must not keep a completed sibling alive.
+    sibling_drained, sibling_released = threading.Event(), threading.Event()
+
+    class ReadyTicket:
+        drained = False
+
+        def drain(self, timeout_ms: int) -> None:
+            self.drained = True
+            sibling_drained.set()
+
+    tickets = [ReadyTicket(), ticket]
+    weakref.finalize(tickets[0], sibling_released.set)
+    monkeypatch.setattr(
+        engine, "submit_scatter_read", lambda *_: tickets.pop(), raising=False
+    )
+    client = _make_client(engine)
+    client.submit_read(*_sample_addresses(2))
+
+    closer = threading.Thread(target=client.close, daemon=True)
+    closer.start()
+    closer.join(timeout=5)
+    try:
+        assert not closer.is_alive()
+        assert sibling_drained.wait(timeout=5)
+        assert sibling_released.wait(timeout=5)
+        assert not ticket.drained
+    finally:
+        peer_done.set()
+    # The ticket is still drained, so its destructor never waits with the GIL held.
+    assert drained.wait(timeout=5)
