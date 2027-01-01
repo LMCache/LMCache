@@ -26,6 +26,7 @@ from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
     parse_args_to_config,
+    unpin_first_dram_l1,
     with_shadow_l1,
 )
 from lmcache.v1.distributed.storage_manager import StorageManager
@@ -470,6 +471,18 @@ def _start_cache_server(
                     exc_info=True,
                 )
                 mem_cfg.shm_name = ""
+
+    if mp_config.dram_l1_transfer_engine == "nic_dma":
+        # The NIC moves the L1's objects, so the L1 need not be pinned for
+        # the device; pinning takes device memory in proportion to its size.
+        # Only an SHM segment the operator asked for keeps the L1 pinned.
+        if not unpin_first_dram_l1(
+            storage_manager_config, keep_shm=bool(mp_config.shm_name)
+        ):
+            logger.warning(
+                "The DRAM L1 stays pinned for the device: it uses GDS, "
+                "Device-DAX, hugepages or SHM"
+            )
 
     if mp_config.p2p_config.is_borrowing:
         # Borrowed peer chunks are indexed by a DRAM shadow L1.

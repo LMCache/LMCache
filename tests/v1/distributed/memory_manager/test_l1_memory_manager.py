@@ -35,6 +35,7 @@ from lmcache.v1.distributed.config import (
     _check_hugepage_availability,
     _spdk_requires_hugepages,
     parse_args,
+    unpin_first_dram_l1,
 )
 from lmcache.v1.distributed.error import L1Error
 from tests.v1.distributed.utils import should_use_lazy_alloc
@@ -601,19 +602,29 @@ def test_use_hugepages_rejects_lazy_allocation():
 )
 def test_an_l1_not_pinned_for_the_device_rejects_other_backings(conflict):
     options = {"use_lazy": False, "shm_name": "", **conflict}
-    with pytest.raises(ValueError, match="not pinned for the device"):
+    with pytest.raises(ValueError, match="not pinned for the device cannot"):
         L1MemoryManagerConfig(size_in_bytes=1 << 30, pin_for_device=False, **options)
 
 
-def test_the_l1_is_pinned_for_the_device_unless_the_flag_says_otherwise():
-    default = L1MemoryManagerConfig(size_in_bytes=1 << 30, use_lazy=False)
-    assert default.pin_for_device is True
-    common = ["--eviction-policy", "LRU", "--l1-size-gb", "1"]
-    assert parse_args(common).l1_manager_config.memory_config.pin_for_device is True
-    unpinned = parse_args(common + ["--no-l1-pin-for-device"])
-    memory = unpinned.l1_manager_config.memory_config
-    assert memory.pin_for_device is False
-    assert memory.use_lazy is False
+@pytest.mark.parametrize(
+    ("flags", "keep_shm", "unpinned"),
+    [
+        ([], True, True),
+        (["--no-l1-use-lazy"], False, True),
+        # Eager allocation comes with a default SHM segment.
+        (["--no-l1-use-lazy"], True, False),
+    ],
+)
+def test_only_a_plain_dram_l1_is_left_unpinned(flags, keep_shm, unpinned):
+    config = parse_args(["--eviction-policy", "LRU", "--l1-size-gb", "1"] + flags)
+    memory = config.l1_manager_config.memory_config
+    assert memory.pin_for_device is True
+
+    assert unpin_first_dram_l1(config, keep_shm) is unpinned
+
+    assert memory.pin_for_device is not unpinned
+    if unpinned:
+        assert (memory.use_lazy, memory.shm_name) == (False, "")
 
 
 def test_an_l1_not_pinned_for_the_device_allocates_and_keeps_bytes(basic_layout):

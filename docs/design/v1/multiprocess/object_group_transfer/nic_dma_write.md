@@ -125,11 +125,17 @@ around them is:
 Why the local L1 uses this path at all: a host/GPU copy needs the L1 pinned for
 CUDA, and pinning takes GPU memory in proportion to the L1 size. That memory
 comes out of what the engine can give its running KV cache. The NIC needs only
-its own registration of the L1, which takes no GPU memory.
+its own registration of the L1. Registration also pins the pages, but on the
+host only: it counts against the locked-memory limit and takes NIC translation
+entries, and no GPU memory.
 
-`--no-l1-pin-for-device` (`L1MemoryManagerConfig.pin_for_device = False`)
-allocates the arena as plain anonymous memory. It needs an eagerly allocated L1
-without SHM, hugepages or Device-DAX, and is meant to be used with `nic_dma`.
+So `nic_dma` leaves the L1 unpinned; there is no separate flag. At startup the
+server calls `unpin_first_dram_l1`, which sets
+`L1MemoryManagerConfig.pin_for_device = False`: the arena is plain anonymous
+memory, allocated at once (lazy allocation is turned off) and without SHM. An
+L1 on GDS, Device-DAX, hugepages or an SHM segment the operator asked for
+(`--no-l1-use-lazy` with `--shm-name`) is not changed and stays pinned, with a
+warning.
 
 Measured on one B300, L1 allocated in full, server alone:
 
@@ -144,8 +150,9 @@ cache context of `nic_dma` holds 512 MiB of GPU staging. With one engine the two
 cancel at about 256 GiB: a full run had the same total GPU memory either way.
 The saving only shows above that size, which has not been measured.
 
-Start-up is not faster yet: registering pageable memory with the NIC faults
-every page in.
+Start-up is not faster yet: registering with the NIC faults in and pins every
+4 KiB page. Hugepages would cut that, but a hugepage L1 is not unpinned for the
+device yet.
 
 ## Not done
 

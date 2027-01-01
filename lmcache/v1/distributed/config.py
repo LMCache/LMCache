@@ -363,7 +363,8 @@ class L1MemoryManagerConfig:
 
     pin_for_device: bool = True
     """ Pin the L1 buffer for host/device copies. False leaves it pageable,
-    for an L1 whose objects reach the device another way (NIC DMA). """
+    for an L1 whose objects reach the device another way (NIC DMA); set by
+    unpin_first_dram_l1. """
 
     def __post_init__(self):
         self.init_size_in_bytes = min(self.init_size_in_bytes, self.size_in_bytes)
@@ -372,8 +373,8 @@ class L1MemoryManagerConfig:
             self.use_lazy or self.shm_name or self.use_hugepages or self.devdax_path
         ):
             raise ValueError(
-                "An L1 that is not pinned for the device needs --no-l1-use-lazy "
-                "and no SHM, hugepages or Device-DAX"
+                "An L1 that is not pinned for the device cannot use lazy "
+                "allocation, SHM, hugepages or Device-DAX"
             )
 
         if self.devdax_path is not None:
@@ -993,6 +994,36 @@ def with_shadow_l1(
     return replace(config, l1_manager_configs=[*config.l1_manager_configs, shadow])
 
 
+def unpin_first_dram_l1(config: StorageManagerConfig, keep_shm: bool) -> bool:
+    """Leave the first L1 unpinned for the device, if it is plain DRAM.
+
+    For an L1 whose objects do not move by host/device copies. The L1 is then
+    allocated at once, without SHM. An L1 on GDS, Device-DAX or hugepages is
+    left as it is.
+
+    Args:
+        config: The storage manager configuration; its first L1 is changed.
+        keep_shm: Also leave an L1 on a usable SHM segment as it is.
+
+    Returns:
+        Whether the first L1 is now unpinned.
+    """
+    first = config.l1_manager_config
+    memory = first.memory_config
+    shm_in_use = keep_shm and bool(memory.shm_name) and not memory.use_lazy
+    if (
+        first.gds_l1_config is not None
+        or memory.devdax_path
+        or memory.use_hugepages
+        or shm_in_use
+    ):
+        return False
+    memory.use_lazy = False
+    memory.shm_name = ""
+    memory.pin_for_device = False
+    return True
+
+
 def validate_storage_manager_config(config: StorageManagerConfig) -> None:
     """Validate storage manager configuration.
 
@@ -1136,16 +1167,6 @@ def add_storage_manager_args(
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Whether to use lazy loading for L1 memory. (Default is True)",
-    )
-    memory_group.add_argument(
-        "--l1-pin-for-device",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help=(
-            "Pin the L1 memory for host/device copies (default). "
-            "--no-l1-pin-for-device leaves it pageable and allocates it all "
-            "at once; use it with --dram-l1-transfer-engine nic_dma."
-        ),
     )
     memory_group.add_argument(
         "--l1-init-size-gb",
@@ -1513,15 +1534,7 @@ def parse_args_to_config(
             raise
 
     devdax_offset = int(getattr(args, "l1_devdax_offset_gb", 0.0) * (1 << 30))
-    if not getattr(args, "l1_pin_for_device", True):
-        memory_config = L1MemoryManagerConfig(
-            size_in_bytes=int(args.l1_size_gb * (1 << 30)),
-            use_lazy=False,
-            align_bytes=args.l1_align_bytes,
-            shm_name=shm_name or "",
-            pin_for_device=False,
-        )
-    elif shm_name is None:
+    if shm_name is None:
         memory_config = L1MemoryManagerConfig(
             size_in_bytes=int(args.l1_size_gb * (1 << 30)),
             use_lazy=use_lazy,
