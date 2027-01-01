@@ -12,6 +12,7 @@ provider and assert on histogram observations.
 # Standard
 from dataclasses import dataclass
 import time
+import tracemalloc
 
 # Third Party
 import pytest
@@ -380,6 +381,51 @@ class TestL0ReuseGaps:
 
 
 class TestL0Sampling:
+    def test_sparse_sampling_only_retains_sampled_blocks(self) -> None:
+        """At the default rate, the subscriber should not store every block ID."""
+        subscriber = L0LifecycleSubscriber()
+        allocate = subscriber.get_subscriptions()[EventType.MP_VLLM_BLOCK_ALLOCATION]
+        blocks = list(range(8192))
+        event = _make_allocation_event(
+            [FakeBlockAllocationRecord("first", blocks, [1] * len(blocks))]
+        )
+
+        tracing = tracemalloc.is_tracing()
+        if not tracing:
+            tracemalloc.start()
+        try:
+            before, _ = tracemalloc.get_traced_memory()
+            allocate(event)
+            after, _ = tracemalloc.get_traced_memory()
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+        # Room for the sampled block states, but not a set of all 8192 IDs.
+        assert after - before < 512 * 1024
+
+    def test_reallocation_keeps_the_sample_stable(self) -> None:
+        """Revisiting a skipped block must not give it another chance to enter."""
+        subscriber = L0LifecycleSubscriber(sample_rate=0.5)
+        allocate = subscriber.get_subscriptions()[EventType.MP_VLLM_BLOCK_ALLOCATION]
+        blocks = [(instance, block) for instance in (1, 2) for block in range(64)]
+        metric = "lmcache_mp.l0_block_lifetime"
+        samples = []
+        count = _get_histogram_count(metric)
+        for token, order in enumerate((blocks, blocks, reversed(blocks))):
+            sampled = set()
+            for instance, block in order:
+                record = FakeBlockAllocationRecord("req", [block], [token])
+                allocate(_make_allocation_event([record], instance_id=instance))
+                current = _get_histogram_count(metric)
+                if current > count:
+                    sampled.add((instance, block))
+                count = current
+            samples.append(sampled)
+
+        assert not samples[0]
+        assert 0 < len(samples[1]) < len(blocks)
+        assert samples[1] == samples[2]
+
     def test_full_sample_rate_tracks_all(self, bus):
         sub = L0LifecycleSubscriber(sample_rate=1.0)
         bus.register_subscriber(sub)
