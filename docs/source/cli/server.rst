@@ -67,6 +67,8 @@ Commonly used flags include:
      - L1 fill ratio at which eviction begins.
    * - ``--eviction-ratio RATIO``
      - Fraction of L1 cleared per eviction cycle.
+   * - ``--eviction-check-interval SECS``
+     - Seconds between two L1 eviction checks (default 1.0).
    * - ``--max-workers N``
      - Base number of request worker threads.
    * - ``--grpc-server-workers N``
