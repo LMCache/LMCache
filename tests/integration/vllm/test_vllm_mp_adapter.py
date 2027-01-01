@@ -1615,6 +1615,16 @@ def test_worker_probes_selected_registration_and_skips_released_kv(
     client.ping.assert_called_once_with(adapter.instance_id)
 
 
+def test_timed_out_startup_capability_query_is_cancelled() -> None:
+    """A startup capability query is discarded when its wait expires."""
+    cancel = MagicMock(return_value=True)
+    client = MagicMock(spec=RequestClient)
+    client.get_experimental.return_value = MessagingFuture[list[str]](cancel=cancel)
+
+    assert adapter_mod.get_experimental(client, timeout=0) == set()
+    cancel.assert_called_once_with()
+
+
 def test_worker_rebuilds_context_when_registration_is_missing(
     fake_adapter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

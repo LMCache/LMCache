@@ -42,6 +42,14 @@ still end with a `ConnectionError`. When a gRPC server
 answers with any other error status, the client raises `MPRequestError` with
 the status code and message instead of grpcio's own error.
 
+`MessagingFuture.wait()` and `result()` preserve the underlying request across
+local timeouts. Callers can explicitly abandon a request with `cancel()`, which
+returns whether the transport accepted cancellation. The transport completes
+the future and reports the final outcome. Futures without cancellation support,
+including device futures, return `False`. The gRPC client supplies a cancellation
+callback for unary requests. Heartbeats and the startup capability check cancel
+probes they abandon when their wait budget expires.
+
 ## KV-event registration contract
 
 `register_kv_cache` requires a final `event_profile: KVEventProfile | None`

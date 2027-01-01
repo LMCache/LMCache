@@ -108,6 +108,67 @@ def test_messaging_future_wait_on_stream_returns_result() -> None:
     assert future.wait_on_stream(object(), timeout=1) == 42
 
 
+def test_messaging_future_without_transport_cannot_cancel() -> None:
+    """An unsupported cancellation leaves a pending future usable."""
+    future = MessagingFuture[int]()
+    assert future.cancel() is False
+    assert not future.query()
+    future.set_result(42)
+    assert future.result() == 42
+
+
+def test_concurrent_cancellation_reaches_transport_once() -> None:
+    """The transport can complete a future from inside its cancel callback."""
+    entered = threading.Event()
+    release = threading.Event()
+    outcomes: list[bool] = []
+    cancelled = ConnectionError("cancelled by test transport")
+
+    def cancel() -> bool:
+        entered.set()
+        if not release.wait(5):
+            return False
+        future.set_exception(cancelled)
+        return True
+
+    future = MessagingFuture[int](cancel=cancel)
+    cancelling = threading.Thread(
+        target=lambda: outcomes.append(future.cancel()), daemon=True
+    )
+    cancelling.start()
+    try:
+        assert entered.wait(5)
+        assert not future.query()
+        assert future.cancel() is False
+    finally:
+        release.set()
+        cancelling.join(timeout=5)
+
+    assert outcomes == [True]
+    assert future.cancel() is False
+    with pytest.raises(ConnectionError, match="cancelled by test transport"):
+        future.result(timeout=0)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_completion_releases_cancel_callback(fail: bool) -> None:
+    """A completed future releases the transport resource behind cancel."""
+
+    def cancel() -> bool:
+        return True
+
+    callback_ref = weakref.ref(cancel)
+    future = MessagingFuture[int](cancel=cancel)
+    del cancel
+    if fail:
+        future.set_exception(RuntimeError("boom"))
+    else:
+        future.set_result(1)
+
+    assert callback_ref() is None
+    assert future.cancel() is False
+
+
 def test_messaging_future_propagates_request_exception():
     """A transport failure is raised when the future result is consumed."""
     future = MessagingFuture[int]()
@@ -330,6 +391,16 @@ def test_device_future_rejects_done_callbacks() -> None:
     device_future = raw.to_device_future(device="cpu")
     with pytest.raises(NotImplementedError):
         device_future.add_done_callback(lambda _f: None)
+
+
+def test_device_future_cannot_cancel_raw_transport() -> None:
+    """A device future leaves its raw response and IPC completion intact."""
+    raw = MessagingFuture[tuple[bytes, int]](cancel=lambda: True)
+    device_future = raw.to_device_future(device="cpu")
+
+    assert device_future.cancel() is False
+    assert not raw.query()
+    assert raw.cancel() is True
 
 
 # ==============================================================================
