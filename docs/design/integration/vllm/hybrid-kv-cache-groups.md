@@ -260,9 +260,16 @@ that share its object, whether the model is pure MLA or, like Kimi K3, mixes
 MLA with sharded KDA state:
 
 ```python
-# lmcache_mp_connector.register_kv_caches
-create_engine_group_infos_from_vllm(..., kv_tp_size=strategy.kv_tp_size)
-# -> EngineGroupInfo(tp_replicas=kv_tp_size) for the MLA group, 1 for KDA
+# lmcache_mp_connector._register_kv_caches
+create_engine_group_infos_from_vllm(
+    ...,
+    dcp_size=self._dcp_size,
+    kv_tp_size=self._kv_tp_size,
+    pcp_size=self._pcp_size,
+)
+# -> EngineGroupInfo(tp_replicas, dcp_shards) from
+#    kv_cache_groups._shard_replication_geometry(): (kv_tp_size, dcp_size) for
+#    the MLA group, (1, 1) for KDA; see the PCP table below for PCP > 1.
 ```
 
 `max_tp_shards` is a static property of the spec (the most TP shards the
@@ -314,6 +321,28 @@ def _lookup_kv_ranks(ipc_key, tp_replicas, dcp_shards):
 a unique shard and gets its own object, exactly as before. A replicated
 group bundled with a sharded one (no `--separate-object-groups`) also keeps
 `tp_replicas == 1`, since the bundled object is not identical across ranks.
+
+Under prefill context parallelism (`pcp_size > 1`, supported on a single
+LMCache server with `PP=1`), vLLM orders the ranks
+`rank = pcp_idx * tp_size + tp_idx`, so one PCP partition's TP ranks are
+consecutive and the same TP slice across partitions sits at a stride of
+`tp_size`. `_shard_replication_geometry()` keeps TP folding inside a partition
+instead of disabling it; vLLM's `ParallelConfig` only allows
+`dcp_size in {1, PCP, TP * PCP}` when PCP is on:
+
+| `dcp_size` | `(tp_replicas, dcp_shards)` | objects per chunk | readers per object | why |
+|---|---|---|---|---|
+| 1 | `(TP * PCP, 1)` | 1 | `TP * PCP` | PCP-only replicates the KV cache across partitions (`pcp_shard_decode_requests`) |
+| PCP | `(TP, 1)` | PCP | TP | DCP spans the PCP axis; only a partition's TP ranks share bytes |
+| `TP * PCP` | `(1, 1)` | `TP * PCP` | 1 | every rank owns a distinct token shard |
+
+A group with a sharded layer stays per-rank for the last two rows and becomes
+`(TP * PCP, TP)` (one object per TP slice) for PCP-only. `tokens_per_block` on
+`dcp_sharded` groups remains scaled by `dcp_size` in every row. PCP deployments
+always decorate the cache identity as
+`{model_name}::cp-local:tp{tp}:pcp{pcp}:dcp{dcp}:pp{pp}:interleave{interleave}`,
+so two topologies never share keys even when `dcp_size == 1` or
+`interleave == 1`.
 
 For `tp_replicas > 1`, a rank sends STORE only if it is the keyed rank of at
 least one group (`group_view.is_kv_writer`: `w % tp_replicas < dcp_shards`,
