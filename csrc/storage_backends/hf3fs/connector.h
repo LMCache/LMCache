@@ -5,7 +5,11 @@
 
 #include "../connector_base.h"
 #include "../connector_types.h"
-#include <hf3fs_usrbio.h>
+#if defined(LMCACHE_HF3FS_FUSE_IO) || !__has_include(<hf3fs_usrbio.h>)
+  #include <hf3fs_fuse_io.h>
+#else
+  #include <hf3fs_usrbio.h>
+#endif
 #include <filesystem>
 #include <string>
 #include <thread>

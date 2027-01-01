@@ -43,6 +43,22 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix="lmcache-hf3fs-tests-") as temp:
         build = Path(temp)
+        # Make the new header visible alongside the old one. Poison the
+        # legacy include so this check cannot silently pick a system SDK.
+        (build / "hf3fs_fuse_io.h").symlink_to(TESTS_DIR / "sdk/hf3fs_usrbio.h")
+        (build / "hf3fs_usrbio.h").write_text('#error "wrong SDK selected"\n')
+        subprocess.run(
+            [
+                "g++",
+                "-std=c++17",
+                "-fsyntax-only",
+                "-DLMCACHE_HF3FS_FUSE_IO=1",
+                f"-I{build}",
+                str(HF3FS_SRC / "connector.cpp"),
+            ],
+            check=True,
+            timeout=180,
+        )
         for name in [args.only] if args.only else names:
             binary = build / name
             command = [

@@ -7,22 +7,15 @@ API for high-performance distributed KV cache storage.
 **Prerequisites**
 
 - **3FS Usrbio**
-  3FS Usrbio header (``hf3fs_usrbio.h``) and lib (``libhf3fs_api_shared.so``)
-  are required when compiling the LMCache hf3fs extension.  We recommend
-  installing them from source:
-
-  .. code-block:: bash
-
-      git clone https://github.com/deepseek-ai/3fs
-      cd 3fs
-      git submodule update --init --recursive
-      ./patches/apply.sh
-      Install dependencies
-      cmake --build build -j 32
-      cmake --install build
-
-  See `3FS Build <https://github.com/deepseek-ai/3FS/blob/main/README.md#build-3fs>`_
-  for the full build instructions.
+  Use ``hf3fs_usrbio.h`` on 3FS ``main`` or ``hf3fs_fuse_io.h`` on
+  ``vnext`` with the matching ``libhf3fs_api_shared.so``. Both builds use
+  ordinary files on a FUSE mount, not the separate KVCache table API.
+  Follow the build instructions for `main <https://github.com/deepseek-ai/3FS/blob/main/README.md>`_
+  or `vnext <https://github.com/deepseek-ai/3FS/blob/vnext/README.md>`_ and
+  build the ``hf3fs_api_shared`` target. If both SDKs are installed, the
+  first directory containing an SDK header in the semicolon-separated
+  ``HF3FS_INCLUDE_DIR`` list wins. Use separate prefixes: if both headers
+  are in the same directory the legacy name takes precedence.
 
   If 3FS Usrbio header or lib are not installed in the system path (e.g.,
   ``/usr/local/include``, ``/usr/local/lib``), you must set
@@ -30,8 +23,8 @@ API for high-performance distributed KV cache storage.
 
   .. code-block:: bash
 
-      HF3FS_INCLUDE_DIR=/path/to/usrbio/include \
-      HF3FS_LIB_DIR=/path/to/usrbio/lib \
+      export HF3FS_INCLUDE_DIR=/path/to/3FS/src/lib/api
+      export HF3FS_LIB_DIR=/path/to/3FS/build/src/lib/api
 
 - **libabsl-dev**
 
@@ -49,16 +42,12 @@ The LMCache 3FS extension is **not** built by default.  You must explicitly enab
 
 .. code-block:: bash
 
-    BUILD_HF3FS=1 \
-    pip install -e . --verbose
+    BUILD_WITH_HF3FS=1 pip install -e . --no-build-isolation
 
-The **BUILD_HF3FS** environment variable controls compilation:
-
-- ``BUILD_HF3FS=1``: Enable build 3FS C++ extension.
-- ``BUILD_HF3FS=0``: Force disable (highest priority), even if
-  ``HF3FS_INCLUDE_DIR`` is set.
-- **Not set**: Falls back to checking ``HF3FS_INCLUDE_DIR``. If
-  ``HF3FS_INCLUDE_DIR`` is also unset, the 3FS extension is skipped.
+``BUILD_WITH_HF3FS=1`` explicitly requests the file connector. Without it,
+``BUILD_HF3FS=1`` enables a legacy Abseil probe that expects Abseil headers
+in ``HF3FS_INCLUDE_DIR`` (or ``/usr/include`` when unset). Setting just the
+include and library paths does not enable the build.
 
 **LMCache-Specific Fields**
 
