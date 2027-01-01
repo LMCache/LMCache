@@ -26,9 +26,7 @@
 #
 # Reads from env (set by caller):
 #   PIN_SCRIPT           -- path to pin-tested-vllm.sh
-#   EXPECTED_OSS         -- space separated OS list the matrix should have
-#                           produced; a missing artifact is reported as a
-#                           failure instead of being silently dropped
+#   EXPECTED_LEGS        -- whitespace-separated os/model/transport triples
 #   DRY_RUN              -- 1 to run the pin script in dry-run mode and
 #                           skip all issue mutations
 
@@ -47,7 +45,7 @@ find_tracking_issue() {
 # ── Parse per-leg artifacts and fold them per OS ────────────────────
 # OS_LEGS keeps the individual "model=status" verdicts for the report;
 # OS_STATUS is the folded result: failed as soon as any leg failed.
-declare -A OS_STATUS OS_VERSION OS_REASON OS_LEGS OS_SOURCE_SHA OS_BUILT_AT
+declare -A OS_STATUS OS_VERSION OS_REASON OS_LEGS OS_SOURCE_SHA OS_BUILT_AT SEEN_LEGS
 for d in verify-results/*/; do
     f="${d}verify_result.json"
     if [ ! -f "$f" ]; then
@@ -69,6 +67,7 @@ print("\t".join([
     d.get("reason", ""),
 ]))
 ' "$f")
+    SEEN_LEGS["$os/$model/$transport"]=1
     OS_LEGS["$os"]="${OS_LEGS[$os]:-} ${model}/${transport}=${st}"
     # Record a version from any leg that reported one, even a failing
     # one, so the report can name the build that broke.
@@ -87,15 +86,16 @@ print("\t".join([
     OS_REASON["$os"]="$rsn"
 done
 
-# A cancelled job or a failed artifact upload leaves no result file at
-# all. Treat that as a failure of the expected platform, otherwise the
-# run would look like "everything that reported is green".
-for os in ${EXPECTED_OSS:-}; do
-    if [ -z "${OS_STATUS[$os]:-}" ]; then
-        OS_STATUS["$os"]="failed"
-        OS_VERSION["$os"]=""
-        OS_REASON["$os"]="no verify result artifact produced on $os"
-        OS_LEGS["$os"]=" none"
+# An upload can fail for just one model or transport. Check identities, not
+# counts, so a duplicate result cannot hide a missing leg on the same OS.
+for leg in ${EXPECTED_LEGS:?expected CPU verification matrix is required}; do
+    if [[ -z "${SEEN_LEGS[$leg]:-}" ]]; then
+        os=${leg%%/*}
+        OS_LEGS["$os"]="${OS_LEGS[$os]:-} ${leg#*/}=missing"
+        if [[ "${OS_STATUS[$os]:-}" != "failed" ]]; then
+            OS_STATUS["$os"]="failed"
+            OS_REASON["$os"]="missing verify result for $leg"
+        fi
     fi
 done
 
@@ -122,12 +122,6 @@ done
 
 echo "=== Summary: $passed / $total platforms passed ==="
 NOW="$(date -u +'%Y-%m-%d')"
-
-if [ "$total" -eq 0 ]; then
-    echo "::warning::No verify results found and EXPECTED_OSS is empty —" \
-        "nothing to pin or report."
-    exit 0
-fi
 
 # ── Record one row per platform ─────────────────────────────────────
 # Every platform is pinned independently: a green ubuntu leg still

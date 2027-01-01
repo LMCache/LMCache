@@ -110,3 +110,60 @@ def test_cpu_pin_retains_build_provenance(status: str) -> None:
     assert record["built_at"] == NOW.isoformat()
     assert record["archive_index_url"] == ""
     assert ("would write latest_tested" in result.stdout) == (status == "tested")
+
+
+@pytest.mark.parametrize("native", ["ok", "failed", "missing"])
+def test_nightly_requires_each_transport(tmp_path: Path, native: str) -> None:
+    """A missing transport blocks only its platform, even with a duplicate result."""
+    legs = ["linux/opt/grpc", "linux/opt/grpc-native", "mac/opt/grpc"]
+    for index, leg in enumerate(legs):
+        status = "ok"
+        if leg.endswith("grpc-native"):
+            if native == "missing":
+                leg = "linux/opt/grpc"
+            else:
+                status = native
+        platform, model, transport = leg.split("/")
+        result = tmp_path / "verify-results" / str(index)
+        result.mkdir(parents=True)
+        (result / "verify_result.json").write_text(
+            json.dumps(
+                {
+                    "os": platform,
+                    "model": model,
+                    "request_transport": transport,
+                    "status": status,
+                    "reason": "device test failed" if status == "failed" else "",
+                    "vllm_version": "1.0.dev202611190900",
+                }
+            )
+        )
+
+    pin = tmp_path / "pin.sh"
+    pin.write_text('echo "pin $OS_PLATFORM $PIN_VLLM_STATUS $PIN_VLLM_REASON"\n')
+    run = subprocess.run(
+        ["bash", str(SCRIPT.with_name("nightly-aggregate-vllm-verify.sh"))],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "DRY_RUN": "1",
+            "PIN_SCRIPT": str(pin),
+            "EXPECTED_LEGS": " ".join(legs),
+            "GITHUB_SERVER_URL": "https://example.org",
+            "GITHUB_REPOSITORY": "example/test",
+            "GITHUB_RUN_ID": "1",
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "pin mac tested" in run.stdout
+    if native == "ok":
+        assert "pin linux tested" in run.stdout
+    elif native == "failed":
+        assert "pin linux failed device test failed" in run.stdout
+    else:
+        assert (
+            "pin linux failed missing verify result for linux/opt/grpc-native"
+            in run.stdout
+        )
