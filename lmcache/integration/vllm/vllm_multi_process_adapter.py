@@ -737,6 +737,7 @@ class LMCacheMPSchedulerAdapter:
         # heartbeat map.  An empty map cannot be used as the sentinel because
         # it is also the natural initial value before any heartbeat is made.
         self._heartbeats: dict[str, HeartbeatThread] | None = None
+        self._next_recovery_wake: dict[str, float] = {}
         self._heartbeat_lock = threading.Lock()
 
         # For TP/PP: track partial store completions across steps.
@@ -821,6 +822,22 @@ class LMCacheMPSchedulerAdapter:
                 heartbeats[url] = hb
             self._heartbeats = heartbeats
 
+    def _wake_degraded_heartbeats(self) -> None:
+        """Request at most one early probe per server per heartbeat interval."""
+        if not self._heartbeat_lock.acquire(blocking=False):
+            return
+        try:
+            now = time.monotonic()
+            for url, heartbeat in (self._heartbeats or {}).items():
+                if self._health_events[url].is_set():
+                    continue
+                if now < self._next_recovery_wake.get(url, -float("inf")):
+                    continue
+                self._next_recovery_wake[url] = now + self._heartbeat_interval
+                heartbeat.wake()
+        finally:
+            self._heartbeat_lock.release()
+
     def _recover_server_chunk_size(
         self, server_url: str, req_client: RequestClient
     ) -> bool:
@@ -874,8 +891,9 @@ class LMCacheMPSchedulerAdapter:
                 and reports the covered prefix as the hit.
 
         Returns:
-            Whether a LOOKUP actually went out. Key per-lookup state off
-            this so it cannot drift from what the server received.
+            Whether a LOOKUP actually went out. A degraded lookup returns False
+            immediately and may wake an unhealthy server's heartbeat. Only a
+            successful recovery can re-enable future lookups.
 
         Notes:
             This function will have a side-effect: submitting a look up request to
@@ -887,6 +905,7 @@ class LMCacheMPSchedulerAdapter:
         self._ensure_heartbeat_started()
 
         if not self.is_healthy:
+            self._wake_degraded_heartbeats()
             return False
 
         if request_id in self._lookups:
