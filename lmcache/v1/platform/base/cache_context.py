@@ -446,6 +446,11 @@ class BaseCacheContext(ABC):
     ) -> list[torch.Tensor]:
         """Stage per-group block IDs into the shared staging buffer.
 
+        Grows the staging buffer on demand (at least doubling its capacity)
+        when the flattened block IDs exceed its current size. On non-CPU
+        devices, :meth:`_retire_block_ids_buffer` keeps the replaced buffer
+        alive until previously queued stream work finishes.
+
         Returns one non-overlapping view per LMCache group.
         """
         offsets = [0]
@@ -456,10 +461,7 @@ class BaseCacheContext(ABC):
 
         total = offsets[-1]
         if total > self.block_ids_buffer_.shape[0]:
-            raise ValueError(
-                "block ID total %d exceeds the pre-allocated buffer "
-                "size %d" % (total, self.block_ids_buffer_.shape[0])
-            )
+            self._grow_block_ids_buffer(total)
         if total:
             cpu_tensor = torch.frombuffer(flat, dtype=torch.long)
             self.block_ids_buffer_[:total].copy_(cpu_tensor, non_blocking=True)
@@ -585,6 +587,36 @@ class BaseCacheContext(ABC):
             "cache_size_per_token": self.cache_size_per_token(),
             "kernel_groups": group_reports,
         }
+
+    def _grow_block_ids_buffer(self, required: int) -> None:
+        """Grow ``block_ids_buffer_`` to hold at least ``required`` entries."""
+        old_buffer = self.block_ids_buffer_
+        new_capacity = max(required, old_buffer.shape[0] * 2)
+        new_buffer = torch.empty(
+            new_capacity,
+            dtype=old_buffer.dtype,
+            device=old_buffer.device,
+        )
+        self._retire_block_ids_buffer(old_buffer)
+        self.block_ids_buffer_ = new_buffer
+
+    def _retire_block_ids_buffer(self, old_buffer: torch.Tensor) -> None:
+        """Keep *old_buffer* alive until previously queued work finishes.
+
+        Non-CPU device contexts with non-blocking lifetime tracking (such as
+        CUDA ``record_stream``) should override this method. The default
+        synchronizes the transfer and current streams so backends without
+        ``record_stream`` do not raise ``NotImplementedError``.
+        """
+        if old_buffer.device.type == "cpu":
+            return
+        # First Party
+        from lmcache import torch_dev
+
+        self.stream.synchronize()
+        current_stream = torch_dev.current_stream(old_buffer.device)
+        if current_stream != self.stream:
+            current_stream.synchronize()
 
 
 class DeviceStagingCacheContext(BaseCacheContext):
