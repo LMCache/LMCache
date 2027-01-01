@@ -7,7 +7,7 @@ work, later otherwise."""
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, Callable, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import threading
 import weakref
 
@@ -206,6 +206,29 @@ def harness(monkeypatch: pytest.MonkeyPatch):
         module=module,
         backend=backend,
     )
+
+
+def test_retrieve_start_uses_transfer_context(
+    harness: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Submit the start callback with the transfer device and stream active."""
+    current = SimpleNamespace(device=None, stream=None)
+    monkeypatch.setattr(
+        transfer.torch_dev, "device", lambda d: patch.object(current, "device", d)
+    )
+    monkeypatch.setattr(
+        transfer.torch_dev, "stream", lambda s: patch.object(current, "stream", s)
+    )
+    starts: list[tuple[object, object, object]] = []
+
+    def publish_on_stream(stream: Any, event: Any) -> None:
+        if event.event_type == EventType.MP_RETRIEVE_START:
+            starts.append((current.device, current.stream, stream))
+
+    harness.ctx.event_bus.publish_on_stream = publish_on_stream
+    harness.retrieve().result()
+    ctx = harness.cache_context
+    assert starts == [(ctx.device, ctx.stream, ctx.cupy_stream)]
 
 
 def _step() -> StepTransfer:
