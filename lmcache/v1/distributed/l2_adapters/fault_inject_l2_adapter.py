@@ -336,9 +336,20 @@ class FaultInjectL2Adapter(L2AdapterInterface):
         self,
         key_groups: list[GroupedObjectKeys],
         skip: list[Bitmap] | None = None,
+        *,
+        allow_early_prefix_miss: bool = False,
     ) -> L2TaskId:
-        """Delegate the 2D lookup-and-lock task to the inner adapter (not faulted)."""
+        """Delegate the lookup and any supported prefix hint without faults."""
+        if allow_early_prefix_miss and self.supports_early_prefix_miss:
+            return self._inner.submit_lookup_and_lock_2d_task(
+                key_groups, skip, allow_early_prefix_miss=True
+            )
         return self._inner.submit_lookup_and_lock_2d_task(key_groups, skip)
+
+    @property
+    def supports_early_prefix_miss(self) -> bool:
+        """Whether the wrapped adapter supports the optional lookup hint."""
+        return self._inner.supports_early_prefix_miss
 
     def query_lookup_and_lock_2d_result(
         self,

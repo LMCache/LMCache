@@ -32,6 +32,7 @@ from lmcache.v1.common.frozen_interface import frozen_interface
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
+    FULL_ATTENTION_WINDOW_CHUNKS,
     FetchingPolicy,
     GroupedObjectKeys,
     L1ManagerId,
@@ -1318,7 +1319,7 @@ class PrefetchController(StorageControllerInterface):
         request_id: PrefetchRequestId,
         spec: PrefetchTaskSpec,
     ) -> None:
-        """Create the in-flight prefetch request and start the lookup phase"""
+        """Start lookups, allowing a first miss only when it rules out reuse."""
         request = _build_request(request_id, spec)
         self._in_flight_requests[request_id] = request
         flattened_keys = request.get_flattened_keys()
@@ -1353,7 +1354,20 @@ class PrefetchController(StorageControllerInterface):
         # support unequal length of key groups. We left this as future refactor
         # TODOs.
         for adapter_idx, adapter in active_adapters.items():
-            task_id = adapter.submit_lookup_and_lock_2d_task(request.key_groups)
+            if (
+                len(active_adapters) == 1
+                and adapter.supports_early_prefix_miss
+                and request.fetching_policy == "prefix"
+                and len(request.key_groups) == 1
+                and request.key_groups[0].sliding_window_size
+                == FULL_ATTENTION_WINDOW_CHUNKS
+                and request.found_cells.popcount() == 0
+            ):
+                task_id = adapter.submit_lookup_and_lock_2d_task(
+                    request.key_groups, allow_early_prefix_miss=True
+                )
+            else:
+                task_id = adapter.submit_lookup_and_lock_2d_task(request.key_groups)
             request.inflight_lookup_tasks[adapter_idx] = task_id
 
         self._event_bus.publish(

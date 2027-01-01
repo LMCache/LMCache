@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from time import monotonic, sleep
+from unittest.mock import PropertyMock, patch
 
 # Third Party
 import pytest
@@ -299,6 +300,61 @@ def test_unselected_copy_in_another_l1_stays_cold() -> None:
         assert evict(cache, 1, 0.2) == [duplicate]
         remaining = prefetch(cache.controller, spec)
         assert [row.count_leading_ones() for row in remaining.hit_cells] == [4, 4]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "prefix",
+        "l1",
+        "multiple-tiers",
+        "multiple-rows",
+        "window",
+        "full",
+        "whole_chunk",
+        "unsupported",
+    ],
+)
+def test_first_miss_hint_requires_decisive_prefix(scenario: str) -> None:
+    """Only an unassisted, full-attention prefix can discard all later hits."""
+    rows = make_groups((0, 1) if scenario == "multiple-rows" else (0,))
+    if scenario == "window":
+        rows[0] = replace(rows[0], sliding_window_size=1)
+    policy: FetchingPolicy = "full" if scenario == "full" else "prefix"
+    if scenario == "whole_chunk":
+        policy = "whole_chunk"
+    spec = PrefetchTaskSpec(key_groups=rows, fetching_policy=policy)
+    with ExitStack() as stack:
+        cache = stack.enter_context(cache_context())
+        if scenario == "l1":
+            seed_l1(cache.managers[0], [rows[0].keys[-1]])
+        if scenario == "multiple-tiers":
+            config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+            other = MockL2Adapter(config)
+            stack.callback(other.close)
+            cache.controller.add_adapter(
+                1, other, L2AdapterDescriptor(index=1, config=config)
+            )
+        stack.enter_context(
+            patch.object(
+                MockL2Adapter,
+                "supports_early_prefix_miss",
+                new_callable=PropertyMock,
+                return_value=scenario != "unsupported",
+            )
+        )
+        lookup = stack.enter_context(
+            patch.object(
+                cache.adapter,
+                "submit_lookup_and_lock_2d_task",
+                wraps=cache.adapter.submit_lookup_and_lock_2d_task,
+            )
+        )
+        result = prefetch(cache.controller, spec)
+        assert result.found_cells is not None
+        assert lookup.call_args.kwargs.get("allow_early_prefix_miss", False) == (
+            scenario == "prefix"
+        )
 
 
 def test_empty_hits_leave_eviction_state_empty() -> None:

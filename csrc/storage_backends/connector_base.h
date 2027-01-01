@@ -124,6 +124,11 @@ class ConnectorBase : public IStorageConnector {
   }
 
   uint64_t submit_batch_exists(const std::vector<std::string>& keys) override {
+    return submit_batch_exists(keys, false);
+  }
+
+  uint64_t submit_batch_exists(const std::vector<std::string>& keys,
+                               bool allow_early_prefix_miss) {
     if (keys.empty()) {
       throw std::runtime_error("keys list is empty");
     }
@@ -131,6 +136,7 @@ class ConnectorBase : public IStorageConnector {
     size_t num_items = keys.size();
     auto [batch_future_id, batch_state, num_tiles] =
         prepare_batch_operation(num_items, Op::BATCH_TILE_EXISTS);
+    batch_state->allow_early_prefix_miss = allow_early_prefix_miss;
 
     // pre-allocate results vector with correct size
     batch_state->per_key_results.assign(num_items, 0);
@@ -342,7 +348,21 @@ class ConnectorBase : public IStorageConnector {
   virtual void do_batch_exists(ConnectionType& conn, const Request& req) {
     for (size_t i = 0; i < req.keys.size(); ++i) {
       bool exists = do_single_exists(conn, req.keys[i]);
-      req.batch->per_key_results[req.start_idx + i] = exists ? 1 : 0;
+      const size_t index = req.start_idx + i;
+      req.batch->per_key_results[index] = exists ? 1 : 0;
+      if (index == 0 && !exists && req.batch->allow_early_prefix_miss) {
+        Completion miss;
+        miss.future_id = req.future_id;
+        miss.result_bytes.assign(req.batch->per_key_results.size(), 0);
+        {
+          std::lock_guard<std::mutex> lk(req.batch->err_mu);
+          if (req.batch->any_failed.load(std::memory_order_relaxed)) {
+            continue;
+          }
+          req.batch->prefix_miss_published = true;
+        }
+        push_completion(std::move(miss));
+      }
     }
   }
   virtual void do_batch_delete(ConnectionType& conn, const Request& req) {
@@ -616,8 +636,8 @@ class ConnectorBase : public IStorageConnector {
   void handle_tile_completion(const Request& req, const Completion& comp) {
     // record failure if any
     if (!comp.ok) {
-      req.batch->any_failed.store(true, std::memory_order_relaxed);
       std::lock_guard<std::mutex> lk(req.batch->err_mu);
+      req.batch->any_failed.store(true, std::memory_order_relaxed);
       if (req.batch->first_error.empty()) {
         req.batch->first_error = comp.error;
       }
@@ -625,9 +645,9 @@ class ConnectorBase : public IStorageConnector {
 
     // check if this is the last tile to complete
     uint32_t tiles_left =
-        req.batch->remaining_tiles.fetch_sub(1, std::memory_order_relaxed) - 1;
+        req.batch->remaining_tiles.fetch_sub(1, std::memory_order_acq_rel) - 1;
 
-    if (tiles_left == 0) {
+    if (tiles_left == 0 && !req.batch->prefix_miss_published) {
       // last tile to finish - emit single completion for entire batch
       Completion batch_comp;
       batch_comp.future_id = req.future_id;

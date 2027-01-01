@@ -2,13 +2,17 @@
 """
 Integration test for the RESP L2 adapter in MP mode.
 
-Requires a running Redis server. Skipped if Redis or the C++ extension
-is unavailable.
+Controlled replies exercise worker ordering. The round-trip tests also
+require a running Redis server.
 """
 
 # Standard
+from contextlib import ExitStack
+from threading import Event
+from typing import BinaryIO
 import os
 import select
+import socket
 import subprocess
 
 # Third Party
@@ -23,12 +27,28 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
+from lmcache.v1.distributed.config import L1ManagerConfig, L1MemoryManagerConfig
+from lmcache.v1.distributed.key_codec import encode_storage_key
+from lmcache.v1.distributed.l1_manager import DramL1Manager
+from lmcache.v1.distributed.l2_adapters import create_l2_adapter
+from lmcache.v1.distributed.l2_adapters.resp_l2_adapter import RESPL2AdapterConfig
+from lmcache.v1.distributed.storage_controllers.prefetch_controller import (
+    PrefetchController,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
+    RetainPrefetchPolicy,
+)
+from lmcache.v1.distributed.storage_controllers.utils import (
+    L1ManagerDescriptor,
+    L2AdapterDescriptor,
+)
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
     TensorMemoryObj,
 )
 from lmcache.v1.platform import consume_fd
+from tests.v1.distributed.utils import single_row_spec
 
 _MEMORY_TAGS = MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE)
 
@@ -115,6 +135,163 @@ def flush_redis():
         capture_output=True,
         timeout=3,
     )
+
+
+def _read_exists(reader: BinaryIO) -> str:
+    """Read one EXISTS command and return its key, leaving the reply pending."""
+    assert reader.read(16) == b"*2\r\n$6\r\nEXISTS\r\n"
+    length = int(reader.readline()[1:])
+    key = reader.read(length).decode()
+    assert reader.read(2) == b"\r\n"
+    return key
+
+
+def _accept_workers(
+    server: socket.socket, stack: ExitStack
+) -> dict[str, tuple[socket.socket, BinaryIO]]:
+    """Identify both workers by their first command, not connection order."""
+    workers = {}
+    server.settimeout(5)
+    for _ in range(2):
+        conn = stack.enter_context(server.accept()[0])
+        conn.settimeout(5)
+        reader = stack.enter_context(conn.makefile("rb"))
+        workers[_read_exists(reader)] = (conn, reader)
+    return workers
+
+
+@requires_native
+def test_resp_first_miss_does_not_wait_for_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A delayed second EXISTS reply must not stall a zero prefix."""
+    monkeypatch.delenv("LMCACHE_RESP_PASSWORD", raising=False)
+    monkeypatch.delenv("LMCACHE_RESP_USERNAME", raising=False)
+    keys = [create_object_key(index) for index in range(2)]
+    layout = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
+    config = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=1 << 20, use_lazy=False, shm_name=""
+        )
+    )
+    with ExitStack() as stack:
+        server = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+        adapter_config = RESPL2AdapterConfig(*server.getsockname(), 2)
+        adapter = create_l2_adapter(adapter_config)
+        stack.callback(adapter.close)
+        manager = DramL1Manager(config)
+        stack.callback(manager.close)
+        ctrl = PrefetchController(
+            l1_managers=[manager],
+            l1_manager_descriptors=[L1ManagerDescriptor(index=0, config=config)],
+            l2_adapters=[adapter],
+            adapter_descriptors=[L2AdapterDescriptor(index=0, config=adapter_config)],
+            policy=RetainPrefetchPolicy(),
+        )
+        ctrl.start()
+        stack.callback(ctrl.stop)
+        done = Event()
+        req_id = ctrl.submit_prefetch_request(
+            single_row_spec(
+                keys, layout, on_prefetch_finished=lambda hits, owners: done.set()
+            )
+        )
+        workers = _accept_workers(server, stack)
+        head, tail = (workers[encode_storage_key(key)][0] for key in keys)
+        head.sendall(b":0\r\n")
+        assert done.wait(2), "zero prefix waited for the tail"
+        result = ctrl.query_prefetch_result(req_id)
+        tail.sendall(b":1\r\n")
+        assert result is not None
+        assert result.l1_hit_count == result.l2_hit_count == 0
+        assert result.found_cells is not None
+        assert result.found_cells[0].get_indices_list() == []
+
+
+@requires_native
+@pytest.mark.parametrize("tail_reply", [b":1\r\n", b":2\r\n"], ids=["hit", "error"])
+def test_prefix_miss_completes_once(tail_reply: bytes) -> None:
+    """The first miss completes before either tile finishes, even on a tail error."""
+    native = pytest.importorskip("lmcache.lmcache_redis")
+    with ExitStack() as stack:
+        server = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+        client = native.LMCacheRedisClient(*server.getsockname(), 2)
+        stack.callback(client.close)
+        poller = select.poll()
+        poller.register(client.event_fd(), select.POLLIN)
+        task = client.submit_batch_prefix_exists(["head", "middle", "tail"])
+        workers = _accept_workers(server, stack)
+        workers["head"][0].sendall(b":0\r\n")
+        assert _read_exists(workers["head"][1]) == "middle"
+        assert poller.poll(1000)
+        assert client.drain_completions() == [(task, True, "", [False] * 3)]
+        workers["head"][0].sendall(b":1\r\n")
+        workers["tail"][0].sendall(tail_reply)
+        followup = client.submit_batch_prefix_exists(["a", "b"])
+        assert {_read_exists(stream) for _, stream in workers.values()} == {"a", "b"}
+        assert not poller.poll(0)
+        assert client.drain_completions() == []
+        for conn, _ in workers.values():
+            conn.sendall(b":1\r\n")
+        assert poller.poll(1000)
+        assert client.drain_completions() == [(followup, True, "", [True, True])]
+
+
+@requires_native
+def test_prefix_miss_does_not_override_error_registered_first() -> None:
+    """An earlier tail error prevents a later first-key miss fast path."""
+    native = pytest.importorskip("lmcache.lmcache_redis")
+    with ExitStack() as stack:
+        server = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+        client = native.LMCacheRedisClient(*server.getsockname(), 2)
+        stack.callback(client.close)
+        poller = select.poll()
+        poller.register(client.event_fd(), select.POLLIN)
+        batch = client.submit_batch_prefix_exists(["head", "middle", "tail"])
+        workers = _accept_workers(server, stack)
+        tail, reader = workers["tail"]
+        tail.sendall(b":x\r\n")
+        barrier = client.submit_batch_exists(["barrier"])
+        assert _read_exists(reader) == "barrier"
+        tail.sendall(b":1\r\n")
+        assert poller.poll(1000)
+        assert client.drain_completions() == [(barrier, True, "", [True])]
+
+        head, reader = workers["head"]
+        head.sendall(b":0\r\n")
+        assert _read_exists(reader) == "middle"
+        assert not poller.poll(0)
+        head.sendall(b":1\r\n")
+        assert poller.poll(1000)
+        [(task, ok, error, bitmap)] = client.drain_completions()
+        assert task == batch
+        assert not ok and "EXISTS" in error
+        assert bitmap == [False, True, False]
+
+
+@requires_native
+@pytest.mark.parametrize("prefix_only", [True, False])
+def test_non_decisive_miss_waits_for_other_worker(prefix_only: bool) -> None:
+    """Neither a later miss nor an ordinary first miss can discard a hit."""
+    native = pytest.importorskip("lmcache.lmcache_redis")
+    with ExitStack() as stack:
+        server = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+        client = native.LMCacheRedisClient(*server.getsockname(), 2)
+        stack.callback(client.close)
+        poller = select.poll()
+        poller.register(client.event_fd(), select.POLLIN)
+        if prefix_only:
+            task = client.submit_batch_prefix_exists(["hit", "miss"])
+        else:
+            task = client.submit_batch_exists(["miss", "hit"])
+        workers = _accept_workers(server, stack)
+        workers["miss"][0].sendall(b":0\r\n")
+        assert not poller.poll(100)
+        workers["hit"][0].sendall(b":1\r\n")
+        assert poller.poll(1000)
+        assert client.drain_completions() == [
+            (task, True, "", [prefix_only, not prefix_only])
+        ]
 
 
 @requires_redis

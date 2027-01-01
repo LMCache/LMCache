@@ -40,7 +40,9 @@ enum class DeleteResult : uint8_t {
 
 /*
 shared communication state between threads executing a single batch operation.
-all threads need to complete before the completion is sent.
+Only the tile owning index zero writes prefix_miss_published, before its
+release decrement of remaining_tiles. Only the last tile reads it, after
+the matching acquire, so no separate atomic is needed.
 
 tiling refers to dividing work for batched operations between threads
 beforehand.
@@ -48,6 +50,8 @@ beforehand.
 struct BatchState {
   std::atomic<uint32_t> remaining_tiles{0};
   std::atomic<bool> any_failed{false};
+  bool prefix_miss_published = false;
+  bool allow_early_prefix_miss = false;
 
   std::mutex err_mu;
   std::string first_error;
