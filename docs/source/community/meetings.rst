@@ -37,7 +37,6 @@ Please find the meeting invite link below:
 
 .. note:: 
     The Zoom meeting link is the same for both LMCache and Production Stack community meetings. 
-    Meeting notes are available here: `Meeting notes <https://docs.google.com/document/d/1vX0g2q3j4x5m7J6z8Q9Gk4Z5l7f3K8h0nqYwW1a2c4o/edit?usp=sharing>`_.
 
 LMCache Office Hours
 ++++++++++++++++++++
