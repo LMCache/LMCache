@@ -576,6 +576,9 @@ class TestStoreInterface:
             ([], [1200, 0]),
             # Reported: only the keys the connector wrote count.
             ([False, True], [800, 800]),
+            # Wrong length: ignored, so only the first store of a key counts.
+            ([True], [1200, 0]),
+            ([False, True, True], [1200, 0]),
         ],
     )
     def test_bytes_transferred_follows_reported_set_results(

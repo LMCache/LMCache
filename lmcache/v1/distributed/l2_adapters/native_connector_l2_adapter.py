@@ -620,7 +620,15 @@ class NativeConnectorL2Adapter(L2AdapterInterface):
                                 else:
                                     keys_stored.append(key)
                                     sizes_stored.append(0)
-                            if result_bools:
+                            if result_bools and len(result_bools) != len(sizes):
+                                logger.warning(
+                                    "Ignoring store results for future_id=%d: "
+                                    "got %d for %d keys",
+                                    fid,
+                                    len(result_bools),
+                                    len(sizes),
+                                )
+                            elif result_bools:
                                 # The connector says which keys it wrote. A key
                                 # it skipped moved no bytes, even if this
                                 # process never stored that key.
