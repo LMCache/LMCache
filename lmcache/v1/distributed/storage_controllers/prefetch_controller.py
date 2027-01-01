@@ -1479,10 +1479,7 @@ class PrefetchController(StorageControllerInterface):
             if adapter_idx not in signaled_adapters:
                 continue
 
-            task_id = request.inflight_lookup_tasks[adapter_idx]
-            result = self._l2_adapters[adapter_idx].query_lookup_and_lock_2d_result(
-                task_id, request.key_groups
-            )
+            result = self._take_lookup_result(request, adapter_idx)
             if result is None:
                 continue
 
@@ -1491,9 +1488,6 @@ class PrefetchController(StorageControllerInterface):
             l2_found_bitmap = Bitmap2D(result)
             request.key_states.l2_locked_keys[adapter_idx] = l2_found_bitmap
             request.found_cells += l2_found_bitmap
-
-            # Remove the completed lookup task from inflight_lookup_tasks
-            del request.inflight_lookup_tasks[adapter_idx]
 
     # =========================================================================
     # Load phase
@@ -1934,6 +1928,58 @@ class PrefetchController(StorageControllerInterface):
         if abandoned and request.lock_mode == PrefetchLockMode.LOCK:
             self._release_all_locks(request)
 
+    def _take_lookup_result(
+        self, request: InFlightPrefetchRequest, adapter_idx: int
+    ) -> list[Bitmap] | None:
+        """Query one lookup in flight and drop it from the request once it ended.
+
+        An adapter reports a lookup once, so the task is dropped before the
+        caller uses the result, and also if the query raises.
+
+        Args:
+            request: The request the lookup belongs to.
+            adapter_idx: The L2 adapter the lookup was submitted to.
+
+        Returns:
+            The lookup's result, or None while it is still running.
+        """
+        task_id = request.inflight_lookup_tasks[adapter_idx]
+        ended = True
+        try:
+            result = self._l2_adapters[adapter_idx].query_lookup_and_lock_2d_result(
+                task_id, request.key_groups
+            )
+            ended = result is not None
+            return result
+        finally:
+            if ended:
+                del request.inflight_lookup_tasks[adapter_idx]
+
+    def _discard_ended_lookups(self, request: InFlightPrefetchRequest) -> None:
+        """Drop the lookups of an aborting request that have ended and return
+        any L2 locks they acquired.
+
+        Queries every lookup rather than the signaled ones: the error may have
+        interrupted submission to another adapter or cut short the pass that
+        consumed a lookup's only signal.
+
+        Args:
+            request: The aborting request.
+        """
+        for adapter_idx in list(request.inflight_lookup_tasks):
+            try:
+                result = self._take_lookup_result(request, adapter_idx)
+                if result is not None and adapter_idx in self._l2_adapters:
+                    keys = _gather_keys(request.key_groups, Bitmap2D(result))
+                    if keys:
+                        self._l2_adapters[adapter_idx].submit_unlock(keys)
+            except Exception:
+                logger.exception(
+                    "Lookup of aborted prefetch request %d on adapter %d failed",
+                    request.request_id,
+                    adapter_idx,
+                )
+
     def _take_load_result(
         self, request: InFlightPrefetchRequest, adapter_idx: int
     ) -> Bitmap | None:
@@ -1983,14 +2029,16 @@ class PrefetchController(StorageControllerInterface):
         """Give up on a request after an error: return everything it holds,
         report a miss for every cell, and drop it from the in-flight table.
 
-        A load still in flight can write its staging buffers until it
-        reports or its query fails, so with any left the request only starts
-        aborting, and ``_advance_request`` calls this again as they end.
+        An in-flight lookup may acquire L2 locks until it reports or its query
+        fails, and a load still in flight can write its staging buffers until
+        it ends, so while any lookup or load remains in flight the request only
+        starts aborting and ``_advance_request`` calls this again as they end.
 
         A lookup not reported yet is reported as having found nothing, so
         each completion callback is still called once."""
+        self._discard_ended_lookups(request)
         self._discard_ended_loads(request)
-        if request.inflight_load_tasks:
+        if request.inflight_lookup_tasks or request.inflight_load_tasks:
             request.aborting = True
             return
         self._release_all_locks(request)
