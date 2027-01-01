@@ -203,7 +203,13 @@ class RequestSender:
             request_latency = finish_time - submit_time
             decode_time = (finish_time - first_token_time) if successful else 0.0
             num_output = num_output_tokens if num_output_tokens > 0 else len(tokens)
-            decode_speed = (num_output / decode_time) if decode_time > 0 else 0.0
+            # decode_time starts at the first token, which prefill produced, so
+            # it spans num_output - 1 tokens. One token has no decode phase.
+            decode_speed = (
+                (num_output - 1) / decode_time
+                if num_output > 1 and decode_time > 0
+                else 0.0
+            )
 
             result = RequestResult(
                 request_id=request_id,

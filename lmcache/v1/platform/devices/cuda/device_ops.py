@@ -3,8 +3,10 @@
 
 :class:`CudaDeviceOps` owns CUDA-pointer tensor construction and calls
 :meth:`bind_native` in :meth:`ensure_native` to layer the compiled CUDA
-extension on top of the torch baseline. If the extension is missing, a warning
-is logged and the instance stays on the torch fallback (soft-fail, same as XPU).
+extension on top of the torch baseline. If the extension is not installed,
+:meth:`ensure_native` logs a warning and keeps the torch baseline. An
+installed extension that fails to import raises ``ImportError`` carrying the
+underlying error and the PyTorch version.
 """
 
 # Future
@@ -12,9 +14,11 @@ from __future__ import annotations
 
 # Standard
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import ClassVar
 import ctypes
 import math
+import weakref
 
 # Third Party
 import torch
@@ -27,6 +31,7 @@ from lmcache.v1.platform.base.device_ops import DeviceOps
 from lmcache.v1.platform.device_ops_helper import (
     transfer_with_address_kernel,
 )
+from lmcache.v1.platform.devices.cuda.utils import _CHECK_CUDA, _cuda
 from lmcache.v1.platform.torch_ops._tensor_from_ptr import _get_copy_lib
 import lmcache.lmcache_native as lmcache_native
 
@@ -44,7 +49,6 @@ _DTYPE_TO_TYPESTR = {
 _MEMCPY_H2D = 1
 _MEMCPY_D2H = 2
 _MEMCPY_D2D = 3
-
 #: Chunks one kernel launch can address (``TORCH_CHECK(num_objects <= 4)`` in
 #: ``csrc/cuda/mp_mem_kernels.cu``).
 MAX_CHUNKS_PER_LAUNCH = 4
@@ -121,6 +125,85 @@ class CudaDeviceOps(DeviceOps):
         super().__init__()
         self._block_transfer_kernel: Callable[..., None] | None = None
 
+    def alloc_managed_host_buffer(
+        self, size: int
+    ) -> tuple[torch.Tensor, Callable[[], None]]:
+        """Allocate a CPU-preferred CUDA managed arena, aligned for 2 MiB mappings.
+
+        Args:
+            size: Positive number of usable bytes.
+
+        Returns:
+            A CPU byte tensor and a callback that frees the original allocation.
+
+        Raises:
+            RuntimeError: A visible device lacks concurrent managed access, or
+                allocation, prefetch or mapping advice fails.
+        """
+        if torch.version.hip is not None:
+            return super().alloc_managed_host_buffer(size)
+
+        rt = _cuda.runtime
+        devices = range(torch.cuda.device_count())
+        for index in devices:
+            attr = rt.cudaDeviceAttr.cudaDevAttrConcurrentManagedAccess
+            result = rt.cudaDeviceGetAttribute(attr, index)
+            _CHECK_CUDA(result, "cudaDeviceGetAttribute")
+            if not result[1]:
+                raise RuntimeError(
+                    f"use_uvm requires concurrent managed access on CUDA device {index}"
+                )
+
+        # Alignment of cudaMallocManaged is not guaranteed to match the GPU
+        # large page size. Never expose the padding as usable KV capacity.
+        page = 2 << 20
+        span = (size + page - 1) & -page
+        result = rt.cudaMallocManaged(span + page - 1, rt.cudaMemAttachGlobal)
+        _CHECK_CUDA(result, "cudaMallocManaged")
+        raw = int(result[1])
+        ptr = (raw + page - 1) & -page
+
+        def release() -> None:
+            _CHECK_CUDA(rt.cudaFree(raw), "cudaFree")
+
+        with ExitStack() as rollback:
+            rollback.callback(release)
+            prefetch_args: tuple[object, ...]
+            # CUDA 13 replaced integer device IDs with cudaMemLocation.
+            if rt.CUDART_VERSION >= 13000:
+                host = rt.cudaMemLocation()
+                host.type = rt.cudaMemLocationType.cudaMemLocationTypeHost
+                prefetch_args = (host, 0, 0)
+            else:
+                host = rt.cudaCpuDeviceId
+                prefetch_args = (host, 0)
+            prefer = rt.cudaMemoryAdvise.cudaMemAdviseSetPreferredLocation
+            _CHECK_CUDA(rt.cudaMemAdvise(ptr, span, prefer, host), "cudaMemAdvise")
+            # Populate whole CPU pages before installing remote GPU mappings.
+            _CHECK_CUDA(
+                rt.cudaMemPrefetchAsync(ptr, span, *prefetch_args),
+                "cudaMemPrefetchAsync",
+            )
+            _CHECK_CUDA(rt.cudaStreamSynchronize(0), "cudaStreamSynchronize")
+            access = rt.cudaMemoryAdvise.cudaMemAdviseSetAccessedBy
+            for index in devices:
+                if rt.CUDART_VERSION >= 13000:
+                    device = rt.cudaMemLocation()
+                    device.type = rt.cudaMemLocationType.cudaMemLocationTypeDevice
+                    device.id = index
+                else:
+                    device = index
+                _CHECK_CUDA(
+                    rt.cudaMemAdvise(ptr, span, access, device), "cudaMemAdvise"
+                )
+            view = (ctypes.c_uint8 * size).from_address(ptr)
+            buffer = torch.frombuffer(view, dtype=torch.uint8)
+            # The tensor retains view. Free once on close or if its owner
+            # fails to finish constructing the allocator.
+            cleanup = weakref.finalize(view, release)
+            rollback.pop_all()
+        return buffer, cleanup
+
     def tensor_from_ptr(
         self,
         ptr: int,
@@ -142,6 +225,7 @@ class CudaDeviceOps(DeviceOps):
         direction: TransferDirection,
         host_buffer_offset: int,
         host_buffer_alignments: int,
+        managed: bool = False,
     ) -> None:
         """Copy bytes between host and device buffers.
 
@@ -149,7 +233,8 @@ class CudaDeviceOps(DeviceOps):
         and enqueue each segment on the current CUDA stream. The caller must
         keep both buffers valid until all segments complete.
 
-        Other supported copy requests use the inherited fallback.
+        With managed=True the host pointer is GPU-accessible and the transfer
+        uses its device mapping. Other requests use the inherited fallback.
         """
         if torch.version.hip is not None or (
             isinstance(dest, torch.Tensor) or isinstance(src, torch.Tensor)
@@ -173,6 +258,19 @@ class CudaDeviceOps(DeviceOps):
         else:
             raise ValueError(f"Unsupported direction: {direction}")
         if nbytes == 0:
+            return
+        if managed:
+            rt = _cuda.runtime
+            _CHECK_CUDA(
+                rt.cudaMemcpyAsync(
+                    dest,
+                    src,
+                    nbytes,
+                    rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice,
+                    torch.cuda.current_stream().cuda_stream,
+                ),
+                "cudaMemcpyAsync",
+            )
             return
 
         copy_lib = _get_copy_lib()
@@ -210,19 +308,34 @@ class CudaDeviceOps(DeviceOps):
             copied += copy_size
 
     def ensure_native(self) -> None:
+        """Load ``lmcache.cuda_ops`` and bind its ops on this instance.
+
+        A missing extension keeps the torch baseline in place. An installed
+        extension that fails to import is an error.
+
+        Raises:
+            ImportError: If ``lmcache.cuda_ops`` is installed but fails to
+                import.
+        """
         if self._native_bound:
             return
         try:
             # First Party
             import lmcache.cuda_ops as native
-        except ImportError:
-            # Not installed: stay on the torch baseline without retrying.
-            self._native_bound = True
-            logger.warning(
-                "lmcache.cuda_ops compiled extension not found; "
-                "CudaDeviceOps stays on the torch baseline for all ops."
-            )
-            return
+        except ImportError as exc:
+            if isinstance(exc, ModuleNotFoundError) and exc.name == "lmcache.cuda_ops":
+                self._native_bound = True
+                logger.warning(
+                    "lmcache.cuda_ops compiled extension not found; "
+                    "CudaDeviceOps stays on the torch baseline for all ops."
+                )
+                return
+            raise ImportError(
+                "lmcache.cuda_ops failed to import: "
+                f"{exc}. Install the lmcache wheel built for torch "
+                f"{torch.__version__}, or rebuild the extension "
+                "(pip install -e . --no-build-isolation)."
+            ) from exc
         self._block_transfer_kernel = native.multi_layer_block_kv_transfer
         self.bind_native(native, skip={"multi_layer_block_kv_transfer"})
         self._native_bound = True

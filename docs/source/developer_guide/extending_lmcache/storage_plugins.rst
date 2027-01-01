@@ -252,5 +252,5 @@ Additional Resources
 
 - Plugin adapter source: ``lmcache/v1/distributed/l2_adapters/plugin_l2_adapter.py``
 - Native plugin adapter: ``lmcache/v1/distributed/l2_adapters/native_connector_l2_adapter.py``
-- Design document: ``lmcache/v1/distributed/l2_adapters/design_docs/plugin.md``
+- Design document: ``docs/design/v1/distributed/l2_adapters/plugin.md``
 - L2 adapter base interface: ``lmcache/v1/distributed/l2_adapters/base.py``

@@ -197,7 +197,7 @@ operator-only changes from everything else, so a docs-only PR still runs most of
 | **DCO** | every PR | every commit carries a `Signed-off-by` trailer |
 | **Code Quality** | ready-for-review PRs outside `operator/` | `pre-commit run --all-files` — ruff, ruff-format, isort, mypy, codespell, clang-format, and the repo's local hooks (SPDX headers, banned APIs) |
 | **Test** | PRs to `dev` and `release-**` outside `operator/`: drafts on Python 3.12; ready-for-review PRs after **Code Quality** passes, on the selected Python versions (default 3.11–3.14) | CPU-only unit tests, `pytest -m "not (cuda or musa or xpu or npu or neuron)"` |
-| **CPU device** | ready-for-review PRs to `dev` and `release-**` outside `operator/`, after **Code Quality** passes, on the selected OSes (default both) | server benchmarks and vLLM end-to-end tests on CPU, on `ubuntu-22.04` and `macos-latest` |
+| **CPU device** | ready-for-review PRs to `dev` and `release-**` outside `operator/`, after **Code Quality** passes, on the selected OSes (default both) | server benchmarks and vLLM end-to-end tests on CPU, on `ubuntu-24.04` and `macos-latest` |
 | **CodeQL** | PRs to `dev` | static analysis of the Python code and the Actions workflows |
 | **Operator CI** | PRs touching `operator/` | the Go operator's own build and test suite |
 | **actionlint** | PRs touching `.github/workflows/` | workflow-file linting |
@@ -213,7 +213,7 @@ GitHub Actions CI runs in two layers:
    cancels the previous in-flight run.
 2. **Ready for review.** Before you click **Ready for review**, tick in the **CI scope**
    checklist of the PR description the Python versions for **Test** (`py3.11`–`py3.14`)
-   and the OSes for **CPU device** (`ubuntu-22.04`, `macos-latest`). A group with nothing
+   and the OSes for **CPU device** (`ubuntu-24.04`, `macos-latest`). A group with nothing
    ticked runs every entry. **Code Quality** runs first, and **Test** / **CPU device**
    start only after it passes. Converting the PR back to draft cancels the in-flight runs,
    Buildkite builds included. If **Test** fails, the remaining **CPU device** jobs are
@@ -235,7 +235,7 @@ automatically requests review from the owners of the paths you touched, but the 
 to get a human looking at your change is to ask for one:
 
 > **After you open your PR, post the link in `#pr-reviews` in the
-> [LMCache Slack workspace](https://join.slack.com/t/lmcacheworkspace/shared_invite/zt-3zxjao8h0-lRfBfnLqbALOtLsWn2ITxA)**,
+> [LMCache Slack workspace](https://app.slack.com/t/lmcacheworkspace/join/N5cXfvSKdVj)**,
 > with a one-line summary of what it does.
 
 This is what puts a human in the loop who knows your PR exists and cares that it lands. If
