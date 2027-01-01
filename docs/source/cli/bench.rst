@@ -140,8 +140,9 @@ General Options
    * - ``--config FILE``
      - No
      - Load configuration from a JSON file. Skips interactive mode.
-       CLI flags override values in the file. The engine URL is not
-       stored in config files and must be provided separately.
+       Explicit CLI flags override values in the file, even when you
+       specify the default value. Omitted flags keep their saved values.
+       The engine URL must be provided separately.
    * - ``--export-config FILE``
      - No
      - Export resolved configuration to a JSON file and exit. Does not

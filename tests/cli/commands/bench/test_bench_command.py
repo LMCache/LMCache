@@ -2,10 +2,14 @@
 """Tests for the BenchCommand CLI wiring and orchestrator."""
 
 # Standard
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
 from unittest.mock import AsyncMock, MagicMock, patch
 import argparse
 import io
 import json
+import subprocess
 import sys
 import time
 
@@ -25,6 +29,7 @@ from lmcache.cli.commands.bench.engine_bench.stats import (
     RequestResult,
 )
 from lmcache.cli.commands.bench.engine_bench.workloads.base import MetricSection
+from tests.import_utils import lmcache_subprocess_env
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -781,3 +786,80 @@ class TestBenchCommandOrchestrator:
 
         # Verify benchmark ran — sender was called
         assert mock_client.chat.completions.create.call_count > 0
+
+    @pytest.mark.parametrize(
+        ("flags", "expected"),
+        [([], 16), (["--ldqa-max-output-length", "128"], 128)],
+        ids=["omitted", "explicit-default"],
+    )
+    def test_config_replay_output_limit(
+        self, tmp_path: Path, flags: list[str], expected: int
+    ) -> None:
+        """Only an explicit CLI flag should replace the saved output limit."""
+        config = tmp_path / "bench.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "model": "test-model",
+                    "workload": "long-doc-qa",
+                    "tokens_per_gb_kvcache": 100,
+                    "kv_cache_volume": 1,
+                    "ldqa_document_length": 100,
+                    "ldqa_query_per_document": 1,
+                    "ldqa_max_output_length": 16,
+                    "no_warmup": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        limits: list[int] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                limits.append(json.loads(body)["max_tokens"])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(
+                    b'data: {"id":"test","object":"chat.completion.chunk","created":1,'
+                    b'"model":"test-model","choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            thread.start()
+            try:
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "lmcache.cli.main",
+                        "bench",
+                        "engine",
+                        "--engine-url",
+                        f"http://127.0.0.1:{server.server_port}",
+                        "--config",
+                        str(config),
+                        "--no-csv",
+                        "--quiet",
+                        *flags,
+                    ],
+                    cwd=tmp_path,
+                    env={
+                        **lmcache_subprocess_env(),
+                        "OPENAI_API_KEY": "test-key",
+                        "NO_PROXY": "127.0.0.1",
+                        "no_proxy": "127.0.0.1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
+                )
+            finally:
+                server.shutdown()
+                thread.join()
+
+        assert result.returncode == 0, result.stderr
+        assert limits == [expected]

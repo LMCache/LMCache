@@ -6,6 +6,7 @@ import argparse
 import json
 
 # First Party
+from lmcache.cli.commands.bench.engine_bench.command import add_engine_arguments
 from lmcache.cli.commands.bench.engine_bench.interactive.state import (
     InteractiveState,
 )
@@ -322,6 +323,47 @@ class TestJsonRoundTrip:
         assert isinstance(data, dict)
         assert "engine_url" not in data
         assert data["workload"] == "long-doc-qa"
+
+    def test_explicit_defaults_override_saved_values(self) -> None:
+        """A flag set back to its default still overrides the file."""
+        parser = argparse.ArgumentParser()
+        add_engine_arguments(parser)
+        state = _make_full_state(
+            kv_cache_volume=200.0,
+            ldqa_query_per_document=5,
+            ldqa_shuffle_policy="tile",
+            ldqa_max_output_length=16,
+        )
+        state.merge_cli_args(
+            parser.parse_args(
+                [
+                    "--kv-cache-volume",
+                    "100",
+                    "--ldqa-query-per-document",
+                    "2",
+                    "--ldqa-shuffle-policy",
+                    "random",
+                    "--ldqa-max-output-length=64",
+                    "--ldqa-max-output-length=128",
+                ]
+            )
+        )
+        ns = state.to_namespace()
+        assert ns.kv_cache_volume == 100.0
+        assert ns.ldqa_query_per_document == 2
+        assert ns.ldqa_shuffle_policy == "random"
+        assert ns.ldqa_max_output_length == 128
+
+    def test_omitted_options_preserve_saved_values(self) -> None:
+        """Explicit flags from an earlier parse cannot affect the next run."""
+        parser = argparse.ArgumentParser()
+        add_engine_arguments(parser)
+        parser.parse_args(["--ldqa-max-output-length", "128"])
+        state = _make_full_state(kv_cache_volume=200.0, ldqa_max_output_length=16)
+        state.merge_cli_args(parser.parse_args([]))
+        ns = state.to_namespace()
+        assert ns.kv_cache_volume == 200.0
+        assert ns.ldqa_max_output_length == 16
 
     def test_merge_cli_args(self) -> None:
         state = _make_full_state(workload="long-doc-qa")
