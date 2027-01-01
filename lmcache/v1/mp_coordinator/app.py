@@ -21,10 +21,14 @@ from collections.abc import AsyncIterator, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 import asyncio
+import math
 import time
 
 # Third Party
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 import httpx
 
 # First Party
@@ -85,6 +89,47 @@ from lmcache.v1.mp_coordinator.views.server_config import ServerConfigRegistry
 from lmcache.v1.server_common.router_discovery import discover_api_routers
 
 logger = init_logger(__name__)
+
+
+def _json_safe(value: object) -> object:
+    """Replace non-finite floats with their names, so JSON can encode them.
+
+    Args:
+        value: ``jsonable_encoder`` output: dicts, lists and scalars.
+
+    Returns:
+        ``value`` with every ``nan``, ``inf`` and ``-inf`` turned into a string.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+async def _handle_request_validation_error(
+    request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """Answer an invalid request with 422, like FastAPI's default handler.
+
+    The default handler echoes each rejected input, and JSON has no ``NaN``
+    or ``Infinity``, so a request whose float is rejected for being
+    non-finite (``1e400`` is valid JSON and parses to ``inf``) would fail
+    with a 500 while its 422 was being encoded.
+
+    Args:
+        request: The rejected request.
+        exc: The validation failure.
+
+    Returns:
+        A 422 response whose ``detail`` lists the errors.
+    """
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
+    )
 
 
 def create_app(
@@ -301,6 +346,7 @@ def create_app(
                 await asyncio.gather(*timers, return_exceptions=True)
 
     app = FastAPI(title="LMCache MP Coordinator", version="1.0.0", lifespan=lifespan)
+    app.add_exception_handler(RequestValidationError, _handle_request_validation_error)
     app.state.ctx = ctx
     # Out-of-context collaborator kept on app.state directly.
     app.state.config = config

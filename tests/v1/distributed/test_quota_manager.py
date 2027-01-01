@@ -10,7 +10,11 @@ import threading
 import pytest
 
 # First Party
-from lmcache.v1.distributed.quota_manager import QuotaEntry, QuotaManager
+from lmcache.v1.distributed.quota_manager import (
+    MAX_QUOTA_LIMIT_BYTES,
+    QuotaEntry,
+    QuotaManager,
+)
 
 
 class TestQuotaManagerBasics:
@@ -245,6 +249,29 @@ class TestQuotaManagerDefaultLimit:
         qm = QuotaManager()
         with pytest.raises(ValueError):
             qm.set_default_limit_bytes(-1)
+
+
+@pytest.mark.parametrize(
+    ("set_limit", "get_limit"),
+    [
+        (
+            lambda qm, n: qm.set_quota("alice", n),
+            lambda qm: qm.get_limit_bytes("alice"),
+        ),
+        (
+            lambda qm, n: qm.set_default_limit_bytes(n),
+            lambda qm: qm.get_default_limit_bytes(),
+        ),
+    ],
+    ids=["set_quota", "set_default_limit_bytes"],
+)
+def test_limit_is_capped_at_max_quota_limit_bytes(set_limit, get_limit):
+    """Both setters accept the cap itself and reject one byte more."""
+    qm = QuotaManager()
+    set_limit(qm, MAX_QUOTA_LIMIT_BYTES)
+    with pytest.raises(ValueError, match="at most"):
+        set_limit(qm, MAX_QUOTA_LIMIT_BYTES + 1)
+    assert get_limit(qm) == MAX_QUOTA_LIMIT_BYTES
 
 
 class TestQuotaManagerSectionName:
