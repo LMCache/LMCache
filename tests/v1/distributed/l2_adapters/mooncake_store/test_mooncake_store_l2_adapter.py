@@ -435,10 +435,18 @@ class TestMooncakeStoreL1RegistrationFactory:
                 captured["per_op_workers"] = per_op_workers
 
         _install_fake_mooncake_extension(monkeypatch, FakeClient)
+
+        def _fake_adapter(
+            client: Any, memory_tags: Any, **kwargs: Any
+        ) -> tuple[str, Any]:
+            del memory_tags
+            captured["adapter_kwargs"] = kwargs
+            return ("wrapped", client)
+
         monkeypatch.setattr(
             native_connector_l2_adapter,
             "NativeConnectorL2Adapter",
-            lambda client, memory_tags: ("wrapped", client),
+            _fake_adapter,
         )
 
         config = MooncakeStoreL2AdapterConfig.from_dict(
@@ -459,6 +467,7 @@ class TestMooncakeStoreL1RegistrationFactory:
         wrapped_adapter: Any = adapter
 
         assert wrapped_adapter[0] == "wrapped"
+        assert captured["adapter_kwargs"]["type_name"] == "mooncake_store"
         assert captured["config"] == config.setup_config
         assert captured["num_workers"] == 3
         registration = captured["l1_registration"]
@@ -532,6 +541,7 @@ class TestMooncakeStoreL1RegistrationFactory:
         )
         wrapped_adapter: Any = adapter
 
+        assert wrapped_adapter[1]["type_name"] == "mooncake_store"
         assert wrapped_adapter[1].get("pad_buffers_to_alignment", False) is pad_buffers
         assert wrapped_adapter[1].get("store_alignment") == (
             512 if pad_buffers else None
@@ -577,7 +587,7 @@ class TestMooncakeStoreL1RegistrationFactory:
         monkeypatch.setattr(
             native_connector_l2_adapter,
             "NativeConnectorL2Adapter",
-            lambda client, memory_tags: ("wrapped", client),
+            lambda client, memory_tags, **kwargs: ("wrapped", client),
         )
 
         config = MooncakeStoreL2AdapterConfig.from_dict(

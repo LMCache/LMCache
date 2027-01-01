@@ -250,7 +250,7 @@ def _create_hf3fs_l2_adapter(
     return NativeConnectorL2Adapter(
         native_client,
         MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE),
-        type_name="Hf3fsL2Adapter",
+        type_name="hf3fs",
         extra_status={
             "mount_point": config.mount_point,
             "base_paths": config.base_paths,

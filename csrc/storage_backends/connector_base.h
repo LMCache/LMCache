@@ -188,8 +188,14 @@ class ConnectorBase : public IStorageConnector {
   }
 
   std::vector<Completion> drain_completions() override {
-    // Drain the eventfd that triggered this drain_completions callback
-    drain_eventfd_();
+    // Drain the eventfd under comp_mu_ so close() cannot close the fd
+    // between the closed_ check and consume().
+    {
+      std::lock_guard<std::mutex> lk(comp_mu_);
+      if (!closed_.load(std::memory_order_acquire)) {
+        drain_eventfd_();
+      }
+    }
 
     std::vector<Completion> completions_list;
 
@@ -243,11 +249,6 @@ class ConnectorBase : public IStorageConnector {
     // Derived cleanup that must only run after workers have stopped.
     on_workers_stopped();
 
-    // Close wakeup fd
-    if (notifier_) {
-      notifier_->close();
-    }
-
     // Clear queues (no GIL needed - python guarantees buffers stay alive)
     {
       std::lock_guard<std::mutex> lk(req_mu_);
@@ -258,10 +259,15 @@ class ConnectorBase : public IStorageConnector {
     for (auto& [key, lane] : lanes_) {
       clear_lane_queue(*lane);
     }
+    // Close the wakeup fd under comp_mu_ so a concurrent push_completion
+    // either notifies before the close or observes closed_ and drops.
     {
       std::lock_guard<std::mutex> lk(comp_mu_);
       while (!completions_.empty()) {
         completions_.pop();
+      }
+      if (notifier_) {
+        notifier_->close();
       }
     }
   }
@@ -289,6 +295,7 @@ class ConnectorBase : public IStorageConnector {
     }
 
     if (need_shared) {
+      shared_live_workers_.store(num_workers_, std::memory_order_relaxed);
       workers_.reserve(static_cast<size_t>(num_workers_));
       for (int i = 0; i < num_workers_; i++) {
         workers_.emplace_back([this]() { this->worker_loop(); });
@@ -385,10 +392,11 @@ class ConnectorBase : public IStorageConnector {
   }
 
   void push_completion(Completion&& c) {
-    {
-      std::lock_guard<std::mutex> lk(comp_mu_);
-      completions_.push(std::move(c));
+    std::lock_guard<std::mutex> lk(comp_mu_);
+    if (closed_.load(std::memory_order_acquire)) {
+      return;  // nothing is draining completions after close()
     }
+    completions_.push(std::move(c));
     signal_eventfd_();
   }
 
@@ -398,6 +406,8 @@ class ConnectorBase : public IStorageConnector {
     std::condition_variable cv;
     std::queue<Request> requests;
     std::vector<std::thread> workers;
+    std::atomic<int> live_workers{0};
+    bool drained = false;
   };
 
   struct TileRange {
@@ -420,6 +430,9 @@ class ConnectorBase : public IStorageConnector {
   // returns: (batch_future_id, batch_state, num_tiles)
   std::tuple<uint64_t, std::shared_ptr<BatchState>, size_t>
   prepare_batch_operation(size_t num_items, Op op) {
+    if (closed_.load(std::memory_order_acquire)) {
+      throw std::runtime_error("connector is closed");
+    }
     size_t num_tiles = choose_num_tiles(op, num_items);
     if (num_tiles == 0 || num_tiles > num_items) {
       throw std::runtime_error(
@@ -465,19 +478,47 @@ class ConnectorBase : public IStorageConnector {
     const std::string& key = lane_key_for_op(req.op);
     auto it = lanes_.find(key);
     if (it != lanes_.end()) {
+      WorkerLane& lane = *it->second;
+      bool drained = false;
       {
-        std::lock_guard<std::mutex> lk(it->second->mu);
-        it->second->requests.push(std::move(req));
+        std::lock_guard<std::mutex> lk(lane.mu);
+        if (lane.drained) {
+          drained = true;
+        } else {
+          lane.requests.push(std::move(req));
+        }
       }
-      it->second->cv.notify_one();
+      if (drained) {
+        fail_tile_locally(req,
+                          "connector has no live worker for this operation");
+        return;
+      }
+      lane.cv.notify_one();
       return;
     }
 
+    bool drained = false;
     {
       std::lock_guard<std::mutex> lk(req_mu_);
-      requests_.push(std::move(req));
+      if (shared_drained_) {
+        drained = true;
+      } else {
+        requests_.push(std::move(req));
+      }
+    }
+    if (drained) {
+      fail_tile_locally(req, "connector has no live worker for this operation");
+      return;
     }
     req_cv_.notify_one();
+  }
+
+  void fail_tile_locally(const Request& req, const std::string& error) {
+    Completion comp;
+    comp.future_id = req.future_id;
+    comp.ok = false;
+    comp.error = error;
+    handle_tile_completion(req, comp);
   }
 
   void drain_eventfd_() { notifier_->consume(); }
@@ -518,12 +559,14 @@ class ConnectorBase : public IStorageConnector {
   }
 
   void start_lane_workers(WorkerLane& lane, int num_workers) {
+    lane.live_workers.store(num_workers, std::memory_order_relaxed);
     lane.workers.reserve(static_cast<size_t>(num_workers));
     WorkerLane* lane_ptr = &lane;
     for (int i = 0; i < num_workers; i++) {
       lane.workers.emplace_back([this, lane_ptr]() {
         this->worker_loop_for_queue(lane_ptr->mu, lane_ptr->cv,
-                                    lane_ptr->requests);
+                                    lane_ptr->requests, lane_ptr->live_workers,
+                                    lane_ptr->drained, "lane worker");
       });
     }
   }
@@ -543,11 +586,40 @@ class ConnectorBase : public IStorageConnector {
     }
   }
 
-  void worker_loop() { worker_loop_for_queue(req_mu_, req_cv_, requests_); }
+  void worker_loop() {
+    worker_loop_for_queue(req_mu_, req_cv_, requests_, shared_live_workers_,
+                          shared_drained_, "shared worker");
+  }
+
+  void worker_exit_drain(std::mutex& req_mu, std::queue<Request>& requests,
+                         std::atomic<int>& live_workers, bool& drained,
+                         const std::string& error) {
+    std::string reason =
+        error.empty() ? std::string("connector shutting down") : error;
+    if (live_workers.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+      return;  // surviving workers keep serving this queue
+    }
+
+    std::vector<Request> stranded;
+    {
+      std::lock_guard<std::mutex> lk(req_mu);
+      drained = true;
+      while (!requests.empty()) {
+        stranded.push_back(std::move(requests.front()));
+        requests.pop();
+      }
+    }
+    for (auto& req : stranded) {
+      fail_tile_locally(req, reason);
+    }
+  }
 
   void worker_loop_for_queue(std::mutex& req_mu,
                              std::condition_variable& req_cv,
-                             std::queue<Request>& requests) {
+                             std::queue<Request>& requests,
+                             std::atomic<int>& live_workers, bool& drained,
+                             const char* queue_tag) {
+    std::string exit_error;
     try {
       // create connection (derived class specific)
       ConnectionType conn = create_connection();
@@ -597,20 +669,30 @@ class ConnectorBase : public IStorageConnector {
         } catch (const std::exception& e) {
           comp.ok = false;
           comp.error = e.what();
-          // if shutting down, errors are expected
-          if (stop_.load(std::memory_order_acquire)) {
-            break;  // exit without pushing completion
-          }
+        } catch (...) {
+          comp.ok = false;
+          comp.error = "Unknown exception";
         }
 
-        // 3. update shared batch state and push completion when done
+        // 3. always complete the tile so BatchState accounting stays
+        // consistent even when stopping; during close() the completion
+        // queue is discarded anyway, so nothing leaks to Python
         handle_tile_completion(req, comp);
+        if (!comp.ok && stop_.load(std::memory_order_acquire)) {
+          break;  // shutdown: report this failed tile and stop draining
+        }
       }
     } catch (const std::exception& e) {
-      fprintf(stderr, "[LMCache Connector Worker Error] %s\n", e.what());
+      // worker is dying — keep error so drain uses it
+      exit_error = e.what();
+      fprintf(stderr, "[LMCache Connector Worker Error (%s)] %s\n", queue_tag,
+              e.what());
     } catch (...) {
-      fprintf(stderr, "[LMCache Connector Worker Error] Unknown exception\n");
+      exit_error = "Unknown exception";
+      fprintf(stderr, "[LMCache Connector Worker Error (%s)] %s\n", queue_tag,
+              exit_error.c_str());
     }
+    worker_exit_drain(req_mu, requests, live_workers, drained, exit_error);
   }
 
   void handle_tile_completion(const Request& req, const Completion& comp) {
@@ -666,6 +748,9 @@ class ConnectorBase : public IStorageConnector {
   std::mutex req_mu_;
   std::condition_variable req_cv_;
   std::queue<Request> requests_;
+  std::atomic<int> shared_live_workers_{0};
+  // last-worker flag; set under req_mu_ after draining requests
+  bool shared_drained_ = false;
 
   // completion queue (CQ)
   std::mutex comp_mu_;

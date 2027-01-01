@@ -316,7 +316,7 @@ def _create_fs_native_l2_adapter(
         native_client,
         memory_tags,
         max_capacity_gb=config.max_capacity_gb,
-        type_name="FSNativeL2Adapter",
+        type_name="fs_native",
         pad_buffers_to_alignment=config.use_odirect,
         extra_status={
             "base_path": config.base_path,
