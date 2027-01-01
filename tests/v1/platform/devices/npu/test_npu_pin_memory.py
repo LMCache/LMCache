@@ -14,7 +14,7 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.platform.devices.npu import NpuDeviceSpec
+from lmcache.v1.platform.devices.npu import NpuDeviceSpec, acl_runtime
 from lmcache.v1.platform.devices.npu import pin_memory as pin_memory_module
 from lmcache.v1.platform.devices.npu.pin_memory import NpuPinMemoryBackend
 
@@ -192,17 +192,14 @@ def test_unavailable_npu_skips_library_discovery(
     discovery would be dead work -- and its ``ctypes`` fallback forks
     ``ldconfig`` on every Ascend-less construction.
     """
-    load_acl_rt = MagicMock(return_value=None)
-    load_libascendcl = MagicMock(return_value=None)
-    monkeypatch.setattr(pin_memory_module, "_load_acl_rt", load_acl_rt)
-    monkeypatch.setattr(pin_memory_module, "_load_libascendcl", load_libascendcl)
+    load_runtime = MagicMock(return_value=None)
+    monkeypatch.setattr(pin_memory_module, "load_host_registration", load_runtime)
     monkeypatch.delattr(torch, "npu", raising=False)
 
     backend = NpuPinMemoryBackend()
 
     assert backend.is_pin_supported is False
-    load_acl_rt.assert_not_called()
-    load_libascendcl.assert_not_called()
+    load_runtime.assert_not_called()
 
 
 def test_unpin_refuses_after_context_failure_latch(
@@ -252,10 +249,8 @@ def test_backend_without_acl_or_lib_is_unsupported(
     """No vendor module and no installable library means no pinning."""
     _install_acl_rt(monkeypatch, None)
     monkeypatch.delenv("ASCEND_HOME_PATH", raising=False)
-    monkeypatch.setattr(pin_memory_module.glob, "glob", lambda pattern: [])
-    monkeypatch.setattr(
-        pin_memory_module.ctypes.util, "find_library", lambda name: None
-    )
+    monkeypatch.setattr(acl_runtime.glob, "glob", lambda pattern: [])
+    monkeypatch.setattr(acl_runtime.ctypes.util, "find_library", lambda name: None)
 
     backend = NpuPinMemoryBackend()
 
@@ -282,7 +277,7 @@ def test_ctypes_fallback_used_when_acl_module_missing(
             aclrtHostRegister=register, aclrtHostUnregister=unregister
         )
 
-    monkeypatch.setattr(pin_memory_module.ctypes, "CDLL", fake_cdll)
+    monkeypatch.setattr(acl_runtime.ctypes, "CDLL", fake_cdll)
 
     backend = NpuPinMemoryBackend()
     assert backend.is_pin_supported is True
