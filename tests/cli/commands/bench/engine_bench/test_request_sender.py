@@ -3,7 +3,10 @@
 
 # Standard
 from collections.abc import AsyncIterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 from unittest.mock import AsyncMock, MagicMock, patch
+import json
 import os
 
 # Third Party
@@ -19,6 +22,7 @@ from lmcache.cli.commands.bench.engine_bench.request_sender import (
     _extract_content,
     _normalize_url,
 )
+from lmcache.cli.commands.bench.engine_bench.stats import RequestResult, StatsCollector
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -27,18 +31,20 @@ from lmcache.cli.commands.bench.engine_bench.request_sender import (
 
 def _make_chat_chunk(
     content: str = "",
-    usage: CompletionUsage = None,
+    usage: CompletionUsage | None = None,
+    finish_reason: str | None = None,
 ) -> ChatCompletionChunk:
     """Build a minimal ``ChatCompletionChunk``."""
     choices = []
-    if content:
+    if content or finish_reason is not None:
         choices.append(
-            Choice(
-                delta=ChoiceDelta(content=content),
+            Choice.model_construct(
+                delta=ChoiceDelta(content=content or None),
                 index=0,
+                finish_reason=finish_reason,
             )
         )
-    return ChatCompletionChunk(
+    return ChatCompletionChunk.model_construct(
         id="chunk-1",
         choices=choices,
         created=0,
@@ -50,19 +56,20 @@ def _make_chat_chunk(
 
 def _make_completions_chunk(
     text: str = "",
-    usage: CompletionUsage = None,
+    usage: CompletionUsage | None = None,
+    finish_reason: str | None = None,
 ) -> Completion:
     """Build a minimal ``Completion`` chunk."""
     choices = []
-    if text:
+    if text or finish_reason is not None:
         choices.append(
-            CompletionChoice(
+            CompletionChoice.model_construct(
                 text=text,
                 index=0,
-                finish_reason="stop",
+                finish_reason=finish_reason,
             )
         )
-    return Completion(
+    return Completion.model_construct(
         id="cmpl-1",
         choices=choices,
         created=0,
@@ -211,7 +218,7 @@ class TestRequestSenderSendRequest:
     async def test_successful_chat_request(self, mock_openai_cls) -> None:
         chunks = [
             _make_chat_chunk(content="Hello"),
-            _make_chat_chunk(content=" world"),
+            _make_chat_chunk(content=" world", finish_reason="stop"),
             _make_chat_chunk(usage=_usage(prompt=100, completion=2)),
         ]
         mock_client = MagicMock()
@@ -267,7 +274,7 @@ class TestRequestSenderSendRequest:
                 model="m",
                 object="chat.completion.chunk",
             ),
-            _make_chat_chunk(content="Answer"),
+            _make_chat_chunk(content="Answer", finish_reason="stop"),
             _make_chat_chunk(usage=_usage(prompt=10, completion=2)),
         ]
         mock_client = MagicMock()
@@ -307,7 +314,7 @@ class TestRequestSenderSendRequest:
         """The first token is part of TTFT, so N tokens have N - 1 decode steps."""
         # First token at 11 s, stream finished at 13 s.
         chunks = [
-            _make_chat_chunk(content="Hello"),
+            _make_chat_chunk(content="Hello", finish_reason="stop"),
             _make_chat_chunk(usage=_usage(prompt=10, completion=completion_tokens)),
         ]
         mock_client = MagicMock()
@@ -330,7 +337,10 @@ class TestRequestSenderSendRequest:
         "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
     )
     async def test_ignore_eos_adds_extra_body(self, mock_openai_cls) -> None:
-        chunks = [_make_chat_chunk(usage=_usage(prompt=10, completion=1))]
+        chunks = [
+            _make_chat_chunk(finish_reason="stop"),
+            _make_chat_chunk(usage=_usage(prompt=10, completion=1)),
+        ]
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
         mock_client.chat.completions.create = AsyncMock(
@@ -348,7 +358,10 @@ class TestRequestSenderSendRequest:
         "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
     )
     async def test_default_omits_extra_body(self, mock_openai_cls) -> None:
-        chunks = [_make_chat_chunk(usage=_usage(prompt=10, completion=1))]
+        chunks = [
+            _make_chat_chunk(finish_reason="stop"),
+            _make_chat_chunk(usage=_usage(prompt=10, completion=1)),
+        ]
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
         mock_client.chat.completions.create = AsyncMock(
@@ -367,7 +380,10 @@ class TestRequestSenderSendRequest:
     )
     async def test_extra_body_is_forwarded(self, mock_openai_cls) -> None:
         """Chat-template variables have no OpenAI client parameter."""
-        chunks = [_make_chat_chunk(usage=_usage(prompt=10, completion=1))]
+        chunks = [
+            _make_chat_chunk(finish_reason="stop"),
+            _make_chat_chunk(usage=_usage(prompt=10, completion=1)),
+        ]
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
         mock_client.chat.completions.create = AsyncMock(
@@ -391,7 +407,10 @@ class TestRequestSenderSendRequest:
         "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
     )
     async def test_extra_body_merges_with_ignore_eos(self, mock_openai_cls) -> None:
-        chunks = [_make_chat_chunk(usage=_usage(prompt=10, completion=1))]
+        chunks = [
+            _make_chat_chunk(finish_reason="stop"),
+            _make_chat_chunk(usage=_usage(prompt=10, completion=1)),
+        ]
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
         mock_client.chat.completions.create = AsyncMock(
@@ -418,7 +437,10 @@ class TestRequestSenderSendRequest:
     )
     async def test_extra_body_is_copied_at_construction(self, mock_openai_cls) -> None:
         """A later mutation of the caller's dict must not change requests."""
-        chunks = [_make_chat_chunk(usage=_usage(prompt=10, completion=1))]
+        chunks = [
+            _make_chat_chunk(finish_reason="stop"),
+            _make_chat_chunk(usage=_usage(prompt=10, completion=1)),
+        ]
         mock_client = MagicMock()
         mock_openai_cls.return_value = mock_client
         mock_client.chat.completions.create = AsyncMock(
@@ -439,7 +461,7 @@ class TestRequestSenderSendRequest:
     )
     async def test_usage_extraction(self, mock_openai_cls) -> None:
         chunks = [
-            _make_chat_chunk(content="tok"),
+            _make_chat_chunk(content="tok", finish_reason="stop"),
             _make_chat_chunk(usage=_usage(prompt=500, completion=20)),
         ]
         mock_client = MagicMock()
@@ -521,7 +543,7 @@ class TestRequestSenderSendRequest:
     async def test_callbacks_called_on_success(self, mock_openai_cls) -> None:
         chunks = [
             _make_chat_chunk(content="Hello"),
-            _make_chat_chunk(content=" world"),
+            _make_chat_chunk(content=" world", finish_reason="stop"),
             _make_chat_chunk(usage=_usage(prompt=100, completion=2)),
         ]
         mock_client = MagicMock()
@@ -576,6 +598,241 @@ class TestRequestSenderSendRequest:
         assert cb_result.successful is False
         assert cb_text == ""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish_reason", [None, ""])
+    @patch(
+        "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
+    )
+    async def test_incomplete_chat_stream_fails(
+        self,
+        mock_openai_cls: MagicMock,
+        finish_reason: str | None,
+    ) -> None:
+        """A chat stream ending without a non-empty finish_reason fails."""
+        chunks = [_make_chat_chunk(content="partial", finish_reason=finish_reason)]
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+        mock_client.chat.completions.create = AsyncMock(
+            return_value=_fake_stream(chunks)
+        )
+        callback = MagicMock()
+
+        sender = RequestSender(
+            "http://localhost:8000",
+            "test-model",
+            on_finished=[callback],
+        )
+        result = await sender.send_request("req_0", [{"role": "user", "content": "Hi"}])
+
+        assert result.successful is False
+        assert "finish_reason" in result.error
+        assert result.ttft == -1.0
+        assert result.first_token_time == 0.0
+        assert result.num_input_tokens == 0
+        assert result.num_output_tokens == 0
+        assert result.decode_speed == 0.0
+        callback.assert_called_once_with(result, "")
+
+    @pytest.mark.asyncio
+    @patch(
+        "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
+    )
+    async def test_complete_chat_stream_without_usage_succeeds(
+        self, mock_openai_cls: MagicMock
+    ) -> None:
+        """A complete stream without a trailing usage chunk still succeeds."""
+        chunks = [
+            _make_chat_chunk(content="complete"),
+            _make_chat_chunk(finish_reason="stop"),
+        ]
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+        mock_client.chat.completions.create = AsyncMock(
+            return_value=_fake_stream(chunks)
+        )
+        callback = MagicMock()
+
+        sender = RequestSender(
+            "http://localhost:8000",
+            "test-model",
+            on_finished=[callback],
+        )
+        result = await sender.send_request("req_0", [{"role": "user", "content": "Hi"}])
+
+        assert result.successful is True
+        assert result.error == ""
+        assert result.num_input_tokens == 0
+        assert result.num_output_tokens == 1
+        callback.assert_called_once_with(result, "complete")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish_reason", ["length", "stop"])
+    @patch(
+        "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
+    )
+    async def test_empty_content_eos_with_finish_reason_succeeds(
+        self,
+        mock_openai_cls: MagicMock,
+        finish_reason: str,
+    ) -> None:
+        """Empty-content max_tokens=1 EOS succeeds when finish_reason arrives."""
+        chunks = [
+            _make_chat_chunk(finish_reason=finish_reason),
+            _make_chat_chunk(usage=_usage(prompt=50, completion=1)),
+        ]
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+        mock_client.chat.completions.create = AsyncMock(
+            return_value=_fake_stream(chunks)
+        )
+        callback = MagicMock()
+
+        sender = RequestSender(
+            "http://localhost:8000",
+            "test-model",
+            on_finished=[callback],
+        )
+        result = await sender.send_request(
+            "req_0", [{"role": "user", "content": "Hi"}], max_tokens=1
+        )
+
+        assert result.successful is True
+        assert result.error == ""
+        assert result.ttft >= 0.0
+        assert result.first_token_time > 0.0
+        assert result.num_input_tokens == 50
+        assert result.num_output_tokens == 1
+        assert result.decode_speed == 0.0
+        callback.assert_called_once_with(result, "")
+
+    @pytest.mark.asyncio
+    async def test_loopback_sse_early_eof_fails_with_real_openai_client(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Real AsyncOpenAI + StatsCollector rejects early-EOF SSE streams."""
+        for var in (
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ):
+            monkeypatch.delenv(var, raising=False)
+
+        base: dict[str, object] = {
+            "id": "probe",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+        }
+
+        def _sse_chunk(
+            content: str | None,
+            finish_reason: str | None = None,
+        ) -> dict[str, object]:
+            return {
+                **base,
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": content},
+                        "finish_reason": finish_reason,
+                    }
+                ],
+            }
+
+        class _SSEHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length))
+                mode = payload["messages"][0]["content"]
+                incomplete = mode == "early-eof"
+                events: list[dict[str, object]] = [
+                    _sse_chunk("partial" if incomplete else "complete")
+                ]
+                if not incomplete:
+                    events.append(_sse_chunk(None, "stop"))
+                if mode == "complete-with-usage":
+                    events.append(
+                        {
+                            **base,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 7,
+                                "completion_tokens": 1,
+                                "total_tokens": 8,
+                            },
+                        }
+                    )
+                body = "".join(f"data: {json.dumps(event)}\n\n" for event in events)
+                if not incomplete:
+                    body += "data: [DONE]\n\n"
+                data = body.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:
+                """Suppress access logs."""
+
+        stats = StatsCollector()
+        texts: list[str] = []
+
+        def record(result: RequestResult, text: str) -> None:
+            stats.on_request_finished(result)
+            texts.append(text)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), _SSEHandler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                sender = RequestSender(
+                    f"http://127.0.0.1:{server.server_port}",
+                    "test-model",
+                    on_finished=[record],
+                )
+                try:
+                    results: dict[str, RequestResult] = {}
+                    for mode in (
+                        "complete-with-usage",
+                        "complete-without-usage",
+                        "early-eof",
+                    ):
+                        results[mode] = await sender.send_request(
+                            mode, [{"role": "user", "content": mode}]
+                        )
+                finally:
+                    await sender.close()
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+
+        assert results["complete-with-usage"].successful is True
+        assert results["complete-with-usage"].error == ""
+        assert results["complete-with-usage"].num_input_tokens == 7
+        assert results["complete-with-usage"].num_output_tokens == 1
+        assert texts[0] == "complete"
+
+        assert results["complete-without-usage"].successful is True
+        assert results["complete-without-usage"].error == ""
+        assert results["complete-without-usage"].num_output_tokens == 1
+        assert texts[1] == "complete"
+
+        assert results["early-eof"].successful is False
+        assert "finish_reason" in results["early-eof"].error
+        assert results["early-eof"].ttft == -1.0
+        assert results["early-eof"].num_input_tokens == 0
+        assert results["early-eof"].num_output_tokens == 0
+        assert texts[2] == ""
+
+        summary = stats.get_final_stats()
+        assert summary.total_requests == 3
+        assert summary.successful_requests == 2
+        assert summary.failed_requests == 1
+
 
 # ---------------------------------------------------------------------------
 # RequestSender — completions mode
@@ -589,7 +846,7 @@ class TestRequestSenderCompletionsMode:
     )
     async def test_uses_completions_api(self, mock_openai_cls) -> None:
         chunks = [
-            _make_completions_chunk(text="Hello"),
+            _make_completions_chunk(text="Hello", finish_reason="stop"),
             _make_completions_chunk(usage=_usage(prompt=50, completion=1)),
         ]
         mock_client = MagicMock()
@@ -620,7 +877,7 @@ class TestRequestSenderCompletionsMode:
     async def test_completions_content_extraction(self, mock_openai_cls) -> None:
         chunks = [
             _make_completions_chunk(text="Hello"),
-            _make_completions_chunk(text=" there"),
+            _make_completions_chunk(text=" there", finish_reason="stop"),
             _make_completions_chunk(usage=_usage(prompt=50, completion=2)),
         ]
         mock_client = MagicMock()
@@ -645,6 +902,37 @@ class TestRequestSenderCompletionsMode:
         # Verify response text via callback
         assert callback_args[0][1] == "Hello there"
 
+    @pytest.mark.asyncio
+    @patch(
+        "lmcache.cli.commands.bench.engine_bench.request_sender.AsyncOpenAI",
+    )
+    async def test_incomplete_completions_stream_fails(
+        self, mock_openai_cls: MagicMock
+    ) -> None:
+        """A completions stream ending without finish_reason fails."""
+        chunks = [_make_completions_chunk(text="partial")]
+        mock_client = MagicMock()
+        mock_openai_cls.return_value = mock_client
+        mock_client.completions.create = AsyncMock(return_value=_fake_stream(chunks))
+        callback = MagicMock()
+
+        sender = RequestSender(
+            "http://localhost:8000",
+            "test-model",
+            completions_mode=True,
+            on_finished=[callback],
+        )
+        result = await sender.send_request(
+            "req_0", [{"role": "user", "content": "Test"}]
+        )
+
+        assert result.successful is False
+        assert "finish_reason" in result.error
+        assert result.ttft == -1.0
+        assert result.num_input_tokens == 0
+        assert result.num_output_tokens == 0
+        callback.assert_called_once_with(result, "")
+
 
 # ---------------------------------------------------------------------------
 # RequestSender — warmup
@@ -658,7 +946,7 @@ class TestRequestSenderWarmup:
     )
     async def test_warmup_defaults_max_tokens_1(self, mock_openai_cls) -> None:
         chunks = [
-            _make_chat_chunk(content="X"),
+            _make_chat_chunk(content="X", finish_reason="stop"),
             _make_chat_chunk(usage=_usage(prompt=100, completion=1)),
         ]
         mock_client = MagicMock()

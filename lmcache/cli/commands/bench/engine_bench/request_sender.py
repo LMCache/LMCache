@@ -74,6 +74,22 @@ def _extract_content(chunk: object, completions_mode: bool) -> str:
     return ""
 
 
+def _has_finish_reason(chunk: object) -> bool:
+    """Return whether any choice in *chunk* carries a non-empty finish reason.
+
+    Args:
+        chunk: An OpenAI-compatible streaming response chunk.
+
+    Returns:
+        ``True`` if at least one choice reports a non-empty ``finish_reason``,
+        ``False`` otherwise.
+    """
+    choices = getattr(chunk, "choices", None)
+    return bool(choices) and any(
+        bool(getattr(choice, "finish_reason", None)) for choice in choices
+    )
+
+
 class RequestSender:
     """Async streaming request sender for inference engines.
 
@@ -149,7 +165,8 @@ class RequestSender:
 
         Streams the response via SSE, measures TTFT from the first non-empty
         content or reasoning text, decode speed, and total latency. Extracts
-        token counts from server usage reports.
+        token counts from server usage reports, and marks the request as failed
+        if the stream ends without a terminal ``finish_reason``.
         After collecting the result, invokes all registered
         ``on_finished`` callbacks.
 
@@ -168,6 +185,7 @@ class RequestSender:
         tokens: list[str] = []
         num_input_tokens = 0
         num_output_tokens = 0
+        saw_finish_reason = False
 
         try:
             response = await self._create_stream(messages, max_tokens)
@@ -186,11 +204,19 @@ class RequestSender:
                     if ct:
                         num_output_tokens = ct
 
+                if _has_finish_reason(chunk):
+                    saw_finish_reason = True
+
                 content = _extract_content(chunk, self._completions_mode)
                 if content:
                     if not first_token_time:
                         first_token_time = time.time()
                     tokens.append(content)
+
+            if not saw_finish_reason:
+                raise RuntimeError(
+                    "Stream ended before completion: no finish_reason received"
+                )
 
             finish_time = time.time()
             if first_token_time == 0.0 and num_output_tokens > 0:
