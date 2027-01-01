@@ -48,6 +48,12 @@ _GRPC_LATENCY_BOUNDS = (
     0.5, 0.65, 0.8, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0,
 )  # fmt: skip
 
+# gRFC A66's message-size buckets, in bytes.
+_GRPC_SIZE_BOUNDS = (
+    0, 1024, 2048, 4096, 16384, 65536, 262144, 1048576,
+    4194304, 16777216, 67108864, 268435456, 1073741824, 4294967296,
+)  # fmt: skip
+
 # grpcio-observability flushes its stats from a Python thread every 0.5s by
 # default and holds the GIL for the whole batch. Under load that stalls requests
 # for several ms, so flush smaller batches more often.
@@ -75,6 +81,7 @@ def init_otel_metrics(
     resource_attributes: dict[str, str] | None = None,
     start_http_server: bool = True,
     enable_grpc_metrics: bool = False,
+    register_grpc_otel_plugin: bool = True,
 ) -> None:
     """Set up the OpenTelemetry MeterProvider.
 
@@ -93,8 +100,14 @@ def init_otel_metrics(
         start_http_server: Whether to start a standalone Prometheus
             HTTP server.  Set to ``False`` when metrics are already
             served by an external HTTP framework (e.g. FastAPI).
-        enable_grpc_metrics: Whether to register gRPC Python's
-            OpenTelemetry metrics plugin against the same MeterProvider.
+        enable_grpc_metrics: Whether gRPC runtime metrics are enabled on
+            the active MeterProvider.
+        register_grpc_otel_plugin: Whether to register ``grpcio-observability``'s
+            global ``OpenTelemetryPlugin`` when *enable_grpc_metrics* is True.
+            Set to ``False`` when running a ``grpc.aio`` server, which records
+            ``grpc.server.call.*`` metrics via an aio interceptor to avoid the
+            census-mutex / GIL deadlock in ``grpcio-observability``
+            (``grpc/grpc#43522``).
     """
     # Third Party
     from opentelemetry import metrics
@@ -125,7 +138,7 @@ def init_otel_metrics(
             metric_readers=[reader], resource=resource, views=views
         )
         metrics.set_meter_provider(provider)
-        if enable_grpc_metrics:
+        if enable_grpc_metrics and register_grpc_otel_plugin:
             init_grpc_otel_metrics(provider)
         logger.info(
             "OTel MeterProvider initialised with OTLP exporter (%s), resource=%s",
@@ -146,7 +159,7 @@ def init_otel_metrics(
             metric_readers=[reader], resource=resource, views=views
         )
         metrics.set_meter_provider(provider)
-        if enable_grpc_metrics:
+        if enable_grpc_metrics and register_grpc_otel_plugin:
             init_grpc_otel_metrics(provider)
         if start_http_server:
             prometheus_client.start_http_server(prometheus_port)
@@ -176,13 +189,26 @@ def _grpc_metrics_views() -> list:
         View(
             instrument_name="grpc.server.call.duration",
             aggregation=ExplicitBucketHistogramAggregation(_GRPC_LATENCY_BOUNDS),
-        )
+        ),
+        View(
+            instrument_name="grpc.server.call.sent_total_compressed_message_size",
+            aggregation=ExplicitBucketHistogramAggregation(_GRPC_SIZE_BOUNDS),
+        ),
+        View(
+            instrument_name="grpc.server.call.rcvd_total_compressed_message_size",
+            aggregation=ExplicitBucketHistogramAggregation(_GRPC_SIZE_BOUNDS),
+        ),
     ]
 
 
 def grpc_metrics_enabled() -> bool:
     """Whether metrics were initialized with gRPC server metrics turned on."""
     return _GRPC_METRICS_ENABLED
+
+
+def grpc_otel_plugin_registered() -> bool:
+    """Whether ``grpcio-observability``'s global plugin is currently active."""
+    return _GRPC_OTEL_PLUGIN is not None
 
 
 def register_metrics_source(
