@@ -48,6 +48,7 @@ async def test_submit_prefetch_posts_body_and_returns_reply():
         result = await mgr.submit_prefetch(
             target=target,
             http_client=client,
+            cache_salts=frozenset({"alice"}),
             body={
                 "model_name": "m",
                 "world_size": 2,
@@ -81,6 +82,7 @@ async def test_submit_prefetch_raises_on_http_error():
             await mgr.submit_prefetch(
                 target=target,
                 http_client=client,
+                cache_salts=frozenset({""}),
                 body={
                     "model_name": "m",
                     "world_size": 1,
@@ -130,6 +132,7 @@ async def test_submit_prefetch_builds_ipv6_authority_from_registered_host():
         await mgr.submit_prefetch(
             target=target,
             http_client=client,
+            cache_salts=frozenset({""}),
             body={
                 "model_name": "m",
                 "world_size": 1,
@@ -175,6 +178,7 @@ async def _submit(mgr: PrefetchManager, client: httpx.AsyncClient) -> dict:
     return await mgr.submit_prefetch(
         target=_instance("mp-1"),
         http_client=client,
+        cache_salts=frozenset({""}),
         body={
             "model_name": "m",
             "world_size": 1,

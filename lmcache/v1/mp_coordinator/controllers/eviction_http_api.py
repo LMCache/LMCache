@@ -29,6 +29,11 @@ import httpx
 # First Party
 from lmcache.v1.distributed.api import ObjectKey, Tier
 from lmcache.v1.distributed.quota_manager import QuotaManager
+from lmcache.v1.mp_coordinator.access import (
+    require_admin,
+    require_all_salt_access,
+    require_salt_access,
+)
 from lmcache.v1.mp_coordinator.http_apis.dependencies import (
     get_context,
     get_outbound_client,
@@ -184,7 +189,11 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Returns:
             The applied config.
+
+        Raises:
+            HTTPException: 403 if the caller may not change quotas.
         """
+        require_admin(request)
         _require_quota_tier(body.tier)
         default_limit_bytes = (
             None if body.default_limit_gb is None else int(body.default_limit_gb * _GB)
@@ -228,9 +237,13 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Returns:
             The applied quota, or a 400 JSON response if the limit is invalid.
+
+        Raises:
+            HTTPException: 403 if the caller may not change this quota.
         """
-        _require_quota_tier(body.tier)
+        require_admin(request)
         cache_salt = _resolve_salt_from_api_path(cache_salt)
+        _require_quota_tier(body.tier)
         limit_bytes = int(body.limit_gb * _GB)
         before = controller.quota.capture()
         try:
@@ -254,9 +267,13 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Returns:
             ``QuotaResponse`` with ``status`` ``"removed"`` or ``"not_found"``.
+
+        Raises:
+            HTTPException: 403 if the caller may not change this quota.
         """
-        _require_quota_tier(tier)
+        require_admin(request)
         cache_salt = _resolve_salt_from_api_path(cache_salt)
+        _require_quota_tier(tier)
         before = controller.quota.capture()
         removed = controller.quota.delete_quota(cache_salt)
         _save_or_undo(request, controller.quota, before)
@@ -283,9 +300,13 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Returns:
             Combined quota and live usage detail for ``tier``.
+
+        Raises:
+            HTTPException: 403 if the caller may not use ``cache_salt``.
         """
-        _require_accounted_tier(tier)
         cache_salt = _resolve_salt_from_api_path(cache_salt)
+        require_salt_access(request, [cache_salt])
+        _require_accounted_tier(tier)
         ctx = get_context(request)
         quota = controller.quota
         usage = ctx.views.get(CacheUsageManager).get_salt_bytes(tier, cache_salt)
@@ -310,7 +331,11 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Returns:
             Total usage plus per-salt breakdown with quota info for ``tier``.
+
+        Raises:
+            HTTPException: 403 unless the caller may use every salt.
         """
+        require_all_salt_access(request)
         _require_accounted_tier(tier)
         ctx = get_context(request)
         usage = ctx.views.get(CacheUsageManager)
@@ -354,8 +379,11 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
             ``affected`` keys pinned.
 
         Raises:
-            HTTPException: 400 if the token cap is exceeded or a key field is invalid.
+            HTTPException: 400 if the token cap is exceeded or a key field
+                is invalid; 403 if the caller may not use a salt the request
+                names.
         """
+        require_salt_access(request, body.cache_salts())
         resolved, chunks = _resolve_request_keys(
             body, get_context(request).token_hasher
         )
@@ -383,8 +411,11 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
             ``affected`` keys unpinned.
 
         Raises:
-            HTTPException: 400 if the token cap is exceeded or a key field is invalid.
+            HTTPException: 400 if the token cap is exceeded or a key field
+                is invalid; 403 if the caller may not use a salt the request
+                names.
         """
+        require_salt_access(request, body.cache_salts())
         resolved, chunks = _resolve_request_keys(
             body, get_context(request).token_hasher
         )
@@ -399,6 +430,7 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
     @router.get("/cache/pins")
     async def list_pins(
+        request: Request,
         cache_salt: str = "",
         model_name: str = "",
         offset: int = Query(default=0, ge=0),
@@ -420,7 +452,15 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         Returns:
             ``PinListResponse`` with the filtered total and the requested page,
             each key with its pin count.
+
+        Raises:
+            HTTPException: 403 if the caller may not use ``cache_salt``, or,
+                with no ``cache_salt``, may not use every salt.
         """
+        if cache_salt:
+            require_salt_access(request, [cache_salt])
+        else:
+            require_all_salt_access(request)
         total, page = controller.list_pins(cache_salt, model_name, offset, limit)
         return PinListResponse(
             total=total,
@@ -458,10 +498,12 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
 
         Raises:
             HTTPException: 400 if the token cap is exceeded or a key field is
-                invalid; 404 if ``instance_id`` is not registered; 502 if the
+                invalid; 403 if the caller may not use a salt the request
+                names; 404 if ``instance_id`` is not registered; 502 if the
                 target server is unreachable or rejects a batch (keys of
                 earlier batches stay deleted, and the detail says how many).
         """
+        require_salt_access(request, body.cache_salts())
         ctx = get_context(request)
         target = ctx.views.get(InstanceRegistry).get(body.instance_id)
         if target is None:
