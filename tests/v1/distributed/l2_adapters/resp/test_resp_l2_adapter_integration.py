@@ -23,6 +23,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
+from lmcache.v1.distributed.key_codec import encode_storage_key
 from lmcache.v1.memory_management import (
     MemoryFormat,
     MemoryObjMetadata,
@@ -218,14 +219,18 @@ class TestRESPL2AdapterIntegration:
         # Unlock
         self.adapter.submit_unlock([key])
 
-    def test_batch_store_lookup_load(self):
-        """Batch workflow with multiple objects."""
-        n = 10
+    @pytest.mark.parametrize(
+        "deleted", [(), (2,), tuple(range(8))], ids=["hits", "partial", "all_missing"]
+    )
+    def test_batch_store_lookup_load(self, deleted: tuple[int, ...]) -> None:
+        """A key evicted after lookup must fail only its own GET."""
+        # Two GETs per worker so a miss can precede a hit on the same socket.
+        n = 8
         keys = [create_object_key(i) for i in range(n)]
         store_objs = [
-            create_memory_obj(size=128, fill_value=float(i * 7)) for i in range(n)
+            create_memory_obj(size=16384, fill_value=float(i * 7)) for i in range(n)
         ]
-        load_objs = [create_memory_obj(size=128, fill_value=0.0) for _ in range(n)]
+        load_objs = [create_memory_obj(size=16384, fill_value=0.0) for _ in range(n)]
 
         store_fd = self.adapter.get_store_event_fd()
         lookup_fd = self.adapter.get_lookup_and_lock_event_fd()
@@ -243,12 +248,33 @@ class TestRESPL2AdapterIntegration:
         for i in range(n):
             assert bitmap.test(i) is True
 
+        if deleted:
+            result = subprocess.run(
+                [
+                    "redis-cli",
+                    "-h",
+                    REDIS_HOST,
+                    "-p",
+                    str(REDIS_PORT),
+                    "DEL",
+                    *(encode_storage_key(keys[i]) for i in deleted),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            assert int(result.stdout) == len(deleted)
+
         # Load all
         load_tid = self.adapter.submit_load_task(keys, load_objs)
-        assert wait_for_event_fd(load_fd)
+        assert wait_for_event_fd(load_fd, timeout=6)
         bitmap = self.adapter.query_load_result(load_tid)
+        assert bitmap is not None
         for i in range(n):
-            assert bitmap.test(i) is True
+            assert bitmap.test(i) == (i not in deleted)
+            if i in deleted:
+                continue
             assert torch.allclose(load_objs[i].tensor, store_objs[i].tensor), (
                 f"Data mismatch for key {i}"
             )

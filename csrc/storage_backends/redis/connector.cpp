@@ -267,20 +267,18 @@ void RedisConnector::do_single_get(WorkerConn& conn, const std::string& key,
   conn.send_multipart({{conn.get_prefix.data(), conn.get_prefix.size()},
                        {key_header.data(), key_header.size()}});
 
-  // parse response in 3 steps
-
-  // 1. recv size header
-  std::vector<char> recv_size_header_buf(size_header.size());
-  conn.recv_exactly(recv_size_header_buf.data(), size_header.size());
-  if (std::memcmp(recv_size_header_buf.data(), size_header.data(),
-                  size_header.size()) != 0) {
+  // A key can expire after EXISTS. The entire nil reply ($-1\r\n) may
+  // be shorter than the expected size header and has no payload.
+  const std::string header = conn.recv_line();
+  if (header == "$-1\r\n") {
+    throw std::runtime_error("GET: key not found");
+  }
+  if (header != size_header) {
     throw std::runtime_error("GET: size header mismatch");
   }
 
-  // 2. recv KV Cache (payload) without parsing
   conn.recv_exactly(buf, len);
 
-  // 3. recv trailer
   char trailer[WorkerConn::crlf_len];
   conn.recv_exactly(trailer, WorkerConn::crlf_len);
   if (std::memcmp(trailer, WorkerConn::crlf.data(), WorkerConn::crlf_len) !=
