@@ -121,6 +121,31 @@ class TestLoadTraceRecords:
         )
         # Tools come first, as chat templates render them.
         assert texts[2].startswith('[{"function": {"description": "Get the current')
+        # The assistant has null content. Its call still precedes the tool reply.
+        assistant = texts[2].split("assistant\n", 1)[1].split("\ntool\n", 1)[0]
+        assert "get_weather" in assistant
+        assert '{"city": "Tokyo"}' in assistant
+        assert "call_1" not in assistant
+
+    def test_dynamo_call_arguments_break_prefix(self, tmp_path: Path) -> None:
+        """Changing only the function arguments must end a shared prefix."""
+        fixture = FIXTURE.with_name("dynamo.jsonl")
+        batch = json.loads(fixture.read_text().splitlines()[0])
+        logs = batch["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+        attrs = {a["key"]: a["value"] for a in logs[1]["attributes"]}
+        payload = json.loads(attrs["payload"]["stringValue"])
+        messages = payload["payload"]["request"]["messages"]
+        call = messages[2]["tool_calls"][0]
+        call["function"]["arguments"] = '{"city": "Paris"}'
+        attrs["payload"]["stringValue"] = json.dumps(payload)
+        attrs["rid"]["stringValue"] = "dyn-paris"
+        changed = tmp_path / "changed.jsonl"
+        changed.write_text(json.dumps(batch))
+
+        records = load_trace_records([fixture, changed], trace_format="dynamo")
+        pair = [r for r in records if r.request_id in ("dyn-b", "dyn-paris")]
+        (result,) = analyze(pair, [4], [4096])
+        assert 0 < result.prefix_hit_tokens < len(pair[0].input_ids) // 4 * 4
 
 
 # ---------------------------------------------------------------------------
