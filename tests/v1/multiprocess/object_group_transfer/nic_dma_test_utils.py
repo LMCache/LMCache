@@ -206,6 +206,8 @@ class FakeLocalChannel(FakeTransport):
         self.status_raises = False
         # Whether cancel can stop a task.
         self.cancellable = False
+        # Set to have the next submits raise.
+        self.submit_raises = False
 
     def get_local_transfer_channel_client(self) -> "FakeLocalChannel":
         return self
@@ -231,6 +233,8 @@ class FakeLocalChannel(FakeTransport):
             (local.offset, remote.offset, remote.size)
             for local, remote in zip(local_addresses, remote_addresses, strict=True)
         ]
+        if self.submit_raises:
+            raise OSError("transport error")
         with self._lock:
             self.tasks.append((kind, local_region, spans))
         self._log.append(kind)

@@ -130,17 +130,10 @@ The waves, the two staging halves, failures and `close` are those of
 ## GDR write to a peer
 
 `NicDmaContext.run_step` still raises `NotImplementedError` for a store of a
-peer's objects. The write mechanics above are not what is missing; the protocol
-around them is:
-
-1. A store target on the peer. Today a store reserves in a local L1 only; the
-   shadow L1 has no writable placeholder.
-2. Reserve before the write: `p2p_reserve_write` on the peer returns the L1
-   addresses, as the DRAM P2P store in `p2p_l2_adapter.py` already does.
-3. `write_many` for a peer's object, bound by the adapter like its `read_many`:
-   `submit_write` on that peer's client with `local_region` set to the staging.
-4. Commit after the write: `p2p_finish_write` with the write's result, and the
-   same call to drop the reservation when the store fails or is unconfirmed.
+peer's objects. The write above is reusable; what is missing is the protocol
+around it: a writable store target on the peer, a reserve before the write
+(`p2p_reserve_write`), a `write_many` bound to the peer's client, and a commit
+or drop after it (`p2p_finish_write`).
 
 ## L1 not registered with the device
 
@@ -162,6 +155,11 @@ Because its registration says `registers_with_device = False`, the server sets
 the arena is plain anonymous memory, allocated at once. SHM and hugepages are
 rejected for it.
 
+Code that copies between L1 host memory and the device outside the transfer
+engines has no registration to rely on there. The server refuses
+`--engine-type blend` with such an L1 and warns when server modules (such as
+`qstore`) are loaded.
+
 Measured on one B300, L1 allocated in full, server alone:
 
 | L1 | Engine | GPU memory used | Start-up |
@@ -181,15 +179,9 @@ device registration yet.
 
 ## Not done
 
-- No measurement with an L1 larger than 256 GiB, where the L1 without GPU registration should
-  free GPU memory, and none of the engine running with a larger KV cache.
-
-- The unfull-chunk L1 is not registered, stays registered with the GPU and uses host/GPU copies.
-- A store writes one step at a time and waits for each write; it neither batches
-  steps into one write nor overlaps the next gather.
-  Each chunk costs a stream wait, a write and a blocking poll on the instance's
-  worker. Store throughput has not been compared with `GPU_DMA`; the 55 GiB/s
-  above is the raw transfer, measured outside the server.
-- Each cache context allocates and registers its own 512 MiB of GPU staging
-  (`NIC_STAGING_BYTES`), in addition to the `GPU_DMA` staging.
-- An L1 that grows lazily is registered whole, as P2P does.
+- No measurement above 256 GiB, where the saving should show.
+- The unfull-chunk L1 stays registered with the GPU and uses host/GPU copies.
+- A store writes one step at a time and waits for each write: no batching, no
+  overlap with the next gather. Store throughput is not compared with `GPU_DMA`.
+- The plain arena is not bound to the GPU's NUMA node (`numa_mapping` is ignored).
+- No hugepage, SHM or Device-DAX backing for an L1 that skips device registration.

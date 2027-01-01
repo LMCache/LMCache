@@ -339,6 +339,35 @@ def _build_server_components(
     return ServerBuildComponents(modules=modules)
 
 
+def _check_first_l1_transfer_engine(
+    mp_config: MPServerConfig, storage_manager_config: StorageManagerConfig
+) -> None:
+    """Refuse what the first L1's transfer_engine cannot serve.
+
+    An L1 that is not registered with the device has no host/device copies,
+    and the blend engine copies between L1 host memory and the device
+    outside the transfer engines.
+
+    Raises:
+        ValueError: If the L1 cannot choose the engine, or the blend engine
+            meets an L1 that is not registered with the device.
+    """
+    engine_name = storage_manager_config.l1_manager_config.transfer_engine
+    if not engine_name or l1_registration(engine_name).registers_with_device:
+        return
+    if mp_config.engine_type == "blend":
+        raise ValueError(
+            f"--engine-type blend cannot use an L1 with transfer_engine {engine_name}"
+        )
+    if mp_config.server_modules:
+        logger.warning(
+            "The first L1 uses transfer_engine %s and is not registered with "
+            "the device: a server module that copies between L1 host memory "
+            "and the device itself, such as qstore, is slow or fails on it",
+            engine_name,
+        )
+
+
 def run_cache_server(
     mp_config: MPServerConfig,
     storage_manager_config: StorageManagerConfig,
@@ -404,6 +433,10 @@ def _start_cache_server(
     start_prometheus_http_server: bool,
     coordinator_config: CoordinatorConfig,
 ) -> tuple[RequestServer, MPCacheServer, EventBus]:
+    # Before anything is started, so a refused configuration leaves nothing
+    # to shut down.
+    _check_first_l1_transfer_engine(mp_config, storage_manager_config)
+
     # Before any event IPC backend is resolved (KV-cache registration), so
     # the setting is observed by every resolver in this process.
     set_isolated_ipc(mp_config.isolated_ipc)
@@ -476,9 +509,13 @@ def _start_cache_server(
     if first_l1.transfer_engine and not (
         l1_registration(first_l1.transfer_engine).registers_with_device
     ):
-        # The engine registers the whole L1 itself, at startup.
+        # The engine registers the whole L1 itself, at startup. The default
+        # segment name is not a request for SHM; --shm-name is, and is refused.
         first_l1.memory_config = replace(
-            first_l1.memory_config, use_lazy=False, register_with_device=False
+            first_l1.memory_config,
+            use_lazy=False,
+            shm_name=first_l1.memory_config.shm_name if mp_config.shm_name else "",
+            register_with_device=False,
         )
 
     if mp_config.p2p_config.is_borrowing:

@@ -373,8 +373,9 @@ class L1MemoryManagerConfig:
             self.use_lazy or self.shm_name or self.use_hugepages or self.devdax_path
         ):
             raise ValueError(
-                "An L1 that is not registered with the device cannot use "
-                "lazy allocation, SHM, hugepages or Device-DAX"
+                "An L1 whose transfer_engine leaves it not registered with "
+                "the device cannot use lazy allocation, SHM, hugepages or "
+                "Device-DAX"
             )
 
         if self.devdax_path is not None:

@@ -219,6 +219,25 @@ def test_a_waiting_retrieve_wave_starts_when_a_store_frees_its_half(local) -> No
     assert local.channel.tasks[local.channel.wait_for_tasks(3)[2]][0] == "read"
 
 
+def test_a_store_succeeds_when_the_retrieve_wave_its_half_starts_fails(
+    local,
+) -> None:
+    """The store is written; only the retrieve that waited for its half fails."""
+    stored = local.store(local.channel.local_obj(8), 5)
+    (write,) = local.channel.wait_for_tasks(1)
+    done: list[DMAFlushResult] = []
+    local.retrieve([0, 1, 2, 3], done)
+    local.channel.wait_for_tasks(2)
+    local.channel.submit_raises = True
+
+    local.channel.finish(write, True)
+    stored.result(timeout=5)
+    local.channel.finish(1, True)
+    wait_until(lambda: bool(done))
+    assert done == [DMAFlushResult.FAILED]
+    local.channel.submit_raises = False
+
+
 @pytest.mark.parametrize("write_stops", [True, False])
 def test_close_waits_for_a_store_but_not_for_a_write_that_never_stops(
     local, monkeypatch: pytest.MonkeyPatch, write_stops: bool

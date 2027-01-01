@@ -430,7 +430,11 @@ class NicDmaContext(DMAContext):
             )
             settled.wait(_STORE_WAIT_S if unleased else None)
         try:
-            stopped = all(not wave.retired and wave.reads_stopped() for wave in waves)
+            # The gather kernels too: they write into the staging.
+            stopped = all(
+                not wave.retired and wave.reads_stopped() and wave.kernels_finished()
+                for wave in waves
+            )
         except Exception:
             # Transport errors vary.
             logger.exception("Cannot tell whether the reads stopped")
@@ -440,7 +444,10 @@ class NicDmaContext(DMAContext):
             _UNRELEASED_STAGING.append(self._slots)
             if not any(wave.retired for wave in waves):
                 self._watcher.watch(
-                    lambda: all(wave.reads_stopped() for wave in waves),
+                    lambda: all(
+                        wave.reads_stopped() and wave.kernels_finished()
+                        for wave in waves
+                    ),
                     partial(self._release_after_close, waves),
                 )
             return
@@ -739,6 +746,12 @@ class NicDmaContext(DMAContext):
             time.sleep(_POLL_MIN_S)
 
 
+# A client's submit_read or submit_write: (local, remote, local region).
+_Submit = Callable[
+    [list[TransferChannelAddress], list[TransferChannelAddress], int | None], int
+]
+
+
 def register_local_l1(owner: L1ManagerId, info: L1MemoryInfo) -> None:
     """Make sure a transfer channel has this DRAM L1 registered, and give
     its objects their read_many and write_many through it.
@@ -768,7 +781,7 @@ def register_local_l1(owner: L1ManagerId, info: L1MemoryInfo) -> None:
     client = get_transfer_channel_context().get_local_transfer_channel_client()
 
     def start(
-        submit: Callable[..., int],
+        submit: _Submit,
         region_id: int,
         targets: Sequence[tuple[MemoryObj, int]],
     ) -> PendingRead:
@@ -776,7 +789,7 @@ def register_local_l1(owner: L1ManagerId, info: L1MemoryInfo) -> None:
         for obj, offset in targets:
             staging.append(TransferChannelAddress(offset, obj.get_size()))
             l1.append(TransferChannelAddress(obj.shm_offset, obj.get_size()))
-        return _LocalTransfer(client, submit(staging, l1, local_region=region_id))
+        return _LocalTransfer(client, submit(staging, l1, region_id))
 
     set_l1_region_transfers(
         owner, partial(start, client.submit_read), partial(start, client.submit_write)
