@@ -73,8 +73,9 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
 
         Args:
             local_addresses: addresses in ``local_region``.
-            remote_addresses: addresses in the remote peer's L1 buffer.
-                Must have the same length as ``local_addresses``.
+            remote_addresses: addresses in the L1 buffer this client
+                targets: a peer's, or this context's own for the local
+                client. Must have the same length as ``local_addresses``.
             local_region: Region to read into; None means L1.
 
         Returns:
@@ -94,8 +95,9 @@ class TransferChannelClient(metaclass=abc.ABCMeta):
         Args:
             local_addresses: addresses in ``local_region`` holding the
                 bytes to send.
-            remote_addresses: addresses in the remote peer's L1 buffer to
-                overwrite. Must have the same length as ``local_addresses``,
+            remote_addresses: addresses to overwrite in the L1 buffer this
+                client targets: a peer's, or this context's own for the local
+                client. Must have the same length as ``local_addresses``,
                 and element ``i`` must have the same size as
                 ``local_addresses[i]``.
             local_region: Region to write from; None means L1.
