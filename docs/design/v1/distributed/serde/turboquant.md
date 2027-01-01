@@ -136,7 +136,7 @@ where:
   KV byte layout.
 
 * compressed middle layers use
-  `[num_compressed_layers, num_blocks, block_size, num_heads, slot_size]`.
+  `[num_compressed_layers, num_blocks, block_size, num_heads, slot_size_aligned]`.
 
 * `num_blocks = ceil(num_tokens / block_size)`
 * `num_heads = hidden_dim / head_dim`
@@ -145,6 +145,16 @@ where:
 
 `estimate_serialized_size()` computes the number of bytes required for this
 compressed layout from `MemoryLayoutDesc`.
+
+Unused token slots in the last compressed block are zero-filled. For example,
+17 tokens with `block_size=16` occupy two blocks; the last 15 slots are zero.
+When `slot_size` is odd, each slot also has one zero-filled alignment byte.
+For example, `turboquant_k3v4_nc` with `head_dim=8` uses 13 payload bytes
+and one alignment byte per slot. These padding writes make the stored bytes
+independent of prior buffer contents without changing the record size or
+quantized values. Complete blocks with even slot sizes need no padding write.
+The decoder ignores unused slots and alignment bytes, including those in
+older records that contain arbitrary padding bytes.
 
 ## Compression Path
 
