@@ -26,6 +26,7 @@ import torch
 from lmcache.v1.distributed.l2_adapters.raw_block import (
     RawBlockCore,
     RawBlockCoreConfig,
+    RawBlockDeleteManyResult,
     RawBlockPutManyResult,
     encode_object_key,
     normalize_raw_block_placement_ids,
@@ -42,6 +43,7 @@ from tests.v1.distributed.l2_adapters.raw_block.test_utils import (
     RAW_BLOCK_CI_HEADER_BYTES,
     RAW_BLOCK_CI_META_TOTAL_BYTES,
     RAW_BLOCK_CI_SLOT_BYTES,
+    Buffer,
     _RecordingRawDevice,
     is_skip_safe_io_error,
     make_aligned_memory_obj,
@@ -402,6 +404,66 @@ def test_raw_block_core_delete_and_missing_load(tmp_path):
         assert core.load_many_into([existing.encoded], [loaded]) == [False]
     finally:
         core.close()
+
+
+def test_raw_block_core_delete_many_result_distinguishes_inflight_first_store(
+    tmp_path: Path,
+) -> None:
+    """In-flight first stores cancel without counting as index removals."""
+    path = make_raw_block_file(tmp_path)
+    fake = _RecordingRawDevice(size=RAW_BLOCK_CI_CAPACITY_BYTES)
+    started = threading.Event()
+    release = threading.Event()
+    orig_pwrite = fake.pwrite_from_buffer
+
+    def blocking_pwrite(
+        offset: int, buf: Buffer, payload_len: int, total_len: int
+    ) -> None:
+        started.set()
+        assert release.wait(timeout=5)
+        orig_pwrite(offset, buf, payload_len, total_len)
+
+    core = _make_core_with_fake(path, fake, io_engine="posix")
+    stored = encode_object_key(make_object_key(23))
+    inflight = encode_object_key(make_object_key(24))
+    missing = encode_object_key(make_object_key(25))
+    put_result: list[object] = []
+
+    def _write_inflight() -> None:
+        put_result.append(core.put_many([inflight], [make_memory_obj(b"inflight")]))
+
+    writer = threading.Thread(target=_write_inflight)
+    writer_started = False
+    try:
+        assert core.put_many([stored], [make_memory_obj(b"stored")]).results == [True]
+        fake.pwrite_from_buffer = blocking_pwrite  # type: ignore[method-assign]
+        writer.start()
+        writer_started = True
+        assert started.wait(timeout=5)
+        assert core.exists_inflight(inflight.encoded) is True
+        assert core.get_metadata_many([inflight.encoded]) == [None]
+
+        result = core.delete_many_result(
+            [inflight.encoded, stored.encoded, missing.encoded]
+        )
+        assert result == RawBlockDeleteManyResult(
+            deleted=[True, True, False],
+            removed_from_index=[False, True, False],
+        )
+        assert core.delete_many([inflight.encoded]) == [True]
+        assert core.exists_many([stored.encoded, missing.encoded]) == [False, False]
+    finally:
+        release.set()
+        if writer_started:
+            writer.join(timeout=5)
+        core.close()
+
+    assert writer_started
+    assert not writer.is_alive()
+    inflight_put = put_result[0]
+    assert isinstance(inflight_put, RawBlockPutManyResult)
+    assert inflight_put.results == [False]
+    assert inflight_put.stored_keys == []
 
 
 @requires_rust_raw_block_io

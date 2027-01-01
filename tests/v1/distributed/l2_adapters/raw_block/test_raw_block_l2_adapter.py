@@ -742,3 +742,251 @@ def test_raw_block_l2_adapter_uecc_preserves_healthy_slots(
         assert str(restored) == "11"
     finally:
         adapter.close()
+
+
+class _FakeRawBlockCore:
+    """Minimal in-memory RawBlockCore stub for adapter lifecycle/accounting tests."""
+
+    def __init__(
+        self, slot_bytes: int = 64 * 1024, usable_capacity_bytes: int = 1024 * 1024
+    ):
+        self.slot_bytes = slot_bytes
+        self._usable_capacity_bytes = usable_capacity_bytes
+        self._index: dict[str, object] = {}
+        self._inflight: set[str] = set()
+        self.fail_error: RuntimeError | None = None
+        self.simulate_missing_meta_on_delete = False
+        self.closed = False
+
+    def mark_inflight(self, encoded_key: str) -> None:
+        """Record a first store that has reserved a slot but is not indexed yet."""
+        self._inflight.add(encoded_key)
+
+    def report_status(self) -> dict[str, object]:
+        return {
+            "is_healthy": not self.closed and self.fail_error is None,
+            "usable_capacity_bytes": self._usable_capacity_bytes,
+        }
+
+    def snapshot_indexed_keys(self) -> list[str]:
+        return list(self._index.keys())
+
+    def raise_if_failed(self) -> None:
+        if self.fail_error is not None:
+            raise self.fail_error
+
+    def put_many(self, specs, objects, placement_ids=None):
+        results: list[bool] = []
+        stored_keys: list[str] = []
+        for spec in specs:
+            if spec.encoded in self._index:
+                results.append(True)
+                continue
+            self._index[spec.encoded] = True
+            results.append(True)
+            stored_keys.append(spec.encoded)
+        return raw_block_core.RawBlockPutManyResult(
+            results=results,
+            stored_keys=stored_keys,
+        )
+
+    def exists_many(self, encoded_keys, lock: bool = False) -> list[bool]:
+        return [k in self._index for k in encoded_keys]
+
+    def load_many_into(self, encoded_keys, objects, on_quarantine=None) -> list[bool]:
+        return [k in self._index for k in encoded_keys]
+
+    def unlock_many(self, encoded_keys) -> None:
+        return None
+
+    def get_metadata_many(self, encoded_keys) -> list[object | None]:
+        if self.simulate_missing_meta_on_delete:
+            return [None for _ in encoded_keys]
+        return [self._index.get(k) for k in encoded_keys]
+
+    def delete_many(self, encoded_keys, force: bool = False) -> list[bool]:
+        return list(self.delete_many_result(encoded_keys, force=force).deleted)
+
+    def delete_many_result(self, encoded_keys, force: bool = False):
+        deleted: list[bool] = []
+        removed_from_index: list[bool] = []
+        for k in encoded_keys:
+            removed = k in self._index
+            if removed:
+                del self._index[k]
+            inflight = k in self._inflight
+            if inflight:
+                self._inflight.discard(k)
+            deleted.append(removed or inflight)
+            removed_from_index.append(removed)
+        return raw_block_core.RawBlockDeleteManyResult(
+            deleted=deleted,
+            removed_from_index=removed_from_index,
+        )
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _make_adapter_with_fake_core(
+    fake_core: _FakeRawBlockCore,
+) -> RawBlockL2Adapter:
+    config = _make_config("/tmp/raw-block-fake-device", slot_bytes=fake_core.slot_bytes)
+    with patch(
+        "lmcache.v1.distributed.l2_adapters.raw_block_l2_adapter.RawBlockCore",
+        return_value=fake_core,
+    ):
+        return RawBlockL2Adapter(config)
+
+
+def test_raw_block_l2_adapter_duplicate_keys_in_store_batch_charged_once() -> None:
+    """Duplicate keys in one store batch must only charge and notify a slot once."""
+    slot_bytes = 64 * 1024
+    fake_core = _FakeRawBlockCore(slot_bytes=slot_bytes)
+    adapter = _make_adapter_with_fake_core(fake_core)
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+    try:
+        key = _create_object_key(101, cache_salt="dup-salt")
+        obj1 = _create_memory_obj(fill_value=1.0)
+        obj2 = _create_memory_obj(fill_value=2.0)
+
+        task_id = adapter.submit_store_task([key, key], [obj1, obj2])
+        assert _wait_event_fd(adapter.get_store_event_fd())
+        completed = adapter.pop_completed_store_tasks()
+        assert completed[task_id].is_successful()
+        assert completed[task_id].bytes_transferred() == slot_bytes
+        assert listener.stored == [[key]]
+
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == slot_bytes
+        assert dict(usage.bytes_by_cache_salt) == {"dup-salt": slot_bytes}
+
+        adapter.delete([key])
+        usage_after = adapter.get_usage()
+        assert usage_after.total_bytes_used == 0
+        assert dict(usage_after.bytes_by_cache_salt) == {}
+    finally:
+        adapter.close()
+
+
+def test_raw_block_l2_adapter_delete_inflight_first_store_keeps_charged_usage() -> None:
+    """Deleting an in-flight first store must not uncharge another stored slot."""
+    slot_bytes = 64 * 1024
+    fake_core = _FakeRawBlockCore(slot_bytes=slot_bytes)
+    adapter = _make_adapter_with_fake_core(fake_core)
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+    try:
+        stored = _create_object_key(201, cache_salt="shared-salt")
+        inflight = _create_object_key(202, cache_salt="shared-salt")
+        obj = _create_memory_obj(fill_value=6.0)
+        assert _run_store(adapter, [stored], [obj]) is True
+        assert adapter.get_usage().total_bytes_used == slot_bytes
+        assert dict(adapter.get_usage().bytes_by_cache_salt) == {
+            "shared-salt": slot_bytes
+        }
+
+        fake_core.mark_inflight(encode_object_key(inflight).encoded)
+        adapter.delete([inflight])
+
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == slot_bytes
+        assert dict(usage.bytes_by_cache_salt) == {"shared-salt": slot_bytes}
+
+        adapter.delete([stored])
+        usage_after = adapter.get_usage()
+        assert usage_after.total_bytes_used == 0
+        assert dict(usage_after.bytes_by_cache_salt) == {}
+    finally:
+        adapter.close()
+
+
+def test_raw_block_l2_adapter_delete_concurrent_store_charges_slot_bytes() -> None:
+    """Deleting a slot stored concurrently must still release slot_bytes usage."""
+    slot_bytes = 64 * 1024
+    fake_core = _FakeRawBlockCore(slot_bytes=slot_bytes)
+    adapter = _make_adapter_with_fake_core(fake_core)
+    listener = _RecordingListener()
+    adapter.register_listener(listener)
+    try:
+        key = _create_object_key(102, cache_salt="race-salt")
+        obj = _create_memory_obj(fill_value=3.0)
+        assert _run_store(adapter, [key], [obj]) is True
+        assert adapter.get_usage().total_bytes_used == slot_bytes
+
+        fake_core.simulate_missing_meta_on_delete = True
+        adapter.delete([key])
+
+        usage = adapter.get_usage()
+        assert usage.total_bytes_used == 0
+        assert dict(usage.bytes_by_cache_salt) == {}
+        assert listener.deleted == [[key]]
+    finally:
+        adapter.close()
+
+
+def test_raw_block_l2_adapter_records_usage_before_exposing_store_completion() -> None:
+    """Usage bytes must be recorded before store completion is exposed."""
+    slot_bytes = 64 * 1024
+    fake_core = _FakeRawBlockCore(slot_bytes=slot_bytes)
+    adapter = _make_adapter_with_fake_core(fake_core)
+    try:
+        key = _create_object_key(103, cache_salt="order-salt")
+        obj = _create_memory_obj(fill_value=4.0)
+        completed_visible_before_record: list[bool] = []
+        orig_record = adapter._record_stored_bytes
+
+        def _spy_record(keys, sizes):
+            completed_visible_before_record.append(bool(adapter._completed_store_tasks))
+            orig_record(keys, sizes)
+
+        adapter._record_stored_bytes = _spy_record  # type: ignore[method-assign]
+        task_id = adapter.submit_store_task([key], [obj])
+        assert _wait_event_fd(adapter.get_store_event_fd())
+        completed = adapter.pop_completed_store_tasks()
+        assert completed[task_id].is_successful()
+        assert completed_visible_before_record == [False]
+        assert adapter.get_usage().total_bytes_used == slot_bytes
+    finally:
+        adapter.close()
+
+
+def test_raw_block_l2_adapter_submit_holds_lock_and_handles_failed_core() -> None:
+    """Task submission must hold _lock to serialize with close() without deadlocking."""
+    fake_core = _FakeRawBlockCore()
+    adapter = _make_adapter_with_fake_core(fake_core)
+    try:
+        key = _create_object_key(104)
+        obj = _create_memory_obj(fill_value=5.0)
+        lock_states: list[bool] = []
+        orig_submit = adapter._submit_task
+
+        def _spy_submit(executor, fn, *args, **kwargs):
+            lock_states.append(adapter._lock.locked())
+            return orig_submit(executor, fn, *args, **kwargs)
+
+        adapter._submit_task = _spy_submit  # type: ignore[assignment]
+
+        store_id = adapter.submit_store_task([key], [obj])
+        assert _wait_event_fd(adapter.get_store_event_fd())
+        assert adapter.pop_completed_store_tasks()[store_id].is_successful()
+
+        lookup_id = adapter.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert _wait_event_fd(adapter.get_lookup_and_lock_event_fd())
+        assert adapter.query_lookup_and_lock_result(lookup_id) is not None
+
+        load_id = adapter.submit_load_task([key], [_create_memory_obj(fill_value=0.0)])
+        assert _wait_event_fd(adapter.get_load_event_fd())
+        assert adapter.query_load_result(load_id) is not None
+
+        assert lock_states == [True, True, True]
+
+        # Synchronous failure callback on a pre-completed future must not deadlock.
+        fake_core.fail_error = RuntimeError("worker failed")
+        failed_store_id = adapter.submit_store_task([key], [obj])
+        assert _wait_event_fd(adapter.get_store_event_fd())
+        assert not adapter.pop_completed_store_tasks()[failed_store_id].is_successful()
+        assert adapter.report_status()["store_inflight_task_count"] == 0
+    finally:
+        adapter.close()

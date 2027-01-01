@@ -808,14 +808,13 @@ class RawBlockL2Adapter(L2AdapterInterface):
             self._raise_if_closed_locked()
             task_id = self._get_next_task_id_locked()
             self._store_inflight_tasks += 1
-        try:
-            future = self._submit_task(
-                self._store_pool, self._run_store_task, list(keys), list(objects)
-            )
-        except Exception:
-            with self._lock:
+            try:
+                future = self._submit_task(
+                    self._store_pool, self._run_store_task, list(keys), list(objects)
+                )
+            except Exception:
                 self._store_inflight_tasks -= 1
-            raise
+                raise
         future.add_done_callback(partial(self._finish_store_task, task_id))
         return task_id
 
@@ -849,14 +848,13 @@ class RawBlockL2Adapter(L2AdapterInterface):
             self._raise_if_closed_locked()
             task_id = self._get_next_task_id_locked()
             self._lookup_inflight_tasks += 1
-        try:
-            future = self._submit_task(
-                self._lookup_pool, self._run_lookup_task, list(keys)
-            )
-        except Exception:
-            with self._lock:
+            try:
+                future = self._submit_task(
+                    self._lookup_pool, self._run_lookup_task, list(keys)
+                )
+            except Exception:
                 self._lookup_inflight_tasks -= 1
-            raise
+                raise
         future.add_done_callback(partial(self._finish_lookup_task, task_id, len(keys)))
         return task_id
 
@@ -899,14 +897,13 @@ class RawBlockL2Adapter(L2AdapterInterface):
             self._raise_if_closed_locked()
             task_id = self._get_next_task_id_locked()
             self._load_inflight_tasks += 1
-        try:
-            future = self._submit_task(
-                self._load_pool, self._run_load_task, list(keys), list(objects)
-            )
-        except Exception:
-            with self._lock:
+            try:
+                future = self._submit_task(
+                    self._load_pool, self._run_load_task, list(keys), list(objects)
+                )
+            except Exception:
                 self._load_inflight_tasks -= 1
-            raise
+                raise
         future.add_done_callback(partial(self._finish_load_task, task_id, len(keys)))
         return task_id
 
@@ -918,15 +915,23 @@ class RawBlockL2Adapter(L2AdapterInterface):
     def delete(self, keys: list[ObjectKey]) -> None:
         """Delete keys from raw-block L2 and notify listeners for removals."""
         encoded_keys = [encode_object_key(key).encoded for key in keys]
-        metas = self._core.get_metadata_many(encoded_keys)
-        deleted_bitmap = self._core.delete_many(encoded_keys, force=False)
+        delete_result = self._core.delete_many_result(encoded_keys, force=False)
+        slot_bytes = int(self._core.slot_bytes)
         deleted_keys: list[ObjectKey] = []
         deleted_sizes: list[int] = []
-        for key, meta, deleted in zip(keys, metas, deleted_bitmap, strict=False):
+        for key, deleted, removed_from_index in zip(
+            keys,
+            delete_result.deleted,
+            delete_result.removed_from_index,
+            strict=False,
+        ):
             if not deleted:
                 continue
             deleted_keys.append(key)
-            deleted_sizes.append(0 if meta is None else int(self._core.slot_bytes))
+            # In-flight first stores were never charged; only committed index
+            # removals release slot_bytes. The distinction is made under the
+            # core lock so a store that commits during delete is still charged.
+            deleted_sizes.append(slot_bytes if removed_from_index else 0)
         if deleted_keys:
             try:
                 self._notify_keys_deleted(deleted_keys, deleted_sizes)
@@ -1368,6 +1373,7 @@ class RawBlockL2Adapter(L2AdapterInterface):
         for key, spec in zip(keys, specs, strict=False):
             if spec.encoded not in stored_encoded:
                 continue
+            stored_encoded.discard(spec.encoded)
             stored_keys.append(key)
             stored_sizes.append(slot_bytes)
         return all(put_result.results), stored_keys, stored_sizes
@@ -1386,6 +1392,8 @@ class RawBlockL2Adapter(L2AdapterInterface):
             bytes_transferred = sum(stored_sizes)
         except Exception as e:
             logger.error("RawBlockL2Adapter store task %d failed: %s", task_id, e)
+        if stored_keys:
+            self._record_stored_bytes(stored_keys, stored_sizes)
         with self._lock:
             self._store_inflight_tasks -= 1
             self._completed_store_tasks[task_id] = L2StoreResult(
@@ -1394,7 +1402,7 @@ class RawBlockL2Adapter(L2AdapterInterface):
             event_fd = self._store_efd
         if stored_keys:
             try:
-                self._notify_keys_stored(stored_keys, stored_sizes)
+                self._publish_keys_stored(stored_keys, stored_sizes)
             except Exception as e:
                 logger.warning("RawBlockL2Adapter store notification failed: %s", e)
         self._signal_event_fd(event_fd)
