@@ -300,3 +300,20 @@ class TestRESPL2AdapterIntegration:
             assert adapter.get_load_event_fd() >= 0
         finally:
             adapter.close()
+
+    def test_large_interleaved_lookup(self) -> None:
+        """An uneven split across four workers must preserve every key's slot."""
+        # The first tile spans two pipeline windows. Its final key is a hit.
+        keys = [create_object_key(i) for i in range(4 * 4096 + 1)]
+        stored = keys[::256]
+        objs = [create_memory_obj(size=64) for _ in stored]
+        task = self.adapter.submit_store_task(stored, objs)
+        assert wait_for_event_fd(self.adapter.get_store_event_fd())
+        assert self.adapter.pop_completed_store_tasks()[task].is_successful()
+
+        lookup = self.adapter.submit_lookup_and_lock_task(keys, {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(self.adapter.get_lookup_and_lock_event_fd())
+        bitmap = self.adapter.query_lookup_and_lock_result(lookup)
+        assert bitmap is not None
+        assert bitmap.get_indices_list() == list(range(0, len(keys), 256))
+        self.adapter.submit_unlock(stored)

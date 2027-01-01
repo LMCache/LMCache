@@ -37,7 +37,7 @@ struct WorkerConn {
   std::string del_prefix;
 
   // reusable buffers for building headers (avoids repeated dynamic allocations)
-  std::string key_header_buf;
+  std::string key_header_buf;  // Also holds the current EXISTS pipeline.
   std::string size_header_buf;
 
   // pre-computed constants (for comparisons)
@@ -103,10 +103,16 @@ class RedisConnector : public ConnectorBase<WorkerConn> {
   void do_single_set(WorkerConn& conn, const std::string& key, const void* buf,
                      size_t len, size_t chunk_size) override;
   bool do_single_exists(WorkerConn& conn, const std::string& key) override;
+  void do_batch_exists(WorkerConn& conn, const Request& req) override;
   bool do_single_delete(WorkerConn& conn, const std::string& key) override;
   void shutdown_connections() override;
 
  private:
+  void ensure_connected(WorkerConn& conn);
+  void disconnect(WorkerConn& conn);
+  void pipeline_exists(WorkerConn& conn, const std::string* keys, size_t count,
+                       uint8_t* results);
+
   std::string host_;
   int port_;
   std::string username_;
