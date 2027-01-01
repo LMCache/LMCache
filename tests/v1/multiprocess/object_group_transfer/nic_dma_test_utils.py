@@ -202,6 +202,8 @@ class FakeLocalChannel(FakeTransport):
         # Per task: (kind, region, [(staging offset, L1 offset, size)]).
         self.tasks: list[tuple[str, int, list[tuple[int, int, int]]]] = []
         self._results: dict[int, bool] = {}
+        # Set to have query_status raise.
+        self.status_raises = False
 
     def get_local_transfer_channel_client(self) -> "FakeLocalChannel":
         return self
@@ -236,6 +238,8 @@ class FakeLocalChannel(FakeTransport):
     submit_write = partialmethod(_submit, "write")
 
     def query_status(self, task_id: int) -> TransferChannelTransferResult:
+        if self.status_raises:
+            raise OSError("transport error")
         with self._lock:
             if task_id not in self._results:
                 return TransferChannelTransferResult(finished=False)

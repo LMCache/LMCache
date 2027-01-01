@@ -214,8 +214,8 @@ class _Wave:
         steps: Each step with its slot view.
         reads: (read, objects), one per source.
         event: Recorded after its kernels; None if none were queued.
-        abandoned: A read outlived its lease and has not stopped, or the
-            wave failed on the watcher thread.
+        abandoned: A read outlived its lease and has not stopped, the wave
+            failed on the watcher thread, or it is a store that failed.
         retired: Its reads or kernels are in an unknown state: the half is
             never reused and the staging stays registered.
     """
@@ -659,6 +659,10 @@ class NicDmaContext(DMAContext):
         """Gather the step into a free half, write the half to the objects
         and wait for the write."""
         store = self._take_half()
+        # Until the gather ended, so close does not release the staging
+        # under its kernels.
+        gather = _Gather()
+        store.reads.append((gather, []))
         cache_context = self._cache_context
         try:
             view = _SlotView(self._slots, store.half * self._half_slots)
@@ -675,6 +679,7 @@ class NicDmaContext(DMAContext):
                 targets.append((memory_obj, region.data_ptr() - base))
             step.launch_kernels(view, step.block_ids)
             synchronize_stream(cache_context.device, cache_context.stream)
+            gather.ended = True
             # Under the lock, so close sees either no write or a started one.
             with self._lock:
                 if self._closed:
@@ -693,10 +698,13 @@ class NicDmaContext(DMAContext):
                 raise RuntimeError("Cannot write the staged chunks to their objects")
         except Exception:
             # The half is reused once the write stopped and the stream
-            # passed the gather kernels.
+            # passed the gather kernels; until then no retrieve waits for it.
+            gather.ended = True
+            store.abandoned = True
             self._retire(store)
             raise
-        self._free_half(store)
+        with self._lock:
+            self._free_half(store)
 
     def _take_half(self) -> _Wave:
         """Take a free staging half, waiting for a retrieve to leave one."""
@@ -711,7 +719,10 @@ class NicDmaContext(DMAContext):
                     store.half = self._halves.index(None)
                     self._halves[store.half] = store
                     return store
-            if time.monotonic() > deadline:
+                stuck = all(
+                    wave is not None and wave.abandoned for wave in self._halves
+                )
+            if stuck or time.monotonic() > deadline:
                 raise RuntimeError("No NIC staging half is free for a store")
             time.sleep(_STORE_POLL_S)
 
@@ -746,6 +757,7 @@ def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1Ma
 
     Raises:
         ValueError: If no local DRAM L1 has a registerable buffer.
+        NotImplementedError: If the existing channel has no local client.
     """
     for owner, info in l1_memory.items():
         memory_desc = info.memory_desc
@@ -757,6 +769,9 @@ def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1Ma
             initialize_transfer_channel_context(
                 "nixl", memory_desc, listen_url="", advertise_url=""
             )
+        # Fail at startup, not at the first transfer, on a channel that
+        # cannot target its own L1.
+        get_transfer_channel_context().get_local_transfer_channel_client()
         set_l1_region_transfers(
             owner,
             partial(_start_local, False),
@@ -764,6 +779,21 @@ def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1Ma
         )
         return owner
     raise ValueError("NIC DMA needs a local DRAM L1 with a registerable buffer")
+
+
+class _Gather:
+    """A store's gather, as a transfer that stops when the stream passed
+    its kernels or the store gave up."""
+
+    ended = False
+
+    def is_finished(self) -> bool:
+        """Return whether the gather ended."""
+        return self.ended
+
+    def succeeded(self) -> bool:
+        """Return whether the gather ended."""
+        return self.ended
 
 
 class _LocalTransfer:
@@ -779,6 +809,7 @@ class _LocalTransfer:
         self._task_id = task_id
         self._deadline = time.monotonic() + LOCAL_TRANSFER_TIMEOUT_S
         self._succeeded: bool | None = None
+        self._query_failed = False
         # A finished task can be queried only once: one poller at a time.
         self._lock = threading.Lock()
 
@@ -793,13 +824,29 @@ class _LocalTransfer:
                 # The client was closed, which released the transfer.
                 self._succeeded = False
                 return True
-            late = time.monotonic() > self._deadline
+            except Exception:
+                # Transport errors vary. The transfer may still run, so it
+                # is finished only if the transport can cancel it.
+                if not self._query_failed:
+                    self._query_failed = True
+                    logger.exception("Cannot query a local NIC transfer")
+                return self._cancel()
             if result.is_finished():
-                self._succeeded = not late and all(result.succeeded_mask)
-            elif late and self._client.cancel(self._task_id):
-                self._succeeded = False
-            return self._succeeded is not None
+                self._succeeded = all(result.succeeded_mask)
+                return True
+            return time.monotonic() > self._deadline and self._cancel()
 
     def succeeded(self) -> bool:
         """Return whether every byte arrived; only meaningful once finished."""
         return self._succeeded is True
+
+    def _cancel(self) -> bool:
+        """Cancel the transfer; return whether the transport stopped it."""
+        try:
+            cancelled = self._client.cancel(self._task_id)
+        except Exception:
+            # Polled again; the failed query was logged.
+            return False
+        if cancelled:
+            self._succeeded = False
+        return cancelled

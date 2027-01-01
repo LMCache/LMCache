@@ -185,7 +185,7 @@ def build_dma_contexts(
             built is closed.
     """
     engines = {TransferEngine.GPU_DMA} | {
-        _l1_engine_choices.get(owner, ENGINE_BY_MEMORY_TAGS[tags])
+        _l1_engine_choices.get(owner) or ENGINE_BY_MEMORY_TAGS[tags]
         for owner, tags in l1_memory_tags.items()
         if owner in _l1_engine_choices or tags in ENGINE_BY_MEMORY_TAGS
     }
@@ -216,6 +216,8 @@ def use_nic_dma_for_dram_l1(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> No
 
     Raises:
         ValueError: If no local DRAM L1 has a registerable buffer.
+        NotImplementedError: If the existing transfer channel cannot
+            target its own L1.
         RuntimeError: If nixl is not available.
     """
     owner = open_local_l1_channel(l1_memory)

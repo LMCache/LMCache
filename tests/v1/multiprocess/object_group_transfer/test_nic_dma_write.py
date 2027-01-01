@@ -95,6 +95,7 @@ def local(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         on_worker=on_worker,
         store=store,
     )
+    channel.status_raises = False
     for task_id in range(len(channel.tasks)):
         channel.finish(task_id, False)
     for event in events:
@@ -131,23 +132,38 @@ def test_a_failed_write_raises(local) -> None:
     assert not obj.raw_data.any()
 
 
-def test_a_write_that_does_not_stop_is_unconfirmed_and_keeps_its_half(
-    local, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("status_raises", [False, True])
+def test_a_write_not_known_to_have_stopped_is_unconfirmed_and_keeps_its_half(
+    local, monkeypatch: pytest.MonkeyPatch, status_raises: bool
 ) -> None:
-    """The next store takes the other half: the write can still read the
-    first."""
+    """Also when the transport cannot say: the write may still run. The next
+    store takes the other half. With both halves held this way a store fails
+    at once and a retrieve is reported failed instead of waiting."""
     monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
     monkeypatch.setattr(nic_dma, "_STORE_WAIT_S", 0.02)
-    done = local.store(local.channel.local_obj(0), 1)
-    with pytest.raises(UnconfirmedDMAError):
-        done.result(timeout=5)
-
-    done = local.store(local.channel.local_obj(1), 2)
+    local.channel.status_raises = status_raises
+    for chunk in (0, 1):
+        with pytest.raises(UnconfirmedDMAError):
+            local.store(local.channel.local_obj(chunk), 1).result(timeout=5)
     first, second = local.channel.wait_for_tasks(2)
     offsets = [local.channel.tasks[task][2][0][0] for task in (first, second)]
     assert abs(offsets[0] - offsets[1]) >= 2 * CHUNK_BYTES
-    local.channel.finish(second, True)
-    done.result(timeout=5)
+
+    monkeypatch.setattr(nic_dma, "_STORE_WAIT_S", 60)
+    with pytest.raises(RuntimeError):
+        local.store(local.channel.local_obj(2), 1).result(timeout=5)
+    done: list[DMAFlushResult] = []
+
+    def retrieve() -> None:
+        step = chunk_step([local.channel.local_obj(3)], local.log)
+        with retrieve_dma_contexts() as contexts:
+            run_step(_LOCAL_NIC, local.cache_context, step)
+            contexts.flush(DMAFlushResult.OK, done.append)
+
+    local.on_worker(retrieve).result(timeout=5)
+    wait_until(lambda: bool(done))
+    assert done == [DMAFlushResult.FAILED]
+    assert len(local.channel.tasks) == 2
 
 
 def test_a_store_whose_gather_fails_submits_no_write(local) -> None:
@@ -218,14 +234,18 @@ def test_the_first_registerable_local_dram_l1_gets_a_channel_without_a_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without P2P no channel exists: one is created for the L1. A shadow L1
-    and the later unfull-chunk L1 are passed over; with no such L1 the
-    choice is refused."""
+    and the later unfull-chunk L1 are passed over. With no such L1, or a
+    channel that has no local client, the choice is refused at startup."""
     created: list[tuple[Any, ...]] = []
 
-    def no_channel() -> None:
-        raise RuntimeError("not initialized")
+    channel = FakeLocalChannel([])
 
-    monkeypatch.setattr(nic_dma, "get_transfer_channel_context", no_channel)
+    def get_channel() -> FakeLocalChannel:
+        if not created:
+            raise RuntimeError("not initialized")
+        return channel
+
+    monkeypatch.setattr(nic_dma, "get_transfer_channel_context", get_channel)
     monkeypatch.setattr(
         nic_dma,
         "initialize_transfer_channel_context",
@@ -243,3 +263,11 @@ def test_the_first_registerable_local_dram_l1_gets_a_channel_without_a_server(
     assert created == [("nixl", l1.memory_desc, urls)]
     with pytest.raises(ValueError):
         use_nic_dma_for_dram_l1({SHADOW_L1: l1_memory[SHADOW_L1]})
+
+    def no_local_client() -> None:
+        raise NotImplementedError
+
+    monkeypatch.setattr(channel, "get_local_transfer_channel_client", no_local_client)
+    with pytest.raises(NotImplementedError):
+        use_nic_dma_for_dram_l1(l1_memory)
+    reset_l1_engine_choices()

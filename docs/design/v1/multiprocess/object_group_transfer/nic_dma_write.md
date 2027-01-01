@@ -46,7 +46,10 @@ retrieve's, grouped by `source`. A store step whose objects report
 | A gather kernel launch, or the stream wait | The store raises; nothing is written. The half is reused once the stream passed the queued kernels. |
 | The write | `RuntimeError`; the handler queues `abort_write`. |
 | The write does not stop within 35 s (it cancels itself earlier) | `UnconfirmedDMAError`; the reservations are kept and the half is reused only once the write stopped. |
-| No half frees up in 35 s | `RuntimeError`. |
+| The transport cannot report the write's state | The write is cancelled; if the transport does not confirm the cancel, as above: `UnconfirmedDMAError`. |
+| No half frees up in 35 s, or both halves are held by stores that failed | `RuntimeError`, in the second case at once. A retrieve is then reported failed and its blocks are recomputed. |
+
+`close` waits for a store's gather before it releases the staging.
 
 ## Local DRAM L1
 
@@ -75,6 +78,7 @@ The server talks to itself through its transfer channel:
   as the remote agent: no second agent, no handshake, no server.
 - `submit_write` takes `local_region`, like `submit_read`, so the source can be
   the GPU staging.
+- A channel without a local client (`mooncake`) is refused at server startup.
 - A context created with an empty `listen_url` starts no server. Without P2P the
   server creates such a context for the L1 at startup. With P2P its
   context, which registered the same L1, is used.
@@ -122,4 +126,9 @@ around them is:
 - The unfull-chunk L1 is not registered and uses host/GPU copies.
 - A store writes one step at a time and waits for each write; it neither batches
   steps into one write nor overlaps the next gather.
+  Each chunk costs a stream wait, a write and a blocking poll on the instance's
+  worker. Store throughput has not been compared with `GPU_DMA`; the 55 GiB/s
+  above is the raw transfer, measured outside the server.
+- Each cache context allocates and registers its own 512 MiB of GPU staging
+  (`NIC_STAGING_BYTES`), in addition to the `GPU_DMA` staging.
 - An L1 that grows lazily is registered whole, as P2P does.
