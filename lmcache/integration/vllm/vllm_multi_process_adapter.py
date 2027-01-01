@@ -1845,6 +1845,13 @@ class LMCacheMPWorkerAdapter:
             except Exception:
                 logger.warning("Failed to unregister discarded transfer context")
             try:
+                transfer_ctx.unlink_shm_segments()
+            except Exception:
+                logger.warning(
+                    "Failed to unlink SHM segments for discarded transfer context",
+                    exc_info=True,
+                )
+            try:
                 transfer_ctx.close()
             except Exception:
                 logger.exception("Failed to close discarded transfer context")
@@ -2635,6 +2642,35 @@ class LMCacheMPWorkerAdapter:
         # Force device sync here, compare to preemption, perf panelty is trivial
         torch_dev.synchronize()
 
+    def _unlink_cpu_kv_shm(self) -> None:
+        """Best-effort unlink of POSIX SHM backing registered CPU KV caches."""
+        if not self.kv_caches:
+            return
+        stack: list[object] = list(self.kv_caches.values())
+        has_cpu_tensor = False
+        while stack:
+            item = stack.pop()
+            if isinstance(item, (tuple, list)):
+                stack.extend(item)
+                continue
+            if isinstance(item, torch.Tensor) and item.device.type == "cpu":
+                has_cpu_tensor = True
+                break
+        if not has_cpu_tensor:
+            return
+        try:
+            # First Party
+            from lmcache.v1.platform.devices.cpu.shm import (
+                unlink_shm_segments_for_tensors,
+            )
+
+            unlink_shm_segments_for_tensors(self.kv_caches.values())
+        except Exception:
+            logger.warning(
+                "Failed to unlink CPU KV SHM segments during shutdown",
+                exc_info=True,
+            )
+
     def shutdown(self) -> None:
         """
         Shutdown the LMCache MP worker adapter.
@@ -2661,6 +2697,15 @@ class LMCacheMPWorkerAdapter:
                     "Proceeding with shutdown.",
                     exc,
                 )
+            try:
+                self.transfer_ctx.unlink_shm_segments()
+            except Exception:
+                logger.warning(
+                    "Failed to unlink SHM segments during shutdown",
+                    exc_info=True,
+                )
+
+        self._unlink_cpu_kv_shm()
 
         if self.dispatcher is not None:
             dispatch(self.dispatcher, "shutdown")

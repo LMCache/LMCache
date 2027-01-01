@@ -2792,3 +2792,122 @@ def test_scheduler_shutdown_waits_for_callback_before_heartbeat_and_client_close
     assert not sender.is_alive() and not shutdown.is_alive()
     assert FakeHeartbeatThread.instances[0].stop_requested
     client.close.assert_called()
+
+
+def _register_cpu_lmcache_driven(
+    monkeypatch: pytest.MonkeyPatch,
+    req_client: MagicMock,
+) -> tuple[LMCacheMPWorkerAdapter, dict[str, torch.Tensor], str, int]:
+    """Build a worker adapter registered with a real CPU SHM-backed context."""
+    # First Party
+    from lmcache.v1.client import worker_transfer
+    from lmcache.v1.platform.kv_wrap import wrap_kv_caches
+
+    monkeypatch.setattr(worker_transfer, "wrap_kv_caches", wrap_kv_caches)
+    adapter = _make_worker_adapter(
+        extra_config={"lmcache.mp.mp_transfer_mode": "lmcache_driven"}
+    )
+    kv_caches = {"layer.0": torch.arange(16, dtype=torch.float32)}
+    adapter.register_kv_caches(kv_caches)
+    wrappers = req_client.register_kv_cache.call_args.args[1]
+    assert len(wrappers) == 1
+    return adapter, kv_caches, wrappers[0].shm_name, wrappers[0].nbytes
+
+
+@pytest.mark.parametrize("unregister_error", [None, TimeoutError("down")])
+def test_shutdown_unlinks_cpu_shm_segments_while_tensors_live(
+    fake_adapter: tuple[LMCacheMPWorkerAdapter, MagicMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+    unregister_error: Exception | None,
+) -> None:
+    """shutdown() unlinks CPU SHM even if unregister fails or caller holds tensors."""
+    # First Party
+    from lmcache.v1.platform.posix_shm import shm_map_readwrite, shm_unlink
+
+    _adapter, req_client, _future = fake_adapter
+    adapter, kv_caches, shm_name, nbytes = _register_cpu_lmcache_driven(
+        monkeypatch, req_client
+    )
+    try:
+        if unregister_error is not None:
+            req_client.unregister_kv_cache.side_effect = unregister_error
+        adapter.shutdown()
+        with pytest.raises(OSError):
+            shm_map_readwrite(shm_name, nbytes)
+        assert torch.equal(kv_caches["layer.0"], torch.arange(16, dtype=torch.float32))
+    finally:
+        shm_unlink(shm_name)
+
+
+def test_unregister_kv_caches_keeps_cpu_shm_until_shutdown(
+    fake_adapter: tuple[LMCacheMPWorkerAdapter, MagicMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sleep-mode unregister keeps CPU SHM for restore; shutdown unlinks it."""
+    # First Party
+    from lmcache.v1.platform.posix_shm import (
+        shm_map_readwrite,
+        shm_munmap,
+        shm_unlink,
+    )
+
+    _adapter, req_client, _future = fake_adapter
+    adapter, kv_caches, shm_name, nbytes = _register_cpu_lmcache_driven(
+        monkeypatch, req_client
+    )
+    try:
+        adapter.unregister_kv_caches()
+        addr = shm_map_readwrite(shm_name, nbytes)
+        shm_munmap(addr, nbytes)
+
+        adapter.restore_kv_caches()
+        addr = shm_map_readwrite(shm_name, nbytes)
+        shm_munmap(addr, nbytes)
+
+        adapter.unregister_kv_caches()
+        assert adapter.transfer_ctx is None
+        adapter.shutdown()
+        with pytest.raises(OSError):
+            shm_map_readwrite(shm_name, nbytes)
+        assert torch.equal(kv_caches["layer.0"], torch.arange(16, dtype=torch.float32))
+    finally:
+        shm_unlink(shm_name)
+
+
+def test_recover_after_shutdown_unlinks_discarded_ctx_shm(
+    fake_adapter: tuple[LMCacheMPWorkerAdapter, MagicMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discarded recovery registration unlinks SHM after unregister and before close."""
+    adapter, _send_mock, _ = fake_adapter
+    contexts = _patch_transfer_context_factory(monkeypatch)
+    call_order: list[str] = []
+
+    fake_tensor = MagicMock()
+    fake_tensor.device.type = "cuda"
+    adapter.register_kv_caches({"layer.0": fake_tensor})
+    adapter.submit_store_request("req-1", _op([[0]]), MagicMock())
+    heartbeat = FakeHeartbeatThread.instances[0]
+
+    def _create_discarded_ctx(
+        kv_caches: dict[str, torch.Tensor],
+        *,
+        instance_id: int,
+        req_client: RequestClient,
+        mode: str,
+        fd_channel_path: str,
+        worker_set_id: str | None,
+    ) -> MagicMock:
+        del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        ctx = MagicMock(name="discarded_ctx")
+        ctx.register.side_effect = lambda *a, **kw: adapter.shutdown()
+        ctx.unregister.side_effect = lambda: (call_order.append("unregister"), None)[1]
+        ctx.unlink_shm_segments.side_effect = lambda: call_order.append("unlink")
+        ctx.close.side_effect = lambda: call_order.append("close")
+        contexts.append(ctx)
+        return ctx
+
+    monkeypatch.setattr(adapter_mod, "create_transfer_context", _create_discarded_ctx)
+    assert heartbeat.recover_callback is not None
+    assert heartbeat.recover_callback() is False
+    assert call_order == ["unregister", "unlink", "close"]

@@ -15,6 +15,7 @@ any if/elif chain.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Iterable
 from typing import ClassVar
 import ctypes
 import itertools
@@ -50,6 +51,8 @@ __all__ = [
     "shm_map_readwrite",
     "shm_munmap",
     "shm_unlink",
+    "unlink_shm_segment",
+    "unlink_shm_segments_for_tensors",
 ]
 
 # ---------------------------------------------------------------------------
@@ -193,29 +196,34 @@ class CpuShmTensorWrapper(DeviceIPCWrapper):
         if self.nbytes == 0:
             return torch.empty(self.shape, dtype=self.dtype)
         addr = shm_map_readwrite(self.shm_name, self.nbytes)
-        # ``torch.frombuffer`` requires a writable buffer; build one
-        # via ctypes so the resulting torch tensor shares storage
-        # with the SHM mapping (zero copy across processes).
-        buf_type = ctypes.c_uint8 * self.nbytes
-        buf = buf_type.from_address(addr)
-        flat = torch.frombuffer(buf, dtype=torch.uint8)
-        # Truncate to a multiple of the element size before the typed
-        # view: a whole-storage segment is not guaranteed to divide
-        # evenly by this view's dtype width.
-        itemsize = self.dtype.itemsize
-        typed = flat[: self.nbytes - (self.nbytes % itemsize)].view(self.dtype)
-        out = torch.as_strided(typed, self.shape, self.stride, self.storage_offset)
-        # Pin the mmap to the *storage*, not the outer tensor: views
-        # (reshape / slicing) create new tensor objects that share the
-        # storage but do not inherit Python attributes, so a finalizer
-        # attached to ``out`` would munmap as soon as ``out`` is GC'd
-        # even when a view is still reading the SHM segment.
-        # ``UntypedStorage`` is shared across views, so finalizing on it
-        # only fires once every view is also dropped.
-        storage = out.untyped_storage()
-        _CPU_SHM_KEEP_ALIVE[id(storage)] = flat
-        weakref.finalize(storage, _release_shm_segment, id(storage), addr, self.nbytes)
-        return out
+        try:
+            # ``torch.frombuffer`` requires a writable buffer; build one
+            # via ctypes so the resulting torch tensor shares storage
+            # with the SHM mapping (zero copy across processes). The
+            # storage deleter keeps ``buf`` alive until the storage dies.
+            buf_type = ctypes.c_uint8 * self.nbytes
+            buf = buf_type.from_address(addr)
+            flat = torch.frombuffer(buf, dtype=torch.uint8)
+            # Truncate to a multiple of the element size before the typed
+            # view: a whole-storage segment is not guaranteed to divide
+            # evenly by this view's dtype width.
+            itemsize = self.dtype.itemsize
+            typed = flat[: self.nbytes - (self.nbytes % itemsize)].view(self.dtype)
+            out = torch.as_strided(typed, self.shape, self.stride, self.storage_offset)
+            # Pin the mmap to the *storage*, not the outer tensor: views
+            # (reshape / slicing) create new tensor objects that share the
+            # storage but do not inherit Python attributes, so a finalizer
+            # attached to ``out`` would munmap as soon as ``out`` is GC'd
+            # even when a view is still reading the SHM segment.
+            # ``UntypedStorage`` is shared across views (PyTorch preserves
+            # the Python wrapper for the lifetime of the C++ StorageImpl),
+            # so finalizing on it only fires once every view is also dropped.
+            storage = out.untyped_storage()
+            weakref.finalize(storage, shm_munmap, addr, self.nbytes)
+            return out
+        except BaseException:
+            shm_munmap(addr, self.nbytes)
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -249,23 +257,52 @@ _CPU_SHM_LOCK = threading.Lock()
 _CPU_SHM_COUNTER = itertools.count()
 
 
-# Process-level registry that pins the base ``flat`` buffer of every live
-# ``to_tensor()`` mmap until its storage is finalized. Keyed by ``id(storage)``,
-# which is stable across views because PyTorch caches the storage Python
-# wrapper (so reshape / slicing returns the same ``UntypedStorage`` object).
-_CPU_SHM_KEEP_ALIVE: dict[int, torch.Tensor] = {}
+def unlink_shm_segment(shm_name: str) -> None:
+    """Unlink a POSIX SHM segment and drop its entries from the registry.
 
-
-def _release_shm_segment(storage_id: int, addr: int, nbytes: int) -> None:
-    """Drop the pinned base buffer and ``munmap`` the mapping.
-
-    Invoked by ``weakref.finalize`` on the tensor's ``UntypedStorage`` once
-    every view of the mapping is gone, so views (e.g. ``reshape`` returning
-    a new tensor without ``_lmcache_shm_buf``) cannot trigger a premature
-    unmap that would turn into a use-after-free in the next read.
+    Safe to call while tensors backed by the segment are still mapped in this
+    process: POSIX ``shm_unlink`` removes only the ``/dev/shm`` name while
+    existing mappings stay valid until unmapped or the process exits.
     """
-    _CPU_SHM_KEEP_ALIVE.pop(storage_id, None)
-    shm_munmap(addr, nbytes)
+    if not shm_name:
+        return
+    with _CPU_SHM_LOCK:
+        stale_keys = [
+            sid for sid, rec in _CPU_SHM_SEGMENTS.items() if rec[2] == shm_name
+        ]
+        for sid in stale_keys:
+            _CPU_SHM_SEGMENTS.pop(sid, None)
+    shm_unlink(shm_name)
+
+
+def unlink_shm_segments_for_tensors(tensors: Iterable[object]) -> None:
+    """Unlink POSIX SHM segments backing any migrated CPU tensors in ``tensors``.
+
+    Walks nested ``tuple``/``list`` plane sequences while ignoring ``str``,
+    ``bytes``, and non-tensor objects. Only segments whose live
+    ``UntypedStorage`` weakref matches the tensor's storage are unlinked.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    stack: list[object] = list(tensors)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (tuple, list)):
+            stack.extend(item)
+            continue
+        if not isinstance(item, torch.Tensor) or item.device.type != "cpu":
+            continue
+        storage = item.untyped_storage()
+        with _CPU_SHM_LOCK:
+            rec = _CPU_SHM_SEGMENTS.get(id(storage))
+            if rec is None or rec[1]() is not storage:
+                continue
+            shm_name = rec[2]
+        if shm_name and shm_name not in seen:
+            seen.add(shm_name)
+            names.append(shm_name)
+    for shm_name in names:
+        unlink_shm_segment(shm_name)
 
 
 def _cleanup_shm_segment(

@@ -159,14 +159,24 @@ def test_to_tensor_view_carries_munmap_finalizer():
     import gc
     import weakref
 
+    # First Party
+    from lmcache.v1.platform import posix_shm
+
     src = torch.zeros((2, 2), dtype=torch.float32)
     w = migrate_to_shm_and_wrap(src)
     try:
+        before = set(posix_shm._ADDR_TO_MMAP)
         view = w.to_tensor()
+        added = set(posix_shm._ADDR_TO_MMAP) - before
+        assert len(added) == 1
+        mapped_addr = next(iter(added))
         ref = weakref.ref(view)
+        storage_ref = weakref.ref(view.untyped_storage())
         del view
         gc.collect()
         assert ref() is None
+        assert storage_ref() is None
+        assert mapped_addr not in posix_shm._ADDR_TO_MMAP
     finally:
         del src
         gc.collect()
@@ -186,11 +196,18 @@ def test_to_tensor_view_survives_reshape_after_original_is_gced():
     # Standard
     import gc
 
+    # First Party
+    from lmcache.v1.platform import posix_shm
+
     NB, NH, BS, HS = 8, 4, 16, 8
     src = torch.zeros((NB, NH, BS, 2 * HS), dtype=torch.bfloat16)
     w = migrate_to_shm_and_wrap(src)
     try:
+        before = set(posix_shm._ADDR_TO_MMAP)
         unwrapped = [w.to_tensor()]
+        added = set(posix_shm._ADDR_TO_MMAP) - before
+        assert len(added) == 1
+        mapped_addr = next(iter(added))
         normalized = [
             layer.reshape(*layer.shape[:3], 2, layer.shape[3] // 2)
             for layer in unwrapped
@@ -199,6 +216,7 @@ def test_to_tensor_view_survives_reshape_after_original_is_gced():
         # reshape view keeps the storage alive now.
         del unwrapped
         gc.collect()
+        assert mapped_addr in posix_shm._ADDR_TO_MMAP
 
         # These ops would segfault before the fix because the SHM mapping
         # had been munmap-ed when the 4D tensor's finalizer ran.
@@ -208,6 +226,10 @@ def test_to_tensor_view_survives_reshape_after_original_is_gced():
         # The SHM segment is freshly mmap'd zeros; just make sure the
         # bytes are addressable end-to-end so the kernel does not fault.
         assert gathered.float().abs().sum().item() == 0.0
+
+        del normalized, gathered
+        gc.collect()
+        assert mapped_addr not in posix_shm._ADDR_TO_MMAP
     finally:
         del src
         gc.collect()
@@ -413,3 +435,136 @@ def test_cpu_shm_wire_preserves_shared_storage() -> None:
     torch.testing.assert_close(view, tensor)
     view[0, 0] = 42
     assert tensor[0, 0].item() == 42
+
+
+def test_cpu_cache_context_teardown_unmaps_shm_segments() -> None:
+    """Dropping a closed ``CPUCacheContext`` unmaps every server SHM mapping."""
+    # Standard
+    import gc
+    import weakref
+
+    # First Party
+    from lmcache.v1.platform import posix_shm
+    from lmcache.v1.platform.devices.cpu.cache_context import CPUCacheContext
+
+    base = torch.zeros(2 * 4 * 2 * 16 * 8, dtype=torch.bfloat16)
+    layer0 = base[: 4 * 2 * 16 * 8].view(4, 2, 16, 8)
+    layer1 = base[4 * 2 * 16 * 8 :].view(4, 2, 16, 8)
+    w0 = migrate_to_shm_and_wrap(layer0)
+    w1 = migrate_to_shm_and_wrap(layer1)
+    shm_name = w0.shm_name
+    try:
+        before = set(posix_shm._ADDR_TO_MMAP)
+        rw0 = CpuShmTensorWrapper.from_wire(w0.to_wire())
+        rw1 = CpuShmTensorWrapper.from_wire(w1.to_wire())
+        ctx = CPUCacheContext([rw0, rw1], lmcache_tokens_per_chunk=16)
+        ctx_ref = weakref.ref(ctx)
+        storage_refs = [weakref.ref(t.untyped_storage()) for t in ctx.kv_caches_]
+        server_addrs = set(posix_shm._ADDR_TO_MMAP) - before
+        assert len(server_addrs) == 2
+
+        proc_maps = "/proc/self/maps"
+        maps_before_close = None
+        if os.path.exists(proc_maps):
+            with open(proc_maps) as f:
+                maps_before_close = sum(1 for line in f if shm_name in line)
+            assert maps_before_close >= 3
+
+        ctx.close()
+        del ctx, rw0, rw1
+        gc.collect()
+
+        assert ctx_ref() is None
+        assert all(ref() is None for ref in storage_refs)
+        assert not (server_addrs & set(posix_shm._ADDR_TO_MMAP))
+        if maps_before_close is not None:
+            with open(proc_maps) as f:
+                maps_after_close = sum(1 for line in f if shm_name in line)
+            assert maps_after_close == maps_before_close - 2
+    finally:
+        del base, layer0, layer1, w0, w1
+        gc.collect()
+        shm_unlink(shm_name)
+
+
+def test_to_tensor_unmaps_on_view_construction_error() -> None:
+    """A malformed descriptor that fails during view build must not leak mmap."""
+    # First Party
+    from lmcache.v1.platform import posix_shm
+
+    src = torch.zeros((4,), dtype=torch.float32)
+    w = migrate_to_shm_and_wrap(src)
+    try:
+        bad = CpuShmTensorWrapper.from_wire(w.to_wire())
+        # Force ``torch.as_strided`` to fail after ``shm_map_readwrite`` succeeds.
+        bad.shape = (1000,)
+        bad.stride = (1,)
+        before = set(posix_shm._ADDR_TO_MMAP)
+        with pytest.raises(RuntimeError):
+            bad.to_tensor()
+        assert set(posix_shm._ADDR_TO_MMAP) == before
+    finally:
+        del src
+        shm_unlink(w.shm_name)
+
+
+def test_unlink_shm_segment_removes_name_keeps_mapping_and_evicts_registry() -> None:
+    """Unlinking drops ``/dev/shm`` name and registry entry while tensor stays live."""
+    # First Party
+    from lmcache.v1.platform.devices.cpu.shm import (
+        shm_map_readwrite,
+        unlink_shm_segment,
+    )
+
+    src = torch.arange(16, dtype=torch.float32)
+    w1 = migrate_to_shm_and_wrap(src)
+    old_name = w1.shm_name
+    try:
+        unlink_shm_segment(old_name)
+        with pytest.raises(OSError):
+            shm_map_readwrite(old_name, w1.nbytes)
+
+        # Existing mapping remains readable and writable in this process.
+        src.add_(1.0)
+        assert torch.equal(src, torch.arange(1, 17, dtype=torch.float32))
+
+        # Re-wrapping must allocate a fresh segment instead of reusing old_name.
+        w2 = migrate_to_shm_and_wrap(src)
+        try:
+            assert w2.shm_name != old_name
+        finally:
+            shm_unlink(w2.shm_name)
+    finally:
+        shm_unlink(old_name)
+
+
+def test_unlink_shm_segments_for_tensors_handles_mixed_and_nested() -> None:
+    """Helper unlinks migrated CPU tensors in flat or nested sequences safely."""
+    # First Party
+    from lmcache.v1.platform.devices.cpu.shm import (
+        shm_map_readwrite,
+        unlink_shm_segments_for_tensors,
+    )
+
+    t_direct = torch.zeros((4,), dtype=torch.float32)
+    t_nested_a = torch.zeros((4,), dtype=torch.float32)
+    t_nested_b = torch.zeros((4,), dtype=torch.float32)
+    t_plain = torch.zeros((4,), dtype=torch.float32)
+    w_direct = migrate_to_shm_and_wrap(t_direct)
+    w_nested_a = migrate_to_shm_and_wrap(t_nested_a)
+    w_nested_b = migrate_to_shm_and_wrap(t_nested_b)
+    try:
+        unlink_shm_segments_for_tensors(
+            [
+                t_direct,
+                (t_nested_a, [t_nested_b, "ignored", b"bytes", object()]),
+                t_plain,
+                None,
+            ]
+        )
+        for w in (w_direct, w_nested_a, w_nested_b):
+            with pytest.raises(OSError):
+                shm_map_readwrite(w.shm_name, w.nbytes)
+    finally:
+        for w in (w_direct, w_nested_a, w_nested_b):
+            shm_unlink(w.shm_name)
