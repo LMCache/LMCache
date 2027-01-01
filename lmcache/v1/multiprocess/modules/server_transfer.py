@@ -630,10 +630,22 @@ class ShmTransferStrategy(TransferStrategy):
     ) -> bool:
         """Finalize SHM store write locks or use the safe inline fallback.
 
+        An inline payload did not write into the SHM slots, so drop any SHM
+        reservations made by the matching prepare before the fallback tries
+        to reserve the same keys under the same writer tag.
+
         Returns:
-            ``True`` when pending SHM reservation is committed successfully.
+            ``True`` when the SHM reservation is committed, or when the inline
+            fallback stores successfully.
         """
         if cpu_data != b"":
+            transfer_key = self._transfer_key_factory(key, instance_id)
+            with self._pending_lock:
+                pending = self._pending_writes.pop(transfer_key, None)
+            if pending:
+                self._storage_manager.abort_write(
+                    list(pending.keys()), l1_owners=pending
+                )
             return self._fallback_strategy.commit_store(
                 key=key,
                 instance_id=instance_id,

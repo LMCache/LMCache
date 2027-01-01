@@ -1642,3 +1642,97 @@ def test_strategies_report_windowed_retrieve_chunk_positions(transport) -> None:
     else:
         assert response.context["group_ids"] == [0, 0, 0, 1]
         assert response.context["chunk_indices"] == [0, 1, 2, 2]
+
+
+class _StagedShmStorageManager:
+    """Storage manager double with exclusive, tag-agnostic reservations.
+
+    A key keeps its staging object until it is committed or aborted, so a
+    second reserve of the same key returns no object. That is the behavior
+    the real StorageManager exposes to a same-tag writer.
+    """
+
+    def __init__(self, shapes: dict[int, tuple[int, ...]]) -> None:
+        self._shapes = shapes
+        self.staged: dict[ObjectKey, _FakeShmMemoryObj] = {}
+        self.objs: dict[ObjectKey, _FakeShmMemoryObj] = {}
+        self.aborted: list[ObjectKey] = []
+
+    def reserve_write(self, obj_keys, _layout):
+        reserved = {}
+        for obj_key in obj_keys:
+            if obj_key in self.staged or obj_key in self.objs:
+                continue
+            obj = _FakeShmMemoryObj(self._shapes[obj_key.object_group_id])
+            self.staged[obj_key] = obj
+            reserved[obj_key] = obj
+        return reserved, {key: key.object_group_id for key in reserved}
+
+    def finish_write(self, keys, l1_owners):
+        for key in keys:
+            self.objs[key] = self.staged.pop(key)
+
+    def abort_write(self, keys, l1_owners):
+        for key in keys:
+            self.aborted.append(key)
+            self.staged.pop(key, None)
+
+
+def test_shm_inline_fallback_abandons_prepared_reservations_before_writing() -> None:
+    """An inline commit after SHM prepare must not lose the store: the old
+    SHM reservations are aborted before the fallback reserves the keys again."""
+    sm = _StagedShmStorageManager(_SHAPES)
+    pending: dict = {}
+    strategy = ShmTransferStrategy(
+        storage_manager=sm,  # type: ignore[arg-type]
+        pending_writes=pending,
+        pending_reads={},
+        pending_lock=threading.Lock(),
+        transfer_key_factory=lambda key, iid: (
+            iid,
+            key,
+            tuple(get_request_tags(key.request_configs).items()),
+        ),
+        fallback_strategy=InlineTransferStrategy(sm),  # type: ignore[arg-type]
+    )
+    prepared = strategy.prepare_store(
+        key=_KEY,
+        instance_id=7,
+        context=_group_metadata(),
+        resolve_obj_keys=lambda _key, _hasher: _GROUP_KEYS[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
+        group_keys=_GROUP_KEYS,
+    )
+    all_keys = set(_GROUP_KEYS[0]) | set(_GROUP_KEYS[1])
+    assert prepared.context["slots"]
+    assert set(sm.staged) == all_keys
+    assert pending
+
+    payload = encode_grouped_tensors(
+        [
+            (
+                [0, 1, 2],
+                [torch.full(_SHAPES[group], float(group + 1)) for _ in range(3)],
+            )
+            for group in (0, 1)
+        ]
+    )
+    assert strategy.commit_store(
+        key=_KEY,
+        instance_id=7,
+        cpu_data=payload,
+        context=_group_metadata(),
+        resolve_obj_keys=lambda _key, _hasher: _GROUP_KEYS[0],
+        token_hasher=_GROUP_TOKEN_HASHER,
+        group_keys=_GROUP_KEYS,
+    )
+
+    assert pending == {}
+    assert sm.staged == {}
+    assert set(sm.aborted) == all_keys
+    assert set(sm.objs) == all_keys
+    for group in (0, 1):
+        for key in _GROUP_KEYS[group]:
+            assert torch.equal(
+                sm.objs[key].tensor, torch.full(_SHAPES[group], float(group + 1))
+            )
