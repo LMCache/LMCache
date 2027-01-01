@@ -260,7 +260,9 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         # NOTE: fmts of all memory_objs should be the same
         fmt = memory_objs[0].meta.fmt
         if fmt == MemoryFormat.BINARY_BUFFER:
-            self.buffer_allocator.batched_free(memory_objs)
+            self.buffer_allocator.batched_free(
+                memory_objs, allocator_type, update_stats
+            )
         elif fmt in [
             MemoryFormat.KV_2LTD,
             MemoryFormat.KV_2TD,
@@ -270,7 +272,9 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             MemoryFormat.HS_TD,
         ]:
             with self.host_mem_lock:
-                self.pin_allocator.batched_free(memory_objs)
+                self.pin_allocator.batched_free(
+                    memory_objs, allocator_type, update_stats
+                )
         else:
             raise ValueError(f"Unsupported memory format: {fmt}")
 
