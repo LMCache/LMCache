@@ -156,7 +156,13 @@ The store path performs:
 2. Temporary CUDA staging when StorageManager provides CPU / pinned-memory
    `MemoryObj` tensors.
 3. Key compression:
-   * FP8 key path for `turboquant_k8v4`.
+   * FP8 key path for `turboquant_k8v4`. Keys are stored as FP8 E4M3 bytes
+     (range ±448) on every GPU. Triton only offers that format (`float8e4nv`)
+     on SM89+; older GPUs such as A100 get `float8e4b15`, which has the same
+     bit layout but tops out at 1.75. There the store kernel clamps keys to
+     ±448 and multiplies by `2**-8` before the cast, and the decode kernel
+     multiplies by `2**8`, so the stored bytes do not depend on which GPU
+     wrote them.
    * MSE / centroid low-bit key path for low-bit presets.
 4. Value uniform quantization.
 5. 3-bit or 4-bit bit-packing into a uint8 byte buffer.
