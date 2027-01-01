@@ -120,6 +120,13 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
       the adapter spec also carries an ``eviction`` block, e.g.
       ``{"eviction": {"eviction_policy": "LRU"}}``. Without one,
       files accumulate past the declared capacity.
+    - per_op_workers: optional per-lane worker counts, e.g.
+      ``{"delete": 2}``. Valid lane keys: lookup / retrieve / store /
+      delete; unlisted lanes share the num_workers pool. The lookup /
+      retrieve lanes only run on the legacy path (num_read_workers=0):
+      with a read pool the connector dispatches lookups and reads
+      directly to the pool, so configuring them is rejected rather
+      than spawning idle threads.
     """
 
     def __init__(
@@ -132,12 +139,16 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
         max_capacity_gb: float = 0,
         num_read_workers: int = DEFAULT_NUM_READ_WORKERS,
         read_max_bytes_in_flight: int = 0,
+        per_op_workers: Optional[dict[str, int]] = None,
     ):
         """Build the config; see the class docstring for each field.
 
         Raises:
             ValueError: If ``num_read_workers`` or
-                ``read_max_bytes_in_flight`` is not a non-negative integer.
+                ``read_max_bytes_in_flight`` is not a non-negative
+                integer, or if ``per_op_workers`` configures the
+                ``lookup`` / ``retrieve`` lanes while ``num_read_workers``
+                is positive (those lanes only run on the legacy path).
         """
         self.base_path = base_path
         self.num_workers = num_workers
@@ -151,12 +162,28 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
         self.read_max_bytes_in_flight = _validate_non_negative_int(
             "read_max_bytes_in_flight", read_max_bytes_in_flight
         )
+        self.per_op_workers = L2AdapterConfigBase._validate_per_op_workers(
+            per_op_workers
+        )
         if num_read_workers == 0 and read_max_bytes_in_flight > 0:
             logger.warning(
                 "fs_native: read_max_bytes_in_flight=%d is ignored because "
                 "num_read_workers=0 selects the legacy read path.",
                 read_max_bytes_in_flight,
             )
+        if self.per_op_workers and self.num_read_workers > 0:
+            inactive_lanes = sorted(
+                {"lookup", "retrieve"}.intersection(self.per_op_workers)
+            )
+            if inactive_lanes:
+                raise ValueError(
+                    "fs_native: per_op_workers lanes "
+                    f"{inactive_lanes} would only spawn idle threads "
+                    f"while the read pool serves lookups and reads "
+                    f"(num_read_workers={self.num_read_workers}). "
+                    "Set num_read_workers=0 (legacy path) to use "
+                    "per-op lookup/retrieve lanes, or drop those keys."
+                )
 
     @classmethod
     def from_dict(cls, d: dict) -> "FSNativeL2AdapterConfig":
@@ -195,6 +222,8 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
                 base_path,
             )
 
+        per_op_workers = L2AdapterConfigBase._parse_per_op_workers_from_dict(d)
+
         return cls(
             base_path=base_path,
             num_workers=num_workers,
@@ -204,6 +233,7 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             max_capacity_gb=float(max_capacity_gb),
             num_read_workers=d.get("num_read_workers", DEFAULT_NUM_READ_WORKERS),
             read_max_bytes_in_flight=d.get("read_max_bytes_in_flight", 0),
+            per_op_workers=per_op_workers,
         )
 
     def get_borrowed_l1_memory_tags(self) -> tuple[MemoryTags, ...]:
@@ -253,7 +283,15 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             "- max_capacity_gb (float): declared L2 capacity in GB "
             "for usage accounting (default 0 = disabled). Does not "
             "bound disk usage by itself; add an 'eviction' block "
-            "to enforce it"
+            "to enforce it\n"
+            "- per_op_workers (dict[str, int]): optional per-lane "
+            'worker counts, e.g. {"delete": 2}. Valid lane keys: '
+            "lookup / retrieve / store / delete. Unlisted lanes share "
+            'the num_workers pool; configuring the "delete" lane '
+            "isolates eviction storms from the request serving path. "
+            "lookup / retrieve lanes require num_read_workers=0 "
+            "(legacy path): with a read pool they are rejected "
+            "instead of spawning idle threads."
         )
 
 
@@ -289,6 +327,7 @@ def _create_fs_native_l2_adapter(
         config.read_ahead_size or 0,
         config.num_read_workers,
         config.read_max_bytes_in_flight,
+        per_op_workers=config.per_op_workers,
     )
     if config.use_odirect and l1_memory_desc is not None:
         _warn_odirect_l1_misalignment(
@@ -298,13 +337,14 @@ def _create_fs_native_l2_adapter(
     logger.info(
         "Created FS native L2 adapter: %s (workers=%d, odirect=%s, "
         "read_ahead=%s, num_read_workers=%d, "
-        "read_max_bytes_in_flight=%d)",
+        "read_max_bytes_in_flight=%d, per_op_workers=%s)",
         config.base_path,
         config.num_workers,
         config.use_odirect,
         config.read_ahead_size,
         config.num_read_workers,
         effective_read_budget,
+        config.per_op_workers,
     )
     residency = MemoryResidency.REMOTE if config.shared else MemoryResidency.LOCAL
     memory_tags = MemoryTags(MemorySegment.STORAGE, residency)
