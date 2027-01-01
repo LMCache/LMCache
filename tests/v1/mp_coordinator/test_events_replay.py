@@ -507,3 +507,84 @@ def test_coordinator_target_does_not_register_a_server_without_a_port(tmp_path):
             return await _instances(client)
 
     assert asyncio.run(scenario()) == []
+
+
+def test_coordinator_target_restarts_heartbeats_after_404():
+    """When the coordinator forgets an instance (404) and a later ``start``
+    re-registers it, heartbeating must resume rather than leaving the dead
+    heartbeat task wedged in place."""
+    app = _app()
+    registry = app.state.ctx.views.get(InstanceRegistry)
+
+    async def scenario() -> tuple[float, float, list[str]]:
+        async with (
+            _client(app) as client,
+            CoordinatorTarget(
+                client, "http://coordinator", heartbeat_interval=0.02
+            ) as target,
+        ):
+            await target.start(EmitterIdentity("node-a", 1, "", 8000, 0))
+            # Simulate coordinator losing node-a (e.g., restart or eviction).
+            response = await client.delete("/instances/node-a")
+            assert response.status_code in (200, 204)
+            # Allow at least one heartbeat tick to receive 404 and stop.
+            await asyncio.sleep(0.08)
+
+            await target.start(EmitterIdentity("node-a", 2, "", 8000, 0))
+            first = registry.get("node-a").last_heartbeat_time
+            await asyncio.sleep(0.1)
+            second = registry.get("node-a").last_heartbeat_time
+            expired = registry.stale(timeout=0.05)
+            return first, second, expired
+
+    first, second, expired = asyncio.run(scenario())
+
+    assert second > first
+    assert expired == []
+
+
+def test_coordinator_target_cancels_stale_heartbeat_on_restart():
+    """A second ``start`` for the same instance cancels any prior heartbeat
+    task before starting the replacement so an in-flight heartbeat from the
+    old incarnation cannot interfere with the new registration."""
+
+    async def scenario() -> tuple[int, int]:
+        registrations = 0
+        heartbeats = 0
+        first_heartbeat_started = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal registrations, heartbeats
+            if request.url.path == "/instances" and request.method == "POST":
+                registrations += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "instance_id": "node-a",
+                        "re_registered": registrations > 1,
+                    },
+                )
+            if request.url.path.endswith("/heartbeat") and request.method == "PUT":
+                heartbeats += 1
+                if registrations == 1:
+                    first_heartbeat_started.set()
+                    await asyncio.sleep(10.0)
+                return httpx.Response(200)
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        async with (
+            httpx.AsyncClient(transport=transport, base_url="http://c") as client,
+            CoordinatorTarget(client, "http://c", heartbeat_interval=0.01) as target,
+        ):
+            await target.start(EmitterIdentity("node-a", 1, "", 8000, 0))
+            await asyncio.wait_for(first_heartbeat_started.wait(), timeout=1.0)
+            # Re-register while the first incarnation's heartbeat is in flight.
+            await target.start(EmitterIdentity("node-a", 2, "", 8000, 0))
+            await asyncio.sleep(0.06)
+            return registrations, heartbeats
+
+    registrations, heartbeats = asyncio.run(scenario())
+
+    assert registrations == 2
+    assert heartbeats >= 2
