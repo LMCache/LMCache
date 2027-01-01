@@ -35,8 +35,25 @@ The ``BUILD_MOONCAKE`` environment variable controls compilation:
   backward compatibility.  If ``MOONCAKE_INCLUDE_DIR`` is also unset,
   the extension is skipped.
 
-If the Mooncake headers are not installed in the system include path
-(e.g., ``/usr/local/include``), you must point to them explicitly:
+For a shared SDK built with CMake, point ``MOONCAKE_LIB_DIR`` at the directory
+containing ``libmooncake_store.so`` in that build tree:
+
+.. code-block:: bash
+
+    BUILD_MOONCAKE=1 \
+    MOONCAKE_LIB_DIR=/path/to/mooncake/build/mooncake-store/src \
+    python -m pip install -e . --no-build-isolation --verbose
+
+LMCache finds ``compile_commands.json`` beside ``CMakeCache.txt`` in the library
+directory or an ancestor. It reads the ``real_client.cpp`` compile context to
+reuse that SDK's include directories and ``-D``/``-U`` definitions. No command
+from the database is executed. SDK export definitions ending in ``_EXPORTS``
+are excluded because LMCache is a consumer of the SDK. Conflicting contexts
+fail the build with the metadata filename instead of selecting an arbitrary ABI.
+Configure the SDK with ``-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`` if needed.
+
+For an installed SDK without CMake compilation metadata, retain the explicit
+header and library paths:
 
 .. code-block:: bash
 
@@ -58,12 +75,12 @@ list:
     MOONCAKE_LIB_DIR="/path/to/mooncake/lib;/path/to/dependency/lib" \
     python -m pip install -e . --no-build-isolation --verbose
 
-For a source-built SDK, inspect its ``compile_commands.json`` entry for
-``real_client.cpp`` to identify the include directories and compiler definitions
-used by that build. Pass matching ``-D`` definitions through ``CPPFLAGS`` when
-building LMCache: options such as ``WITH_METRICS`` and ``USE_URING`` can affect
-types exposed by the SDK headers. Do not reuse a flag list from a different SDK
-build.
+Without metadata, inspect the SDK's build configuration and pass matching
+``-D`` definitions through ``CPPFLAGS``. Options such as ``WITH_METRICS`` and
+``USE_URING`` can affect types exposed by the headers. The legacy build retains
+``-DYLT_ENABLE_IBV``; metadata-based builds use the SDK's setting instead.
+The SDK's own runtime dependencies must still be discoverable by the dynamic
+linker, particularly when installed in a custom prefix.
 
 **Troubleshooting extension loading:**
 
