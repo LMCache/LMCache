@@ -245,14 +245,16 @@ resident and evictable. Which locked cells are in the hit is the policy's
 decision: under `prefix` the fold, under `full` every locked cell, under
 `whole_chunk` the columns locked in every row.
 
-**Errors.** Any exception while advancing a request aborts it
+**Errors.** Any exception while starting or advancing a request aborts it
 (`_abort_request`): the three maps are walked to return L2 locks, delete
 staging buffers and release L1 read locks, an all-zero result is published,
-and the request is retired. An adapter may write a load's staging buffers
-until it reports the load or fails the query, so while other loads of the
-request are in flight all of this waits, and their results are discarded as
-they arrive. `stop()` releases every in-flight request without waiting.
-Outstanding lookup tasks are left to complete on their own.
+and the request is retired. An in-flight lookup can acquire L2 locks until it
+reports or fails the query, and an adapter may write a load's staging buffers
+until it reports the load or fails the query, so while any lookup or load of
+the request is in flight all of this waits; completed lookups are reaped and
+unlocked and completed loads are discarded as they arrive. `stop()` releases
+every in-flight request without waiting, leaving outstanding adapter tasks to
+complete on their own.
 
 ## Policy
 
