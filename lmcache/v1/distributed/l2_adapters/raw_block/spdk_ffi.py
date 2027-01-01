@@ -483,6 +483,7 @@ class SpdkIoEngineFFI:
             logger.debug(
                 "Submitted SPDK batched %s: count=%d, batch_id=%d",
                 op_name,
+                count,
                 batch_id.value,
             )
         return rc, batch_id.value
