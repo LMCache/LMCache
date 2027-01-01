@@ -202,6 +202,18 @@ def test_only_the_chosen_l1_uses_nic_dma_until_the_choice_is_reset(
     assert default.allocated == []
 
 
+def test_an_object_of_an_l1_without_region_transfers_is_not_stored(local) -> None:
+    """The context asks the object: the unfull-chunk L1 was not registered,
+    so nothing is gathered or written."""
+    other = local.channel.local_obj(1, owner=UNFULL_CHUNK_L1)
+    assert not other.can_write_many
+    with pytest.raises(NotImplementedError):
+        local.store(other, 3).result(timeout=5)
+    with pytest.raises(NotImplementedError):
+        other.read_many(0, [(other, 0)])
+    assert local.log == [] and local.channel.tasks == []
+
+
 def test_the_first_registerable_local_dram_l1_gets_a_channel_without_a_server(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

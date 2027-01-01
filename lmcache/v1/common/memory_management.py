@@ -4,7 +4,18 @@
 # Standard
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, List, NewType, Optional, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    List,
+    NewType,
+    Optional,
+    Protocol,
+    Self,
+    Sequence,
+    Tuple,
+    Union,
+)
 import abc
 
 # Third Party
@@ -26,6 +37,56 @@ process.
 It is defined here because ``MemoryObj`` carries it as its owner stamp; import
 it from ``lmcache.v1.distributed.api`` with the other storage types.
 """
+
+
+class PendingRead(Protocol):
+    """A transfer started between objects and a local device region."""
+
+    def is_finished(self) -> bool:
+        """Return whether the transfer stopped, successfully or not."""
+        ...
+
+    def succeeded(self) -> bool:
+        """Return whether the bytes arrived; only meaningful once finished."""
+        ...
+
+
+RegionTransfer = Callable[[int, Sequence[tuple[Any, int]]], PendingRead]
+"""(region_id, targets): start one transfer between a registered local
+device region and the (object, region offset) targets."""
+
+# Per L1: how its objects are read into and written from a device region.
+_l1_region_transfers: dict[L1ManagerId, tuple[RegionTransfer, RegionTransfer]] = {}
+
+
+def set_l1_region_transfers(
+    l1_manager_id: L1ManagerId, read_many: RegionTransfer, write_many: RegionTransfer
+) -> None:
+    """Give an L1's objects their read_many and write_many.
+
+    Args:
+        l1_manager_id: The L1 that owns the objects.
+        read_many: Reads objects of that L1 into a device region.
+        write_many: Writes objects of that L1 from a device region.
+    """
+    _l1_region_transfers[l1_manager_id] = (read_many, write_many)
+
+
+def clear_l1_region_transfers() -> None:
+    """Forget every L1's region transfers."""
+    _l1_region_transfers.clear()
+
+
+def _region_transfers_of(
+    l1_manager_id: L1ManagerId | None,
+) -> tuple[RegionTransfer, RegionTransfer]:
+    """Return the (read_many, write_many) of an L1, or raise
+    NotImplementedError when it has none."""
+    if l1_manager_id not in _l1_region_transfers:
+        raise NotImplementedError(
+            "This object cannot be transferred to or from a device region"
+        )
+    return _l1_region_transfers[l1_manager_id]
 
 
 class MemoryFormat(Enum):
@@ -198,6 +259,55 @@ class MemoryObj(metaclass=abc.ABCMeta):
         This identity is intentionally separate from serialized metadata.
         """
         self._l1_manager_id = None
+
+    @property
+    def source(self) -> str:
+        """Who holds the bytes read_many and write_many move: empty for this
+        server. Objects of one source can go in one transfer."""
+        return ""
+
+    @property
+    def can_write_many(self) -> bool:
+        """Whether write_many can write the object."""
+        return self._l1_manager_id in _l1_region_transfers
+
+    def read_many(
+        self, region_id: int, targets: Sequence[tuple[Self, int]]
+    ) -> PendingRead:
+        """Start one transfer of every target's bytes into a registered
+        local device region.
+
+        Args:
+            region_id: The local region.
+            targets: (object, offset) pairs: objects of this object's source
+                and the byte offset of each destination within the region.
+
+        Returns:
+            The in-flight transfer.
+
+        Raises:
+            NotImplementedError: If the object cannot be read this way.
+        """
+        return _region_transfers_of(self._l1_manager_id)[0](region_id, targets)
+
+    def write_many(
+        self, region_id: int, targets: Sequence[tuple[Self, int]]
+    ) -> PendingRead:
+        """Start one transfer of a registered local device region's bytes
+        into every target.
+
+        Args:
+            region_id: The local region.
+            targets: (object, offset) pairs: objects of this object's source
+                and the byte offset of each one's bytes within the region.
+
+        Returns:
+            The in-flight transfer.
+
+        Raises:
+            NotImplementedError: If the object cannot be written this way.
+        """
+        return _region_transfers_of(self._l1_manager_id)[1](region_id, targets)
 
     @abc.abstractmethod
     def invalidate(self):

@@ -14,6 +14,7 @@ import enum
 import torch
 
 # First Party
+from lmcache.v1.common.memory_management import clear_l1_region_transfers
 from lmcache.v1.distributed.api import (
     L1ManagerId,
     MemoryResidency,
@@ -224,6 +225,7 @@ def use_nic_dma_for_dram_l1(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> No
 def reset_l1_engine_choices() -> None:
     """Forget the engines chosen for single L1s; a server calls it at close."""
     _l1_engine_choices.clear()
+    clear_l1_region_transfers()
 
 
 def get_dma_context(

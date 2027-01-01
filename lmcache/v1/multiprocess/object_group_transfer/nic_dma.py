@@ -5,7 +5,8 @@ No stream waits for the reads: a wave's kernels are queued once the host
 sees its reads finish. See docs/design/v1/distributed/l2_adapters/.
 
 A store gathers a step into staging and writes it to its objects, waiting
-for both; today only for objects of the server's own DRAM L1. See
+for both. The context moves any object through its read_many and
+write_many; open_local_l1_channel gives them to the server's DRAM L1. See
 docs/design/v1/multiprocess/object_group_transfer/nic_dma_write.md.
 """
 
@@ -13,7 +14,7 @@ docs/design/v1/multiprocess/object_group_transfer/nic_dma_write.md.
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Callable, Mapping, Sequence, cast
+from typing import Callable, Mapping, Sequence
 import threading
 import time
 
@@ -23,6 +24,7 @@ import torch
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.memory_management import set_l1_region_transfers
 from lmcache.v1.common.transfer_channel.api import TransferChannelAddress
 from lmcache.v1.distributed.api import (
     L1ManagerId,
@@ -36,7 +38,7 @@ from lmcache.v1.distributed.transfer_channel import (
     initialize_transfer_channel_context,
 )
 from lmcache.v1.distributed.transfer_channel.abstract import TransferChannelClient
-from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj, PendingRead
+from lmcache.v1.memory_management import MemoryObj, PendingRead
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
@@ -75,8 +77,6 @@ _STORE_WAIT_S = 35.0
 # Pause between a store's polls of its write or of a busy staging half.
 _STORE_POLL_S = 20e-6
 _LOCAL_DRAM = MemoryTags(MemorySegment.DRAM, MemoryResidency.LOCAL)
-_H2D = lmcache_native.TransferDirection.H2D
-_D2H = lmcache_native.TransferDirection.D2H
 
 
 class NicDmaEngine(DMAEngine):
@@ -223,9 +223,7 @@ class _Wave:
     retrieve: _Retrieve
     half: int
     steps: list[tuple[StepTransfer, _SlotView]]
-    reads: list[tuple[PendingRead, list[BorrowedMemoryObj]]] = field(
-        default_factory=list
-    )
+    reads: list[tuple[PendingRead, list[MemoryObj]]] = field(default_factory=list)
     event: CompletionEvent | None = None
     abandoned: bool = False
     retired: bool = False
@@ -255,9 +253,8 @@ class NicDmaContext(DMAContext):
     context's affinity worker; a wave's kernels are queued on the engine's
     watcher thread.
 
-    Objects of the server's own L1, when it is registered with the channel,
-    are read the same way through the channel's local client, and stored:
-    _store gathers a step into a free half and writes it from there.
+    A store is the other direction: _store gathers a step into a free half
+    and writes it from there with the objects' write_many.
     """
 
     def __init__(self, engine: "NicDmaEngine", cache_context: BaseCacheContext) -> None:
@@ -301,13 +298,14 @@ class NicDmaContext(DMAContext):
 
     def run_step(self, step: StepTransfer) -> None:
         """Keep a retrieve step, with a copy of its block ids, for flush;
-        store a step of the server's own L1 objects and wait for it.
+        store a step and wait for it.
 
         Args:
-            step: A step of bound borrowed objects or of local L1 objects.
+            step: A step of objects that have read_many, or write_many for
+                a store.
 
         Raises:
-            NotImplementedError: If the step stores borrowed objects.
+            NotImplementedError: If a store's objects have no write_many.
             RuntimeError: Outside retrieve_dma_contexts, or after close; or
                 if a store's write failed or no staging half frees up.
             ValueError: If an object and its region differ in size, or the
@@ -315,11 +313,9 @@ class NicDmaContext(DMAContext):
             UnconfirmedDMAError: If a store's write may still be running.
         """
         if step.direction != lmcache_native.TransferDirection.H2D:
-            if any(isinstance(obj, BorrowedMemoryObj) for obj in step.memory_objs):
-                # The write itself is _store; a peer's objects lack the
-                # protocol around it (reserve on the peer, commit after).
+            if not all(obj.can_write_many for obj in step.memory_objs):
                 raise NotImplementedError(
-                    "This engine does not store: borrowed objects are read only"
+                    "These objects cannot be written from a device region"
                 )
             self._store(step)
             return
@@ -461,9 +457,7 @@ class NicDmaContext(DMAContext):
         """Undo the registration; no read may be running."""
         self._transfer_channel.deregister_memory_region(self._region_id)
 
-    def _start_read(
-        self, targets: Sequence[tuple[BorrowedMemoryObj, int]]
-    ) -> PendingRead:
+    def _start_read(self, targets: Sequence[tuple[MemoryObj, int]]) -> PendingRead:
         """Start reading objects of one source to their staging offsets."""
         # Any object of a source reads for all of them.
         return targets[0][0].read_many(self._region_id, targets)
@@ -504,7 +498,7 @@ class NicDmaContext(DMAContext):
         wave = _Wave(retrieve, half, [])
         slots = self._slots
         base = slots.buffer.data_ptr()
-        per_source: dict[str | None, list[tuple[BorrowedMemoryObj, int]]] = {}
+        per_source: dict[str, list[tuple[MemoryObj, int]]] = {}
         slot = half * self._half_slots
         for kept in retrieve.waiting.popleft():
             view = _SlotView(slots, slot)
@@ -512,11 +506,8 @@ class NicDmaContext(DMAContext):
             wave.steps.append((kept.step, view))
             regions = kept.step.staging_regions(view)
             for memory_obj, region in zip(kept.step.memory_objs, regions, strict=True):
-                obj = cast(BorrowedMemoryObj, memory_obj)
-                # None: an object of the server's own L1.
-                borrowed = isinstance(memory_obj, BorrowedMemoryObj)
-                per_source.setdefault(obj.source if borrowed else None, []).append(
-                    (obj, region.data_ptr() - base)
+                per_source.setdefault(memory_obj.source, []).append(
+                    (memory_obj, region.data_ptr() - base)
                 )
         started = False
         # Under the lock, so close sees either no wave or all its reads.
@@ -525,11 +516,8 @@ class NicDmaContext(DMAContext):
             if not closed:
                 self._halves[half] = wave
                 try:
-                    for source, targets in per_source.items():
-                        if source is None:
-                            read = self._start_local(_H2D, targets)
-                        else:
-                            read = self._start_read(targets)
+                    for targets in per_source.values():
+                        read = self._start_read(targets)
                         wave.reads.append((read, [obj for obj, _ in targets]))
                     started = True
                 except Exception:
@@ -667,22 +655,6 @@ class NicDmaContext(DMAContext):
 
         self._watcher.watch(check, locked)
 
-    def _start_local(
-        self,
-        direction: lmcache_native.TransferDirection,
-        targets: Sequence[tuple[MemoryObj, int]],
-    ) -> PendingRead:
-        """Start reading objects of the server's own L1 to their staging
-        offsets (H2D), or writing them from there (D2H)."""
-        client = self._transfer_channel.get_local_transfer_channel_client()
-        submit = client.submit_read if direction == _H2D else client.submit_write
-        staging, l1 = [], []
-        for obj, offset in targets:
-            staging.append(TransferChannelAddress(offset, obj.get_size()))
-            l1.append(TransferChannelAddress(obj.shm_offset, obj.get_size()))
-        task_id = submit(staging, l1, local_region=self._region_id)
-        return _LocalTransfer(client, task_id)
-
     def _store(self, step: StepTransfer) -> None:
         """Gather the step into a free half, write the half to the objects
         and wait for the write."""
@@ -707,7 +679,8 @@ class NicDmaContext(DMAContext):
             with self._lock:
                 if self._closed:
                     raise RuntimeError("The NIC DMA context is closed")
-                write = self._start_local(_D2H, targets)
+                # One L1 holds a step: any object writes for all of them.
+                write = targets[0][0].write_many(self._region_id, targets)
                 store.reads.append((write, []))
             give_up = time.monotonic() + _STORE_WAIT_S
             while not write.is_finished():
@@ -743,8 +716,24 @@ class NicDmaContext(DMAContext):
             time.sleep(_STORE_POLL_S)
 
 
+def _start_local(
+    write: bool, region_id: int, targets: Sequence[tuple[MemoryObj, int]]
+) -> PendingRead:
+    """Start a read from, or a write to, objects of the server's own L1 and
+    a registered region, through the channel's local client."""
+    client = get_transfer_channel_context().get_local_transfer_channel_client()
+    staging, l1 = [], []
+    for obj, offset in targets:
+        staging.append(TransferChannelAddress(offset, obj.get_size()))
+        l1.append(TransferChannelAddress(obj.shm_offset, obj.get_size()))
+    submit = client.submit_write if write else client.submit_read
+    task_id = submit(staging, l1, local_region=region_id)
+    return _LocalTransfer(client, task_id)
+
+
 def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1ManagerId:
-    """Make sure a transfer channel has the server's DRAM L1 registered.
+    """Make sure a transfer channel has the server's DRAM L1 registered, and
+    give that L1's objects their read_many and write_many through it.
 
     P2P registers the same L1 when it is enabled; otherwise a nixl channel
     without a server is created here. The server deletes it at shutdown.
@@ -768,6 +757,11 @@ def open_local_l1_channel(l1_memory: Mapping[L1ManagerId, L1MemoryInfo]) -> L1Ma
             initialize_transfer_channel_context(
                 "nixl", memory_desc, listen_url="", advertise_url=""
             )
+        set_l1_region_transfers(
+            owner,
+            partial(_start_local, False),
+            partial(_start_local, True),
+        )
         return owner
     raise ValueError("NIC DMA needs a local DRAM L1 with a registerable buffer")
 

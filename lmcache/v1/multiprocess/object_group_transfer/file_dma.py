@@ -19,7 +19,7 @@ import torch
 from lmcache import torch_dev
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.gpu_connector.gds_backends.cufile import Backend
-from lmcache.v1.memory_management import BorrowedMemoryObj, PendingRead
+from lmcache.v1.memory_management import MemoryObj, PendingRead
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import NicDmaContext
 from lmcache.v1.platform.base.dma_resources import SlotStaging
 
@@ -117,9 +117,7 @@ class FileDmaContext(NicDmaContext):
         while self._registered:
             _cufile().deregister_buffer(self._registered.pop())
 
-    def _start_read(
-        self, targets: Sequence[tuple[BorrowedMemoryObj, int]]
-    ) -> PendingRead:
+    def _start_read(self, targets: Sequence[tuple[MemoryObj, int]]) -> PendingRead:
         # Views of one source are the same file.
         def read() -> None:
             for obj, offset in targets:

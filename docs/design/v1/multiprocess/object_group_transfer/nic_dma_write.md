@@ -36,9 +36,10 @@ flowchart LR
 3. Start one write for the step's chunks, each from its staging offset, and
    poll the transfer until it stopped.
 
-Each step is written on its own. Starting the write is the only
-target-specific part: it picks the channel client and the remote addresses.
-`_start_local` does it for the server's own L1.
+Each step is written on its own. The context does not know what kind of object
+it moves: it calls `write_many` on a store's objects and `read_many` on a
+retrieve's, grouped by `source`. A store step whose objects report
+`can_write_many` False raises `NotImplementedError` before anything is gathered.
 
 | What fails | Result |
 |---|---|
@@ -50,12 +51,20 @@ target-specific part: it picks the channel client and the remote addresses.
 ## Local DRAM L1
 
 There is no separate engine or context for it: the transfer is the same whether
-the registered DRAM is a peer's or the server's own. `NicDmaContext` tells the two
-apart by the object. A `BorrowedMemoryObj` is read through its adapter under a
-lease. Any other object is in the server's own L1 and is read or written by
-`_start_local`: one `submit_read` or `submit_write` on the channel's local client
-between the staging region and the objects' L1 offsets, with no lease. Such a
-transfer is cancelled after 30 s.
+the registered DRAM is a peer's or the server's own. `MemoryObj` carries the
+entry for both:
+
+| Member of `MemoryObj` | Default | `BorrowedMemoryObj` (a peer's object) |
+|---|---|---|
+| `source` | `""`, this server | The peer it was bound to |
+| `read_many(region_id, targets)` | The read registered for the object's L1, else `NotImplementedError` | The adapter's read, under the lease |
+| `write_many(region_id, targets)` | The write registered for the object's L1, else `NotImplementedError` | Not registered: a peer's objects cannot be written yet |
+| `can_write_many` | Whether the object's L1 has a write registered | False |
+
+`open_local_l1_channel` registers both transfers for the DRAM L1 with
+`set_l1_region_transfers`: one `submit_read` or `submit_write` on the channel's
+local client between the region and the objects' L1 offsets, with no lease. Such
+a transfer is cancelled after 30 s.
 
 ### Transfer channel
 
@@ -102,8 +111,8 @@ around them is:
    shadow L1 has no writable placeholder.
 2. Reserve before the write: `p2p_reserve_write` on the peer returns the L1
    addresses, as the DRAM P2P store in `p2p_l2_adapter.py` already does.
-3. Start the write for a peer, next to `_start_local`: `submit_write` on that
-   peer's client with `local_region` set to the staging, one transfer per peer.
+3. `write_many` for a peer's object, bound by the adapter like its `read_many`:
+   `submit_write` on that peer's client with `local_region` set to the staging.
 4. Commit after the write: `p2p_finish_write` with the write's result, and the
    same call to drop the reservation when the store fails or is unconfirmed.
 
