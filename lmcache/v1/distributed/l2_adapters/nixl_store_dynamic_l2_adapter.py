@@ -60,6 +60,8 @@ from lmcache.v1.platform import create_event_notifier
 
 logger = init_logger(__name__)
 
+_CLOSE_DRAIN_TIMEOUT_S: float = 5.0
+
 
 def _create_dynamic_nixl_storage_agent(
     device: str,
@@ -324,48 +326,98 @@ class DynamicNixlStoreL2Adapter(L2AdapterInterface):
         """Return the memory tags of this adapter's NIXL backend."""
         return nixl_backend_memory_tags(self._config.backend, self._config.shared)
 
-    def close(self):
-        # Stop the event loop and wait for all in-flight tasks to finish
-        async def _stop_tasks():
+    def close(self) -> None:
+        """Drain in-flight NIXL transfers and release event-loop and NIXL resources.
+
+        Raises:
+            RuntimeError: If an in-flight transfer does not finish within the
+                drain timeout or a transfer handle fails to release. In that
+                case NIXL memory registrations and backing files are left
+                intact so ``StorageManager.close()`` keeps the L1 arena open.
+        """
+
+        async def _drain_tasks() -> tuple[int, list[BaseException]]:
             tasks = [
                 t
                 for t in asyncio.all_tasks(self._loop)
                 if t is not asyncio.current_task()
             ]
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            if not tasks:
+                return 0, []
+            done, pending = await asyncio.wait(tasks, timeout=_CLOSE_DRAIN_TIMEOUT_S)
+            errors: list[BaseException] = []
+            for task in done:
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None:
+                    errors.append(exc)
+            return len(pending), errors
 
-        if self._loop.is_running():
-            future = asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop)
-            future.result(timeout=5)
-            self._loop.call_soon_threadsafe(self._loop.stop)
+        pending_count = 0
+        task_errors: list[BaseException] = []
+        drain_timed_out = False
+
+        if not self._loop.is_closed():
+            try:
+                future = asyncio.run_coroutine_threadsafe(_drain_tasks(), self._loop)
+                try:
+                    pending_count, task_errors = future.result(
+                        timeout=_CLOSE_DRAIN_TIMEOUT_S + 1.0
+                    )
+                except TimeoutError:
+                    drain_timed_out = True
+            finally:
+                self._loop.call_soon_threadsafe(self._loop.stop)
 
         self._loop_thread.join()
-        self._loop.close()
+        unreleased_err = self.nixl_agent.unreleased_transfer_error()
+        has_active = self.nixl_agent.has_active_transfers()
+        try:
+            if (
+                drain_timed_out
+                or pending_count > 0
+                or has_active
+                or unreleased_err is not None
+                or task_errors
+            ):
+                if unreleased_err is not None:
+                    raise RuntimeError(
+                        "DynamicNixlStoreL2Adapter failed to release an in-flight "
+                        "NIXL transfer handle during close()"
+                    ) from unreleased_err
+                if task_errors:
+                    raise RuntimeError(
+                        "DynamicNixlStoreL2Adapter task failed during close()"
+                    ) from task_errors[0]
+                raise RuntimeError(
+                    "DynamicNixlStoreL2Adapter close() timed out waiting to drain "
+                    f"in-flight transfers (pending_tasks={pending_count}, "
+                    f"active_handles={has_active})"
+                )
 
-        # If persist is enabled, keep data files on disk; otherwise clean up.
-        if self._persist_enabled:
-            logger.info("persist_enabled=True, keeping data files on disk")
-        else:
-            logger.info("persist_enabled=False, deleting all data files")
-            with self._lock:
-                for key in list(self._memory_objects.keys()):
-                    self.nixl_agent.dynamic_delete(key)
+            # If persist is enabled, keep data files on disk; otherwise clean up.
+            if self._persist_enabled:
+                logger.info("persist_enabled=True, keeping data files on disk")
+            else:
+                logger.info("persist_enabled=False, deleting all data files")
+                with self._lock:
+                    for key in list(self._memory_objects.keys()):
+                        self.nixl_agent.dynamic_delete(key)
 
-        # Best-effort cleanup of orphaned temp files from crashed stores.
-        # This server's own temp files are already gone (renamed, or unlinked
-        # when their store failed or was cancelled above), so in a shared
-        # directory any temp file left may be a live peer's in-flight store.
-        if not self._config.shared:
-            self.nixl_agent.cleanup()
+            # Best-effort cleanup of orphaned temp files from crashed stores.
+            # This server's own temp files are already gone (renamed, or unlinked
+            # when their store failed above), so in a shared directory any temp
+            # file left may be a live peer's in-flight store.
+            if not self._config.shared:
+                self.nixl_agent.cleanup()
 
-        self.nixl_agent.close()
-
-        self._store_efd.close()
-        self._lookup_efd.close()
-        self._load_efd.close()
+            self.nixl_agent.close()
+        finally:
+            self._loop.close()
+            self._store_efd.close()
+            self._lookup_efd.close()
+            self._load_efd.close()
 
     ##################
     # Helper functions

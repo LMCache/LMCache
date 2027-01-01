@@ -71,6 +71,9 @@ class DynamicNixlStorageAgent(ABC):
         self.backend_params = backend_params
         self.l1_align_bytes = l1_memory_desc.align_bytes
 
+        self._active_xfer_handles: dict[int, NixlXferHandle] = {}
+        self._unreleased_xfer_error: Exception | None = None
+
         self.agent_name = "DynNixlAgent_" + str(uuid.uuid4())
         nixl_conf = NixlAgentConfig(backends=[])
         self.nixl_agent = NixlAgent(self.agent_name, nixl_conf)
@@ -109,6 +112,18 @@ class DynamicNixlStorageAgent(ABC):
             )
         num_pages = mem_size // self.l1_align_bytes
         return [(raw_addr // self.l1_align_bytes + i) for i in range(num_pages)]
+
+    def is_transfer_active(self, handle: NixlXferHandle) -> bool:
+        """Return whether ``handle`` has not yet reached a terminal state."""
+        return id(handle) in self._active_xfer_handles
+
+    def has_active_transfers(self) -> bool:
+        """Return whether any NIXL transfer handle has not reached a terminal state."""
+        return bool(self._active_xfer_handles)
+
+    def unreleased_transfer_error(self) -> Exception | None:
+        """Return the first transfer-handle release error recorded, if any."""
+        return self._unreleased_xfer_error
 
     def close(self) -> None:
         """Release NIXL resources owned by this storage agent."""
@@ -176,7 +191,24 @@ class DynamicNixlStorageAgent(ABC):
         try:
             await self._post_non_blocking(handle)
         finally:
+            if not self.is_transfer_active(handle):
+                self._release_xfer_handle(handle)
+
+    def _release_xfer_handle(self, handle: NixlXferHandle) -> None:
+        """Release a completed transfer handle, recording active/release failures."""
+        if id(handle) in self._active_xfer_handles:
+            err = RuntimeError(
+                "Cannot release NIXL transfer handle while transfer is still active"
+            )
+            if self._unreleased_xfer_error is None:
+                self._unreleased_xfer_error = err
+            raise err
+        try:
             self.nixl_agent.release_xfer_handle(handle)
+        except Exception as exc:
+            if self._unreleased_xfer_error is None:
+                self._unreleased_xfer_error = exc
+            raise
 
     async def _post_non_blocking(self, handle: NixlXferHandle) -> None:
         """Await a NIXL transfer until done.
@@ -191,8 +223,9 @@ class DynamicNixlStorageAgent(ABC):
         immediately without paying an extra sleep on the way out.
         """
         state = self.nixl_agent.transfer(handle)
-        # Fast path: spin-check without yielding for io_uring-backed backends.
         if state != "DONE" and state != "ERR":
+            self._active_xfer_handles[id(handle)] = handle
+            # Fast path: spin-check without yielding for io_uring-backed backends.
             for _ in range(20):
                 try:
                     state = self.nixl_agent.check_xfer_state(handle)
@@ -200,13 +233,14 @@ class DynamicNixlStorageAgent(ABC):
                     raise
                 if state == "DONE" or state == "ERR":
                     break
-        # Back-off: sleep *before* each check so a transfer completing on
-        # the first poll exits immediately without paying an extra sleep.
-        while state != "DONE" and state != "ERR":
-            await asyncio.sleep(0.001)
-            try:
-                state = self.nixl_agent.check_xfer_state(handle)
-            except nixlBind.nixlBackendError:
-                raise
+            # Back-off: sleep *before* each check so a transfer completing on
+            # the first poll exits immediately without paying an extra sleep.
+            while state != "DONE" and state != "ERR":
+                await asyncio.sleep(0.001)
+                try:
+                    state = self.nixl_agent.check_xfer_state(handle)
+                except nixlBind.nixlBackendError:
+                    raise
+            self._active_xfer_handles.pop(id(handle), None)
         if state == "ERR":
             raise RuntimeError("NIXL transfer failed")
