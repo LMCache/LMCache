@@ -222,6 +222,7 @@ class _RecordingListener(L2AdapterListener):
 
     def __init__(self) -> None:
         self.stored: list[list[ObjectKey]] = []
+        self.stored_sizes: list[list[int]] = []
         self.accessed: list[list[ObjectKey]] = []
         self.deleted: list[list[ObjectKey]] = []
         self.lock = threading.Lock()
@@ -229,6 +230,7 @@ class _RecordingListener(L2AdapterListener):
     def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
         with self.lock:
             self.stored.append(list(keys))
+            self.stored_sizes.append(list(sizes))
 
     def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
         with self.lock:
@@ -502,6 +504,81 @@ class TestStore:
         assert result.is_successful()
         assert result.bytes_transferred() == 0
 
+    def test_store_overwrite_accounting(self, adapter: ValkeyL2Adapter) -> None:
+        """A repeat SET transfers and publishes the full size but adds no usage."""
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        key = create_object_key(1, cache_salt="tenant-a")
+
+        # Initial store, same-size rewrite, growth, then shrinkage.
+        for index, count in enumerate((16, 16, 32, 12)):
+            obj = create_memory_obj(count)
+            size = obj.get_size()
+            task = adapter.submit_store_task([key], [obj])
+            result = _wait_for_store(adapter, task)
+            assert listener.stored_sizes[index] == [size]
+            assert result.bytes_transferred() == size
+            usage = adapter.get_usage()
+            assert usage.total_bytes_used == size
+            assert usage.bytes_by_cache_salt == {"tenant-a": size}
+
+        adapter.delete([key])
+        assert adapter.get_usage().total_bytes_used == 0
+        assert adapter.get_usage().bytes_by_cache_salt == {}
+
+    def test_failed_overwrite_preserves_previous_size(
+        self, adapter: ValkeyL2Adapter
+    ) -> None:
+        """A failed overwrite leaves the old size charged until deletion."""
+        keys = [create_object_key(i, cache_salt="tenant-a") for i in range(2)]
+        task = adapter.submit_store_task([keys[1]], [create_memory_obj(16)])
+        assert _wait_for_store(adapter, task).is_successful()
+
+        # Identify the failing key before the second key joins the store.
+        (resident,) = _SERVER.store
+        task = adapter.submit_store_task([keys[0]], [create_memory_obj(16)])
+        assert _wait_for_store(adapter, task).is_successful()
+
+        def fail_overwrite(key: bytes) -> RuntimeError | None:
+            return RuntimeError("simulated SET failure") if key == resident else None
+
+        _SERVER.faults["set"] = fail_overwrite
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        task = adapter.submit_store_task(keys, [create_memory_obj(32) for _ in keys])
+        result = _wait_for_store(adapter, task)
+        assert not result.is_successful()
+        assert result.bytes_transferred() == 0
+        assert listener.stored == [[keys[0]]]
+        assert listener.stored_sizes == [[128]]
+        assert adapter.get_usage().bytes_by_cache_salt == {"tenant-a": 128 + 64}
+
+        adapter.delete([keys[1]])
+        assert adapter.get_usage().total_bytes_used == 128
+        assert adapter.get_usage().bytes_by_cache_salt == {"tenant-a": 128}
+
+    def test_mixed_store_sizes(self, adapter: ValkeyL2Adapter) -> None:
+        """A mixed batch transfers full values and charges only size changes."""
+        keys = [create_object_key(i, cache_salt="tenant-a") for i in range(4)]
+        task = adapter.submit_store_task(
+            keys[1:], [create_memory_obj(n) for n in (16, 16, 32)]
+        )
+        assert _wait_for_store(adapter, task).is_successful()
+
+        # New, unchanged size, growth, shrinkage: 304 B written, 48 B added.
+        listener = _RecordingListener()
+        adapter.register_listener(listener)
+        task = adapter.submit_store_task(
+            keys, [create_memory_obj(n) for n in (16, 16, 32, 12)]
+        )
+        result = _wait_for_store(adapter, task)
+        assert result.is_successful()
+        assert result.bytes_transferred() == 304
+        assert listener.stored == [keys]
+        assert listener.stored_sizes == [[64, 64, 128, 48]]
+        assert adapter.get_usage().total_bytes_used == 304
+        assert adapter.get_usage().bytes_by_cache_salt == {"tenant-a": 304}
+
     def test_partial_failure_accounting(self, adapter):
         """
         partial batch failure must report the
@@ -539,6 +616,19 @@ class TestStore:
         assert keys[2] in stored_flat
         assert keys[1] not in stored_flat
 
+        # Grow one successful key on retry. The failed key still contributes nothing.
+        objs[2] = create_memory_obj(size=32)
+        result = _wait_for_store(adapter, adapter.submit_store_task(keys, objs))
+        assert not result.is_successful()
+        assert result.bytes_transferred() == 0
+        assert len(listener.stored_sizes) == 2
+        assert listener.stored[-1] == [keys[0], keys[2]]
+        assert listener.stored_sizes[-1] == [objs[0].get_size(), objs[2].get_size()]
+        assert (
+            adapter.get_usage().total_bytes_used
+            == objs[0].get_size() + objs[2].get_size()
+        )
+
     def test_length_mismatch_raises(self, adapter):
         with pytest.raises(ValueError, match="length mismatch"):
             adapter.submit_store_task([create_object_key(0)], [])
@@ -550,7 +640,7 @@ class TestStore:
         objs = [create_memory_obj(size=8) for _ in keys]
         task = adapter.submit_store_task(keys, objs)
         _wait_for_store(adapter, task)
-        # ``_notify_keys_stored`` should have fired with these keys.
+        # The listener should receive all successful keys.
         assert any(set(batch) == set(keys) for batch in listener.stored)
 
 

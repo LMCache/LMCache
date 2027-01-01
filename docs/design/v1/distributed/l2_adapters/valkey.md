@@ -129,10 +129,11 @@ This is the safe choice: the store controller only drops a task's keys
 from L1 when the task succeeds, so reporting success on a partial failure
 would evict the un-stored keys from L1 and lose them.
 
-Byte accounting is finer-grained. `_notify_keys_stored` is fired with
-**only** the keys that actually wrote, and the base class folds those
-into per-`cache_salt` and aggregate totals — so `get_usage()` stays
-accurate even when the task as a whole is marked failed.
+For each successful SET, the adapter charges only the change in size to
+local usage and publishes the full stored size to listeners and the
+coordinator. Replacing a 64-byte value with another 64-byte value adds
+nothing to local usage, but the coordinator still receives 64 bytes.
+A failed SET leaves the previous charge for that key unchanged.
 
 ## Cluster vs standalone
 
@@ -248,9 +249,10 @@ Custom-certificate setups are a planned follow-up (exposing glide's
   (`eviction_policy` / `trigger_watermark` / `eviction_ratio`); without it
   `eviction_config` is `None`, the eviction controller is not wired for this
   adapter, and `max_capacity_gb` has no effect.
-- Per-`cache_salt` quotas operate regardless of `max_capacity_gb` —
-  the base class tracks per-salt totals from `_notify_keys_stored` /
-  `_notify_keys_deleted` for any quota policy.
+- Per-`cache_salt` quotas operate regardless of `max_capacity_gb`.
+  The adapter records size changes through `_record_stored_bytes`.
+  When DEL removes a key, `_notify_keys_deleted` deducts its last
+  recorded size.
 
 `delete(keys)` is synchronous: it submits one DEL per key to the pool,
 waits for each completion (up to `request_timeout`), and fires
