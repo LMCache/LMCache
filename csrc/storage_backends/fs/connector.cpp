@@ -144,7 +144,7 @@ WorkerFSConn FSConnector::create_connection() {
 
 void FSConnector::do_single_get(WorkerFSConn& conn, const std::string& key,
                                 void* buf, size_t len, size_t chunk_size) {
-  std::string filename = key_to_filename(key);
+  std::string filename = key_to_filename(key, false, true);
   auto file_path = conn.base_path / filename;
 
   int flags = O_RDONLY;
@@ -192,7 +192,7 @@ void FSConnector::do_single_get(WorkerFSConn& conn, const std::string& key,
 void FSConnector::do_single_set(WorkerFSConn& conn, const std::string& key,
                                 const void* buf, size_t len,
                                 size_t chunk_size) {
-  std::string filename = key_to_filename(key);
+  std::string filename = key_to_filename(key, false, true);
   auto file_path = conn.base_path / filename;
 
   // Skip if already stored on disk
@@ -208,6 +208,14 @@ void FSConnector::do_single_set(WorkerFSConn& conn, const std::string& key,
   } else {
     tmp_path = file_path;
     tmp_path.replace_extension(TMP_EXT);
+  }
+
+  std::error_code dir_ec;
+  std::filesystem::create_directories(tmp_path.parent_path(), dir_ec);
+  if (dir_ec) {
+    throw std::runtime_error(
+        "create temp directory failed: " + tmp_path.parent_path().string() +
+        ": " + dir_ec.message());
   }
 
   int flags = O_CREAT | O_WRONLY | O_TRUNC;
@@ -233,6 +241,14 @@ void FSConnector::do_single_set(WorkerFSConn& conn, const std::string& key,
 
   // Atomic rename: tmp -> final
   std::error_code ec;
+  std::filesystem::create_directories(file_path.parent_path(), ec);
+  if (ec) {
+    std::error_code remove_ec;
+    std::filesystem::remove(tmp_path, remove_ec);
+    throw std::runtime_error(
+        "create directory failed: " + file_path.parent_path().string() + ": " +
+        ec.message());
+  }
   std::filesystem::rename(tmp_path, file_path, ec);
   if (ec) {
     // Try to clean up, but prioritize reporting the original error.
@@ -260,14 +276,14 @@ void FSConnector::do_batch_set(WorkerFSConn& conn, const Request& req) {
 }
 
 bool FSConnector::do_single_exists(WorkerFSConn& conn, const std::string& key) {
-  std::string filename = key_to_filename(key);
+  std::string filename = key_to_filename(key, false, true);
   auto file_path = conn.base_path / filename;
   return std::filesystem::exists(file_path);
 }
 
 DeleteResult FSConnector::do_single_delete_result(WorkerFSConn& conn,
                                                   const std::string& key) {
-  std::string filename = key_to_filename(key);
+  std::string filename = key_to_filename(key, false, true);
   auto file_path = conn.base_path / filename;
   std::error_code ec;
   if (std::filesystem::remove(file_path, ec)) {

@@ -1,6 +1,7 @@
 # Hierarchical path layout for long-name FS objects
 
-Status: **Python FS adapter slice implemented; native alignment pending.** Tracking issue: #7047.
+Status: **Python FS adapter + native fs_native/HF3FS path codec and scan aligned.**
+Startup registration wiring remains a follow-up. Tracking issue: #7047.
 
 ## Context
 
@@ -91,7 +92,7 @@ Short-name paths do not change. Existing digest files remain skipped by scans.
 5. **Value.** If mounted-FS constraints make the path layout too large, keep
    the current digest + skip limitation and document it instead.
 
-## Implementation notes (Python FS slice)
+## Implementation notes
 
 - `key_codec.encode_fs_path()` and `try_decode_fs_path()` implement the
   `_long/<chunk>/.../<last>.data` layout. The legacy filename is split on UTF-8
@@ -106,10 +107,18 @@ Short-name paths do not change. Existing digest files remain skipped by scans.
 - `fs_integrity.scan_fs_directory()` scans the `_long/` tree recursively,
   validates the reconstructed key and its canonical path, and still treats
   root-level digest names as healthy legacy objects.
-- `fs_native`/HF3FS native code still uses `encode_fs_filename()` (legacy digest
-  paths); aligning `keys.h` and their scanners is a follow-up. Until then the two
-  adapters do not share a long-name layout.
+- `keys.h` now has the matching `hierarchical_long_names` option on
+  `key_to_filename()` and `path_to_key()`. `FSConnector` (native `fs_native`)
+  and HF3FS use it for reads/writes; FSConnector creates the nested parent
+  directories, HF3FS reuses `ensure_parent_dir_()`, and the HF3FS startup scan
+  walks `_long/` recursively and strips the two shard directories when
+  `shard_dirs` is enabled. The Python `fs_native` file-path callback uses
+  `encode_fs_path()` so it matches the C++ connector.
+- Startup registration into capacity accounting / eviction is still not wired:
+  `fs_integrity.scan_fs_directory()` is consumed by the `lmcache tool fsck`
+  report only. This PR provides the recoverable path + decoder that a
+  registration consumer can use.
 
 Remaining questions: mounted-FS validation (including what to do if directory
-creation is unavailable), whether to keep the 8-component fallback cap, and
-native alignment scope.
+creation is unavailable), HF3FS cluster validation, whether to keep the
+8-component fallback cap, and wiring scan results into startup registration.

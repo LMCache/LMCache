@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <stdexcept>
+#include <utility>
 
 namespace lmcache {
 namespace connector {
@@ -107,8 +109,39 @@ inline std::string sha256_hex(const std::string& input) {
 
 }  // namespace detail
 
+static constexpr size_t FS_NAME_MAX_BYTES = 255;
+static constexpr const char* FS_LONG_PATH_DIR = "_long";
+static constexpr size_t FS_LONG_PATH_MAX_CHUNKS = 8;
+
+// Split a UTF-8 string into byte-bounded chunks without cutting a code point.
+inline std::vector<std::string> split_utf8_chunks(const std::string& body,
+                                                  size_t max_bytes) {
+  std::vector<std::string> chunks;
+  size_t start = 0;
+  while (start < body.size()) {
+    size_t end = std::min(body.size(), start + max_bytes);
+    if (end < body.size()) {
+      while (end > start &&
+             (static_cast<unsigned char>(body[end]) & 0xc0) == 0x80) {
+        --end;
+      }
+      if (end == start) {
+        end = start + 1;
+        while (end < body.size() &&
+               (static_cast<unsigned char>(body[end]) & 0xc0) == 0x80) {
+          ++end;
+        }
+      }
+    }
+    chunks.emplace_back(body.substr(start, end - start));
+    start = end;
+  }
+  return chunks;
+}
+
 std::string key_to_filename(const std::string& key,
-                            bool shard_directories = false) {
+                            bool shard_directories = false,
+                            bool hierarchical_long_names = false) {
   // Input key format (from _object_key_to_string):
   // Unsalted:
   //     <model_name>@<kv_rank_hex>@<object_group_id_hex>@<chunk_hash_hex>
@@ -181,12 +214,29 @@ std::string key_to_filename(const std::string& key,
   result += FILE_EXT;
 
   // A name that no longer fits NAME_MAX cannot be written, and the key
-  // encoding is reversible only while it fits. Both languages fall back to
-  // the same digest name so a cache directory stays readable across the
-  // native and Python adapters.
-  static constexpr size_t kNameMaxBytes = 255;
-  if (result.size() > kNameMaxBytes) {
-    result = "l-" + detail::sha256_hex(result) + FILE_EXT;
+  // encoding is reversible only while it fits. Digest remains the default for
+  // native compatibility; the Python FS adapter opts into the reversible
+  // hierarchical path.
+  if (result.size() > FS_NAME_MAX_BYTES) {
+    if (!hierarchical_long_names) {
+      result = "l-" + detail::sha256_hex(result) + FILE_EXT;
+    } else {
+      const std::string ext(FILE_EXT);
+      const std::string body = result.substr(0, result.size() - ext.size());
+      const auto chunks =
+          split_utf8_chunks(body, FS_NAME_MAX_BYTES - ext.size());
+      if (chunks.size() > FS_LONG_PATH_MAX_CHUNKS) {
+        result = "l-" + detail::sha256_hex(result) + FILE_EXT;
+      } else {
+        std::string path(FS_LONG_PATH_DIR);
+        for (size_t i = 0; i < chunks.size(); ++i) {
+          path += "/";
+          path += chunks[i];
+          if (i + 1 == chunks.size()) path += ext;
+        }
+        result = std::move(path);
+      }
+    }
   }
 
   if (!shard_directories) return result;
@@ -254,6 +304,37 @@ std::string filename_to_key(const std::string& filename) {
     result += parts[i];
   }
   return result;
+}
+
+// Recover a key from a relative FS path. Accepts both a flat legacy filename
+// and the hierarchical ``_long/<chunk>/.../<last>.data`` encoding produced by
+// ``key_to_filename(..., hierarchical_long_names=true)``.
+std::string path_to_key(const std::string& relative_path) {
+  if (relative_path.find('/') == std::string::npos) {
+    return filename_to_key(relative_path);
+  }
+  std::vector<std::string> parts;
+  size_t start = 0;
+  for (size_t pos = 0; pos <= relative_path.size(); ++pos) {
+    if (pos == relative_path.size() || relative_path[pos] == '/') {
+      parts.emplace_back(relative_path.substr(start, pos - start));
+      start = pos + 1;
+    }
+  }
+  if (parts.size() < 2 || parts.size() > 1 + FS_LONG_PATH_MAX_CHUNKS ||
+      parts[0] != FS_LONG_PATH_DIR) {
+    return {};
+  }
+  std::string filename;
+  for (size_t i = 1; i < parts.size(); ++i) {
+    const std::string& part = parts[i];
+    if (part.empty() || part == "." || part == ".." ||
+        part.size() > FS_NAME_MAX_BYTES) {
+      return {};
+    }
+    filename += part;
+  }
+  return filename_to_key(filename);
 }
 
 // Extract the ``chunk_hash`` field from key.

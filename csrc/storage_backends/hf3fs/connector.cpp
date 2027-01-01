@@ -474,7 +474,7 @@ const std::string& Hf3fsConnector::select_base_path(
  */
 std::string Hf3fsConnector::key_to_path(const std::string& key) {
   const std::string& base_path = select_base_path(key);
-  std::string filename = key_to_filename(key, shard_dirs_);
+  std::string filename = key_to_filename(key, shard_dirs_, true);
   return base_path + "/" + filename;
 }
 
@@ -564,9 +564,7 @@ void Hf3fsConnector::do_single_set(WorkerHf3fsConn& conn,
   (void)chunk_size;  // Unused for 3FS
 
   std::string file_path = key_to_path(key);
-  if (shard_dirs_) {
-    ensure_parent_dir_(file_path);
-  }
+  ensure_parent_dir_(file_path);
   open_file(conn, file_path, true);
   const std::string temporary_path = conn.file_path;
   try {
@@ -729,14 +727,15 @@ void Hf3fsConnector::scan_and_build_buffer_() {
  * Scan the given directories and recover keys from .data filenames.
  *
  * This keeps directory traversal local to the connector; the per-file mapping
- * from filename to the original wire key is delegated to the shared
- * ``keys.h::filename_to_key`` (the inverse of ``keys.h::key_to_filename``),
+ * from a relative path to the original wire key is delegated to the shared
+ * ``keys.h::path_to_key`` (the inverse of hierarchical ``key_to_filename``),
  * so the on-disk encoding stays consistent with the fs_native connector.
  *
- * Without sharding, each root is a base path holding the .data files. With
- * sharding, each root is a first-level shard directory and the .data files
- * live one level below it. Every regular ".data" file that decodes to a
- * well-formed key is inserted into the provided local set.
+ * Without sharding, each root is a base path holding flat .data files and a
+ * recursive ``_long/`` hierarchy. With sharding, each root is a first-level
+ * shard directory; second-level shard directories hold flat files and their
+ * own ``_long/`` tree. Every regular ".data" file that decodes to a well-formed
+ * key is inserted into the provided local set.
  *
  * Called from worker threads spawned in scan_and_build_buffer_().
  *
@@ -747,33 +746,75 @@ void Hf3fsConnector::buffer_scan_worker_(
     const std::vector<std::string>& scan_roots,
     std::unordered_set<std::string>& local_set) {
   std::error_code ec;
-  auto scan_files = [&](const std::filesystem::path& directory) {
+
+  auto recover_path = [&](const std::filesystem::path& path,
+                          const std::filesystem::path& base) {
+    std::filesystem::path relative = path.lexically_relative(base);
+    if (shard_dirs_) {
+      auto component = relative.begin();
+      if (component == relative.end()) return;
+      ++component;
+      if (component == relative.end()) return;
+      ++component;
+      std::filesystem::path tail;
+      for (; component != relative.end(); ++component) {
+        tail /= *component;
+      }
+      relative = tail;
+    }
+    std::string recovered = path_to_key(relative.generic_string());
+    if (!recovered.empty()) {
+      local_set.insert(std::move(recovered));
+    }
+  };
+
+  auto scan_directory = [&](const std::filesystem::path& directory,
+                            const std::filesystem::path& base) {
     for (const auto& entry :
          std::filesystem::directory_iterator(directory, ec)) {
-      if (!entry.is_regular_file(ec)) {
+      if (ec) {
+        ec.clear();
         continue;
       }
+      if (entry.is_regular_file(ec)) {
+        recover_path(entry.path(), base);
+      }
+    }
 
-      const std::string filename = entry.path().filename().string();
-      // A long-name fallback ("l-<sha256>.data") has no key to recover, so it
-      // is skipped here. The file is still reachable: exists stats the path
-      // built from the key and delete removes it by key, so a skipped name is
-      // neither hidden from lookups nor unreclaimable.
-      std::string recovered = filename_to_key(filename);
-      if (!recovered.empty()) {
-        local_set.insert(std::move(recovered));
+    const std::filesystem::path long_dir = directory / FS_LONG_PATH_DIR;
+    std::error_code long_ec;
+    if (!std::filesystem::is_directory(long_dir, long_ec)) {
+      return;
+    }
+    for (std::filesystem::recursive_directory_iterator
+             it(long_dir,
+                std::filesystem::directory_options::skip_permission_denied, ec),
+         end;
+         it != end; it.increment(ec)) {
+      if (ec) {
+        ec.clear();
+        continue;
+      }
+      if (it->is_regular_file(ec)) {
+        recover_path(it->path(), base);
       }
     }
   };
 
   for (const auto& root : scan_roots) {
     if (!shard_dirs_) {
-      scan_files(root);
+      scan_directory(root, root);
       continue;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+    std::filesystem::path root_path(root);
+    for (const auto& entry :
+         std::filesystem::directory_iterator(root_path, ec)) {
+      if (ec) {
+        ec.clear();
+        continue;
+      }
       if (entry.is_directory(ec)) {
-        scan_files(entry.path());
+        scan_directory(entry.path(), root_path.parent_path());
       }
     }
   }

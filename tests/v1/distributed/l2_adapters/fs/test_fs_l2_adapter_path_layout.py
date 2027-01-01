@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 import time
+import zlib
 
 # Third Party
 import pytest
@@ -174,3 +175,63 @@ def test_new_path_takes_precedence_over_legacy_digest(
     legacy.write_bytes(b"old-payload")
 
     assert _load_payload(adapter, key, len(payload)) == payload
+
+
+def _with_crc(payload: bytes) -> bytes:
+    return b"LMC1" + zlib.crc32(payload).to_bytes(4, "little")
+
+
+@pytest.fixture
+def crc_adapter(tmp_path: Path) -> Iterator[FSL2Adapter]:
+    adp = FSL2Adapter(FSL2AdapterConfig(base_path=str(tmp_path), checksum="crc32"))
+    try:
+        yield adp
+    finally:
+        adp.close()
+
+
+def test_corrupted_new_path_does_not_fall_back_to_healthy_legacy_digest(
+    crc_adapter: FSL2Adapter, tmp_path: Path
+) -> None:
+    key = _long_key()
+    new_payload = b"new-payload-0"
+    old_payload = b"old-payload-0"
+    legacy = tmp_path / encode_fs_filename(key)
+    legacy.write_bytes(old_payload + _with_crc(old_payload))
+    new_path = crc_adapter._key_to_path(key)
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    damaged = bytearray(new_payload + _with_crc(new_payload))
+    damaged[0] ^= 1
+    new_path.write_bytes(damaged)
+
+    assert _load_payload(crc_adapter, key, len(new_payload)) is None
+    assert legacy.read_bytes() == old_payload + _with_crc(old_payload)
+    assert new_path.read_bytes() == bytes(damaged)
+
+
+def test_incomplete_new_path_does_not_fall_back_to_legacy_digest(
+    adapter: FSL2Adapter, tmp_path: Path
+) -> None:
+    key = _long_key()
+    old_payload = b"old-payload-0"
+    legacy = tmp_path / encode_fs_filename(key)
+    legacy.write_bytes(old_payload)
+    new_path = adapter._key_to_path(key)
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    new_path.write_bytes(b"short")
+
+    assert _load_payload(adapter, key, len(old_payload)) is None
+
+
+def test_healthy_new_path_wins_over_corrupted_legacy_digest(
+    crc_adapter: FSL2Adapter, tmp_path: Path
+) -> None:
+    key = _long_key()
+    payload = b"new-payload-0"
+    assert _store(crc_adapter, [key], [payload])
+    legacy = tmp_path / encode_fs_filename(key)
+    damaged = bytearray(b"old-payload-0" + _with_crc(b"old-payload-0"))
+    damaged[0] ^= 1
+    legacy.write_bytes(damaged)
+
+    assert _load_payload(crc_adapter, key, len(payload)) == payload

@@ -16,7 +16,11 @@ import torch
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L2AdapterListener
-from lmcache.v1.distributed.key_codec import encode_fs_filename, encode_storage_key
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    encode_fs_path,
+    encode_storage_key,
+)
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
@@ -525,3 +529,33 @@ def test_views_hold_their_file_and_a_missing_file_is_a_miss(tmp_path: Path) -> N
         assert not path.exists()
     finally:
         adapter.close()
+
+
+def test_long_name_roundtrip_uses_hierarchical_path(tmp_path: Path) -> None:
+    """The native FS connector uses the same hierarchical long-name path as Python."""
+    key = ObjectKey(
+        chunk_hash=bytes(range(32)),
+        model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+        kv_rank=1,
+        cache_salt="s" * 64,
+        tags={"kv_dtype": "f8pth", "revision": "abc123"},
+    )
+    payload = b"native-hierarchical-payload"
+    wire = encode_storage_key(key)
+    client = LMCacheFSClient(str(tmp_path), 1, "", False, 0, 0, 0)
+    tracker = _CompletionTracker(client)
+    try:
+        ok, err, _ = tracker.wait(
+            client.submit_batch_set([wire], [memoryview(payload)])
+        )
+        assert ok, err
+        path = tmp_path / encode_fs_path(key)
+        assert path.is_file()
+        assert path.read_bytes() == payload
+
+        dst = bytearray(len(payload))
+        ok, err, bits = tracker.wait(client.submit_batch_get([wire], [memoryview(dst)]))
+        assert ok and bits == [True], (ok, err, bits)
+        assert bytes(dst) == payload
+    finally:
+        client.close()

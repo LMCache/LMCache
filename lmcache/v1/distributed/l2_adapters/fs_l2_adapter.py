@@ -873,7 +873,9 @@ class FSL2Adapter(L2AdapterInterface):
                                 expected,
                                 num_read or 0,
                             )
-                            continue
+                            # The primary file exists but is damaged. Do not
+                            # treat an older digest as authoritative.
+                            break
                         if verified:
                             bitmap.set(i)
                             logger.debug(
@@ -882,7 +884,7 @@ class FSL2Adapter(L2AdapterInterface):
                                 num_read,
                             )
                             break
-                        continue
+                        break
 
                     # Standard async path with optional read-ahead
                     async with aiofiles.open(file_path, "rb") as f:
@@ -907,11 +909,13 @@ class FSL2Adapter(L2AdapterInterface):
                                 expected,
                                 num_read,
                             )
-                            continue
+                            # The primary file exists but is damaged. Do not
+                            # treat an older digest as authoritative.
+                            break
                         if self._use_crc32 and not await self._loop.run_in_executor(
                             None, self._crc32_matches, file_path, dst_buf
                         ):
-                            continue
+                            break
 
                         bitmap.set(i)
                         logger.debug(
