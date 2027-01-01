@@ -45,12 +45,33 @@ def _config(
     )
 
 
-def _dtype_tag(config: SimpleNamespace) -> str:
+class MambaSpec:
+    """Stands in for vLLM's ``MambaSpec``, which the connector finds by name."""
+
+
+class _AttentionSpec:
+    """Stands in for any attention spec."""
+
+
+def _kv_cache_config(*specs: object) -> SimpleNamespace:
+    """Build the resolved KV cache config subset the dtype helper reads."""
+    return SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec) for spec in specs]
+    )
+
+
+_ATTENTION_ONLY = _kv_cache_config(_AttentionSpec())
+_HYBRID = _kv_cache_config(_AttentionSpec(), MambaSpec())
+
+
+def _dtype_tag(
+    config: SimpleNamespace, kv_cache_config: SimpleNamespace | None = _ATTENTION_ONLY
+) -> str:
     """Resolve the tag through the real helper."""
     # First Party
     from lmcache.integration.vllm.lmcache_mp_connector import _kv_dtype_tag
 
-    return _kv_dtype_tag(config)  # type: ignore[arg-type]
+    return _kv_dtype_tag(config, kv_cache_config)  # type: ignore[arg-type]
 
 
 def _apply(tag: str, configs: dict[str, object] | None) -> dict[str, object] | None:
@@ -89,9 +110,9 @@ def test_an_unknown_model_dtype_is_not_dropped():
 @requires_vllm
 def test_mamba_dtypes_fork_the_tag():
     """Hybrid caches carry bytes that cache_dtype does not describe."""
-    base = _dtype_tag(_config())
-    other_mamba = _dtype_tag(_config(mamba_dtype="float32"))
-    other_ssm = _dtype_tag(_config(ssm_dtype="float32"))
+    base = _dtype_tag(_config(), _HYBRID)
+    other_mamba = _dtype_tag(_config(mamba_dtype="float32"), _HYBRID)
+    other_ssm = _dtype_tag(_config(ssm_dtype="float32"), _HYBRID)
 
     assert other_mamba != base
     assert other_ssm != base
@@ -102,7 +123,26 @@ def test_mamba_dtypes_fork_the_tag():
 @requires_vllm
 def test_auto_mamba_dtype_does_not_change_a_plain_tag():
     """auto is inferred from the model config, which the model name separates."""
-    assert _dtype_tag(_config(mamba_dtype="auto", ssm_dtype="auto")) == "bf16"
+    assert _dtype_tag(_config(mamba_dtype="auto", ssm_dtype="auto"), _HYBRID) == "bf16"
+
+
+@requires_vllm
+def test_state_dtypes_do_not_tag_a_model_without_recurrent_state():
+    """vLLM resolves these per platform even when nothing is allocated with them.
+
+    Its CPU platform sets the SSM dtype to ``float32`` for every model, so
+    tagging it would keep a CPU engine and a GPU engine from sharing the cache
+    of an attention-only model whose bytes are identical.
+    """
+    resolved = _config(mamba_dtype="float32", ssm_dtype="float32")
+
+    assert _dtype_tag(resolved, _ATTENTION_ONLY) == _dtype_tag(_config())
+
+
+@requires_vllm
+def test_state_dtypes_still_tag_when_the_groups_are_unknown():
+    """Without a resolved KV cache config, recurrent state cannot be ruled out."""
+    assert "ssm:f32" in _dtype_tag(_config(ssm_dtype="float32"), None)
 
 
 @requires_vllm
