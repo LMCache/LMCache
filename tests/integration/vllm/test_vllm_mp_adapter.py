@@ -360,8 +360,10 @@ def _patch_transfer_context_factory(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del server_features
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         contexts.append(ctx)
         return ctx
@@ -916,8 +918,10 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del server_features
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)
@@ -1225,8 +1229,9 @@ def test_isolated_ipc_is_set_before_transfer_context_creation(
         mode: str | None,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
-        del instance_id, req_client, fd_channel_path, worker_set_id
+        del instance_id, req_client, fd_channel_path, worker_set_id, server_features
         calls.append(("create_transfer_context", is_isolated_ipc(), mode))
         return transfer_ctx
 
@@ -2170,8 +2175,10 @@ def test_recover_after_shutdown_discards_registered_ctx(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del server_features
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = lambda *a, **kw: adapter.shutdown()
         contexts.append(ctx)
@@ -2188,6 +2195,48 @@ def test_recover_after_shutdown_discards_registered_ctx(
     contexts[0].close.assert_called_once()
     contexts[1].unregister.assert_called_once()
     contexts[1].close.assert_called_once()
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_worker_recovery_refreshes_the_server_features(
+    fake_adapter, monkeypatch, registered: bool
+) -> None:
+    """A restarted server may have loaded other transfer paths."""
+    adapter, req_client, _ = fake_adapter
+    create_context = MagicMock(name="create_transfer_context")
+    monkeypatch.setattr(adapter_mod, "create_transfer_context", create_context)
+    if registered:
+        adapter.register_kv_caches(_cuda_kv_caches())
+    adapter._ensure_heartbeat_started()
+    heartbeat = FakeHeartbeatThread.instances[0]
+
+    features = ["lmcache_driven:cpu", "engine_driven"]
+    req_client.get_experimental.return_value.result.return_value = features
+    heartbeat.health_event.clear()
+    heartbeat.simulate_successful_ping()
+    if not registered:
+        adapter.register_kv_caches(_cuda_kv_caches())
+
+    assert adapter.is_healthy
+    assert create_context.call_args.kwargs["server_features"] == set(features)
+
+
+def test_worker_recovery_waits_for_the_server_features(
+    fake_adapter, monkeypatch
+) -> None:
+    """Without them ``auto`` could pick a path that the server did not load."""
+    adapter, contexts = _registered_adapter(fake_adapter, monkeypatch)
+    _, req_client, _ = fake_adapter
+    adapter._ensure_heartbeat_started()
+    heartbeat = FakeHeartbeatThread.instances[0]
+
+    answer = req_client.get_experimental.return_value.result
+    answer.side_effect = TimeoutError("server busy")
+    heartbeat.health_event.clear()
+    heartbeat.simulate_successful_ping()
+
+    assert not adapter.is_healthy
+    assert len(contexts) == 1
 
 
 def test_worker_recovery_rejects_changed_chunk_size(fake_adapter, monkeypatch) -> None:
@@ -2419,8 +2468,10 @@ def test_restore_timeout_raises_and_can_be_retried(fake_adapter, monkeypatch) ->
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        server_features: set[str],
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del server_features
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)

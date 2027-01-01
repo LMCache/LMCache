@@ -138,14 +138,15 @@ Source: ``lmcache/v1/multiprocess/config.py``
        ``--supported-transfer-mode`` to be ``lmcache_driven`` or ``auto``.
        Choices: ``default``, ``blend``.
    * - ``--supported-transfer-mode``
-     - ``lmcache_driven``
+     - ``lmcache_driven`` (``auto`` without an accelerator)
      - Which worker → server transfer paths the server loads.
-       ``lmcache_driven`` (default) enables only the server-driven
+       ``lmcache_driven`` enables only the server-driven
        transfer path (STORE/RETRIEVE, supports both CUDA IPC and CPU
        SHM); ``engine_driven`` enables only the non-GPU
        (PREPARE/COMMIT) transfer path; ``auto`` loads both
        so workers of either device type can connect without manual
-       configuration.
+       configuration. A server without an accelerator defaults to
+       ``auto`` because it cannot open a GPU worker's IPC handles.
        Choices: ``lmcache_driven``, ``engine_driven``, ``auto``.
    * - ``--isolated-ipc`` / ``--no-isolated-ipc``
      - ``false``
@@ -1367,7 +1368,9 @@ from the in-process connector's ``save_decode_cache`` YAML/environment setting.
    * - ``lmcache.mp.mp_transfer_mode``
      - ``auto``
      - Routing mode for the worker -> server transfer context. One of
-       ``auto`` (CUDA -> lmcache_driven, others -> engine_driven),
+       ``auto`` (CUDA and NPU -> lmcache_driven, or engine_driven when the
+       server loads that path and cannot open this device's handles, as on a
+       CPU-only host; others -> engine_driven),
        ``lmcache_driven`` (force the IPC / SHM zero-copy handle path —
        LMCache server pulls data via device handles), or
        ``engine_driven`` (force the worker-side gather/scatter copy

@@ -139,7 +139,8 @@ class ExtraConfigDefault(enum.Enum):
     # Routing mode for ``create_transfer_context``: ``auto`` resolves to
     # the device spec's declared default (derived from
     # ``is_lmcache_driven_available()``: CUDA and NPU -> lmcache_driven;
-    # opt-in-only stacks and others -> engine_driven);
+    # opt-in-only stacks and others -> engine_driven), or to engine_driven
+    # when the server cannot open this device's handles (a CPU-only server);
     # ``lmcache_driven`` forces the IPC / SHM zero-copy path where the
     # LMCache server pulls data via device handles;
     # ``engine_driven`` forces the worker-side gather/scatter copy path.
@@ -1771,6 +1772,7 @@ class LMCacheMPWorkerAdapter:
             mode=self._mp_transfer_mode,
             fd_channel_path=fd_channel_path_for_url(self._server_url),
             worker_set_id=self._worker_set_id,
+            server_features=self.experimental,
         )
 
     def _send_register_kv_caches_request(
@@ -1958,6 +1960,19 @@ class LMCacheMPWorkerAdapter:
             self._server_url,
         ):
             return False
+
+        # The server may have restarted with other transfer paths loaded.
+        try:
+            features = self.req_client.get_experimental().result(
+                timeout=self._mq_timeout
+            )
+        except REQUEST_FAILURES:
+            logger.exception(
+                "Failed to read the capabilities of %s; will retry on next heartbeat",
+                self._server_url,
+            )
+            return False
+        self.experimental = set(features)
 
         if not self.kv_caches:
             # Nothing was registered yet (server flapped before the

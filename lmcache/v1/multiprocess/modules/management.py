@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping, Sequence
 import threading
 
 # First Party
+from lmcache import torch_device_type
 from lmcache.v1.common.custom_types import BlockAllocationRecord, RequestSnapshot
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.periodic_thread import (
@@ -25,6 +26,7 @@ from lmcache.v1.multiprocess.engine_module import (
     drop_mirrored_instance_state,
 )
 from lmcache.v1.multiprocess.request_handler import HandlerType, request_handler
+from lmcache.v1.platform.transfer_mode import MPTransferMode, lmcache_driven_feature
 
 logger = init_logger(__name__)
 
@@ -91,7 +93,13 @@ class ManagementModule(DiscoverableModule, EngineModule):
         self._registration_targets = dict(registration_targets or {})
         self._reap_timeout = worker_reap_timeout_seconds
         self._reap_grace = worker_registration_grace_seconds
-        self._experimental = tuple(dict.fromkeys((*experimental, "ping_registered")))
+        features = [*experimental, "ping_registered"]
+        # The transfer paths a worker's ``auto`` mode can choose from.
+        if "register_kv_cache" in self._registration_targets:
+            features.append(lmcache_driven_feature(torch_device_type))
+        if "register_kv_cache_engine_driven_context" in self._registration_targets:
+            features.append(MPTransferMode.ENGINE_DRIVEN.value)
+        self._experimental = tuple(dict.fromkeys(features))
 
         # Periodic reaper, started only when reaping is enabled and there is
         # something to scan. Scans every reap_timeout/4, so an instance is

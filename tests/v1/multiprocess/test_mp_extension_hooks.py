@@ -283,6 +283,7 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
     adapter._mp_transfer_mode = "lmcache_driven"
     adapter._worker_set_id = "worker-set-1"
     adapter._server_url = "tcp://localhost:16555"
+    adapter.experimental = {"engine_driven"}
     kv_caches = {"layer.0": object()}
 
     assert adapter._create_transfer_context(kv_caches) == "transfer-context"
@@ -293,6 +294,7 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
         mode="lmcache_driven",
         fd_channel_path="/dev/shm/lmcache_fd_16555.sock",
         worker_set_id="worker-set-1",
+        server_features={"engine_driven"},
     )
 
 

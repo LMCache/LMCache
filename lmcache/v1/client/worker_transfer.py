@@ -3,7 +3,7 @@
 
 # Standard
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from math import lcm
 from typing import Any, Callable, Protocol, cast
@@ -51,7 +51,7 @@ from lmcache.v1.platform.base.event_ipc import (
     get_event_ipc_backend,
 )
 from lmcache.v1.platform.kv_wrap import kv_wrapper_fds_delivered, wrap_kv_caches
-from lmcache.v1.platform.transfer_mode import MPTransferMode
+from lmcache.v1.platform.transfer_mode import MPTransferMode, lmcache_driven_feature
 from lmcache.v1.transport.errors import REQUEST_FAILURES
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
@@ -1791,6 +1791,7 @@ def create_transfer_context(
     mode: "str | MPTransferMode | None" = None,
     fd_channel_path: str = "",
     worker_set_id: str | None = None,
+    server_features: Collection[str] = (),
     **_kwargs: Any,
 ) -> TransferContext:
     """Create a transfer context from KV cache device type.
@@ -1799,7 +1800,9 @@ def create_transfer_context(
     overridden via the ``mode`` argument or the ``LMCACHE_MP_TRANSFER_MODE``
     environment variable; see :class:`MPTransferMode` for accepted values.
     ``auto`` resolves to the device spec's declared default
-    (:meth:`DeviceSpec.default_mp_transfer_mode`).
+    (:meth:`DeviceSpec.default_mp_transfer_mode`), or to engine-driven when
+    ``server_features`` shows that the server loads that path and cannot open
+    this device's IPC handles.
 
     Args:
         kv_caches: Worker KV cache tensors keyed by layer name.
@@ -1812,6 +1815,8 @@ def create_transfer_context(
         fd_channel_path: Socket path of the server's fd channel, to which
             the LMCache-driven context delivers the POSIX fds of IPC handles
             (VMM memory); ``""`` when the server URL defines none.
+        server_features: What the server answered to ``get_experimental``.
+            Without it ``auto`` keeps the device-declared default.
         **kwargs: Unused placeholder for forward-compatible factory extension.
 
     Returns:
@@ -1838,6 +1843,13 @@ def create_transfer_context(
             if device_spec is not None
             else MPTransferMode.ENGINE_DRIVEN
         )
+        # IPC handles only open on the device type that exported them.
+        if (
+            resolved_mode is MPTransferMode.LMCACHE_DRIVEN
+            and MPTransferMode.ENGINE_DRIVEN.value in server_features
+            and lmcache_driven_feature(device_type) not in server_features
+        ):
+            resolved_mode = MPTransferMode.ENGINE_DRIVEN
     logger.info(
         "Creating transfer context (device_type=%s, mode=%s)",
         device_type,
