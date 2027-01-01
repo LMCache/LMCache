@@ -25,6 +25,7 @@ import enum
 import itertools
 import select
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -51,6 +52,9 @@ from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.distributed.storage_controllers.adapter_lifecycle import (
     AddAdapterOp,
     RemoveAdapterOp,
+)
+from lmcache.v1.distributed.storage_controllers.prefetch_admission import (
+    _PrefetchAdmission,
 )
 from lmcache.v1.distributed.storage_controllers.prefetch_policy import (
     PrefetchPolicy,
@@ -559,15 +563,18 @@ class InFlightPrefetchRequest:
 class _AdmissionWakeListener(L1ManagerListener):
     """Wake blocked prefetches after L1 readers, writers or eviction free capacity."""
 
-    def __init__(self, wake: Callable[[], None]) -> None:
+    def __init__(self, wake: Callable[[], None], admission: _PrefetchAdmission) -> None:
         self._wake = wake
+        self._admission = admission
 
     def on_l1_keys_read_finished(self, keys: list[ObjectKey]) -> None:
         if keys:
+            self._admission.read_finished(keys)
             self._wake()
 
     def on_l1_keys_deleted_by_manager(self, keys: list[ObjectKey]) -> None:
         if keys:
+            self._admission.forget(keys)
             self._wake()
 
     def on_l1_keys_write_finished(self, keys: list[ObjectKey]) -> None:
@@ -747,7 +754,10 @@ class PrefetchController(StorageControllerInterface):
                 ),
             )
 
-        self._admission_listener = _AdmissionWakeListener(self._wake_pending_admission)
+        self._admission = _PrefetchAdmission(self._pending_queue, l1_managers)
+        self._admission_listener = _AdmissionWakeListener(
+            self._wake_pending_admission, self._admission
+        )
         self._stop_flag = threading.Event()
         self._thread = threading.Thread(
             target=self._prefetch_loop,
@@ -1126,6 +1136,12 @@ class PrefetchController(StorageControllerInterface):
         if request.phase == PrefetchPhase.LOOKUP:
             self._poll_lookup_results(request, phase_adapters)
             if request.all_lookups_done():
+                if self._admission.probing(request.request_id) and any(
+                    cells.popcount()
+                    for _, cells in request.key_states.l2_locked_keys.items()
+                ):
+                    self._defer_probe(request)
+                    return
                 self._report_lookup_finished(request)
                 self._transition_to_load_phase(request)
         elif request.phase == PrefetchPhase.PLAN_AND_LOAD:
@@ -1231,7 +1247,8 @@ class PrefetchController(StorageControllerInterface):
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits. Account for outstanding lookups once per non-empty pass.
+        waits. When only retained reads block admission, try normal requests
+        once without reserving staging or retaining any additional bytes.
         """
         queue = self._high_priority_queue or self._pending_queue
         if not queue:
@@ -1243,8 +1260,15 @@ class PrefetchController(StorageControllerInterface):
             for request in self._in_flight_requests.values()
             if request.phase == PrefetchPhase.LOOKUP
         )
-        while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
-            request_id, spec = queue.popleft()
+        while queue:
+            item = self._admission.take(
+                queue,
+                self._can_admit_new_prefetch(queue[0][1], lookup_bytes),
+                not self._in_flight_requests,
+            )
+            if item is None:
+                return
+            request_id, spec = item
             try:
                 self._start_lookup_phase(request_id, spec)
             except Exception:
@@ -1252,6 +1276,8 @@ class PrefetchController(StorageControllerInterface):
                 request = self._in_flight_requests.get(request_id)
                 if request is not None:
                     self._abort_request(request)
+                else:
+                    self._admission.retire(request_id)
 
             queue = self._high_priority_queue or self._pending_queue
             if not queue:
@@ -1322,7 +1348,9 @@ class PrefetchController(StorageControllerInterface):
         request = _build_request(request_id, spec)
         self._in_flight_requests[request_id] = request
         flattened_keys = request.get_flattened_keys()
-        self._lock_l1_keys(request)
+        if not self._lock_l1_keys(request):
+            self._defer_probe(request)
+            return
 
         # Submit lookup requests to the eligible L2 adapters.
         active_adapters = {
@@ -1368,13 +1396,16 @@ class PrefetchController(StorageControllerInterface):
             )
         )
 
-    def _lock_l1_keys(self, request: InFlightPrefetchRequest) -> None:
+    def _lock_l1_keys(self, request: InFlightPrefetchRequest) -> bool:
         """Read-lock every key of the request that is resident in an allowed
         L1 manager and record the hits in ``l1_locked_keys`` and
         ``found_cells``.
 
         Args:
             request: The request whose keys are looked up.
+
+        Returns:
+            False if a speculative lookup took a read that needs a new charge.
 
         Note:
             Locks are taken regardless of the lock mode; under ``NO_LOCK``
@@ -1384,12 +1415,14 @@ class PrefetchController(StorageControllerInterface):
         num_rows = len(request.key_groups)
         num_cols = len(request.key_groups[0].keys)
         completed = False
+        allowed = True
         try:
             for l1_idx, l1_manager in self._l1_managers.items():
                 if not _tags_allowed(
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
                     continue
+                started = time.monotonic()
                 result = {
                     key: reserved
                     for row in request.key_groups
@@ -1407,14 +1440,17 @@ class PrefetchController(StorageControllerInterface):
                     locked_keys.append(key)
                 # Hits stay pinned for the request until it is consumed, like
                 # loads from L2, so they count against the watermark too.
-                if locked_keys:
-                    l1_manager.track_prefetch_locked(locked_keys)
+                if locked_keys and not self._admission.track(
+                    request.request_id, l1_manager, locked_keys, started
+                ):
+                    allowed = False
                 l1_found_bitmap = _scatter_bitmaps_full_global(
                     res_bitmap, num_rows, num_cols
                 )
                 request.key_states.l1_locked_keys[l1_idx] = l1_found_bitmap
                 request.found_cells += l1_found_bitmap
             completed = True
+            return allowed
         finally:
             if not completed:
                 self._release_all_locks(request)
@@ -1772,6 +1808,7 @@ class PrefetchController(StorageControllerInterface):
             failed_keys = _gather_keys(request.key_groups, failed)
 
             # Update L1 key status
+            started = time.monotonic()
             for row, keys in _gather_keys_by_row(request.key_groups, loaded):
                 if keys:
                     l1_manager.finish_write_and_reserve_read(
@@ -1779,7 +1816,9 @@ class PrefetchController(StorageControllerInterface):
                     )
             # Loads count against the watermark until their reader is done.
             if loaded_keys:
-                l1_manager.track_prefetch_locked(loaded_keys)
+                self._admission.track(
+                    request.request_id, l1_manager, loaded_keys, started
+                )
             if failed_keys:
                 l1_manager.finish_write_and_delete(failed_keys, tag=tag)
 
@@ -2048,8 +2087,15 @@ class PrefetchController(StorageControllerInterface):
                 request.request_id,
             )
 
+    def _defer_probe(self, request: InFlightPrefetchRequest) -> None:
+        """Return speculative locks before retrying with the normal budget."""
+        self._release_all_locks(request)
+        self._admission.defer()
+        self._retire_request(request)
+
     def _retire_request(self, request: InFlightPrefetchRequest) -> None:
-        """Remove a finished request from the in-flight table."""
+        """Remove a finished request from the in-flight table and probe slot."""
+        self._admission.retire(request.request_id)
         self._in_flight_requests.pop(request.request_id, None)
 
     def _release_all_locks(self, request: InFlightPrefetchRequest) -> None:
