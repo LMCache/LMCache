@@ -750,3 +750,179 @@ def test_turboquant_fs_storage_manager_roundtrip(
         if sm is not None:
             sm.close()
         shutil.rmtree(base_dir, ignore_errors=True)
+
+
+def test_tq_full_dequant_kv_large_int64_offsets() -> None:
+    """Offsets past 2^31 elements must not wrap signed int32."""
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for TurboQuant Triton kernel")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 10 * (1 << 30):
+        pytest.skip("Requires at least 10 GiB free VRAM for >2^31-element buffers")
+
+    # First Party
+    from lmcache.v1.distributed.serde.turboquant.decode_kernel import (
+        _tq_full_dequant_kv,
+    )
+
+    mid = 1 << 31
+    centroids = torch.zeros(16, dtype=torch.float32, device="cuda")
+
+    # slot_base wrap: block_num * stride_cache_block == +2^31
+    buf = torch.zeros((1 << 32) + 128, dtype=torch.uint8, device="cuda")
+    buf[mid + (1 << 31)] = 0x38  # float8_e4m3fn 1.0
+    buf[mid - (1 << 31)] = 0x40  # float8_e4m3fn 2.0 (wrapped -2^31)
+    kv_view = buf[mid:]
+    bt = torch.tensor([64], dtype=torch.int32, device="cuda")
+    k_out = torch.zeros((1, 1, 1, 16), dtype=torch.float16, device="cuda")
+    v_out = torch.zeros((1, 1, 1, 16), dtype=torch.float16, device="cuda")
+    _tq_full_dequant_kv[(1, 1)](
+        kv_view,
+        bt,
+        centroids,
+        k_out,
+        v_out,
+        16,
+        16,
+        16,
+        16,
+        16,
+        16,
+        1 << 25,
+        16,
+        16,
+        1,
+        HEAD_DIM=16,
+        BLOCK_SIZE=1,
+        NUM_KV_HEADS=1,
+        MSE_BYTES=16,
+        KPS=16,
+        VQB=0,
+        VAL_DATA_BYTES=0,
+        MSE_BITS=4,
+        KEY_FP8=1,
+        BLOCK_D=16,
+        NORM_CORRECTION=0,
+        FP8_E4B15=0,
+    )
+    assert k_out[0, 0, 0, 0].item() == 1.0
+    del buf, kv_view, k_out, v_out
+    torch.cuda.empty_cache()
+
+    # ko_base wrap via bh -> bid * stride_ko_b == +2^31
+    kv_small = torch.full((16,), 0x38, dtype=torch.uint8, device="cuda")
+    bt0 = torch.tensor([0], dtype=torch.int32, device="cuda")
+    obuf = torch.zeros((1 << 32) + 64, dtype=torch.float16, device="cuda")
+    k_view = obuf[mid:]
+    v_small = torch.zeros((1, 2, 1, 16), dtype=torch.float16, device="cuda")
+    _tq_full_dequant_kv[(1, 129)](
+        kv_small,
+        bt0,
+        centroids,
+        k_view,
+        v_small,
+        1 << 25,
+        0,
+        0,
+        0,
+        0,
+        0,
+        16,
+        16,
+        0,
+        1,
+        HEAD_DIM=16,
+        BLOCK_SIZE=1,
+        NUM_KV_HEADS=2,
+        MSE_BYTES=16,
+        KPS=16,
+        VQB=0,
+        VAL_DATA_BYTES=0,
+        MSE_BITS=4,
+        KEY_FP8=1,
+        BLOCK_D=16,
+        NORM_CORRECTION=0,
+        FP8_E4B15=0,
+    )
+    assert obuf[mid + (1 << 31)].item() == 1.0
+    assert obuf[mid - (1 << 31)].item() == 0.0
+    del obuf, k_view
+    torch.cuda.empty_cache()
+
+    # pos * stride_ko_s wrap: pos=64, stride_ko_s == 2^25 -> +2^31
+    obuf = torch.zeros((1 << 32) + 64, dtype=torch.float16, device="cuda")
+    k_view = obuf[mid:]
+    _tq_full_dequant_kv[(65, 1)](
+        kv_small,
+        bt0,
+        centroids,
+        k_view,
+        v_small,
+        0,
+        0,
+        1 << 25,
+        0,
+        0,
+        0,
+        16,
+        0,
+        0,
+        0,
+        HEAD_DIM=16,
+        BLOCK_SIZE=1,
+        NUM_KV_HEADS=1,
+        MSE_BYTES=16,
+        KPS=16,
+        VQB=0,
+        VAL_DATA_BYTES=0,
+        MSE_BITS=4,
+        KEY_FP8=1,
+        BLOCK_D=16,
+        NORM_CORRECTION=0,
+        FP8_E4B15=0,
+    )
+    assert obuf[mid + (1 << 31)].item() == 1.0
+    assert obuf[mid - (1 << 31)].item() == 0.0
+    del obuf, k_view
+    torch.cuda.empty_cache()
+
+    # vo_base wrap via bid * stride_vo_b == +2^31 (VQB=4, zero-initialized value)
+    obuf = torch.zeros((1 << 32) + 64, dtype=torch.float16, device="cuda")
+    v_view = obuf[mid:]
+    kv_v = torch.zeros((20,), dtype=torch.uint8, device="cuda")
+    # Set KPS=0, VAL_DATA_BYTES=8, v_zero=1.0 (0x3c00 LE) at offset 10..11 so v_vals=1.0
+    kv_v[10] = 0x00
+    kv_v[11] = 0x3C
+    k_small = torch.zeros((1, 2, 1, 16), dtype=torch.float16, device="cuda")
+    _tq_full_dequant_kv[(1, 129)](
+        kv_v,
+        bt0,
+        centroids,
+        k_small,
+        v_view,
+        0,
+        0,
+        0,
+        1 << 25,
+        0,
+        0,
+        16,
+        0,
+        0,
+        1,
+        HEAD_DIM=16,
+        BLOCK_SIZE=1,
+        NUM_KV_HEADS=2,
+        MSE_BYTES=0,
+        KPS=0,
+        VQB=4,
+        VAL_DATA_BYTES=8,
+        MSE_BITS=4,
+        KEY_FP8=1,
+        BLOCK_D=16,
+        NORM_CORRECTION=0,
+        FP8_E4B15=0,
+    )
+    assert obuf[mid + (1 << 31)].item() == 1.0
+    assert obuf[mid - (1 << 31)].item() == 0.0
