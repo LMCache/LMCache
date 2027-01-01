@@ -13,7 +13,7 @@ from typing import Any
 import asyncio
 
 # First Party
-from lmcache.v1.distributed.api import EncodedObjectKey, Tier
+from lmcache.v1.distributed.api import EncodedObjectKey, MemoryTags, Tier
 from lmcache.v1.multiprocess.cache_control.errors import (
     InvalidRequest,
     NotFound,
@@ -146,17 +146,21 @@ class ObjectService:
     ) -> dict[str, object]:
         """Delete a caller-supplied list of keys from L1, L2, or both (``tier``).
 
-        Key-addressed. L1 deletion respects read/write locks unless ``force``;
-        L2 deletion is idempotent at the adapter level (absent / locked keys are
-        skipped). The L2 adapter is only resolved when the tier includes L2, so a
-        pure ``l1`` delete works on an L1-only server.
+        Key-addressed, through one ``StorageManager.delete_keys`` call. L1
+        deletion covers every L1 manager and respects read/write locks unless
+        ``force``. L2 deletion goes to every adapter that reports the memory
+        tags of the resolved (primary or selected) adapter; absent / locked
+        keys are skipped by the adapter. The L2 adapter is only resolved when
+        the tier includes L2, so a pure ``l1`` delete works on an L1-only
+        server.
 
         Returns:
-            ``{"deleted", "skipped", "ok"[, "error"]}``: ``deleted`` is the total
-            keys removed across the requested tiers (L1 removals plus the L2 batch
-            size); ``skipped`` is the L1 keys refused because they were locked
-            (non-force only); ``ok`` is ``False`` with ``error`` set when the L2
-            adapter raised (a structured failure, not a crash).
+            ``{"accepted", "ok"[, "error"]}``: ``accepted`` is the number of
+            keys handed to the storage manager for deletion. It is not a
+            count of removed keys: which keys were deleted is reported only
+            by the L1 / L2 key-deleted events. ``ok`` is ``False`` with
+            ``error`` set and ``accepted`` 0 when the delete raised (a
+            structured failure, not a crash).
 
         Raises:
             InvalidRequest: batch too large, or an ``ObjectKey`` invariant
@@ -176,28 +180,26 @@ class ObjectService:
             except ValueError as exc:
                 raise InvalidRequest(f"keys[{i}]: {exc}") from None
 
-        deleted = 0
-        skipped = 0
-        ok = True
-        error: str | None = None
-
+        sm = self._engine.storage_manager
+        l1_tags: frozenset[MemoryTags] | None = None
+        l2_tags: frozenset[MemoryTags] | None = None
         if tier in (Tier.L1, Tier.ALL):
-            l1_deleted, l1_skipped = self._engine.storage_manager.delete_l1_keys(
-                parsed, force=force
+            l1_tags = frozenset(
+                info.memory_tags for info in sm.describe_l1_memory().values()
             )
-            deleted += l1_deleted
-            skipped += l1_skipped
-
         if tier in (Tier.L2, Tier.ALL):
             _, adapter = self._resolve_adapter(adapter_selector)
-            try:
-                await asyncio.to_thread(adapter.delete, parsed)
-                deleted += len(parsed)
-            except Exception as exc:  # noqa: BLE001 - structured result, not a crash
-                ok = False
-                error = str(exc)
+            l2_tags = frozenset({adapter.get_memory_tags()})
 
-        result: dict[str, object] = {"deleted": deleted, "skipped": skipped, "ok": ok}
-        if error is not None:
-            result["error"] = error
-        return result
+        try:
+            # Off the event loop: some adapters block in ``delete``.
+            await asyncio.to_thread(
+                sm.delete_keys,
+                parsed,
+                l1_memory_tags=l1_tags,
+                l2_memory_tags=l2_tags,
+                force=force,
+            )
+        except Exception as exc:  # noqa: BLE001 - structured result, not a crash
+            return {"accepted": 0, "ok": False, "error": str(exc)}
+        return {"accepted": len(parsed), "ok": True}

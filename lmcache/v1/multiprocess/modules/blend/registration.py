@@ -19,8 +19,8 @@ import torch
 # First Party
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.multiprocess.modules.blend.rope import (
-    _AT_SCALAR_ITEMSIZE,
     _FP8_FLAVOR_TO_AT_SCALAR,
+    _VIEW_SCALAR_ITEMSIZE,
     _CBRopeState,
 )
 from lmcache.v1.multiprocess.request_handler import request_handler
@@ -83,6 +83,8 @@ class RegistrationMixin:
                 group uses cache 0.
             group_rot: Per-engine-group rotation window ``(offset_elems,
                 width_elems)``, or ``None`` per entry to skip that group.
+                A packed uint8 record (``fp8_ds_mla``) adds its rope dims'
+                at::ScalarType; offset and width then count its elements.
                 Empty/omitted = legacy inference (rotate ``head_size`` dims at
                 offset 0). MLA models must declare this: a single-plane MLA
                 row is indistinguishable from a key-only cache to the legacy
@@ -134,32 +136,28 @@ class RegistrationMixin:
                 f"{sorted(_FP8_FLAVOR_TO_AT_SCALAR)} or ''."
             )
 
-        # Normalize and validate rope windows; a third element is the float view
-        # (at::ScalarType) a uint8 row is rotated through.
+        # Normalize rope windows (wire turns tuples into lists); validate now
+        # so a bad registration fails loudly instead of mid-retrieve.
         norm_rot: "list[tuple[int, ...] | None]" = []
         for eg_idx, rot_entry in enumerate(group_rot or []):
             if rot_entry is None or len(rot_entry) == 0:
                 # None (direct call) / [] (wire encoding): skip this group.
                 norm_rot.append(None)
                 continue
+            rot = tuple(int(v) for v in rot_entry)
+            viewed = len(rot) == 3
             if (
-                len(rot_entry) not in (2, 3)
-                or int(rot_entry[0]) < 0
-                or int(rot_entry[1]) <= 0
-                or (
-                    len(rot_entry) == 3
-                    and (
-                        int(rot_entry[2]) not in _AT_SCALAR_ITEMSIZE
-                        or int(rot_entry[0]) == 0
-                    )
-                )
+                len(rot) not in (2, 3)
+                or rot[0] < (1 if viewed else 0)
+                or rot[1] <= 0
+                or (viewed and rot[2] not in _VIEW_SCALAR_ITEMSIZE)
             ):
                 raise ValueError(
-                    f"group_rot[{eg_idx}] = {rot_entry!r}: expected (offset >= 0, "
-                    f"width > 0) or (offset > 0, width > 0, view scalar in "
-                    f"{sorted(_AT_SCALAR_ITEMSIZE)}), or None."
+                    f"group_rot[{eg_idx}] = {rot_entry!r}: expected "
+                    "(offset >= 0, width > 0), (offset > 0, width > 0, scalar "
+                    f"type in {sorted(_VIEW_SCALAR_ITEMSIZE)}) or None."
                 )
-            norm_rot.append(tuple(int(v) for v in rot_entry))
+            norm_rot.append(rot)
 
         cos_sin_caches: list[torch.Tensor] = []
         for cache_idx, cache_ipc in enumerate(cos_sin_caches_ipc):

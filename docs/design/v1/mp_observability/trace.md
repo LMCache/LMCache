@@ -49,7 +49,7 @@ contracts see [EVENTS.md](EVENTS.md).
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  StorageManager.<method>      (+ context-manager publishes) │
+│  StorageManager.<method>                                    │
 │      │                                                      │
 │      │  @enable_tracing()                                   │
 │      ▼                                                      │
@@ -74,7 +74,7 @@ Three pieces, each in its own module under
 
 | Module | Responsibility |
 |--------|----------------|
-| `decorator.py` | `@enable_tracing`, the trace gate, `publish_call_event` helper for context managers |
+| `decorator.py` | `@enable_tracing`, the trace gate, `publish_call_event` helper for manual call sites |
 | `codecs.py` | Per-type encode/decode registry shared by recorder and (PR2) replay driver |
 | `format.py` | `Header` + `Record` msgspec structs; length-prefixed framing |
 | `recorder.py` | `TraceRecorder` ABC + `StorageTraceRecorder` `EventSubscriber` |
@@ -145,15 +145,20 @@ do not need to be correlated across records because the public
 `StorageManager` API takes no handle as an input — later calls
 reference keys, not handles.
 
-### Context managers
+### Reads and old context-manager records
 
-`StorageManager.read_prefetched_results` is a `@contextmanager`
-generator. The decorator cannot wrap it (it would publish the call to
-the wrapper, not to `__enter__`). Instead the method calls
-`publish_call_event(...)` manually at enter and exit, gated on
-`is_tracing_enabled()`. The qualnames carry the
-`.read_prefetched_results.__enter__` / `.__exit__` suffixes so replay
-can re-enter the context manager faithfully.
+`StorageManager.unsafe_read` is not traced: it changes no storage
+state, and the read locks it relies on are taken and released by the
+traced `submit_prefetch_task` and `finish_read`.
+
+Traces recorded by older builds also carry
+`StorageManager.read_prefetched_results.__enter__` / `.__exit__`
+records, published manually by a `@contextmanager` that StorageManager
+no longer has. Replay maps them onto the current API: `__enter__`
+reads the keys with `unsafe_read`, and `__exit__` releases the keys it
+read with `finish_read` when the read did not return every key, which
+is what the context manager did on exit. A complete read keeps its
+locks for the trace's own `finish_read` record.
 
 ### Why the decorator publishes raw values
 
@@ -408,14 +413,16 @@ with `inspect.signature` at decoration time.
 `register`, `has`, `dispatch`.  `ReplayContext` carries:
 
 - The live `StorageManager` (owned by the driver).
-- `open_read_contexts: dict[tuple[ObjectKey, ...], deque[CM]]` — a
-  FIFO per key tuple so overlapping `read_prefetched_results`
-  contexts entered and exited via the trace pair up correctly.
+- `open_read_contexts: dict[tuple[ObjectKey, ...], deque[OpenRead]]` —
+  a FIFO per key tuple so overlapping `read_prefetched_results`
+  contexts of an old trace pair up correctly. `OpenRead` keeps the
+  keys `unsafe_read` returned and whether that was every key.
 
 Unmatched `__exit__` records (typically from a truncated tail) log a
-warning and are ignored; the driver's final sweep calls `__exit__`
-on any still-open contexts to keep the StorageManager in a
-consistent state.
+warning and are ignored; the driver's final sweep
+(`release_open_reads`) releases the read keys of any still-open
+context, as the recorded run did when the context was torn down, to
+keep the StorageManager in a consistent state.
 
 ### 9.4 Pacing
 
@@ -518,7 +525,8 @@ file format:
 - `test_decorator.py` — gate on/off; zero-overhead semantics when off;
   arg capture; `capture` / `redact` filters; entry-only on exception.
 - `test_codecs.py` — round-trip every registered type, including
-  primitives, tuples, `torch.Size`, `torch.dtype`,
+  primitives, tuples, sets, frozensets (encoded in a stable order, e.g.
+  `reserve_write`'s `allowed_l1_memory_tags`), `torch.Size`, `torch.dtype`,
   `MemoryLayoutDesc`, `ObjectKey`, `PrefetchHandle`. Unknown-type and
   unknown-tag error paths.
 - `test_recorder.py` — header round-trip with and without
@@ -536,8 +544,8 @@ file format:
   warns without crashing.
 - `test_driver.py` — record-then-replay round trips against a real
   `StorageManager` (CPU memory, no GPU): `reserve_write` +
-  `finish_write`, full prefetch cycle including
-  `read_prefetched_results`, `on_record` callback firing, unknown-
+  `finish_write`, full prefetch cycle including an old trace's
+  `read_prefetched_results` records, `on_record` callback firing, unknown-
   qualname skipping, handler-failure counting, and pacing
   (`REALTIME` waits, `ASAP` does not).
 - `tests/cli/commands/test_trace_command.py` — subparser wiring

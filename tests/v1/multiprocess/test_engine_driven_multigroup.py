@@ -5,9 +5,12 @@ Tests for engine-driven multi-group (uniform coverage) transfers.
 
 # Standard
 from contextlib import contextmanager
-from typing import Any
+from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
+from typing import Any, Literal
 from unittest.mock import MagicMock
 from uuid import uuid4
+import sys
 import threading
 
 # Third Party
@@ -22,6 +25,7 @@ from lmcache.v1.client.transfer_context.base import (
     compute_kv_layout,
 )
 from lmcache.v1.client.transfer_context.inline import EngineDrivenContextInline
+from lmcache.v1.client.transfer_context.shm import EngineDrivenContextShm
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
@@ -36,7 +40,12 @@ from lmcache.v1.common.custom_types import (
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
-from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey, get_request_tags
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryLayoutDesc,
+    ObjectKey,
+    get_request_tags,
+)
 from lmcache.v1.distributed.config import (
     EvictionConfig,
     L1ManagerConfig,
@@ -104,7 +113,9 @@ def _group_metadata(chunk_tokens: int = 8) -> EngineDrivenContextMetadata:
 
 
 @pytest.mark.cuda
-def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
+def test_shm_strategy_multigroup_store_and_retrieve_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Per-group reserve on store; retrieve misses until every group commits."""
     # Marked cuda so suites that deselect with -m "not cuda" (the XPU unit
     # lane) never collect this at all. The runtime check below still covers
@@ -124,7 +135,9 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         InlineTransferStrategy,
         ShmTransferStrategy,
     )
+    from tests.v1.distributed.utils import l1_managers_of, record_l1_managers
 
+    record_l1_managers(monkeypatch)
     config = StorageManagerConfig(
         l1_manager_config=L1ManagerConfig(
             memory_config=L1MemoryManagerConfig(
@@ -190,7 +203,7 @@ def test_shm_strategy_multigroup_store_and_retrieve_roundtrip() -> None:
         # production the connector's lookup reserve-reads the matching keys
         # first. Simulate that prefetch per group before retrieving.
         for g_keys in group_keys:
-            sm.l1_managers()[0].reserve_read(g_keys)
+            l1_managers_of(sm)[0].reserve_read(g_keys)
 
         ret = strategy.prepare_retrieve(
             key=key,
@@ -353,9 +366,7 @@ def test_register_accepts_sliding_window_groups() -> None:
     def _register(payload):
         sent.append(payload)
         future = MagicMock()
-        future.result.return_value = RegisterEngineDrivenContextResponse(
-            shm_name="lmcache_l1_pool_x", pool_size=4096
-        )
+        future.result.return_value = RegisterEngineDrivenContextResponse()
         return future
 
     req_client = MagicMock()
@@ -499,12 +510,8 @@ def test_submit_retrieve_multigroup_inline_group_count_mismatch(
 
 
 class _FakeMemoryObj:
-    def __init__(self, shape, l1_manager_id: int = 0):
+    def __init__(self, shape):
         self.tensor = torch.zeros(shape)
-        self._l1_manager_id = l1_manager_id
-
-    def get_l1_manager(self) -> int:
-        return self._l1_manager_id
 
 
 class _FakeStorageManager:
@@ -521,34 +528,35 @@ class _FakeStorageManager:
         self.finished_owners: set[int] = set()
         self.finished_reads: list[ObjectKey] = []
         self.read_owners: list[Any] = []
-        self.deleted: list[ObjectKey] = []
+        self.aborted: list[ObjectKey] = []
+        self.aborted_owners: set[int] = set()
 
     def reserve_write(self, obj_keys, _layout):
+        """Reserve each key in the L1 numbered by its object group."""
         reserved = {}
         for obj_key in obj_keys:
             gid = obj_key.object_group_id
-            obj = _FakeMemoryObj(self._shapes[gid], l1_manager_id=gid)
+            obj = _FakeMemoryObj(self._shapes[gid])
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
-        return reserved
+        return reserved, {k: k.object_group_id for k in reserved}
 
     def finish_write(self, keys, l1_owners):
         self.finished_owners.update(l1_owners[k] for k in keys)
         self.finished_writes.extend(keys)
 
-    def delete_l1_keys(self, keys, force=False):
-        self.deleted.extend(keys)
+    def abort_write(self, keys, l1_owners):
+        self.aborted_owners.update(l1_owners[k] for k in keys)
+        self.aborted.extend(keys)
         for key in keys:
             self.objs.pop(key, None)
-        return len(keys), 0
 
-    @contextmanager
-    def read_prefetched_results(self, obj_keys, l1_owners=None):
+    def unsafe_read(self, obj_keys, l1_owners=None):
         self.read_owners.append(l1_owners)
-        objs = [self.objs[k] for k in obj_keys if k in self.objs]
-        yield objs if len(objs) == len(obj_keys) else []
+        found = [k for k in obj_keys if k in self.objs]
+        return found, [self.objs[k] for k in found]
 
-    def finish_read_prefetched(self, keys, l1_owners=None):
+    def finish_read(self, keys, l1_owners=None):
         self.finished_reads.extend(keys)
 
 
@@ -559,7 +567,7 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
     the request's L1 owners."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
-    owners = {_obj_key(1, 0): 0, _obj_key(1, 1): 1}
+    owners = {_obj_key(1, 0): L1ManagerId(0), _obj_key(1, 1): L1ManagerId(1)}
     strategy = InlineTransferStrategy(
         sm,  # type: ignore[arg-type]
         read_owner_resolver=lambda _request_id: owners,
@@ -627,8 +635,8 @@ def test_inline_strategy_multigroup_store_retrieve_roundtrip() -> None:
 
 
 def test_inline_strategy_group_miss_releases_later_groups() -> None:
-    """A group that misses ends the retrieve without leaving the groups after
-    it read-locked."""
+    """A group that misses ends the retrieve without leaving its read keys or
+    the groups after it read-locked."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 8, 4)}
     sm = _FakeStorageManager(shapes)
     strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
@@ -660,13 +668,13 @@ def test_inline_strategy_group_miss_releases_later_groups() -> None:
         group_keys=missing_first,
     )
     assert ret.success is False
-    assert sm.finished_reads == group_keys[1]
+    assert sm.finished_reads == [_obj_key(1, 0), *group_keys[1]]
 
 
 def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
     """A chunk whose shape disagrees with the reserved object fails the store,
-    and the unwritten reservations are released and deleted -- they must not
-    wedge later writes or surface as garbage cache hits."""
+    and the unwritten reservations are aborted by owner, never admitted --
+    they must not wedge later writes or surface as garbage cache hits."""
     shapes: dict[int, tuple[int, ...]] = {0: (2, 2, 8, 16), 1: (2, 1, 4, 4)}
     sm = _FakeStorageManager(shapes)
     strategy = InlineTransferStrategy(sm)  # type: ignore[arg-type]
@@ -697,10 +705,11 @@ def test_inline_strategy_store_shape_mismatch_releases_reservations() -> None:
         )
         is False
     )
-    # Every reservation was finished (written or released) and the two
-    # mismatched group-1 objects were deleted rather than left as garbage.
-    assert set(sm.finished_writes) == set(group_keys[0]) | set(group_keys[1])
-    assert set(sm.deleted) == set(group_keys[1])
+    # The written group-0 objects were finished; the two mismatched group-1
+    # reservations were aborted in their own L1 rather than admitted.
+    assert set(sm.finished_writes) == set(group_keys[0])
+    assert set(sm.aborted) == set(group_keys[1])
+    assert sm.aborted_owners == {1}
     assert _obj_key(1, 1) not in sm.objs
     assert _obj_key(2, 1) not in sm.objs
 
@@ -752,6 +761,14 @@ def test_single_compressed_group_worker_server_roundtrip(
     key = IPCCacheServerKey.from_token_ids(
         "compressed", 1, 0, [1] * 1536, start=0, end=1536, request_id="compressed"
     )
+    engine.layout_desc_registry.register(
+        "compressed",
+        1,
+        MemoryLayoutDesc([], []),
+        chunk_tokens * 2,
+        "blake3",
+        engine_id="other",
+    )
     try:
         worker.register(
             source,
@@ -768,13 +785,14 @@ def test_single_compressed_group_worker_server_roundtrip(
                 )
             ],
             lmcache_chunk_tokens=chunk_tokens,
+            engine_id="replica",
         )
         for _ in range(2):
             assert worker.submit_store(
                 key.request_id, key, source, [store_ids], None, 2
             ).result(timeout=5)
 
-        client.lookup(key, 1).result(timeout=5)
+        client.lookup(key, 1, "replica").result(timeout=5)
         assert (
             client.wait_prefetch_status(key.request_id, 5).result(timeout=10)
             == 3 * chunk_tokens
@@ -804,6 +822,160 @@ def test_single_compressed_group_worker_server_roundtrip(
         engine.close()
 
 
+@pytest.mark.parametrize("grpc_mode", ["sync", "aio"])
+@pytest.mark.parametrize("grouped", [False, True], ids=["legacy", "grouped"])
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux /dev/shm")
+def test_worker_recovers_cached_kv_when_shm_attachment_fails(
+    grpc_mode: Literal["sync", "aio"],
+    grouped: bool,
+    unused_tcp_port: int,
+) -> None:
+    """Workers with and without SHM access can exchange KV through the server."""
+    chunk_tokens = 16
+    block_size = 8
+    shm_name = f"lmcache_l1_pool_{uuid4().hex[:12]}"
+    config = StorageManagerConfig(
+        l1_manager_config=L1ManagerConfig(
+            memory_config=L1MemoryManagerConfig(
+                size_in_bytes=8 * 1024 * 1024, use_lazy=False, shm_name=shm_name
+            )
+        ),
+        eviction_config=EvictionConfig(eviction_policy="LRU"),
+    )
+    engine = MPCacheServerContext(config, chunk_size=chunk_tokens)
+    module = EngineDrivenTransferModule(engine)
+    lookup = LookupModule(engine)
+    server = create_request_server(
+        [module, lookup],
+        MPServerConfig(
+            host="127.0.0.1",
+            port=unused_tcp_port,
+            transport="grpc",
+            grpc_server_mode=grpc_mode,
+        ),
+    )
+    server.start()
+    server_url = f"grpc://127.0.0.1:{unused_tcp_port}"
+    writer_rpc = RequestClientFactory.create(server_url)
+    reader_rpc = RequestClientFactory.create(server_url)
+    writer = EngineDrivenTransferContext(1, writer_rpc)
+    reader = EngineDrivenTransferContext(2, reader_rpc)
+    # MLA uses an unambiguous [block, token, width] layout on CPU and GPU.
+    layer = torch.arange(5 * block_size * 16, dtype=torch.float32).reshape(
+        5, block_size, 16
+    )
+    source = {"layer_0": layer}
+    if grouped:
+        source["layer_1"] = layer + 1000
+    destination = {name: torch.full_like(value, -1) for name, value in source.items()}
+    groups = (
+        [
+            EngineGroupInfo(i, (i,), tokens_per_block=block_size)
+            for i in range(len(source))
+        ]
+        if grouped
+        else []
+    )
+    store_ids = [[1, 2] for _ in source]
+    retrieve_ids = [[4, 3] for _ in source]
+    model = "fallback"
+
+    def key(token: int, request_id: str) -> IPCCacheServerKey:
+        return IPCCacheServerKey.from_token_ids(
+            model,
+            1,
+            0,
+            [token] * chunk_tokens,
+            start=0,
+            end=chunk_tokens,
+            request_id=request_id,
+        )
+
+    try:
+        writer.register(source, model, 1, 2, 5, engine_group_infos=groups)
+        assert isinstance(writer.engine_driven_context, EngineDrivenContextShm)
+        cached = key(1, "store-shm")
+        assert writer.submit_store(
+            cached.request_id, cached, source, store_ids, None, 2
+        ).result(timeout=5)
+
+        # The server and writer keep their live mappings. A fresh worker's
+        # real shm_open now gets ENOENT, as in a separate /dev/shm mount.
+        segment = Path("/dev/shm") / shm_name
+        hidden_segment = segment.rename(segment.with_suffix(".hidden"))
+        try:
+            with pytest.raises(FileNotFoundError):
+                SharedMemory(name=shm_name)
+            reader.register(destination, model, 1, 2, 5, engine_group_infos=groups)
+        finally:
+            hidden_segment.rename(segment)
+        assert isinstance(reader.engine_driven_context, EngineDrivenContextInline)
+
+        # A repeated registration must report the server's selected transport,
+        # even when a new local context could now attach to the pool.
+        reader.close()
+        reader = EngineDrivenTransferContext(2, reader_rpc)
+        reader.register(destination, model, 1, 2, 5, engine_group_infos=groups)
+        assert isinstance(reader.engine_driven_context, EngineDrivenContextInline)
+        for current, rpc, token, name in (
+            (reader, reader_rpc, 1, "retrieve-inline"),
+            (writer, writer_rpc, 2, "retrieve-shm"),
+        ):
+            if token == 2:
+                fresh = key(token, "store-inline")
+                assert reader.submit_store(
+                    fresh.request_id, fresh, source, store_ids, None, 2
+                ).result(timeout=5)
+            pending = key(token, name)
+            rpc.lookup(pending, 1).result(timeout=5)
+            assert rpc.wait_prefetch_status(name, 5).result(timeout=10) == chunk_tokens
+            output = {
+                name: torch.full_like(value, -1) for name, value in source.items()
+            }
+            assert current.submit_retrieve(
+                name, pending, output, retrieve_ids, None, 2
+            ).result(timeout=5)
+            for layer_name, value in source.items():
+                expected = torch.full_like(value, -1)
+                expected[[4, 3]] = value[[1, 2]]
+                assert torch.equal(
+                    output[layer_name].view(torch.uint8), expected.view(torch.uint8)
+                )
+            rpc.end_session(name).result(timeout=5)
+        for worker in (reader, writer):
+            unregistration = worker.unregister()
+            assert unregistration is not None
+            unregistration.result(timeout=5)
+    finally:
+        reader.close()
+        writer.close()
+        reader_rpc.close()
+        writer_rpc.close()
+        server.close()
+        lookup.close()
+        module.close()
+        engine.close()
+
+
+def test_worker_rejects_unconfirmed_inline_registration() -> None:
+    """A server that ignores the inline preference leaves no usable context."""
+    rpc = MagicMock()
+    rpc.register_kv_cache_engine_driven_context.return_value.result.return_value = (
+        RegisterEngineDrivenContextResponse(
+            shm_name=f"lmcache_l1_pool_{uuid4().hex[:12]}", pool_size=4096
+        )
+    )
+    worker = EngineDrivenTransferContext(1, rpc)
+    try:
+        with pytest.raises(RuntimeError, match="server did not confirm inline"):
+            worker.register({"layer_0": torch.zeros(5, 8, 16)}, "fallback", 1, 2, 5)
+        with pytest.raises(RuntimeError, match="is not registered"):
+            _ = worker.engine_driven_context
+        assert rpc.unregister_kv_cache_engine_driven_context.call_count == 2
+    finally:
+        worker.close()
+
+
 def test_register_payload_carries_group_layouts() -> None:
     """Two full-attention groups produce per-group layouts in the payload."""
     kv = {f"layer_{i}": torch.zeros(2, 6, 4, 2, 8) for i in range(3)}
@@ -818,9 +990,7 @@ def test_register_payload_carries_group_layouts() -> None:
     def _register(payload):
         sent.append(payload)
         future = MagicMock()
-        future.result.return_value = RegisterEngineDrivenContextResponse(
-            shm_name="lmcache_l1_pool_x", pool_size=4096
-        )
+        future.result.return_value = RegisterEngineDrivenContextResponse()
         return future
 
     req_client = MagicMock()
@@ -866,9 +1036,7 @@ def _register_capturing_payload(
     def _register(payload):
         sent.append(payload)
         future = MagicMock()
-        future.result.return_value = RegisterEngineDrivenContextResponse(
-            shm_name="lmcache_l1_pool_x", pool_size=4096
-        )
+        future.result.return_value = RegisterEngineDrivenContextResponse()
         return future
 
     req_client = MagicMock()
@@ -1119,9 +1287,7 @@ def test_register_uses_adapter_chunk_size_over_local_group_lcm() -> None:
         def _register(payload):
             sent.append(payload)
             future = MagicMock()
-            future.result.return_value = RegisterEngineDrivenContextResponse(
-                shm_name="lmcache_l1_pool_x", pool_size=4096
-            )
+            future.result.return_value = RegisterEngineDrivenContextResponse()
             return future
 
         req_client = MagicMock()
@@ -1364,7 +1530,7 @@ class _FakeShmStorageManager(_FakeStorageManager):
             self.objs[obj_key] = obj
             reserved[obj_key] = obj
         self.reserved.extend(obj_keys)
-        return reserved
+        return reserved, dict.fromkeys(reserved, 0)
 
     def finish_write(self, keys, l1_owners):
         self.finished_writes.extend(keys)

@@ -363,10 +363,12 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
         num_physical_slots: Number of physical KV slots gathered into one
             LMCache chunk.
         worker_set_id: Optional opaque lifecycle identity shared by workers.
+        engine_id: Optional registration ID shared with the worker's KV cache.
         group_layouts: Per-group layouts for multi-group (hybrid-KV) workers,
             in protocol group order. Empty means legacy single-group; the
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
             describe the sole group.
+        inline_only: Use inline KV transfer even if the server has a SHM pool.
         stored_layout: The sole group's ``STORED_LAYOUT_TAG`` value when
             ``group_layouts`` is empty; ``""`` for none.
     """
@@ -383,6 +385,8 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     num_physical_slots: int
     group_layouts: list[GroupLayout] = []
     worker_set_id: str | None = None
+    engine_id: str | None = None
+    inline_only: bool = False
     stored_layout: str = ""
 
 
@@ -559,3 +563,12 @@ class EngineType(Enum):
     SGLANG = "sglang"
     TRTLLM = "trtllm"
     MOCK = "mock"
+
+
+@dataclass(frozen=True)
+class PrefetchStatus:
+    """Restorable and advisory FULL coverage in tokens for a prefetch job."""
+
+    # None while prefetch is pending.
+    restorable_hit_tokens: int | None = None
+    full_hit_tokens: int | None = None

@@ -279,6 +279,12 @@ class NativeConnectorProtocol:
 The factory validates these methods at creation time and raises
 `TypeError` if any are missing.
 
+The last item of a completion tuple holds per-key results. For a store it is
+optional: `True` for a key that was written, `False` for a key that was skipped
+because the backend already holds it. `L2StoreResult.bytes_transferred()` then
+counts only the written keys. With `None` or an empty list, it counts the first
+store of each key in this process.
+
 ### Loading Flow
 
 ```

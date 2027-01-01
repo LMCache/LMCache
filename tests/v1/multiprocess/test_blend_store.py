@@ -452,6 +452,49 @@ def test_register_rope_accepts_ropeless_group_sentinel():
     assert state.cache_for_group(0) is not None
 
 
+def test_register_rope_normalizes_rope_windows():
+    """Wire lists become tuples; ``[]`` and ``None`` skip the group."""
+    eng = _rope_registration_engine(engine_group_indices=[0, 1, 2, 3])
+
+    eng.cb_register_rope(
+        1,
+        [_unit_rope_cache_ipc()],
+        8,
+        False,
+        group_to_cache=[],
+        group_rot=[[512, 64], [264, 64, 15], [], None],
+    )
+
+    assert eng._cb_rope_state[1].group_rot == [(512, 64), (264, 64, 15), None, None]
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        [264],
+        [264, 64, 15, 0],
+        [-1, 64],
+        [512, 0],
+        [264, 0, 15],
+        [0, 64, 15],  # a packed record's rope dims trail its content
+        [264, 64, 24],  # not a float view: fp8 is declared through kv_quant
+        [264, 64, 0],
+    ],
+)
+def test_register_rope_rejects_malformed_rope_window(entry):
+    eng = _rope_registration_engine(engine_group_indices=[0])
+    with pytest.raises(ValueError, match=r"group_rot\[0\]"):
+        eng.cb_register_rope(
+            1,
+            [_unit_rope_cache_ipc()],
+            8,
+            False,
+            group_to_cache=[],
+            group_rot=[entry],
+        )
+    assert 1 not in eng._cb_rope_state
+
+
 def test_register_rope_accepts_nope_zero_caches():
     """NoPE models register zero cos/sin caches. The rope state is still
     stored — it carries the head layout the scatter needs — and every group

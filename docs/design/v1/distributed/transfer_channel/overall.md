@@ -200,6 +200,13 @@ points:
   only difference is the `"READ"` / `"WRITE"` operation handed to
   `make_prepped_xfer`. The Mooncake implementation does the same with
   `batch_transfer_async_read` / `batch_transfer_async_write`.
+- **Mooncake status -2 (known gap).** `transfer_check_status` returns -2 when a
+  batch timed out, or when one of its tasks failed while another was still in
+  flight, and frees the batch handle in the same call. The channel reports the
+  affected objects as not succeeded and logs an error, but it can no longer
+  ask the engine when the transfer stops touching the local buffers, and the
+  result type carries no such flag: the caller is free to reuse them. Waiting
+  for the engine to drain has to be solved inside the Mooncake channel.
 - **Address → page indices.** `addresses_to_indices` turns `(offset, size)` into
   the list of page indices `[offset/align, …]`, expanding multi-page objects.
 - **Handshake timeout.** The dialing side sets a `RCVTIMEO` of

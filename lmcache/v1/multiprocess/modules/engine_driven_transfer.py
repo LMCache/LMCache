@@ -2,8 +2,9 @@
 """Engine-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 import threading
 import time
@@ -30,6 +31,7 @@ from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
+    L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
     ShardReplicationDesc,
@@ -49,6 +51,7 @@ from lmcache.v1.transport.errors import InvalidRequestError
 
 # Local
 from .server_transfer import (
+    ShmTransferStrategy,
     TransferKey,
     TransferStrategy,
     create_transfer_strategy,
@@ -82,6 +85,7 @@ class EngineDrivenContextEntry:
     last_seen: float = 0.0
     has_liveness_signal: bool = False
     worker_set_id: str | None = None
+    engine_id: str | None = None
 
     @property
     def chunk_size(self) -> int:
@@ -130,7 +134,7 @@ class EngineDrivenTransferModule(
         # with _pending_shm_lock.
         self._lock = threading.Lock()
         # Reserved keys of each pending SHM store, mapped to their L1 owner.
-        self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, int]] = {}
+        self._pending_shm_writes: dict[TransferKey, dict[ObjectKey, L1ManagerId]] = {}
         self._pending_shm_reads: dict[TransferKey, list[ObjectKey]] = {}
         self._pending_shm_lock = threading.Lock()
         self._shm_pool_info: ShmPoolInfo = self._ctx.shm_pool_info
@@ -322,7 +326,7 @@ class EngineDrivenTransferModule(
         for event, _ in pending:
             self._publish_transfer_end(event, False)
         for key, pages in unread:
-            self._release_pages_from(key, entry.token_hasher, *pages)
+            self._release_pages_from(key, entry, *pages)
         with self._pending_shm_lock:
             stale_writes = [k for k in self._pending_shm_writes if k[0] == instance_id]
             stale_reads = [k for k in self._pending_shm_reads if k[0] == instance_id]
@@ -336,20 +340,25 @@ class EngineDrivenTransferModule(
                 )
         for obj_keys in read_obj_keys:
             if obj_keys:
-                self._ctx.storage_manager.finish_read_prefetched(obj_keys)
+                self._ctx.storage_manager.finish_read(obj_keys)
 
-        self._ctx.layout_desc_registry.unregister(entry.model_name, entry.world_size)
+        self._ctx.layout_desc_registry.unregister(
+            entry.model_name, entry.world_size, entry.engine_id
+        )
 
     @staticmethod
     def _make_transfer_key(key: IPCCacheServerKey, instance_id: int) -> TransferKey:
         return (instance_id, key, tuple(get_request_tags(key.request_configs).items()))
 
     def _resolve_single_group_obj_keys(
-        self, key: IPCCacheServerKey, token_hasher: TokenHasher
+        self,
+        key: IPCCacheServerKey,
+        token_hasher: TokenHasher,
+        engine_id: str | None = None,
     ) -> list[ObjectKey]:
         """Resolve object keys for the single object group used by
         non-GPU transfers."""
-        return self._ctx.resolve_obj_keys(key, [0], token_hasher)[0]
+        return self._ctx.resolve_obj_keys(key, [0], token_hasher, engine_id)[0]
 
     def _group_keys_for(
         self, entry: "EngineDrivenContextEntry", key: IPCCacheServerKey
@@ -359,7 +368,7 @@ class EngineDrivenTransferModule(
         if not layouts:
             return None
         return self._ctx.resolve_obj_keys(
-            key, list(range(len(layouts))), entry.token_hasher
+            key, list(range(len(layouts))), entry.token_hasher, entry.engine_id
         )
 
     @request_handler()
@@ -376,7 +385,8 @@ class EngineDrivenTransferModule(
             payload: Struct containing all registration fields
                 (instance_id, model_name, world_size, block_size,
                 num_layers, hidden_dim_size, dtype_str, use_mla, chunk_size,
-                num_physical_slots, group_layouts, optional worker_set_id).
+                num_physical_slots, group_layouts, worker_set_id, engine_id,
+                inline_only).
 
         Raises:
             ValueError: If the payload has an invalid dtype, chunk geometry,
@@ -412,6 +422,7 @@ class EngineDrivenTransferModule(
                     existing.model_name != payload.model_name
                     or existing.world_size != payload.world_size
                     or existing.chunk_size != payload.chunk_size
+                    or existing.engine_id != payload.engine_id
                 ):
                     raise ValueError(
                         f"Instance {payload.instance_id} is already registered "
@@ -424,11 +435,17 @@ class EngineDrivenTransferModule(
                     "Instance %d already registered (non-GPU); refreshing liveness",
                     payload.instance_id,
                 )
+                uses_shm = isinstance(
+                    self._strategies[payload.instance_id], ShmTransferStrategy
+                )
                 return RegisterEngineDrivenContextResponse(
-                    shm_name=shm_name,
-                    pool_size=pool_size,
+                    shm_name=shm_name if uses_shm else "",
+                    pool_size=pool_size if uses_shm else 0,
                     null_block_id=self._ctx.null_block_id,
                 )
+
+        if payload.inline_only:
+            shm_name, pool_size = "", 0
 
         dtype = getattr(torch, payload.dtype_str, None)
         if dtype is None or not isinstance(dtype, torch.dtype):
@@ -529,6 +546,7 @@ class EngineDrivenTransferModule(
                 attn_desc=attn_desc,
                 group_layout_descs=dict(enumerate(group_layouts)),
                 shard_replication_desc=shard_replication_desc,
+                engine_id=payload.engine_id,
             )
         else:
             self._ctx.layout_desc_registry.register(
@@ -538,9 +556,10 @@ class EngineDrivenTransferModule(
                 payload.chunk_size,
                 self._ctx.hash_algorithm_name,
                 shard_replication_desc=shard_replication_desc,
+                engine_id=payload.engine_id,
             )
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(
-            payload.model_name, payload.world_size
+            payload.model_name, payload.world_size, payload.engine_id
         )
         # Build the entry and strategy outside the lock, then insert the pair
         # atomically so a concurrent reap can never strand one without the
@@ -553,6 +572,7 @@ class EngineDrivenTransferModule(
             last_seen=now,
             has_liveness_signal=False,
             worker_set_id=worker_set_id,
+            engine_id=payload.engine_id,
         )
         strategy: TransferStrategy = create_transfer_strategy(
             self._ctx.storage_manager,
@@ -688,7 +708,9 @@ class EngineDrivenTransferModule(
             key=key,
             instance_id=instance_id,
             context=entry.metadata,
-            resolve_obj_keys=self._resolve_single_group_obj_keys,
+            resolve_obj_keys=partial(
+                self._resolve_single_group_obj_keys, engine_id=entry.engine_id
+            ),
             token_hasher=entry.token_hasher,
             group_keys=group_keys,
             skipped_chunks=skipped_chunks,
@@ -748,6 +770,9 @@ class EngineDrivenTransferModule(
         session = self._ctx.session_manager.get_or_create(
             key.request_id, entry.token_hasher
         )
+        resolve_obj_keys = partial(
+            self._resolve_single_group_obj_keys, engine_id=entry.engine_id
+        )
         st = None
         result = False
         try:
@@ -757,7 +782,7 @@ class EngineDrivenTransferModule(
                 instance_id=instance_id,
                 cpu_data=cpu_data,
                 context=entry.metadata,
-                resolve_obj_keys=self._resolve_single_group_obj_keys,
+                resolve_obj_keys=resolve_obj_keys,
                 token_hasher=entry.token_hasher,
                 group_keys=self._group_keys_for(entry, key),
                 chunk_range=chunk_range,
@@ -769,10 +794,7 @@ class EngineDrivenTransferModule(
                     key, instance_id, EventType.MP_STORE_START, result
                 )
         if last_page and st is not None and result:
-            num_tokens = (
-                len(self._resolve_single_group_obj_keys(key, entry.token_hasher))
-                * chunk_size
-            )
+            num_tokens = len(resolve_obj_keys(key, entry.token_hasher)) * chunk_size
             logger.info(
                 "Stored %d tokens in %.3f seconds",
                 num_tokens,
@@ -858,7 +880,11 @@ class EngineDrivenTransferModule(
             group_keys = narrowed
         window_keys = group_keys
         window_firsts = group_first_chunk
-        resolve_obj_keys = self._resolve_single_group_obj_keys
+        full_obj_keys = partial(
+            self._resolve_single_group_obj_keys, engine_id=entry.engine_id
+        )
+        resolve_obj_keys: Callable[[IPCCacheServerKey, TokenHasher], list[ObjectKey]]
+        resolve_obj_keys = full_obj_keys
         if not whole:
             if group_keys is not None:
                 firsts = group_first_chunk or [0] * len(group_keys)
@@ -872,7 +898,7 @@ class EngineDrivenTransferModule(
                 def page_keys(
                     key: IPCCacheServerKey, token_hasher: TokenHasher
                 ) -> list[ObjectKey]:
-                    keys = self._resolve_single_group_obj_keys(key, token_hasher)
+                    keys = full_obj_keys(key, token_hasher)
                     return keys[start:end]
 
                 resolve_obj_keys = page_keys
@@ -890,7 +916,7 @@ class EngineDrivenTransferModule(
             if not whole:
                 self._abandon_retrieve(
                     key,
-                    entry.token_hasher,
+                    entry,
                     instance_id,
                     chunk_start,
                     end,
@@ -917,7 +943,7 @@ class EngineDrivenTransferModule(
         if not (response.success and response.data):
             self._abandon_retrieve(
                 key,
-                entry.token_hasher,
+                entry,
                 instance_id,
                 chunk_start,
                 end,
@@ -940,7 +966,7 @@ class EngineDrivenTransferModule(
     def _abandon_retrieve(
         self,
         key: IPCCacheServerKey,
-        token_hasher: TokenHasher,
+        entry: EngineDrivenContextEntry,
         instance_id: int,
         chunk_start: int,
         end: int,
@@ -957,19 +983,21 @@ class EngineDrivenTransferModule(
             self._unread_retrieve_pages.pop((instance_id, key.request_id, key), None)
         if chunk_start > 0:
             self._finish_transfer(key, instance_id, EventType.MP_RETRIEVE_START, False)
-        self._release_pages_from(key, token_hasher, end, window_keys, window_firsts)
+        self._release_pages_from(key, entry, end, window_keys, window_firsts)
 
     def _release_pages_from(
         self,
         key: IPCCacheServerKey,
-        token_hasher: TokenHasher,
+        entry: EngineDrivenContextEntry,
         end: int,
         window_keys: "list[list[ObjectKey]] | None",
         window_firsts: list[int],
     ) -> None:
         """Release the prefetch read locks of chunks at ``end`` and later."""
         if window_keys is None:
-            remaining = self._resolve_single_group_obj_keys(key, token_hasher)[end:]
+            remaining = self._resolve_single_group_obj_keys(
+                key, entry.token_hasher, entry.engine_id
+            )[end:]
         else:
             firsts = window_firsts or [0] * len(window_keys)
             remaining = [
@@ -978,7 +1006,7 @@ class EngineDrivenTransferModule(
                 for obj_key in g_keys[max(end, first) - first :]
             ]
         if remaining:
-            self._ctx.storage_manager.finish_read_prefetched(
+            self._ctx.storage_manager.finish_read(
                 remaining, l1_owners=self._ctx.get_read_owners(key.request_id)
             )
 
@@ -1016,16 +1044,16 @@ class EngineDrivenTransferModule(
         result = False
         try:
             if unread is not None:
-                self._release_pages_from(key, entry.token_hasher, *unread)
+                self._release_pages_from(key, entry, *unread)
             result = strategy.commit_retrieve(key=key, instance_id=instance_id)
             result = result and unread is None and not failed
         finally:
             self._finish_transfer(key, instance_id, EventType.MP_RETRIEVE_START, result)
         if st is not None:
-            num_tokens = (
-                len(self._resolve_single_group_obj_keys(key, entry.token_hasher))
-                * entry.chunk_size
+            keys = self._resolve_single_group_obj_keys(
+                key, entry.token_hasher, entry.engine_id
             )
+            num_tokens = len(keys) * entry.chunk_size
             logger.info(
                 "Retrieved %d tokens in %.3f seconds",
                 num_tokens,

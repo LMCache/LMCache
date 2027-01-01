@@ -74,58 +74,6 @@ def test_declared_window_requires_single_plane():
         _cb_group_rope_geometry(_group(), 2, 576, 64, 0, rot=(512, 64))
 
 
-def test_declared_view_window_fits_the_row():
-    """584-byte uint8 row viewed as 292 bf16 elements, 64 rope dims at element 224:
-    the 8 scale bytes trail the window, so it fits without ending the row."""
-    fused, per_head, n_heads, rot_offset = _cb_group_rope_geometry(
-        _group(), 1, 584, 64, 0, rot=(224, 64), row_elems=292
-    )
-    assert (fused, per_head, n_heads, rot_offset) == (False, 292, 1, 224)
-
-
-def test_view_window_past_the_row_is_a_side_plane():
-    """A 132-byte indexer row (66 bf16 elements) cannot hold the main-KV window:
-    a distinct error so the planner skips the plane instead of declining."""
-    with pytest.raises(RopeWindowDoesNotFit):
-        _cb_group_rope_geometry(_group(), 1, 132, 64, 0, rot=(224, 64), row_elems=66)
-
-
-def test_float_window_past_the_row_declines_the_plan():
-    """On a float row the same misfit is a misdeclared window, not a side plane:
-    a plain error, so the planner declines instead of scattering un-rotated KV."""
-    with pytest.raises(RuntimeError) as excinfo:
-        _cb_group_rope_geometry(_group(), 1, 66, 64, 0, rot=(224, 64))
-    assert not isinstance(excinfo.value, RopeWindowDoesNotFit)
-
-
-def test_compressed_group_is_rotatable():
-    """Compressed groups are no longer refused (the kernel steps positions)."""
-    group = SimpleNamespace(
-        tokens_per_block=64, slots_per_block=32, engine_kv_format=None
-    )
-    assert _cb_group_rope_geometry(group, 1, 576, 64, 0, rot=(512, 64)) == (
-        False,
-        576,
-        1,
-        512,
-    )
-
-
-def test_rot_for_group_view_entry_rotates_uint8():
-    state = _CBRopeState(
-        head_size=584,
-        is_neox_style=False,
-        cos_sin_caches=[torch.zeros(8, 64)],
-        group_to_cache=[0, 0],
-        group_rot=[(224, 64, 15), (512, 64)],
-    )
-    assert state.rot_for_group(0, torch.uint8) == (224, 64)
-    assert state.view_scalar_for_group(0) == 15
-    assert state.rot_for_group(1, torch.uint8) is None  # no view: quantized skip
-    assert state.rot_for_group(1, torch.bfloat16) == (512, 64)
-    assert state.view_scalar_for_group(1) is None
-
-
 def test_legacy_inference_unchanged_and_offset_zero():
     fused, per_head, n_heads, rot_offset = _cb_group_rope_geometry(
         _group(), 2, 8 * 64, 64, 0
@@ -364,6 +312,25 @@ def test_rot_for_group_rotates_a_per_tensor_fp8_latent():
     assert fp8.rot_for_group(0, torch.uint8, 132) is None  # index cache
     assert fp8.rot_for_group(0, torch.uint8) is None  # row width unknown
     assert state().rot_for_group(0, torch.uint8, 576) is None  # no flavor
+
+
+def test_rot_for_group_rotates_a_packed_record_through_its_view():
+    """The window counts bf16 elements and must end the row."""
+    # First Party
+    from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
+
+    state = _CBRopeState(
+        head_size=64,
+        is_neox_style=False,
+        cos_sin_caches=[],
+        group_to_cache=[],
+        group_rot=[(264, 64, 15), (512, 64), None],
+    )
+    assert state.rot_for_group(0, torch.uint8, 656) == (264, 64)
+    assert state.rot_for_group(0, torch.uint8, 132) is None  # index cache
+    assert state.rot_for_group(0, torch.uint8, 328) is None  # bytes, not elements
+    assert state.rot_for_group(0, torch.uint8) is None  # row width unknown
+    assert [state.view_scalar_for_group(g) for g in range(4)] == [15, None, None, None]
 
 
 def test_ropeless_group_sentinel_skips_rerope():
@@ -614,6 +581,143 @@ def test_native_plan_fp8_latent_window():
 
 
 @_gpu
+def test_native_plan_packed_record_bf16_view():
+    """``fp8_ds_mla`` rotated through its bf16 view: content and scale bytes
+    survive, rope dims match the fp32 reference."""
+    cuda_ops = _cuda_ops()
+    if not hasattr(cuda_ops, "execute_cb_retrieve_plan_flat"):
+        pytest.skip("cuda_ops build lacks execute_cb_retrieve_plan_flat")
+    torch.manual_seed(4)
+    device = torch.device(torch_device_type)
+    nl, spc, max_pos, n_chunks = 2, 8, 4096, 2
+    head_bytes, rope = 512 + 4 * 4, 64
+    row_bytes = head_bytes + rope * 2
+    assert row_bytes == 656
+
+    cache_bf16, cache_f32 = _cos_sin_cache(max_pos, rope, device)
+    host = []
+    for _ in range(n_chunks):
+        content = torch.randint(0, 256, (1, nl, spc, head_bytes), dtype=torch.uint8)
+        window = torch.randn(1, nl, spc, rope, dtype=_DTYPE).view(torch.uint8)
+        host.append(torch.cat([content, window], dim=-1).pin_memory())
+    slots = [
+        torch.zeros(1, nl, spc, row_bytes, dtype=torch.uint8, device=device)
+        for _ in range(n_chunks)
+    ]
+    old_sts, cur_sts = [128, 512], [640, 96]
+    spec = cuda_ops.CBGroupSpec(
+        paged_kv_ptrs=0,
+        temp_buffer_ptrs=[s.data_ptr() for s in slots],
+        num_layers=nl,
+        slot_tokens=spc,
+        hidden_elems=row_bytes,
+        element_size=1,
+        engine_kv_format=lmcache_native.EngineKVFormat.NL_X_NB_BS_HS,
+        page_buffer_size=1,
+        block_size=1,
+        head_size=row_bytes,
+        slot_mapping_base=0,
+        slot_mapping_capacity=0,
+        cos_sin_cache=cache_bf16.data_ptr(),
+        rot_dim=rope,
+        rope_num_kv_heads=1,
+        rope_head_stride=row_bytes // 2,
+        key_scalar_type=15,
+        cache_scalar_type=15,
+        is_neox=False,
+        rope_base_offset=head_bytes,
+    )
+    cuda_ops.execute_cb_retrieve_plan_flat(
+        device,
+        1 << 26,
+        [spec],
+        np.asarray(
+            [
+                (slots[i].data_ptr(), host[i].data_ptr(), nl * spc * row_bytes, 0)
+                for i in range(n_chunks)
+            ],
+            dtype=np.int64,
+        ),
+        np.asarray(
+            [(0, i, old_sts[i], cur_sts[i]) for i in range(n_chunks)], dtype=np.int64
+        ),
+        np.zeros((0, 4), dtype=np.int64),
+        np.asarray([(n_chunks, n_chunks, 0)], dtype=np.int64),
+    )
+    torch_dev.synchronize()
+
+    half = rope // 2
+    ramp = torch.arange(spc, device=device).repeat(nl)
+    for i in range(n_chunks):
+        rows = host[i][0].reshape(nl * spc, row_bytes).to(device)
+        got = slots[i][0].reshape(nl * spc, row_bytes)
+        assert torch.equal(got[:, :head_bytes], rows[:, :head_bytes])
+        win = rows[:, head_bytes:].contiguous().view(_DTYPE).to(torch.float32)
+        z = torch.complex(win[:, 0::2], win[:, 1::2])
+        old, new = cache_f32[old_sts[i] + ramp], cache_f32[cur_sts[i] + ramp]
+        z = z * torch.complex(old[:, :half], old[:, half:]).conj()
+        z = z * torch.complex(new[:, :half], new[:, half:])
+        torch.testing.assert_close(
+            got[:, head_bytes:].contiguous().view(_DTYPE).to(torch.float32),
+            torch.view_as_real(z).flatten(1),
+            atol=3e-2,
+            rtol=3e-2,
+        )
+
+
+def test_declared_view_window_fits_the_row():
+    """584-byte uint8 row viewed as 292 bf16 elements, 64 rope dims at element 224:
+    the 8 scale bytes trail the window, so it fits without ending the row."""
+    fused, per_head, n_heads, rot_offset = _cb_group_rope_geometry(
+        _group(), 1, 584, 64, 0, rot=(224, 64), row_elems=292
+    )
+    assert (fused, per_head, n_heads, rot_offset) == (False, 292, 1, 224)
+
+
+def test_view_window_past_the_row_is_a_side_plane():
+    """A 132-byte indexer row (66 bf16 elements) cannot hold the main-KV window:
+    a distinct error so the planner skips the plane instead of declining."""
+    with pytest.raises(RopeWindowDoesNotFit):
+        _cb_group_rope_geometry(_group(), 1, 132, 64, 0, rot=(224, 64), row_elems=66)
+
+
+def test_float_window_past_the_row_declines_the_plan():
+    """On a float row the same misfit is a misdeclared window, not a side plane:
+    a plain error, so the planner declines instead of scattering un-rotated KV."""
+    with pytest.raises(RuntimeError) as excinfo:
+        _cb_group_rope_geometry(_group(), 1, 66, 64, 0, rot=(224, 64))
+    assert not isinstance(excinfo.value, RopeWindowDoesNotFit)
+
+
+def test_compressed_group_is_rotatable():
+    """Compressed groups are no longer refused (the kernel steps positions)."""
+    group = SimpleNamespace(
+        tokens_per_block=64, slots_per_block=32, engine_kv_format=None
+    )
+    assert _cb_group_rope_geometry(group, 1, 576, 64, 0, rot=(512, 64)) == (
+        False,
+        576,
+        1,
+        512,
+    )
+
+
+def test_rot_for_group_view_entry_rotates_uint8():
+    state = _CBRopeState(
+        head_size=584,
+        is_neox_style=False,
+        cos_sin_caches=[torch.zeros(8, 64)],
+        group_to_cache=[0, 0],
+        group_rot=[(224, 64, 15), (512, 64)],
+    )
+    assert state.rot_for_group(0, torch.uint8, 584) == (224, 64)
+    assert state.view_scalar_for_group(0) == 15
+    assert state.rot_for_group(1, torch.uint8) is None  # no view: quantized skip
+    assert state.rot_for_group(1, torch.bfloat16) == (512, 64)
+    assert state.view_scalar_for_group(1) is None
+
+
+@_gpu
 def test_native_plan_view_window_with_stride():
     """uint8 584-byte rows, bf16 rope dims at byte 448, one slot per two tokens: the
     plan rotates the view at element 224 by positions st + 2*j, nothing else."""
@@ -743,10 +847,10 @@ def test_register_rope_accepts_view_windows():
     state = eng._cb_rope_state[7]
     assert state.group_rot == [(224, 64, 15), (512, 64), None]
     assert state.view_scalar_for_group(0) == 15
-    assert state.rot_for_group(0, torch.uint8) == (224, 64)
+    assert state.rot_for_group(0, torch.uint8, 584) == (224, 64)
     assert state.rot_for_group(1, torch.uint8) is None
 
-    with pytest.raises(ValueError, match="view scalar"):
+    with pytest.raises(ValueError, match="scalar type"):
         _engine().cb_register_rope(
             instance_id=8,
             cos_sin_caches_ipc=[cache],

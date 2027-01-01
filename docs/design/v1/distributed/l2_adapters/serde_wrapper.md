@@ -188,6 +188,7 @@ itself, to avoid an unnecessary thread hop per lookup.
 |---|---|
 | `get_lookup_and_lock_event_fd` | Returns the inner adapter's fd (pass-through) |
 | `submit_lookup_and_lock_task` / `query_lookup_and_lock_result` | Delegated directly |
+| `submit_lookup_and_lock_2d_task` / `query_lookup_and_lock_2d_result` | Delegated directly |
 | `submit_unlock` | Delegated directly |
 | `delete` / `get_usage` / `supports_global_eviction` | Delegated directly |
 | `register_listener` | Registers on the inner adapter (listeners track real storage state) |

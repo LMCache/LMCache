@@ -7,8 +7,7 @@
   },
   "suite_skip_annotations": [
     "path-filter-skip",
-    "skip expensive ci",
-    "mp-heavy-skip"
+    "skip expensive ci"
   ],
   "workload_skip_annotation_prefix": "weekly-skip-",
   "expected_unsupported": [
@@ -53,6 +52,8 @@
         " / eviction_aware_lazy_offload / ",
         " / sleep_mode / ",
         " / http_api / ",
+        "^:compression: vllm / client_wheel / ",
+        "^:compression: sglang / client_wheel / ",
         " / gds_smoke / ",
         "cpu_e2e_validation "
       ],

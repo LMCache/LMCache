@@ -25,8 +25,10 @@ _FP8_FLAVOR_TO_AT_SCALAR = {
     "fp8_e5m2": 23,  # at::ScalarType::Float8_e5m2
 }
 
-# at::ScalarType -> item size of the float view a uint8 row is rotated through.
-_AT_SCALAR_ITEMSIZE = {5: 2, 6: 4, 15: 2}
+# at::ScalarType -> item size of the float view a uint8 row can be rotated through.
+_VIEW_SCALAR_ITEMSIZE = {
+    scalar: dtype.itemsize for dtype, scalar in _TORCH_TO_AT_SCALAR.items()
+}
 
 
 class RopeWindowDoesNotFit(RuntimeError):
@@ -46,8 +48,10 @@ class _CBRopeState:
     is_neox_style: bool  # NeoX = contiguous halves; else GPT-J.
     cos_sin_caches: list[torch.Tensor]
     group_to_cache: list[int]  # engine group idx -> cache idx; empty = cache 0
-    # Per group (offset, width[, view_at_scalar]); None = skip, [] = legacy. The
-    # third element rotates a uint8 row through a float view.
+    # Per-group rotation window ``(offset_elems, width_elems)``; ``None``
+    # skips re-RoPE for the group, empty list = legacy inferred geometry.
+    # Required for MLA: inference would rotate the latent's content dims.
+    # A third element is a packed uint8 record's rope at::ScalarType.
     group_rot: "list[tuple[int, ...] | None]" = field(default_factory=list)
     group_head_size: list[int] = field(default_factory=list)
     # fp8 flavor of the paged KV ("fp8_e4m3"/"fp8_e5m2"); "" = unquantized.
@@ -83,16 +87,14 @@ class _CBRopeState:
         Under a declared map, a non-float kernel group returns ``None``: one
         engine group can hold several kernel groups (e.g. a bf16 latent plus
         a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
-        rows. There are two exceptions. A window that declares a float view
-        (a third element) rotates its uint8 row through that view. A
-        per-tensor fp8 MLA latent (uint8 under a declared fp8 ``kv_quant``)
-        is rotated when its ``hidden_dim``-wide row is the one the window
-        ends, which an index row is not. Legacy registrations (empty
+        rows. Exceptions: a per-tensor fp8 latent whose window ends its
+        ``hidden_dim``-byte row, and a packed record (a declared float view)
+        whose window fits its row. Legacy registrations (empty
         ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
 
         Returns:
-            ``(offset_elems, width_elems)``, or ``None`` when the group's
-            re-RoPE is skipped.
+            ``(offset_elems, width_elems)``, in view elements for a packed
+            record, or ``None`` when the group's re-RoPE is skipped.
 
         Raises:
             RuntimeError: If ``engine_group_idx`` is outside a non-empty map.
@@ -105,36 +107,37 @@ class _CBRopeState:
             return None  # rope-less group
         if not self.group_rot:
             return (0, self.head_size)
-        non_float = dtype is not None and not dtype.is_floating_point
-        if engine_group_idx >= len(self.group_rot):
-            if non_float:
+        if dtype is not None and not dtype.is_floating_point:
+            if dtype != torch.uint8 or engine_group_idx >= len(self.group_rot):
                 return None
+            rot = self.group_rot[engine_group_idx]
+            view_scalar = self.view_scalar_for_group(engine_group_idx)
+            if view_scalar is None and self.kv_quant not in _FP8_FLAVOR_TO_AT_SCALAR:
+                return None
+            if rot is None or rot[0] <= 0 or hidden_dim is None:
+                return None
+            if view_scalar is None:
+                # Per-tensor fp8 latent: the window ends the row.
+                return (rot[0], rot[1]) if rot[0] + rot[1] == hidden_dim else None
+            # Packed record: the window must fit the row. A blocked-scale
+            # record keeps its scales after the rope dims, so it need not end
+            # it; a narrower side plane (an index row) does not fit.
+            end = (rot[0] + rot[1]) * _VIEW_SCALAR_ITEMSIZE[view_scalar]
+            return (rot[0], rot[1]) if end <= hidden_dim else None
+        if engine_group_idx >= len(self.group_rot):
             raise RuntimeError(
                 f"CB re-RoPE: engine group {engine_group_idx} has no rope "
                 f"geometry (map covers {len(self.group_rot)} groups)."
             )
-        entry = self.group_rot[engine_group_idx]
-        if entry is None:
-            return None
-        if non_float and len(entry) < 3:
-            # No declared float view: only a per-tensor fp8 MLA latent rotates.
-            if (
-                dtype != torch.uint8
-                or self.kv_quant not in _FP8_FLAVOR_TO_AT_SCALAR
-                or entry[0] <= 0
-                or entry[0] + entry[1] != hidden_dim
-            ):
-                return None
-        return (entry[0], entry[1])
+        rot = self.group_rot[engine_group_idx]
+        return None if rot is None else (rot[0], rot[1])
 
     def view_scalar_for_group(self, engine_group_idx: int) -> "int | None":
-        """The float view (``at::ScalarType``) for a uint8 group, or ``None``."""
-        if not self.group_rot or not (0 <= engine_group_idx < len(self.group_rot)):
+        """The group's packed-record float view (``at::ScalarType``), or ``None``."""
+        if not 0 <= engine_group_idx < len(self.group_rot):
             return None
-        entry = self.group_rot[engine_group_idx]
-        if entry is None or len(entry) < 3:
-            return None
-        return int(entry[2])
+        rot = self.group_rot[engine_group_idx]
+        return rot[2] if rot is not None and len(rot) == 3 else None
 
     def cache_for_group(self, engine_group_idx: int) -> "torch.Tensor | None":
         """The cos/sin cache for one engine group.

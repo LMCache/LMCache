@@ -19,9 +19,9 @@ from typing import cast
 import torch
 
 # First Party
+from lmcache.v1.common.frozen_interface import deprecated_interface
 from lmcache.v1.common.kv_format.specs.base import KVFormatSpec
 from lmcache.v1.common.kv_format.types import DiscoverableKVCache
-from lmcache.v1.common.logging import lmcache_deprecate
 import lmcache.lmcache_native as lmcache_native
 
 
@@ -31,10 +31,7 @@ class NL_X_NB_BS_NH_TWO_HS_Spec(KVFormatSpec):
     is_layer_list = True
     is_fused_packed = True
 
-    @lmcache_deprecate(
-        "NL_X_NB_BS_NH_TWO_HS is superseded by NL_X_NB_BS_NH_CS "
-        "(raw 4-D content-size layout)"
-    )
+    @deprecated_interface("NL_X_NB_BS_NH_CS")
     def __init__(self, kv_caches: DiscoverableKVCache) -> None:
         super().__init__(kv_caches)
 

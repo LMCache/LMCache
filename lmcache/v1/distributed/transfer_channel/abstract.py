@@ -213,6 +213,18 @@ class TransferChannelContext(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
+    @property
+    def align_bytes(self) -> int:
+        """Alignment of a region passed to register_memory_region.
+
+        Returns:
+            The alignment in bytes of the region's start and size.
+
+        Raises:
+            NotImplementedError: If the channel registers no extra regions.
+        """
+        raise NotImplementedError
+
     def register_memory_region(
         self, ptr: int, size: int, device_id: int | None = None
     ) -> int:

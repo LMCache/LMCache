@@ -39,8 +39,10 @@ for ``io_engine="spdk"``, where SPDK connects the NVMe target from
   The region holds two checkpoint copies, and each copy must fit the whole
   index. A checkpoint larger than one copy is skipped, so newer entries are
   lost on restart; the core logs a warning when a checkpoint passes 80% of a
-  copy. Changing this value changes the device layout, so the existing cache
-  is not recovered.
+  copy. ``report_status()`` shows how many checkpoints were skipped
+  (``metadata_checkpoint_skipped_count``), so this can be alerted on. Changing
+  this value changes the device layout, so the existing cache is not
+  recovered.
 - ``meta_magic`` / ``meta_version``: Metadata checkpoint identity/version knobs.
 - ``meta_checkpoint_interval_sec`` / ``meta_idle_quiet_ms`` /
   ``meta_enable_periodic`` / ``meta_verify_on_load``: Checkpoint and recovery
@@ -203,11 +205,12 @@ for ``io_engine="spdk"``, where SPDK connects the NVMe target from
 **Fixed-buffer registration and memlock:**
 
 With ``io_engine="io_uring"`` and ``enable_zero_copy=true``, the adapter
-registers the stable L1 memory range during initialization. An anonymous
+registers the stable L1 memory range during initialization. An anonymous pinned
 ``MixedMemoryAllocator`` exposes its full arena; ``LazyMemoryAllocator``
 exposes only the currently pinned prefix. POSIX shared-memory arenas do not
 expose an eligible range. Registration uses regions no larger than 1 GiB and
-does not grow when the lazy allocator expands.
+does not grow when the lazy allocator expands. Managed DRAM
+(:ref:`mp-uvm-l1`) also exposes no eligible range.
 
 The kernel charges registered buffers against ``RLIMIT_MEMLOCK`` unless the
 process has ``CAP_IPC_LOCK``. The default lazy initial prefix is 20 GiB, so

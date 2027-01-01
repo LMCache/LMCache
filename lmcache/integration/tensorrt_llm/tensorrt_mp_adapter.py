@@ -188,10 +188,10 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
 
         try:
             self._req_client.lookup(key, 1).result(timeout=self._mq_timeout)
-            result = self._req_client.query_prefetch_status(
+            status = self._req_client.query_prefetch_status(
                 str(request.request_id)
             ).result(timeout=self._mq_timeout)
-            cached_tokens = result if result is not None else 0
+            cached_tokens = status.restorable_hit_tokens or 0
         except Exception as e:
             logger.warning("LMCache MP scheduler: lookup failed: %s", e)
             self._pending[request.request_id] = (all_tokens, 0, 0, 0)

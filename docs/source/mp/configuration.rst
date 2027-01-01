@@ -197,7 +197,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
        the name is ignored (the server logs a warning) and SHM stays
        disabled.  Mutually exclusive with ``--l1-devdax-path`` and
        ``--l1-use-hugepages``: either combination is rejected with a
-       ``ValueError`` at config validation.  See :ref:`mp-transfer-mode`.
+       ``ValueError`` at config validation.  UVM also requires an empty SHM
+       name.  See :ref:`mp-transfer-mode`.
    * - ``--kv-event-log-size``
      - ``32768``
      - CPU store-completion and eviction records retained for subscriptions
@@ -241,7 +242,8 @@ Source: ``lmcache/v1/multiprocess/config.py``
    * - ``--worker-registration-grace-seconds``
      - ``3600.0``
      - Silence budget (seconds) for a worker that registered but has never
-       sent a PING (still warming up, or died before its first request).
+       sent a PING. vLLM workers ping right after they register; this covers
+       a death before that first PING and clients that start pinging later.
        Must be >= ``--worker-reap-timeout-seconds``. Generous by default so
        slow model warmup is never mistaken for a dead worker.
    * - ``--kv-load-policy``
@@ -437,6 +439,13 @@ is set, which additionally requires a coordinator URL via
    * - ``--p2p-transfer-engine``
      - ``nixl``
      - Transfer-channel implementation to use.
+   * - ``--p2p-load-mode``
+     - ``l1``
+     - ``l1`` copies a peer's KV into the local DRAM L1 at lookup. ``gdr``
+       borrows it (the owner keeps its read lock) and reads it into GPU
+       memory at retrieve, without using local L1 capacity. ``gdr`` requires
+       ``--p2p-transfer-engine nixl`` and excludes ``--enable-p2p-write`` and
+       ``--grpc-server-mode sync``. See :ref:`p2p-gpu-direct-borrowing`.
    * - ``--enable-p2p-write``
      - off
      - Store objects into peers' L1 once the local DRAM L1 is fuller than
@@ -481,7 +490,10 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - Size in GB of a separate host DRAM pool that stores unfull chunks
        (the trailing partial chunks that ``lmcache.mp.save_unfull_chunk``
        stores), in addition to ``--l1-size-gb``. ``0`` (the default) creates
-       no pool, and the server stores no unfull chunks.
+       no pool, and the server stores no unfull chunks. An unfull chunk that
+       its own request has stored over (with a longer one on the hit grid)
+       is evicted first, so the pool keeps the unfull chunks still waiting
+       to be read. The pool inherits the first L1's ``use_uvm`` setting.
    * - ``--l1-use-lazy`` / ``--no-l1-use-lazy``
      - ``True``
      - Enable or disable lazy allocation for L1 memory.
@@ -501,6 +513,10 @@ single-L1 interface. For placing L1 on CXL-attached memory see
        pinned memory. It requires pre-allocated hugepages
        (``sysctl vm.nr_hugepages``). Mutually exclusive with ``--shm-name``
        and ``--l1-use-lazy`` (enabling it auto-disables lazy).
+   * - ``--l1-use-uvm`` / ``--no-l1-use-uvm``
+     - ``False``
+     - Use CPU-preferred CUDA Unified Memory for an eager DRAM pool.
+       Enabling it disables lazy allocation. See :ref:`mp-uvm-l1`.
    * - ``--l1-devdax-path``
      - *(not set)*
      - Optional ``/dev/dax*`` device or mmap-able file to use as the L1
@@ -527,6 +543,28 @@ single-L1 interface. For placing L1 on CXL-attached memory see
      - ``False``
      - ROCm and XPU only. ``mlock`` the DRAM L1 so memory compaction cannot
        migrate it. See *Locked L1 on ROCm and XPU* below. ``--l1-manager`` key: ``mlock``.
+
+.. _mp-uvm-l1:
+
+CUDA Unified Memory for DRAM L1
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a large host cache, CUDA Unified Memory (UVM) can reduce the GPU memory
+used by page tables. LMCache prefetches the pool to the CPU and requests
+GPU mappings for the visible devices. Aligning the pool to 2 MiB lets the
+driver use large GPU pages when backing memory is contiguous. Actual page
+sizes depend on the driver and available memory. Mapping the entire pool
+up front can increase startup time.
+
+.. code-block:: bash
+
+   lmcache server --chunk-size 256 --eviction-policy LRU --l1-size-gb 16 --l1-use-uvm
+
+Use this option on CUDA devices with concurrent managed access. It requires
+no Linux huge-page reservation. Keep ``--shm-name`` empty and leave
+``--l1-use-hugepages`` and ``--l1-mlock`` disabled. Use separate L1 managers
+for Device-DAX or GDS. UVM pools cannot serve P2P or L2 adapters that
+require registration of a pinned L1 buffer.
 
 .. _mp-devdax-l1:
 
@@ -1070,9 +1108,14 @@ config). The server makes ``lmcache.tag.*`` part of each object key, so KV
 written under one adapter is never loaded for another adapter or for the base
 model. The tag is
 ``hashlib.blake2b(f"{lora_name}\0{lora_path}".encode(), digest_size=16).hexdigest()``
-(``lora_cache_tag`` in ``lmcache/integration/vllm/utils.py``), so replicas and
-P/D peers share an adapter's KV only when they load it under the same name
-and path. The connector ignores a ``lmcache.tag.lora`` value sent by the
+(``lora_cache_tag`` in ``lmcache/integration/vllm/utils.py``). When vLLM's
+``LoRARequest.lora_version`` is set, ``f"\0{lora_version}"`` is appended to the
+digested payload, as in vLLM's own prefix cache. Set a new ``lora_version``
+whenever new weights are loaded under the same name and path (for example with
+``load_inplace``), so KV computed with the old weights is not reused. Replicas
+and P/D peers therefore share an adapter's KV only when they load it under the
+same name, path and version. An adapter without a version keeps the name and
+path tag. The connector ignores a ``lmcache.tag.lora`` value sent by the
 client.
 
 Base-model keys do not change, and adapter requests keep their
@@ -1581,5 +1624,7 @@ environment/configuration snapshot at startup and interval counters
 (tokens retrieved/stored, bytes stored, uptime) every
 ``LMCACHE_USAGE_TRACK_INTERVAL`` seconds. No prompts, keys, KV-cache
 data, model names, or ``--instance-id`` are ever sent, and reporting can
-never affect serving. Opt out with ``LMCACHE_TRACK_USAGE=false`` or
+never affect serving. The usage server records the network (ASN, AS
+name and country) the report comes from, but not the IP address itself.
+Opt out with ``LMCACHE_TRACK_USAGE=false`` or
 ``DO_NOT_TRACK=1``; see :ref:`usage-stats-collection` for details.

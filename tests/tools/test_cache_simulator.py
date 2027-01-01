@@ -17,6 +17,7 @@ from lmcache.tools.cache_simulator.simulator import (
     load_lookup_events,
     print_statistics,
     simulate,
+    simulate_capacity_sweep,
 )
 
 # ---------------------------------------------------------------------------
@@ -64,18 +65,6 @@ class TestLRUCacheFast:
         cache.insert("b")
         assert not cache.contains("a")
         assert cache.contains("b")
-        assert cache.eviction_count == 1
-
-    def test_insert_returns_evicted_key(self) -> None:
-        """Callers can remove the same key from their secondary index."""
-        cache = LRUCacheFast(2)
-        assert cache.insert("a") is None
-        assert cache.insert("b") is None
-        assert cache.insert("a") is None
-        assert cache.insert("c") == "b"
-        assert cache.contains("a")
-        assert cache.contains("c")
-        assert not cache.contains("b")
         assert cache.eviction_count == 1
 
     def test_invalid_capacity_raises(self) -> None:
@@ -126,6 +115,20 @@ class TestLRUCache:
     def test_invalid_capacity_raises(self) -> None:
         with pytest.raises(ValueError):
             LRUCache(-1)
+
+
+@pytest.mark.parametrize("cache_cls", [LRUCacheFast, LRUCache])
+def test_insert_returns_evicted_key(cache_cls: type[LRUCacheFast | LRUCache]) -> None:
+    """Callers can remove the same key from their secondary index."""
+    cache = cache_cls(2)
+    assert cache.insert("a") is None
+    assert cache.insert("b") is None
+    assert cache.insert("a") is None
+    assert cache.insert("c") == "b"
+    assert cache.contains("a")
+    assert cache.contains("c")
+    assert not cache.contains("b")
+    assert cache.eviction_count == 1
 
 
 @pytest.mark.parametrize("cache_cls", [LRUCacheFast, LRUCache])
@@ -317,6 +320,58 @@ class TestLoadLookupEvents:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    "budgets",
+    [
+        [],
+        [8],
+        list(range(24)),
+        [0, 1, 7] * 10,
+        [24, 0, 7, 8, 16, 15, 8, 32, 48, 40, 56, 64, 72, 80, 88, 96],
+    ],
+)
+def test_capacity_sweep_matches_fast_replay(budgets: list[int]) -> None:
+    """Check prefix breaks, repeated keys, suffix refreshes and tail tokens."""
+    events = [
+        {"chunk_hashes": ["a", "b", "c"], "seq_len": 12, "chunk_size": 4},
+        {"chunk_hashes": ["b", "c", "b"], "seq_len": 7, "chunk_size": 2},
+        {"chunk_hashes": ["b", "x", "c"], "seq_len": 12, "chunk_size": 4},
+        {"chunk_hashes": ["c", "x"], "seq_len": 8, "chunk_size": 4},
+        {"chunk_hashes": [], "seq_len": 3, "chunk_size": 4},
+    ]
+    expected = [simulate(events, b, 8, fast=True)["token_hit_rate"] for b in budgets]
+    assert simulate_capacity_sweep(events, budgets, 8) == expected
+    assert simulate_capacity_sweep([], budgets, 8) == [0.0] * len(budgets)
+
+
+def test_capacity_sweep_uses_forward_lru_order() -> None:
+    """The second request evicts A at one slot but retains it at two."""
+    events = [
+        {"chunk_hashes": hashes, "seq_len": len(hashes), "chunk_size": 1}
+        for hashes in [["A"], ["A", "B"], ["A"]]
+    ]
+    budgets = list(range(1, 31))
+    assert simulate_capacity_sweep(events, budgets, 1) == [0.25] + [0.5] * 29
+
+
+def test_capacity_sweep_matches_replay_after_eviction() -> None:
+    """Forward insertion evicts A before B when X arrives at two slots."""
+    events = [
+        {"chunk_hashes": hashes, "seq_len": len(hashes), "chunk_size": 1}
+        for hashes in [["A", "B"], ["X"], ["A", "B"]]
+    ]
+    budgets = list(range(1, 31))
+    expected = [simulate(events, b, 1, fast=True)["token_hit_rate"] for b in budgets]
+    assert expected[1] == 0.0
+    assert simulate_capacity_sweep(events, budgets, 1) == expected
+
+
+@pytest.mark.parametrize("budget, cost", [(-1, 8), (8, 0), (8, -1)])
+def test_capacity_sweep_rejects_invalid_sizes(budget: int, cost: int) -> None:
+    with pytest.raises(ValueError):
+        simulate_capacity_sweep([], [*range(10), budget], cost)
+
+
 class TestSimulate:
     """Core simulation correctness tests."""
 
@@ -390,6 +445,21 @@ class TestSimulate:
         res = simulate(events, cache_capacity_bytes=1, kv_bytes_per_chunk=1)
         assert res["total_hit_tokens"] == 0
         assert res["eviction_count"] == 2
+
+    def test_spans_after_eviction_and_reinsertion(self) -> None:
+        """A reinserted chunk starts a new span but keeps its earlier hits."""
+        events = self._make_events(
+            [
+                (["a", "b"], 512),
+                (["a", "c", "b"], 768),
+                (["b", "a"], 512),
+                (["a"], 256),
+            ]
+        )
+        result = simulate(events, cache_capacity_bytes=2, kv_bytes_per_chunk=1)
+        assert result["hit_prefix_lengths"] == [0, 1, 1, 1]
+        assert result["global_span_distribution"] == [2, 1, 1]
+        assert result["chunk_reuse_counts"] == {"a": 2, "b": 1}
 
     def test_fast_mode_matches_normal_token_hit_rate(self):
         events = self._make_events(
