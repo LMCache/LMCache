@@ -94,8 +94,13 @@ class SharedDevDaxRegion:
             raise RuntimeError("Shared Device-DAX region is closed")
         payload = get_size_bytes(layout.shapes, layout.dtypes)
         if (
-            offset < 0
+            isinstance(offset, bool)
+            or isinstance(length, bool)
+            or not isinstance(offset, int)
+            or not isinstance(length, int)
+            or offset < 0
             or offset % self._alignment
+            or length % self._alignment
             or length < payload
             or offset + length > self._capacity
         ):
@@ -132,6 +137,14 @@ class SharedDevDaxRegion:
         Returns:
             True when the device identity matches and the ranges overlap.
         """
+        if (
+            isinstance(offset_in_bytes, bool)
+            or isinstance(size_in_bytes, bool)
+            or not isinstance(offset_in_bytes, int)
+            or not isinstance(size_in_bytes, int)
+            or size_in_bytes <= 0
+        ):
+            return False
         identity = get_device_identity(device_path)
         return (
             identity is not None

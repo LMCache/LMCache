@@ -168,3 +168,56 @@ def test_registration_failure_and_close_release_resources(
     assert mapped.closed
     with pytest.raises(OSError):
         os.fstat(fd)
+
+
+@pytest.mark.parametrize(
+    "offset,length",
+    [
+        (0, ALIGN + 1),
+        (0, ALIGN - 1),
+        (ALIGN, ALIGN + 512),
+        (False, ALIGN),
+        (0, False),
+        (0.0, ALIGN),
+        (0, float(ALIGN)),
+    ],
+)
+def test_view_rejects_misaligned_length_and_non_integers(
+    region_config: tuple[L1MemoryManagerConfig, RegionContract],
+    offset: object,
+    length: object,
+) -> None:
+    """Misaligned extent lengths and bool/float bounds must be rejected."""
+    with closing(SharedDevDaxRegion(*region_config)) as mapping:
+        with pytest.raises(ValueError):
+            mapping.view(
+                offset,  # type: ignore[arg-type]
+                length,  # type: ignore[arg-type]
+                LAYOUT,
+            )
+
+
+@pytest.mark.parametrize(
+    "offset,size",
+    [
+        (OFFSET, 0),
+        (OFFSET + ALIGN, 0),
+        (OFFSET + ALIGN, -1),
+        (OFFSET + CAPACITY - 1, -4096),
+        (OFFSET + ALIGN, False),
+    ],
+)
+def test_owns_range_returns_false_for_non_positive_or_bool_size(
+    region_config: tuple[L1MemoryManagerConfig, RegionContract],
+    offset: int,
+    size: object,
+) -> None:
+    """Empty, negative, or bool-sized ranges do not overlap an open mapping."""
+    config, contract = region_config
+    assert config.devdax_path is not None
+    with closing(SharedDevDaxRegion(config, contract)) as mapping:
+        assert not mapping.owns_range(
+            config.devdax_path,
+            offset,
+            size,  # type: ignore[arg-type]
+        )
