@@ -101,6 +101,23 @@ FS_NAME_MAX_BYTES = 255
 FS_LONG_NAME_PREFIX = "l-"
 
 
+#: Directory holding the hierarchical encoding used by the Python FS adapter.
+FS_LONG_PATH_DIR = "_long"
+
+#: Maximum number of filename chunks below :data:`FS_LONG_PATH_DIR`.
+FS_LONG_PATH_MAX_CHUNKS = 8
+
+
+def _legacy_fs_filename(key: ObjectKey) -> str:
+    """Return the full legacy FS filename, including ``.data``."""
+    return format_storage_key(
+        key,
+        "{model}@{rank}@{group}@{hash}{suffix}.data",
+        model_separator="-SEP-",
+        rank_format="#010x",
+    )
+
+
 def encode_fs_filename(key: ObjectKey) -> str:
     """Return the Python/native FS filename, preserving legacy untagged names.
 
@@ -109,15 +126,87 @@ def encode_fs_filename(key: ObjectKey) -> str:
     the name is no longer reversible; callers that enumerate a directory get
     no key back for it.
     """
-    name = format_storage_key(
-        key,
-        "{model}@{rank}@{group}@{hash}{suffix}.data",
-        model_separator="-SEP-",
-        rank_format="#010x",
-    )
+    name = _legacy_fs_filename(key)
     if len(name.encode()) <= FS_NAME_MAX_BYTES:
         return name
     return f"{FS_LONG_NAME_PREFIX}{hashlib.sha256(name.encode()).hexdigest()}.data"
+
+
+def _split_fs_path_chunks(body: str, max_bytes: int) -> list[str]:
+    """Split *body* into UTF-8-safe chunks no longer than *max_bytes*."""
+    chunks: list[str] = []
+    current: list[str] = []
+    current_bytes = 0
+    for char in body:
+        char_bytes = len(char.encode("utf-8"))
+        if current and current_bytes + char_bytes > max_bytes:
+            chunks.append("".join(current))
+            current = []
+            current_bytes = 0
+        current.append(char)
+        current_bytes += char_bytes
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
+def encode_fs_path(key: ObjectKey) -> str:
+    """Return the relative FS path while keeping overlong names reversible.
+
+    Names that fit ``NAME_MAX`` keep the legacy flat filename. Overlong names
+    are split on UTF-8 boundaries into ``_long/<chunk>/.../<last>.data`` so a
+    directory scan can recover the key without a sidecar. Names whose split
+    would exceed :data:`FS_LONG_PATH_MAX_CHUNKS` fall back to the digest name.
+    """
+    name = _legacy_fs_filename(key)
+    if len(name.encode()) <= FS_NAME_MAX_BYTES:
+        return name
+
+    body = name[: -len(".data")]
+    chunks = _split_fs_path_chunks(body, FS_NAME_MAX_BYTES - len(".data"))
+    if len(chunks) > FS_LONG_PATH_MAX_CHUNKS or any(
+        chunk in ("", ".", "..") for chunk in chunks
+    ):
+        return encode_fs_filename(key)
+
+    chunks[-1] += ".data"
+    return "/".join([FS_LONG_PATH_DIR, *chunks])
+
+
+def decode_fs_path(relative_path: str) -> ObjectKey:
+    """Recover a key from a flat name or a hierarchical long-name path.
+
+    Raises:
+        ValueError: If the path is malformed or does not decode to an object
+            key.
+    """
+    parts = relative_path.split("/")
+    if len(parts) == 1:
+        return decode_fs_filename(parts[0])
+
+    if parts[0] != FS_LONG_PATH_DIR:
+        raise ValueError("invalid FS object path")
+    chunks = parts[1:]
+    if (
+        not chunks
+        or len(chunks) > FS_LONG_PATH_MAX_CHUNKS
+        or any(chunk in ("", ".", "..") for chunk in chunks)
+        or any(len(chunk.encode("utf-8")) > FS_NAME_MAX_BYTES for chunk in chunks)
+    ):
+        raise ValueError("invalid FS object path")
+
+    filename = "".join(chunks)
+    if not filename.endswith(".data"):
+        raise ValueError("invalid FS object path extension")
+    return decode_fs_filename(filename)
+
+
+def try_decode_fs_path(relative_path: str) -> ObjectKey | None:
+    """Recover a key, or return None for a foreign or malformed path."""
+    try:
+        return decode_fs_path(relative_path)
+    except ValueError:
+        return None
 
 
 def decode_storage_key(

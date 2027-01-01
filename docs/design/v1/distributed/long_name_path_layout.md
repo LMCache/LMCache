@@ -1,6 +1,6 @@
 # Hierarchical path layout for long-name FS objects
 
-Status: **RFC / proposed design, not implemented.** Tracking issue: #7047.
+Status: **Python FS adapter slice implemented; native alignment pending.** Tracking issue: #7047.
 
 ## Context
 
@@ -91,5 +91,25 @@ Short-name paths do not change. Existing digest files remain skipped by scans.
 5. **Value.** If mounted-FS constraints make the path layout too large, keep
    the current digest + skip limitation and document it instead.
 
-No implementation is included in this RFC; the layout and compatibility rules
-need agreement first.
+## Implementation notes (Python FS slice)
+
+- `key_codec.encode_fs_path()` and `try_decode_fs_path()` implement the
+  `_long/<chunk>/.../<last>.data` layout. The legacy filename is split on UTF-8
+  boundaries into at most `FS_LONG_PATH_MAX_CHUNKS` (8) components, each bounded
+  so the last component plus `.data` fits `NAME_MAX`. If more components would
+  be needed, the path falls back to the legacy `l-<sha256>.data` digest.
+- The Python FS adapter uses the hierarchical path for lookup/load/store/delete.
+  It tries the hierarchical path first and falls back to the legacy digest path
+  for lookup/load/delete; store skips the key if either path exists.
+- Store creates parent directories for the final path and for the staging path
+  when `relative_tmp_dir` is configured.
+- `fs_integrity.scan_fs_directory()` scans the `_long/` tree recursively,
+  validates the reconstructed key and its canonical path, and still treats
+  root-level digest names as healthy legacy objects.
+- `fs_native`/HF3FS native code still uses `encode_fs_filename()` (legacy digest
+  paths); aligning `keys.h` and their scanners is a follow-up. Until then the two
+  adapters do not share a long-name layout.
+
+Remaining questions: mounted-FS validation (including what to do if directory
+creation is unavailable), whether to keep the 8-component fallback cap, and
+native alignment scope.

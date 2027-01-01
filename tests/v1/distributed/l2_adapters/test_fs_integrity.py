@@ -12,7 +12,10 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    encode_fs_path,
+)
 from lmcache.v1.distributed.l2_adapters.fs_integrity import (
     NON_CANONICAL_NAME,
     STAGING_LEFTOVER,
@@ -265,3 +268,33 @@ def test_a_crashed_delete_scans_clean(tmp_path):
 
     # A delete is either fully applied or not applied at all.
     assert scan_fs_directory(tmp_path).clean
+
+
+def _long_key() -> ObjectKey:
+    return ObjectKey(
+        chunk_hash=bytes(range(32)),
+        model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+        kv_rank=1,
+        cache_salt="s" * 64,
+        tags={"kv_dtype": "f8pth", "revision": "abc123"},
+    )
+
+
+def test_hierarchical_long_name_object_is_clean(tmp_path):
+    key = _long_key()
+    relative = encode_fs_path(key)
+    assert "/" in relative
+    _write(tmp_path, relative)
+
+    report = scan_fs_directory(tmp_path)
+
+    assert report.clean
+    assert report.files_scanned == 1
+
+
+def test_malformed_hierarchical_name_is_undecodable(tmp_path):
+    _write(tmp_path, "_long/not-a-key.data")
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [UNDECODABLE_NAME]
