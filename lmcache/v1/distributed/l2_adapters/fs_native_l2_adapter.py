@@ -11,6 +11,7 @@ from __future__ import annotations
 
 # Standard
 from typing import TYPE_CHECKING, Optional
+import math
 import os
 import tempfile
 
@@ -165,7 +166,11 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
             raise ValueError("base_path must be a non-empty string")
 
         num_workers = d.get("num_workers", 4)
-        if not isinstance(num_workers, int) or num_workers <= 0:
+        if (
+            isinstance(num_workers, bool)
+            or not isinstance(num_workers, int)
+            or num_workers <= 0
+        ):
             raise ValueError("num_workers must be a positive integer")
 
         relative_tmp_dir = d.get("relative_tmp_dir", "")
@@ -178,12 +183,21 @@ class FSNativeL2AdapterConfig(L2AdapterConfigBase):
 
         read_ahead_size = d.get("read_ahead_size", None)
         if read_ahead_size is not None:
-            if not isinstance(read_ahead_size, int) or read_ahead_size <= 0:
+            if (
+                isinstance(read_ahead_size, bool)
+                or not isinstance(read_ahead_size, int)
+                or read_ahead_size <= 0
+            ):
                 raise ValueError("read_ahead_size must be a positive integer")
 
         max_capacity_gb = d.get("max_capacity_gb", 0)
-        if not isinstance(max_capacity_gb, (int, float)) or max_capacity_gb < 0:
-            raise ValueError("max_capacity_gb must be a non-negative number")
+        if (
+            isinstance(max_capacity_gb, bool)
+            or not isinstance(max_capacity_gb, (int, float))
+            or not math.isfinite(max_capacity_gb)
+            or max_capacity_gb < 0
+        ):
+            raise ValueError("max_capacity_gb must be a finite non-negative number")
         if max_capacity_gb > 0 and d.get("eviction") is None:
             logger.warning(
                 "fs_native: max_capacity_gb=%s is declared for %s but no "

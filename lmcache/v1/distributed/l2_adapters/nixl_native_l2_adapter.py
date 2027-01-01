@@ -6,6 +6,7 @@ from __future__ import annotations
 
 # Standard
 from typing import TYPE_CHECKING, Any
+import math
 import re
 
 if TYPE_CHECKING:
@@ -175,9 +176,10 @@ class NixlNativeL2AdapterConfig(L2AdapterConfigBase):
         if (
             isinstance(max_capacity_gb, bool)
             or not isinstance(max_capacity_gb, (int, float))
+            or not math.isfinite(max_capacity_gb)
             or max_capacity_gb < 0
         ):
-            raise ValueError("max_capacity_gb must be a non-negative number")
+            raise ValueError("max_capacity_gb must be a finite non-negative number")
 
         return cls(
             backend=backend,

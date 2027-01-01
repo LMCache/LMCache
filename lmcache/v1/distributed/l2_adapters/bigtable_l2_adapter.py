@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Optional, cast
 import asyncio
+import math
 import threading
 
 if TYPE_CHECKING:
@@ -228,8 +229,33 @@ class BigtableL2AdapterConfig(L2AdapterConfigBase):
         cfg = BigtablePluginConfig.from_extra_config(d)
 
         max_capacity_gb = d.get("max_capacity_gb", 0)
-        if not isinstance(max_capacity_gb, (int, float)) or max_capacity_gb < 0:
-            raise ValueError("max_capacity_gb must be a non-negative number")
+        if (
+            isinstance(max_capacity_gb, bool)
+            or not isinstance(max_capacity_gb, (int, float))
+            or not math.isfinite(max_capacity_gb)
+            or max_capacity_gb < 0
+        ):
+            raise ValueError("max_capacity_gb must be a finite non-negative number")
+
+        layer_group_size = d.get("layer_group_size", 10)
+        if (
+            isinstance(layer_group_size, bool)
+            or not isinstance(layer_group_size, int)
+            or layer_group_size < 0
+        ):
+            raise ValueError("layer_group_size must be a non-negative integer")
+
+        num_layers = d.get("num_layers", 32)
+        if (
+            isinstance(num_layers, bool)
+            or not isinstance(num_layers, int)
+            or num_layers <= 0
+        ):
+            raise ValueError("num_layers must be a positive integer")
+
+        kv_size = d.get("kv_size", 2)
+        if isinstance(kv_size, bool) or not isinstance(kv_size, int) or kv_size <= 0:
+            raise ValueError("kv_size must be a positive integer")
 
         row_key_template = (
             d.get("row_key_template")
@@ -256,9 +282,9 @@ class BigtableL2AdapterConfig(L2AdapterConfigBase):
             column_name=cfg.column_name,
             max_capacity_gb=float(max_capacity_gb),
             row_key_template=row_key_template,
-            layer_group_size=int(d.get("layer_group_size", 10)),
-            num_layers=int(d.get("num_layers", 32)),
-            kv_size=int(d.get("kv_size", 2)),
+            layer_group_size=layer_group_size,
+            num_layers=num_layers,
+            kv_size=kv_size,
         )
 
     @classmethod
