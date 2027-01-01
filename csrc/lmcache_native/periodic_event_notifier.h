@@ -2,9 +2,9 @@
 #pragma once
 
 #include <unistd.h>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,7 +18,7 @@ namespace lmcache_native {
 class PeriodicEventNotifier {
  public:
   static void create(int interval_ms, bool use_eventfd);
-  static PeriodicEventNotifier* get();
+  static std::shared_ptr<PeriodicEventNotifier> get();
   static void shutdown();
 
   void register_fd(int fd);
@@ -33,21 +33,26 @@ class PeriodicEventNotifier {
  private:
   PeriodicEventNotifier(int interval_ms, bool use_eventfd);
 
+  void stop();
   void thread_func();
   void signal_fd(int fd);
 
   static std::mutex create_mutex_;
-  static std::unique_ptr<PeriodicEventNotifier> instance_;
+  static std::shared_ptr<PeriodicEventNotifier> instance_;
 
   std::thread thread_;
   std::mutex mutex_;
   std::condition_variable cv_;
-  std::atomic<bool> stop_{false};
+  bool stop_{false};
 
-  std::atomic<int> interval_ms_;
+  int interval_ms_;
+  uint64_t interval_epoch_{0};
   bool use_eventfd_;
 
   std::unordered_set<int> fds_;
+  int signaling_fd_{-1};
+  uint64_t signal_seq_{0};
+  size_t unregister_waiters_{0};
 };
 
 }  // namespace lmcache_native
