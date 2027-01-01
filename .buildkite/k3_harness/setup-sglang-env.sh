@@ -2,7 +2,7 @@
 # Per-job environment setup for SGLang tests in the multiprocess suite.
 # CI callers may override SGLANG_INSTALL_SPEC with a branch, wheel, or
 # commit-pinned git URL. Otherwise the latest Buildkite-verified nightly is
-# resolved to its source commit.
+# installed as a wheel when available.
 set -euo pipefail
 trap 'echo "ERROR: setup-sglang-env.sh failed at line $LINENO (exit code $?)" >&2' ERR
 
@@ -12,58 +12,50 @@ check_gpu_health 80
 export_runtime_cuda_arch_list
 merge_pr_base_branch
 
-# The official SGLang nightly wheel is currently built for CPython 3.10,
-# while the LMCache CI base image uses Python 3.12. Resolve the verified
-# nightly's source revision and install that exact commit instead.
 source "${REPO_ROOT}/.buildkite/k3_harness/resolve-pinned-sglang.sh"
-
-echo "--- :wrench: System tools (rustup, protoc, cmake, libnuma1)"
-# rustup: sglang-grpc needs Rust 1.85+ (apt's rustc is too old).
-# protoc: sglang-grpc's prost-build shells out to it.
-# cmake: SGLang's Rust extension builds native dependencies such as
-# turbojpeg-sys from source when prebuilt wheels are unavailable.
-# libnuma1: sgl_kernel's sm100 .so dynamically links to libnuma.so.1.
-if ! command -v rustc >/dev/null 2>&1; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
-        -y --default-toolchain stable --profile minimal --no-modify-path
-fi
-# shellcheck disable=SC1091
-. "${HOME}/.cargo/env"
-rustc --version
-
-APT_NEEDED=()
-command -v protoc >/dev/null 2>&1 || APT_NEEDED+=("protobuf-compiler")
-command -v cmake >/dev/null 2>&1 || APT_NEEDED+=("cmake")
-[[ -e /usr/lib/x86_64-linux-gnu/libnuma.so.1 || -e /lib/x86_64-linux-gnu/libnuma.so.1 ]] || APT_NEEDED+=("libnuma1")
-if [[ ${#APT_NEEDED[@]} -gt 0 ]]; then
-    apt-get update
-    apt-get install -y --no-install-recommends "${APT_NEEDED[@]}"
-fi
-protoc --version
-cmake --version
+. tools/ensure_rust.sh
 
 echo "--- :package: SGLang + LMCache install"
-SGLANG_INDEX_ARGS=()
-if [[ -z "${SGLANG_INSTALL_SPEC:-}" ]]; then
-    if [[ -n "${PINNED_SGLANG_SHA}" ]]; then
-        SGLANG_INSTALL_SPEC="git+https://github.com/sgl-project/sglang.git@${PINNED_SGLANG_SHA}#subdirectory=python"
-    elif [[ -n "${PINNED_SGLANG_VERSION}" ]]; then
-        SGLANG_INSTALL_SPEC="sglang==${PINNED_SGLANG_VERSION}"
-        if [[ -n "${PINNED_SGLANG_INDEX_URL}" ]]; then
-            SGLANG_INDEX_ARGS+=(--extra-index-url "${PINNED_SGLANG_INDEX_URL}")
+wheel_args=()
+if [[ -z "${SGLANG_INSTALL_SPEC:-}" && -n "${PINNED_SGLANG_VERSION}" ]]; then
+    # Match the client-wheel job's CUDA indexes and dependency resolution.
+    wheel_args=(
+        "sglang==${PINNED_SGLANG_VERSION}"
+        --only-binary sglang
+        --extra-index-url "${PINNED_SGLANG_INDEX_URL:-${SGLANG_NIGHTLY_INDEX_URL}}"
+        --extra-index-url https://download.pytorch.org/whl/cu130
+        --index-strategy unsafe-best-match
+    )
+    # Only a missing wheel permits a source build. Dependency errors must surface.
+    uv pip install --dry-run --no-deps "${wheel_args[@]}" || {
+        probe_status=$?
+        if [[ "$probe_status" != 1 || -z "${PINNED_SGLANG_SHA}" ]]; then
+            exit "$probe_status"
         fi
-    else
-        SGLANG_INSTALL_SPEC="git+https://github.com/sgl-project/sglang.git@main#subdirectory=python"
-    fi
+        echo "No compatible wheel for ${PINNED_SGLANG_VERSION}, building ${PINNED_SGLANG_SHA}"
+        wheel_args=()
+    }
 fi
-echo "Installing SGLang from ${SGLANG_INSTALL_SPEC}"
-uv pip install \
-    "${SGLANG_INDEX_ARGS[@]+"${SGLANG_INDEX_ARGS[@]}"}" \
-    "${SGLANG_INSTALL_SPEC}"
+
+if (( ${#wheel_args[@]} )); then
+    echo "Installing SGLang ${PINNED_SGLANG_VERSION} from the nightly wheel"
+    uv pip install "${wheel_args[@]}"
+else
+    # Source builds need protoc for sglang-grpc and cmake for native dependencies.
+    if ! command -v protoc >/dev/null || ! command -v cmake >/dev/null; then
+        apt-get update
+        apt-get install -y --no-install-recommends protobuf-compiler cmake
+    fi
+    if [[ -z "${SGLANG_INSTALL_SPEC:-}" ]]; then
+        SGLANG_INSTALL_SPEC="git+https://github.com/sgl-project/sglang.git@${PINNED_SGLANG_SHA:-main}#subdirectory=python"
+    fi
+    export PATH="$(dirname "$CARGO"):$PATH"
+    echo "Installing SGLang from ${SGLANG_INSTALL_SPEC}"
+    uv pip install "${SGLANG_INSTALL_SPEC}"
+fi
 export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE="${SETUPTOOLS_SCM_PRETEND_VERSION_FOR_LMCACHE:-0.0.0+ci}"
 
 uv pip uninstall cupy-cuda12x 2>/dev/null || true
-. tools/ensure_rust.sh
 uv pip install -c requirements/build.txt setuptools-rust
 uv pip install -e . --no-build-isolation
 

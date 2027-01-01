@@ -78,7 +78,7 @@ registration is gone during sleep.
 
 ## SGLang nightly validation
 
-Normal SGLang jobs install the source revision recorded in
+Normal SGLang jobs install the nightly version recorded in
 `buildkite_latest_tested_sglang/latest_tested_sglang.txt`. A scheduled
 Buildkite build can set `VERIFY_AND_PIN_SGLANG=true` to run the canary path:
 
@@ -89,10 +89,10 @@ official SGLang nightly index
   -> update latest_tested_sglang.txt and tested_runtimes.jsonl
 ```
 
-The canary installs the nightly's exact source commit because the LMCache CI
-image uses Python 3.12 while SGLang currently publishes its nightly wheel for
-CPython 3.10. `SGLANG_INSTALL_SPEC` remains available for an explicit per-build
-override.
+Normal and canary jobs use the same nightly wheel and CUDA indexes as the
+client-wheel smoke test. If no compatible wheel is available, the MP jobs
+build the pinned Git commit. Set `SGLANG_INSTALL_SPEC` to override the install
+target for a build.
 
 ## Directory layout
 
