@@ -38,8 +38,9 @@ uint64_t allocate_file_device_id() {
 }
 
 std::string make_store_file_meta_info(const std::filesystem::path& path,
-                                      bool use_direct_io) {
-  std::string mode = "rw,create,sync";
+                                      bool use_direct_io, bool sync_writes) {
+  std::string mode = "rw,create";
+  if (sync_writes) mode += ",sync";
   if (use_direct_io) mode += ",direct";
   return mode + ":" + path.string();
 }
@@ -275,6 +276,8 @@ class NixlFileStorage final : public NixlStorageStrategy {
       const std::unordered_map<std::string, std::string>& backend_params)
       : use_direct_io_(
             parse_bool_parameter(backend_params, "use_direct_io", false)),
+        sync_writes_(
+            parse_bool_parameter(backend_params, "sync_writes", false)),
         shard_directories_(
             parse_bool_parameter(backend_params, "shard_dirs", false)) {
     auto path = backend_params.find("file_path");
@@ -319,7 +322,7 @@ class NixlFileStorage final : public NixlStorageStrategy {
                                   buffer.length, 0));
       nixlBlobDesc file_descriptor(
           0, buffer.length, allocate_file_device_id(),
-          make_store_file_meta_info(temporary_path, direct_io));
+          make_store_file_meta_info(temporary_path, direct_io, sync_writes_));
       registration.addDesc(file_descriptor);
       storage.addDesc(file_descriptor);
     }
@@ -429,6 +432,7 @@ class NixlFileStorage final : public NixlStorageStrategy {
   std::filesystem::path base_path_;
   size_t direct_io_alignment_ = 0;
   bool use_direct_io_;
+  bool sync_writes_;
   bool shard_directories_;
 };
 

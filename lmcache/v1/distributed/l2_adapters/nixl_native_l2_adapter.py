@@ -193,7 +193,9 @@ class NixlNativeL2AdapterConfig(L2AdapterConfigBase):
             "Native NIXL L2 adapter fields:\n"
             "- backend (str): uppercase NIXL plugin name (required)\n"
             "- backend_params (dict[str, str]): parameters forwarded to NIXL; "
-            "FILE_SEG backends require file_path and accept use_direct_io\n"
+            "FILE_SEG backends require file_path and accept use_direct_io, "
+            "sync_writes (default false; true opens stores with O_SYNC), and "
+            "shard_dirs\n"
             "- num_workers (int): worker/agent count (default 4, >0)\n"
             "- max_capacity_gb (float): accounting capacity (default 0)"
         )

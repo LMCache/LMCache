@@ -111,14 +111,15 @@ Store deliberately performs no existence query. For each key it chooses an
 unused temporary path in the final directory and registers this metadata:
 
 ```text
-rw,create,sync:/data/lmcache/l2/model@0x00000000@0@00000001.data.tmp.42
-rw,create,sync,direct:/data/lmcache/l2/model@0x00000000@0@00000002.data.tmp.43
+rw,create:/data/lmcache/l2/model@0x00000000@0@00000001.data.tmp.42
+rw,create,direct:/data/lmcache/l2/model@0x00000000@0@00000002.data.tmp.43
 ```
 
 NIXL opens each path during `registerMem`, owns the descriptor for the batched
-WRITE, and closes it during `deregisterMem`. The `sync` flag keeps the durable
-store-completion boundary inside NIXL ownership; LMCache neither reopens the
-file nor calls `fsync` on a NIXL-owned descriptor. Transfer requests and
+WRITE, and closes it during `deregisterMem`. LMCache neither reopens the file
+nor calls `fsync` on a NIXL-owned descriptor. `sync_writes: "true"` adds NIXL's
+`sync` flag (`O_SYNC`); it is off by default because every store then waits
+for stable storage. Transfer requests and
 prepared descriptor lists are released first, then the storage registration is
 deregistered, and only then does LMCache publish the completed temporary
 paths. Publication uses a same-filesystem hard-link operation, which atomically
@@ -162,10 +163,10 @@ error. One batched request may therefore mix `direct` and buffered FILE
 descriptors:
 
 ```text
-rw,create,sync,direct:<tmp>    (eligible store buffer)
-rw,create,sync:<tmp>           (misaligned store buffer, buffered fallback)
-ro,direct:<path>               (eligible load buffer)
-ro:<path>                      (misaligned load buffer, buffered fallback)
+rw,create,direct:<tmp>    (eligible store buffer)
+rw,create:<tmp>           (misaligned store buffer, buffered fallback)
+ro,direct:<path>          (eligible load buffer)
+ro:<path>                 (misaligned load buffer, buffered fallback)
 ```
 
 The fallback exists because unaligned buffers previously failed the operation;

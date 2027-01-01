@@ -86,7 +86,8 @@ Configuration reference
    * - ``backend_params``
      - ``{}``
      - String-to-string map passed to NIXL. A ``FILE_SEG`` backend also requires
-       ``file_path`` and accepts ``use_direct_io`` and ``shard_dirs``.
+       ``file_path`` and accepts ``use_direct_io``, ``sync_writes``, and
+       ``shard_dirs``.
    * - ``num_workers``
      - ``4``
      - Positive worker count. Each worker owns one NIXL agent, backend handle,
@@ -130,16 +131,28 @@ absolute cache path):
 
 .. code-block:: text
 
-   rw,create,sync:/data/lmcache/l2/model@0x00000000@0@00000001.data.tmp.42
+   rw,create:/data/lmcache/l2/model@0x00000000@0@00000001.data.tmp.42
    ro:/data/lmcache/l2/model@0x00000000@0@00000001.data
 
 Each file in a batch receives a distinct synthetic device ID. NIXL opens a
 registered path, owns its file descriptor through the transfer, and closes it
-during deregistration. For stores, ``sync`` asks NIXL to preserve the durable
-completion boundary. After deregistration closes the files, LMCache publishes
-the completed temporary paths with an atomic no-replace operation in the same
-filesystem; LMCache does not reopen transfer files or call ``fsync`` on
-NIXL-owned descriptors.
+during deregistration. After deregistration closes the files, LMCache
+publishes the completed temporary paths with an atomic no-replace operation in
+the same filesystem; LMCache does not reopen transfer files or call ``fsync``
+on NIXL-owned descriptors.
+
+Stores are not synced by default, like every other L2 adapter. Readers still
+see only complete files, because NIXL closes each file before LMCache links it
+under its final name, but a power loss can leave a published file incomplete
+and nixl_native does not checksum files. Set ``sync_writes`` to ``"true"``
+(default ``"false"``) if the cache must survive a power loss intact. Stores
+then register with NIXL's ``sync`` flag, which opens each temporary file with
+``O_SYNC`` so every store waits until its bytes reach stable storage:
+
+.. code-block:: text
+
+   rw,create,sync:<tmp>           (buffered store)
+   rw,create,sync,direct:<tmp>    (direct-I/O store)
 
 The store path does not perform an existence query; the caller is expected to
 query first. If another worker thread wins the publication race, an existing
@@ -170,10 +183,10 @@ failing, so one batched request can mix both descriptor forms:
 
 .. code-block:: text
 
-   rw,create,sync,direct:<tmp>    (eligible store buffer)
-   rw,create,sync:<tmp>           (misaligned store buffer, buffered fallback)
-   ro,direct:<path>               (eligible load buffer)
-   ro:<path>                      (misaligned load buffer, buffered fallback)
+   rw,create,direct:<tmp>    (eligible store buffer)
+   rw,create:<tmp>           (misaligned store buffer, buffered fallback)
+   ro,direct:<path>          (eligible load buffer)
+   ro:<path>                 (misaligned load buffer, buffered fallback)
 
 The fallback exists because unaligned buffers previously failed; selecting
 the I/O mode per descriptor keeps the direct-I/O benefit for every eligible

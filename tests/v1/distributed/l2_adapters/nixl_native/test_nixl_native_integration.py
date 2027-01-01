@@ -184,6 +184,7 @@ def _make_posix_client(
     arena: torch.Tensor,
     *,
     use_direct_io: bool = True,
+    sync_writes: bool = False,
     l1_alignment: int = _ALIGNMENT,
 ) -> Any:
     """Create a public native NIXL client over one registered L1 arena."""
@@ -192,6 +193,7 @@ def _make_posix_client(
         backend_params={
             "file_path": str(base_path),
             "use_direct_io": str(use_direct_io).lower(),
+            "sync_writes": str(sync_writes).lower(),
         },
         num_workers=1,
         l1_base=arena.data_ptr(),
@@ -628,12 +630,17 @@ def test_posix_client_direct_io_misaligned_length_round_trip(
 
 @requires_nixl_integration
 @requires_nixl_extension
-def test_posix_client_direct_io_mixed_batch_round_trip(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sync_writes", [True, False])
+def test_posix_client_direct_io_mixed_batch_round_trip(
+    tmp_path: Path, sync_writes: bool
+) -> None:
     """Round-trip one batch mixing direct and buffered descriptors.
 
     The fully aligned buffer uses direct I/O while the misaligned-address
     and misaligned-length buffers fall back to buffered I/O, all inside
     the same batched NIXL request, so skip when O_DIRECT is unsupported.
+    Both store modes must publish complete files, with and without
+    ``sync_writes``.
     """
     supported, reason = _supports_direct_io(tmp_path)
     if not supported:
@@ -662,7 +669,7 @@ def test_posix_client_direct_io_mixed_batch_round_trip(tmp_path: Path) -> None:
         arena[offset : offset + length].zero_()
     expected = [bytes(view) for view in source_views]
 
-    client = _make_posix_client(tmp_path, arena)
+    client = _make_posix_client(tmp_path, arena, sync_writes=sync_writes)
     try:
         _client_round_trip(client, keys, source_views, destination_views)
     finally:
@@ -677,6 +684,22 @@ def test_posix_client_direct_io_mixed_batch_round_trip(tmp_path: Path) -> None:
     actual_sizes = {path.name: path.stat().st_size for path in tmp_path.glob("*.data")}
     assert actual_sizes == expected_sizes
     assert not list(tmp_path.glob("*.tmp.*"))
+
+
+@requires_nixl_integration
+@requires_nixl_extension
+def test_posix_client_rejects_invalid_sync_writes(tmp_path: Path) -> None:
+    """Reject a sync_writes value other than "true" or "false" at startup."""
+    _, arena = _aligned_arena(_CHUNK_SIZE)
+    with pytest.raises(RuntimeError, match="sync_writes must be 'true' or 'false'"):
+        load_nixl_client_class()(
+            backend="POSIX",
+            backend_params={"file_path": str(tmp_path), "sync_writes": "no"},
+            num_workers=1,
+            l1_base=arena.data_ptr(),
+            l1_size=arena.numel(),
+            l1_alignment=_ALIGNMENT,
+        )
 
 
 @requires_nixl_integration
