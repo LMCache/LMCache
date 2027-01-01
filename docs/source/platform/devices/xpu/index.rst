@@ -70,3 +70,33 @@ server invalidates the grant.
 For the same reason ``isolated_ipc`` is not supported on XPU, and LMCache
 rejects that combination at registration time rather than failing later
 during a transfer.
+
+Host event wait
+---------------
+
+In multiprocess mode with LMCache-driven transfer, the LMCache server makes
+its transfer stream wait on an event recorded by the serving engine before it
+copies KV cache. On XPU this pending wait can slow the engine.
+
+To avoid it, enable the host event wait for the LMCache server process only:
+
+.. code-block:: bash
+
+   LMCACHE_XPU_HOST_EVENT_WAIT=1 lmcache server ...
+
+The server then waits for the engine's event on the host and queues its copies
+only once the event has completed, so no wait is pending on the device. The
+variable accepts ``1``, ``true``, ``yes`` or ``on``, is off by default, and has
+no effect on other platforms.
+
+- **The wait blocks the server thread that handles the request.** Connections
+  that share a thread wait for each other's events, and ``--max-gpu-workers``
+  defaults to 1. We recommend ``--max-gpu-workers`` equal to the number of
+  engine worker processes connected to the server, so that each connection
+  waits only for its own events.
+- **Do not set the variable for the serving engine.** Its stream waits would
+  block the engine's host thread. An engine started from the same shell or
+  container as the server inherits the server's environment, so set the
+  variable inline on the ``lmcache server`` command as shown above. Do not
+  ``export`` it, and do not set it for a whole container that also runs the
+  engine.

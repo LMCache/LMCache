@@ -81,20 +81,46 @@ class XpuDeviceSpec(DeviceSpec):
 
     @property
     def event_ipc_backend(self) -> "EventIPCBackend":
-        """Return the default event IPC backend bound to ``torch.xpu``."""
+        """Return the event IPC backend bound to ``torch.xpu``.
+
+        With ``LMCACHE_XPU_HOST_EVENT_WAIT`` set this is
+        :class:`XpuHostWaitEventIPCBackend`, whose ``wait_event`` waits on the
+        host (see ``lmcache.v1.platform.devices.xpu.event_ipc``). Otherwise it
+        is ``DefaultEventIPCBackend``. The backend is chosen on the first read
+        and cached.
+        """
         backend = self._event_backend_cache
-        if backend is None:
-            # Third Party
-            import torch
+        if backend is not None:
+            return backend
 
-            # First Party
-            from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
+        # Third Party
+        import torch
 
+        # First Party
+        from lmcache.v1.platform.base.event_ipc import DefaultEventIPCBackend
+        from lmcache.v1.platform.devices.xpu.event_ipc import (
+            ENV_XPU_HOST_EVENT_WAIT,
+            XpuHostWaitEventIPCBackend,
+            is_xpu_host_event_wait_enabled,
+        )
+
+        if not is_xpu_host_event_wait_enabled():
             backend = DefaultEventIPCBackend(
                 event_module=torch.xpu,
                 device_type=self.device_type,
             )
             self._event_backend_cache = backend
+            return backend
+
+        backend = XpuHostWaitEventIPCBackend(
+            event_module=torch.xpu, device_type=self.device_type
+        )
+        self._event_backend_cache = backend
+        logger.info(
+            "XPU host event wait enabled (%s): event waits block the calling "
+            "thread instead of the stream",
+            ENV_XPU_HOST_EVENT_WAIT,
+        )
         return backend
 
     def is_available(self) -> bool:
