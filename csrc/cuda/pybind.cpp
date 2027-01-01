@@ -20,6 +20,7 @@
 
 #ifdef LMCACHE_TORCH_CUDA_GIL_FREE_OPS
   #include <c10/cuda/CUDACachingAllocator.h>
+  #include <c10/cuda/CUDAFunctions.h>
   #include <c10/cuda/CUDAGuard.h>
 #endif
 
@@ -58,6 +59,10 @@ PYBIND11_MODULE(cuda_ops, m) {
   m.def("preopen_ipc_mapping", &preopen_cuda_ipc_mapping,
         py::arg("device_index"), py::arg("handle"),
         py::call_guard<py::gil_scoped_release>());
+  m.def("exchange_cuda_device", &c10::cuda::ExchangeDevice,
+        py::arg("device_index"), py::call_guard<py::gil_scoped_release>());
+  m.def("maybe_exchange_cuda_device", &c10::cuda::MaybeExchangeDevice,
+        py::arg("device_index"), py::call_guard<py::gil_scoped_release>());
 #endif
 
   // NOTE: ``TransferDirection`` / ``EngineKVFormat`` plus the portable

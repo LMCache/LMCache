@@ -25,6 +25,8 @@ the TRT-LLM adapter instantiates :class:`RawCudaIPCWrapper` directly.
 from __future__ import annotations
 
 # Standard
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from types import ModuleType
 from typing import ClassVar, Literal, cast
@@ -39,6 +41,7 @@ import torch
 # First Party
 from lmcache import torch_device_type
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.platform import resolve_device_ops
 from lmcache.v1.platform.base.ipc_wrapper import DeviceIPCWrapper, resolve_fd
 from lmcache.v1.platform.devices.cuda.ipc_wire import (
     CudaIPCData,
@@ -123,6 +126,24 @@ class _VmmMapping:
 # same wrapper, and close() releases the mapping when the last
 # reference drops.
 _MAPPED_VMM_ALLOCATIONS: dict[bytes, _VmmMapping] = {}
+
+
+@contextmanager
+def _vmm_import_device(device_index: int) -> Iterator[None]:
+    """Select the import device without holding the GIL during a cold switch."""
+    ops = resolve_device_ops("cuda")
+    exchange = getattr(ops, "exchange_cuda_device", None)
+    if exchange is None:
+        with torch.cuda.device(device_index):
+            yield
+        return
+
+    torch.cuda.init()
+    previous = exchange(device_index)
+    try:
+        yield
+    finally:
+        ops.maybe_exchange_cuda_device(previous)
 
 
 class CudaIPCWrapper(DeviceIPCWrapper):
@@ -661,7 +682,7 @@ class VmmCudaIPCWrapper(DeviceIPCWrapper):
         with _MAPPINGS_LOCK:
             entry = _MAPPED_VMM_ALLOCATIONS.get(self._export_id)
             if entry is None:
-                with torch.cuda.device(device_index):
+                with _vmm_import_device(device_index):
                     entry = self._import_and_map(device_index)
                 _MAPPED_VMM_ALLOCATIONS[self._export_id] = entry
             entry.refcount += 1
