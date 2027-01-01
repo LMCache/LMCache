@@ -332,8 +332,8 @@ class DaxCore(Generic[KeyT]):
 
         Args:
             keys: Keys to load.
-            objs: Destination memory objects. Each destination must have
-                enough capacity for the corresponding stored payload.
+            objs: Destination memory objects. Each destination must match the
+                size of the corresponding stored payload.
 
         Returns:
             Per-key success flags aligned with ``keys``.
@@ -356,7 +356,16 @@ class DaxCore(Generic[KeyT]):
                 obj = objs[reservation.result_index]
                 if len(obj.get_shapes()) > 1:
                     continue
-                if int(obj.get_size()) < reservation.size:
+                dst_size = int(obj.get_size())
+                # Exact match: upper-bound serde estimates are unsupported here.
+                if dst_size != reservation.size:
+                    logger.warning(
+                        "DAX load size mismatch for key %s: destination is %d bytes, "
+                        "stored payload is %d bytes",
+                        reservation.key,
+                        dst_size,
+                        reservation.size,
+                    )
                     continue
 
                 try:
