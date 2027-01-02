@@ -382,6 +382,13 @@ def is_windowed_group(group: Any) -> bool:
     )
 
 
+def _is_dcp_sharded_group(group: Any) -> bool:
+    """Return whether DCP splits the group's tokens across ranks."""
+    if _manager_config(group) is None:
+        return _is_dcp_sharded_spec(group.kv_cache_spec)
+    return group.dcp_sharded
+
+
 def tokens_per_group_block(group: Any, dcp_size: int) -> int:
     """Return the global tokens one block id of the group covers (see
     :func:`get_tokens_per_block`)."""
@@ -389,7 +396,7 @@ def tokens_per_group_block(group: Any, dcp_size: int) -> int:
         return get_tokens_per_block(group.kv_cache_spec, dcp_size)
     if is_scratch_group(group):
         return 0
-    return group.block_size * (dcp_size if group.dcp_sharded else 1)
+    return group.block_size * (dcp_size if _is_dcp_sharded_group(group) else 1)
 
 
 def group_prefix_replay_tokens(group: Any) -> int:
@@ -693,7 +700,7 @@ def create_engine_group_infos_from_vllm(
                 continue
             for name in group.layer_names:
                 per_layer_group_idx[layer_to_idx[name]] = engine_group_id
-            if any(map(_is_dcp_sharded_spec, group_specs(group))):
+            if _is_dcp_sharded_group(group):
                 dcp_sharded_groups.add(engine_group_id)
         per_layer_sw_size = _resolve_per_layer_sw_sizes(
             vllm_groups, layer_to_idx, num_layers

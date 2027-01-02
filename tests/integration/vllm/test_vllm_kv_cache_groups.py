@@ -599,7 +599,7 @@ def test_conversion_shards_only_the_groups_dcp_shards(attention_sharded: bool) -
     """``-dcp.indexer`` can shard only the indexer's cache, or all but it."""
     groups = [
         KVCacheGroup(
-            {name: MLAAttentionSpec(16, max_tp_shards=1, dcp_sharded=sharded)},
+            {name: MLAAttentionSpec(16, max_tp_shards=1)},
             FullAttentionManager,
             16,
             dcp_sharded=sharded,

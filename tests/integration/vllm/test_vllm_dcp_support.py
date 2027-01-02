@@ -382,6 +382,7 @@ def _config(
             cp_kv_cache_interleave_size=interleave,
             tensor_parallel_size=tp_size,
             world_size=tp_size * pp_size,
+            rank=0,
         ),
         cache_config=SimpleNamespace(block_size=cache_block_size),
     )
@@ -474,6 +475,19 @@ def test_validate_checks_an_indexer_only_dcp_size():
         validate(_config(indexer_dcp_size=8, tp_size=8), 2)
     with pytest.raises(ValueError, match="prefill-context parallelism"):
         validate(_config(indexer_dcp_size=4, pcp_size=4), 1)
+
+
+@requires_vllm
+@pytest.mark.parametrize("dcp_size,indexer_dcp_size", [(1, 4), (4, 1)])
+def test_parallel_strategy_uses_the_largest_dcp_size(dcp_size, indexer_dcp_size):
+    """Registration shards the KV cache groups by this size."""
+    # First Party
+    from lmcache.integration.vllm.lmcache_mp_connector import (
+        build_parallel_strategy_from_vllm_config,
+    )
+
+    config = _config(dcp_size=dcp_size, indexer_dcp_size=indexer_dcp_size)
+    assert build_parallel_strategy_from_vllm_config(config, 1).dcp_size == 4
 
 
 @requires_vllm
