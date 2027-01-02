@@ -278,12 +278,14 @@ def lmcache_memcpy_async(
     direction: TransferDirection,
     host_buffer_offset: int,
     host_buffer_alignments: int,
-):
+    managed: bool = False,
+) -> None:
     """
     Python fallback for lmcache_memcpy_async.
 
     - Tensor mode (non-CUDA devices like HPU): uses .to(device) + copy_()
-    - Pointer mode with libcudart: uses synchronous cudaMemcpy (cudaMemcpyDefault)
+    - Pointer mode with libcudart: synchronous cudaMemcpy, using the GPU
+      mapping for managed memory and cudaMemcpyDefault otherwise.
     - Pointer mode without libcudart: uses CPU tensor copy
 
     Unlike the C++ version (which uses cudaMemcpyAsync and must split copies
@@ -352,7 +354,7 @@ def lmcache_memcpy_async(
                 ctypes.c_void_p(dest),
                 ctypes.c_void_p(src),
                 ctypes.c_size_t(nbytes),
-                ctypes.c_int(4),  # cudaMemcpyDefault
+                ctypes.c_int(3 if managed else 4),  # DeviceToDevice or Default
             )
             if ret != 0:
                 raise RuntimeError(f"cudaMemcpy failed with error code {ret}")

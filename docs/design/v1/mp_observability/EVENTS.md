@@ -27,6 +27,10 @@ reclaimed without becoming resident publishes **no** event (it is logged at
 debug level): `L1_KEYS_EVICTED` is reserved for admitted objects, which is
 what the coordinator cache-event reporter and the L1 byte metrics assume.
 
+One L1 eviction pass can publish several `L1_KEYS_EVICTED` events: the L1
+eviction controller deletes in batches of at most 256 keys, so that readers and
+writers are not blocked on the L1 lock for the whole pass.
+
 `L1_EVICTION_LOOP_TICK` fires once per `L1EvictionController._eviction_loop`
 iteration (default ~1Hz).  `triggered` is `True` when `usage >= watermark`
 and the policy ran this cycle, `False` otherwise.

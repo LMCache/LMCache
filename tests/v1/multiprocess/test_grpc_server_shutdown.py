@@ -33,6 +33,14 @@ def _unused_port() -> int:
         return sock.getsockname()[1]
 
 
+def _unused_port_pair() -> tuple[int, int]:
+    """Reserve two different ephemeral ports before releasing either socket."""
+    with socket.socket() as grpc_sock, socket.socket() as http_sock:
+        grpc_sock.bind(("127.0.0.1", 0))
+        http_sock.bind(("127.0.0.1", 0))
+        return grpc_sock.getsockname()[1], http_sock.getsockname()[1]
+
+
 def _spawn(args: list[str], port: int, log: Path) -> subprocess.Popen:
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join(
@@ -88,9 +96,10 @@ def test_server_exits_on_sigterm(mode: str, tmp_path: Path) -> None:
 
 def test_http_server_exits_on_ctrl_c(tmp_path: Path) -> None:
     log = tmp_path / "server.log"
+    grpc_port, http_port = _unused_port_pair()
     args = ["lmcache.cli.main", "server", "--transport", "grpc"]
-    args += ["--http-port", str(_unused_port())]
-    server = _run_until_ready(args, _unused_port(), log)
+    args += ["--http-port", str(http_port)]
+    server = _run_until_ready(args, grpc_port, log)
     _assert_exits(server, signal.SIGINT, log)
 
 

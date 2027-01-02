@@ -33,6 +33,13 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_L1_DELETE_BATCH_KEYS = 256
+"""Most keys one L1 eviction ``delete()`` call takes.
+
+``delete()`` holds the L1 lock for the whole call, so this bounds how long
+eviction blocks L1 readers and writers.
+"""
+
 # Consecutive failed eviction cycles before report_status() marks the
 # controller unhealthy while keeping the daemon thread alive for recovery.
 _MAX_CONSECUTIVE_FAILURES = 3
@@ -205,12 +212,11 @@ class L1EvictionController(EvictionController):
                 logger.exception("Unexpected error during L1 eviction cycle.")
 
     def _execute_eviction_action(self, action: EvictionAction) -> None:
-        if action.destination == EvictionDestination.DISCARD:
-            self._l1_manager.delete(action.keys)
-        else:
+        if action.destination != EvictionDestination.DISCARD:
             logger.error("Unsupported eviction destination: %s", action.destination)
             logger.error("Treating it as DISCARD.")
-            self._l1_manager.delete(action.keys)
+        for start in range(0, len(action.keys), _L1_DELETE_BATCH_KEYS):
+            self._l1_manager.delete(action.keys[start : start + _L1_DELETE_BATCH_KEYS])
 
 
 class L2AdapterEvictionState:
