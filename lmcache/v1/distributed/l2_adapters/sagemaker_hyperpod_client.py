@@ -7,8 +7,9 @@ from __future__ import annotations
 # Standard
 from dataclasses import dataclass
 from multiprocessing import shared_memory
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 import asyncio
+import math
 import mmap
 import os
 import threading
@@ -34,9 +35,19 @@ _LEASE_WAIT_TIMEOUT_MARGIN_MS = 500
 _SHM_DIR = "/dev/shm"
 
 
+def _validate_shm_segment_name(name: str) -> str:
+    """Validate a POSIX shared-memory segment name and strip leading slashes."""
+    if not isinstance(name, str):
+        raise ValueError(f"Invalid shared-memory segment name: {name!r}")
+    stripped = name.lstrip("/")
+    if not stripped or stripped in (".", "..") or "/" in stripped or "\x00" in stripped:
+        raise ValueError(f"Invalid shared-memory segment name: {name!r}")
+    return stripped
+
+
 def _shm_segment_path(name: str) -> str:
     """Return the filesystem path of a named POSIX shared-memory segment."""
-    return os.path.join(_SHM_DIR, name.lstrip("/"))
+    return os.path.join(_SHM_DIR, _validate_shm_segment_name(name))
 
 
 class _ReadOnlySharedMemoryMapping:
@@ -193,6 +204,33 @@ class SageMakerHyperPodClient:
         Raises:
             RuntimeError: If the shared-memory segment cannot be opened.
         """
+        if not isinstance(bucket, str) or not bucket:
+            raise ValueError("bucket must be a non-empty string")
+        if not isinstance(use_https, bool):
+            raise ValueError("use_https must be a boolean")
+        self._shared_memory_name = _validate_shm_segment_name(shared_memory_name)
+        for name, value in (
+            ("max_concurrent_requests", max_concurrent_requests),
+            ("max_connections", max_connections),
+            ("max_connections_per_host", max_connections_per_host),
+            ("timeout_ms", timeout_ms),
+            ("lease_wait_timeout_ms", lease_wait_timeout_ms),
+            ("lease_ttl_ms", lease_ttl_ms),
+            ("put_stream_chunk_bytes", put_stream_chunk_bytes),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if max_lease_size_mb is not None and (
+            isinstance(max_lease_size_mb, bool)
+            or not isinstance(max_lease_size_mb, (int, float))
+            or (
+                isinstance(max_lease_size_mb, float)
+                and not math.isfinite(max_lease_size_mb)
+            )
+            or max_lease_size_mb <= 0
+        ):
+            raise ValueError("max_lease_size_mb must be a finite positive number")
+
         self._base_url = self.normalize_url(url, use_https=use_https)
         self._bucket = bucket
         self._max_connections = max_connections
@@ -217,10 +255,9 @@ class SageMakerHyperPodClient:
         self._last_success_monotonic: float | None = None
         self._next_probe_monotonic = 0.0
 
-        self._shared_memory_name = shared_memory_name
         self._shared_memory_lock = threading.Lock()
         try:
-            self._shared_memory = _ReadOnlySharedMemoryMapping(shared_memory_name)
+            self._shared_memory = _ReadOnlySharedMemoryMapping(self._shared_memory_name)
         except FileNotFoundError as exc:
             raise RuntimeError(
                 f"ai-toolkit shared-memory segment {shared_memory_name!r} not found"
@@ -256,8 +293,14 @@ class SageMakerHyperPodClient:
         scheme = "https://" if use_https else "http://"
         value = scheme + value.removeprefix("sagemaker-hyperpod://")
         parsed = urllib.parse.urlsplit(value)
-        if not parsed.netloc:
+        if not parsed.netloc or not parsed.hostname:
             raise ValueError("url must include a host")
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"invalid url port: {exc}") from exc
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError(f"url port must be in range [1, 65535], got {port}")
         return value
 
     async def put(self, key: str, data: memoryview) -> bool:
@@ -322,19 +365,37 @@ class SageMakerHyperPodClient:
         if not isinstance(body, dict):
             logger.warning("Malformed ai-toolkit lease response for key %s", key)
             return None
-        try:
-            offsets = tuple(
-                (int(item["offset"]), int(item["len"]))
-                for item in body.get("offsets", [])
-            )
-            lease = SageMakerHyperPodLease(
-                str(body["id"]),
-                offsets,
-                expires_monotonic=acquire_start + self._lease_ttl_s,
-            )
-        except (KeyError, TypeError, ValueError):
+        lease_id = body.get("id")
+        raw_offsets = body.get("offsets")
+        if (
+            not isinstance(lease_id, str)
+            or not lease_id
+            or not isinstance(raw_offsets, list)
+        ):
             logger.warning("Malformed ai-toolkit lease response for key %s", key)
             return None
+        parsed_offsets: list[tuple[int, int]] = []
+        for item in raw_offsets:
+            if not isinstance(item, dict):
+                logger.warning("Malformed ai-toolkit lease response for key %s", key)
+                return None
+            raw_offset = item.get("offset")
+            raw_len = item.get("len")
+            if (
+                isinstance(raw_offset, bool)
+                or not isinstance(raw_offset, int)
+                or isinstance(raw_len, bool)
+                or not isinstance(raw_len, int)
+            ):
+                logger.warning("Malformed ai-toolkit lease response for key %s", key)
+                return None
+            parsed_offsets.append((raw_offset, raw_len))
+        offsets = tuple(parsed_offsets)
+        lease = SageMakerHyperPodLease(
+            lease_id,
+            offsets,
+            expires_monotonic=acquire_start + self._lease_ttl_s,
+        )
         if not offsets or any(offset < 0 or length <= 0 for offset, length in offsets):
             await self.release_lease(lease)
             return None
@@ -374,7 +435,7 @@ class SageMakerHyperPodClient:
             logger.warning("Refusing to copy through expired lease %s", lease.lease_id)
             return False
         view = destination.cast("B") if destination.format != "B" else destination
-        if lease.size != len(view):
+        if not lease.offsets or lease.size != len(view):
             return False
 
         with self._shared_memory_lock:
@@ -478,8 +539,9 @@ class SageMakerHyperPodClient:
         """
         current_identity = self._segment_identity()
         if current_identity is None:
-            # No /dev/shm (non-Linux): keep the existing mapping.
-            return True
+            # On Linux, a missing segment means the daemon unlinked it; only
+            # non-Linux platforms lack /dev/shm and keep the existing mapping.
+            return not os.path.isdir(_SHM_DIR)
         if current_identity == self._shared_memory_identity:
             return True
 
@@ -547,7 +609,7 @@ class SageMakerHyperPodClient:
         self,
         method: str,
         url: str,
-        **kwargs: object,
+        **kwargs: Any,
     ) -> tuple[int, dict | None] | None:
         if self._fail_fast():
             return None
