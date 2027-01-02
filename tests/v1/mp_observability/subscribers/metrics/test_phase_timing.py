@@ -119,3 +119,89 @@ def test_sample_labels():
     expected = {"device_index": "3", "direction": "h2d", "phase": "staging"}
     assert expected in _attribute_sets(_BYTES_METRIC)
     assert expected in _attribute_sets(_ELAPSED_METRIC)
+
+
+def test_batch_aggregates_counters_while_preserving_per_step_staging_histogram():
+    """Multi-sample batches fold counters per (device, direction, phase) while
+    keeping one staging histogram observation per valid staging sample."""
+    subscriber = TransferPhaseMetricsSubscriber()
+    bytes_calls = 0
+    elapsed_calls = 0
+    hist_calls = 0
+
+    orig_bytes_add = subscriber._bytes_counter.add
+    orig_elapsed_add = subscriber._elapsed_counter.add
+    orig_hist_record = subscriber._staging_hist.record
+
+    def counted_bytes_add(amount, attributes=None):
+        nonlocal bytes_calls
+        bytes_calls += 1
+        return orig_bytes_add(amount, attributes=attributes)
+
+    def counted_elapsed_add(amount, attributes=None):
+        nonlocal elapsed_calls
+        elapsed_calls += 1
+        return orig_elapsed_add(amount, attributes=attributes)
+
+    def counted_hist_record(amount, attributes=None):
+        nonlocal hist_calls
+        hist_calls += 1
+        return orig_hist_record(amount, attributes=attributes)
+
+    subscriber._bytes_counter.add = counted_bytes_add  # type: ignore[method-assign]
+    subscriber._elapsed_counter.add = counted_elapsed_add  # type: ignore[method-assign]
+    subscriber._staging_hist.record = counted_hist_record  # type: ignore[method-assign]
+
+    staging_before = _total_count(_STAGING_METRIC)
+    bytes_before = _counter_total(_BYTES_METRIC)
+    elapsed_before = _counter_total(_ELAPSED_METRIC)
+
+    # 5 samples all on device 2, direction h2d (3 staging + 2 kernel).
+    batch = [
+        (1, 0, 2, 100.0, 10**9, "s", 0.0, 0.0),
+        (0, 0, 2, 20.0, 5 * 10**8, "s", 0.0, 0.0),
+        (1, 0, 2, 200.0, 2 * 10**9, "s", 0.0, 0.0),
+        (0, 0, 2, 30.0, 5 * 10**8, "s", 0.0, 0.0),
+        (1, 0, 2, 300.0, 3 * 10**9, "s", 0.0, 0.0),
+    ]
+    _handle(subscriber, batch)
+
+    # Only 2 counter.add() calls (staging + kernel) instead of 10.
+    assert bytes_calls == 2
+    assert elapsed_calls == 2
+    # Histogram still receives all 3 individual staging observations.
+    assert hist_calls == 3
+    assert _total_count(_STAGING_METRIC) == staging_before + 3
+    assert _counter_total(_BYTES_METRIC) == bytes_before + 7 * 10**9
+    assert _counter_total(_ELAPSED_METRIC) == pytest.approx(elapsed_before + 0.65)
+
+
+def test_single_sample_and_unhashable_and_cache_bound():
+    """Single-sample batches, unknown/unhashable directions, and >256 distinct
+    devices are handled without errors or unbounded cache growth."""
+    subscriber = TransferPhaseMetricsSubscriber()
+    bytes_before = _counter_total(_BYTES_METRIC)
+    elapsed_before = _counter_total(_ELAPSED_METRIC)
+
+    # Single valid sample (fast path without batch dict).
+    _handle(subscriber, [(1, 1, 0, 50.0, 10**9, "s", 0.0, 0.0)])
+    # Unknown direction int, unhashable direction/phase/device_index, and wrong arity.
+    _handle(
+        subscriber,
+        [
+            (1, 99, 0, 25.0, 10**8, "s", 0.0, 0.0),
+            (1, ["bad"], 0, 25.0, 10**8, "s", 0.0, 0.0),
+            (1, 1, ["dev"], 25.0, 10**8, "s", 0.0, 0.0),
+            (["bad"], 1, 0, 25.0, 10**8, "s", 0.0, 0.0),  # unknown phase dropped
+            (1, 1, 0, 25.0, 10**8),  # wrong arity dropped
+            (0, 1, 0, 50.0, 10**8, "s", 0.0, 0.0),
+        ],
+    )
+    assert _counter_total(_BYTES_METRIC) == bytes_before + 14 * 10**8
+    assert _counter_total(_ELAPSED_METRIC) == pytest.approx(elapsed_before + 0.175)
+
+    # Exceed bounded attribute cache capacity (256) and verify cap holds.
+    many = [(1, 0, dev, 10.0, 10**7, "s", 0.0, 0.0) for dev in range(300)]
+    _handle(subscriber, many)
+    assert len(subscriber._attr_cache) <= 256
+    assert _counter_total(_BYTES_METRIC) == bytes_before + 44 * 10**8
