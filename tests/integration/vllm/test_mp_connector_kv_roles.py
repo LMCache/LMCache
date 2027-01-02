@@ -170,15 +170,15 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
     monkeypatch.setattr(adapter_mod, "HeartbeatThread", heartbeat)
     monkeypatch.setattr(adapter_mod, "set_ipc_policy", MagicMock())
-    monkeypatch.setattr(
-        adapter_mod, "create_transfer_context", lambda *a, **kw: transfer
-    )
+    transfer_factory = MagicMock(return_value=transfer)
+    monkeypatch.setattr(adapter_mod, "create_transfer_context", transfer_factory)
     monkeypatch.setattr(
         adapter_mod.RequestTelemetryFactory, "create", lambda **kw: telemetry
     )
     return SimpleNamespace(
         scheduler=scheduler,
         transfer=transfer,
+        transfer_factory=transfer_factory,
         telemetry=telemetry,
         heartbeat=heartbeat,
         pool=pool,
@@ -210,6 +210,53 @@ def connectors(
     worker.on_kv_cache_ready()
     try:
         yield scheduler, worker
+    finally:
+        worker.shutdown()
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize(
+    "dtype,tag", [(torch.float16, "f16"), (torch.bfloat16, "bf16")]
+)
+@pytest.mark.parametrize("revision", [None, "rev-a"])
+def test_worker_registers_its_cache_identity_tags(
+    mock_io: SimpleNamespace, dtype: torch.dtype, tag: str, revision: str | None
+) -> None:
+    """Registration and restoration carry the same tags as scheduler requests."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    assert config.model_config is not None
+    assert config.cache_config is not None
+    config.model_config.dtype = dtype
+    config.model_config.revision = revision
+    config.cache_config.cache_dtype = "auto"
+    scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    try:
+        tracker = scheduler._get_or_create_request_tracker(_request())
+        expected = {"lmcache.tag.kv_dtype": tag}
+        if revision is not None:
+            expected["lmcache.tag.revision"] = revision
+        assert tracker.request_configs == expected
+        worker.register_kv_caches(mock_io.kv_caches)
+        worker.on_kv_cache_ready()
+        assert (
+            mock_io.transfer_factory.call_args.kwargs["cache_identity_tags"] == expected
+        )
+        assert (
+            "cache_identity_tags"
+            not in mock_io.transfer.register.call_args.kwargs["layout_hints"]
+        )
+        worker.unregister_kv_caches()
+        worker.restore_kv_caches()
+        assert (
+            mock_io.transfer_factory.call_args.kwargs["cache_identity_tags"] == expected
+        )
+        assert (
+            "cache_identity_tags"
+            not in mock_io.transfer.register.call_args.kwargs["layout_hints"]
+        )
     finally:
         worker.shutdown()
         scheduler.shutdown()

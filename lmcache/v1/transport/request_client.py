@@ -2,6 +2,8 @@
 """Typed request contract shared by multiprocess clients and servers."""
 
 # Standard
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Protocol
 
 # First Party
@@ -60,12 +62,15 @@ class RequestClient(Protocol):
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
         engine_id: str | None = None,
+        cache_identity_tags: Mapping[str, str] = MappingProxyType({}),
     ) -> MessagingFuture[KVEventProfile | None]:
         """Register caches and return their recorded native identity profile.
 
         ``event_profile`` is required; pass None to retain current event output.
         ``chunk_size`` is the effective logical chunk size; ``None`` uses the
         server default.
+        ``cache_identity_tags`` specifies the engine-wide request tags used to
+        identify its KV objects. Omitted tags register an empty mapping.
         The returned profile lets a caller detect an older gRPC server that
         ignored it. Integrations begin comparing profiles when they send one.
         A rejection raises MPRequestError with code INVALID_ARGUMENT and the

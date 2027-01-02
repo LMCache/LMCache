@@ -143,6 +143,14 @@ To target a specific replica, pass the same optional ``engine_id`` to both conne
 The SDK selects a single engine group automatically. If the model has multiple
 groups, specify an ``engine_id``. Workers without an ID count as one group.
 
+When the selected KV registration reports identity tags, the SDK uses them in
+its cache keys so vLLM and the SDK access the same KV objects. This includes
+the KV dtype tag and any explicitly pinned model revision tag. A conflicting
+tag in ``request_configs`` raises ``LMCacheSDKError``. Registrations without
+this metadata continue to use the caller's request configs. Previously
+untagged KV objects may need to be recomputed after upgrading the engine
+connector, server, and SDK. Reconnect if the engine's identity tags change.
+
 .. code-block:: python
 
     import lmcache.sdk as lmc_sdk

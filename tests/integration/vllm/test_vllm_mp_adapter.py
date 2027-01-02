@@ -4,7 +4,7 @@ stubbed (see ``fake_adapter``); no GPU or live server needed. End-to-end
 recovery: multiprocess ``workloads/common/restart-recovery.sh``."""
 
 # Standard
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, Callable, ClassVar, cast
@@ -360,8 +360,10 @@ def _patch_transfer_context_factory(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        cache_identity_tags: Mapping[str, str] | None,
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del cache_identity_tags
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         contexts.append(ctx)
         return ctx
@@ -916,8 +918,10 @@ def test_register_timeout_rolls_back_and_closes_unregistered_ctx(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        cache_identity_tags: Mapping[str, str] | None,
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del cache_identity_tags
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)
@@ -1225,8 +1229,10 @@ def test_isolated_ipc_is_set_before_transfer_context_creation(
         mode: str | None,
         fd_channel_path: str,
         worker_set_id: str | None,
+        cache_identity_tags: Mapping[str, str] | None,
     ) -> MagicMock:
         del instance_id, req_client, fd_channel_path, worker_set_id
+        del cache_identity_tags
         calls.append(("create_transfer_context", is_isolated_ipc(), mode))
         return transfer_ctx
 
@@ -2170,8 +2176,10 @@ def test_recover_after_shutdown_discards_registered_ctx(
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        cache_identity_tags: Mapping[str, str] | None,
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del cache_identity_tags
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = lambda *a, **kw: adapter.shutdown()
         contexts.append(ctx)
@@ -2419,8 +2427,10 @@ def test_restore_timeout_raises_and_can_be_retried(fake_adapter, monkeypatch) ->
         mode: str,
         fd_channel_path: str,
         worker_set_id: str | None,
+        cache_identity_tags: Mapping[str, str] | None,
     ) -> MagicMock:
         del kv_caches, instance_id, req_client, mode, fd_channel_path, worker_set_id
+        del cache_identity_tags
         ctx = MagicMock(name=f"transfer_ctx_{len(contexts)}")
         ctx.register.side_effect = TimeoutError("server down")
         contexts.append(ctx)

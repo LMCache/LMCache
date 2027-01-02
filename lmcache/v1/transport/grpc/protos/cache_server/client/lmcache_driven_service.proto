@@ -20,6 +20,7 @@ message RegisterKvCacheRequest {
   optional int64 chunk_size = 9;
   optional string worker_set_id = 10;
   optional string engine_id = 11;
+  map<string, string> cache_identity_tags = 12;
 }
 
 message RegisterKvCacheResponse {
