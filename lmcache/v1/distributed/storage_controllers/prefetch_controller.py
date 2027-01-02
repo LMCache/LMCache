@@ -493,6 +493,9 @@ class InFlightPrefetchRequest:
     # The locked and reserved keys during the prefetch lifecycle.
     key_states: PrefetchKeyState = field(default_factory=PrefetchKeyState)
 
+    # Admission charge until the last lookup reports or the request aborts.
+    lookup_charge: int = field(default=0, init=False)
+
     # In flight L2 operations: L2 adapter idx -> L2 task ID
     inflight_lookup_tasks: dict[int, L2TaskId] = field(default_factory=dict)
     inflight_load_tasks: dict[int, L2TaskId] = field(default_factory=dict)
@@ -675,6 +678,7 @@ class PrefetchController(StorageControllerInterface):
 
         # In-flight request tracking (background thread only)
         self._in_flight_requests: dict[PrefetchRequestId, InFlightPrefetchRequest] = {}
+        self._lookup_bytes = 0
         self._pending_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = deque()
         # HIGH-priority requests: none of the NORMAL ones starts while one waits.
         self._high_priority_queue: deque[tuple[PrefetchRequestId, PrefetchTaskSpec]] = (
@@ -1126,6 +1130,7 @@ class PrefetchController(StorageControllerInterface):
         if request.phase == PrefetchPhase.LOOKUP:
             self._poll_lookup_results(request, phase_adapters)
             if request.all_lookups_done():
+                self._release_lookup_charge(request)
                 self._report_lookup_finished(request)
                 self._transition_to_load_phase(request)
         elif request.phase == PrefetchPhase.PLAN_AND_LOAD:
@@ -1231,19 +1236,11 @@ class PrefetchController(StorageControllerInterface):
         """Start queued requests while L1 can admit them (see
         ``_can_admit_new_prefetch``): ``HIGH`` priority first, in arrival
         order, then ``NORMAL`` ones, none of which starts while a ``HIGH`` one
-        waits. Account for outstanding lookups once per non-empty pass.
+        waits. Carry the outstanding lookup budget across admission passes.
         """
-        queue = self._high_priority_queue or self._pending_queue
-        if not queue:
-            return
-
-        # Only the loop thread advances existing requests, between passes.
-        lookup_bytes = sum(
-            request.get_max_load_bytes()
-            for request in self._in_flight_requests.values()
-            if request.phase == PrefetchPhase.LOOKUP
-        )
-        while self._can_admit_new_prefetch(queue[0][1], lookup_bytes):
+        while queue := self._high_priority_queue or self._pending_queue:
+            if not self._can_admit_new_prefetch(queue[0][1]):
+                return
             request_id, spec = queue.popleft()
             try:
                 self._start_lookup_phase(request_id, spec)
@@ -1252,17 +1249,15 @@ class PrefetchController(StorageControllerInterface):
                 request = self._in_flight_requests.get(request_id)
                 if request is not None:
                     self._abort_request(request)
+                continue
 
-            queue = self._high_priority_queue or self._pending_queue
-            if not queue:
-                return
+            # L1-only requests retire inline. Charge only accepted L2 work.
             request = self._in_flight_requests.get(request_id)
             if request is not None and request.phase == PrefetchPhase.LOOKUP:
-                lookup_bytes += request.get_max_load_bytes()
+                request.lookup_charge = request.get_max_load_bytes()
+                self._lookup_bytes += request.lookup_charge
 
-    def _can_admit_new_prefetch(
-        self, spec: PrefetchTaskSpec, lookup_bytes: int
-    ) -> bool:
+    def _can_admit_new_prefetch(self, spec: PrefetchTaskSpec) -> bool:
         """Return whether the pending request ``spec`` may start now.
 
         The request can be admitted when both of the following conditions
@@ -1278,7 +1273,6 @@ class PrefetchController(StorageControllerInterface):
 
         Args:
             spec: The request at the head of the pending queue.
-            lookup_bytes: Worst-case load bytes for all outstanding lookups.
 
         Returns:
             True if ``spec`` may start.
@@ -1301,11 +1295,13 @@ class PrefetchController(StorageControllerInterface):
             if idle and locked_bytes == 0:
                 continue  # nothing of prefetch's to wait for in this L1
             held_bytes = (
-                l1_manager.get_staging_memory_usage() + lookup_bytes + locked_bytes
+                l1_manager.get_staging_memory_usage()
+                + self._lookup_bytes
+                + locked_bytes
             )
             if held_bytes + request_bytes > self._inflight_watermark * total_bytes:
                 return False
-            if total_bytes - used_bytes - lookup_bytes < request_bytes:
+            if total_bytes - used_bytes - self._lookup_bytes < request_bytes:
                 return False
         return True
 
@@ -2048,8 +2044,14 @@ class PrefetchController(StorageControllerInterface):
                 request.request_id,
             )
 
+    def _release_lookup_charge(self, request: InFlightPrefetchRequest) -> None:
+        """Release the budget once, including on a lookup error or shutdown."""
+        self._lookup_bytes -= request.lookup_charge
+        request.lookup_charge = 0
+
     def _retire_request(self, request: InFlightPrefetchRequest) -> None:
-        """Remove a finished request from the in-flight table."""
+        """Release any pending lookup charge and forget the request."""
+        self._release_lookup_charge(request)
         self._in_flight_requests.pop(request.request_id, None)
 
     def _release_all_locks(self, request: InFlightPrefetchRequest) -> None:
