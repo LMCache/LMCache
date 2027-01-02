@@ -346,19 +346,26 @@ def _run_step(scheduler, worker, client, step, first: bool) -> list:
 
 
 @pytest.mark.parametrize(
-    ("prompt_len", "step_len", "trt_prefix", "lmcache_hit", "expected"),
+    ("prompt_len", "first_step", "step_len", "trt_prefix", "lmcache_hit", "expected"),
     [
-        (128, 32, 0, 0, [(32, 0, 32), (64, 32, 64), (96, 64, 96), (128, 96, 128)]),
-        (128, 32, 0, 48, [(80, 0, 80), (112, 80, 112), (128, 112, 128)]),
+        (128, 32, 32, 0, 0, [(32, 0, 32), (64, 32, 64), (96, 64, 96), (128, 96, 128)]),
+        (128, 32, 32, 0, 48, [(80, 0, 80), (112, 80, 112), (128, 112, 128)]),
         (
             120,
+            24,
             24,
             8,
             0,
             [(32, 0, 32), (56, 32, 48), (80, 48, 80), (104, 80, 96), (120, 96, 112)],
         ),
+        (128, 2, 32, 0, 0, [(34, 0, 32), (66, 32, 64), (98, 64, 96), (128, 96, 128)]),
     ],
-    ids=["miss", "lmcache-hit", "unaligned-steps-trt-prefix"],
+    ids=[
+        "miss",
+        "lmcache-hit",
+        "unaligned-steps-trt-prefix",
+        "first-step-under-a-block",
+    ],
 )
 @pytest.mark.parametrize(
     "all_blocks_on_first_step", [True, False], ids=["kv-manager-v1", "kv-manager-v2"]
@@ -368,6 +375,7 @@ def test_chunked_prefill_stores_only_computed_chunks(
     monkeypatch: pytest.MonkeyPatch,
     all_blocks_on_first_step: bool,
     prompt_len: int,
+    first_step: int,
     step_len: int,
     trt_prefix: int,
     lmcache_hit: int,
@@ -378,7 +386,8 @@ def test_chunked_prefill_stores_only_computed_chunks(
     allocated for the prompt on that step; KVCacheManagerV2 reports a block once
     its rows are computed, and the last step reports the partial block. Each
     step may store only the whole chunks that the TensorRT-LLM prefix, the
-    LMCache load and the forward passes so far have completed."""
+    LMCache load and the forward passes so far have completed. A first step
+    that completes no block must not stop the later steps from storing."""
     scheduler, worker, client = _scheduler_and_worker(
         trt_mp_module, monkeypatch, lmcache_hit
     )
@@ -396,7 +405,7 @@ def test_chunked_prefill_stores_only_computed_chunks(
     stored = []
     position, reported_blocks, first = trt_prefix + lmcache_hit, 0, True
     while position < prompt_len:
-        num_scheduled = min(prompt_len - position, step_len)
+        num_scheduled = min(prompt_len - position, first_step if first else step_len)
         computed_end = position + num_scheduled
         if all_blocks_on_first_step or computed_end == prompt_len:
             blocks_after_step = num_blocks

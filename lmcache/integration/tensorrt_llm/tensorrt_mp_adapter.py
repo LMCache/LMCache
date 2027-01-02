@@ -294,7 +294,9 @@ class LMCacheMPKvConnectorScheduler(KvCacheConnectorScheduler):
             computed_end = req.computed_position + num_matched
             computed_end += req.num_scheduled_tokens
             save_start = max(num_computed_blocks, num_matched // self._block_size)
-            if computed_end // self._block_size > save_start:
+            # Keep the state even if this step completes no block, so that
+            # the following steps still store the prompt.
+            if len(all_tokens) // self._block_size > save_start:
                 save = _PrefillSave(tokens=all_tokens, block_ids=block_ids)
                 self._prefill_saves[req.request_id] = save
                 self._schedule_save(meta, req.request_id, save, computed_end)
