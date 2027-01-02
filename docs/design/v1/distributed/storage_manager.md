@@ -327,6 +327,17 @@ whose chunk was missing or mis-shaped.
 `test_storage_manager_delete_keys.py` covers the tier selection and `force`;
 `test_multi_l1.py` covers selection among several L1 managers.
 
+Prefill write pins live on the L1 object state as pending read-lock units. A
+marked store admits an object and takes its read lock together, recording the
+lock units as pending pins. A decode lookup's `reserve_read` hands up to
+`read_locks` pending units over to the lookup instead of adding new locks;
+the read lock is refreshed either way. `NO_LOCK` warm prefetch and L2 offload
+reads keep the pins and only add their own temporary lock. A lapsed read lock
+drops the pending count with it. Because the pin belongs to the object state,
+eviction, delete and clear remove it together with the object, and a
+non-forced clear or delete keeps a pinned key while its read lock is still
+active.
+
 ## Configured peer L1 serving
 
 `StorageManagerConfig.l1_manager_configs` lists tagged DRAM, Device-DAX, GDS

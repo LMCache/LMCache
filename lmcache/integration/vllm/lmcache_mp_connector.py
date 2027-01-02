@@ -92,6 +92,8 @@ from lmcache.integration.vllm.mp_server_launcher import (
     is_mp_server_autostart_enabled,
 )
 from lmcache.integration.vllm.utils import (
+    apply_pin_prefill_writes_config,
+    parse_pin_prefill_writes_extra_config,
     vllm_layout_hints,
 )
 from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
@@ -656,6 +658,14 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       between snapshots. Defaults to 0 (every step).
     - lmcache.mp.save_decode_cache: also store chunks containing generated
       tokens. Defaults to False; only complete prompt chunks are stored.
+    - lmcache.mp.pin_prefill_writes: mark every store from this endpoint with
+      ``lmcache.pin_prefill_writes=true`` so the server pins the key's L1
+      entry until a lookup on the same server takes its own read lock (or the
+      L1 read TTL lapses). Defaults to False; enable only on the prefill
+      instance of prefill/decode disaggregation that shares one LMCache
+      server with decode. A caller-supplied value for the same request key is
+      overridden (and logged) while enabled; disabled leaves request configs
+      untouched. The marker rides on lookups too, where the server ignores it.
     - lmcache.mp.save_unfull_chunk: also store the prompt's unfull chunk, with
       its boundary (token count) on vLLM's prefix-cache grid below the
       prompt's last token, and let a lookup hit stop mid-chunk. Defaults to
@@ -749,6 +759,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         )
         if not isinstance(self._save_unfull_chunk, bool):
             raise ValueError("lmcache.mp.save_unfull_chunk must be a boolean")
+        self._pin_prefill_writes = parse_pin_prefill_writes_extra_config(
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "lmcache.mp.pin_prefill_writes", False
+            )
+        )
         spec_config = getattr(vllm_config, "speculative_config", None)
         self._num_speculative_tokens = (
             spec_config.num_speculative_tokens or 0 if spec_config is not None else 0
@@ -2380,6 +2395,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             new_tracker = LMCacheMPRequestTracker(request)
             self._apply_revision_tag(new_tracker)
             self._apply_kv_dtype_tag(new_tracker)
+            self._apply_pin_prefill_writes(new_tracker)
             self.request_trackers[request_id] = new_tracker
         return self.request_trackers[request_id]
 
@@ -2431,6 +2447,24 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
         configs[_KV_DTYPE_TAG_KEY] = dtype_tag
         tracker.request_configs = configs
+
+    def _apply_pin_prefill_writes(self, tracker: LMCacheMPRequestTracker) -> None:
+        """Mark this endpoint's stores as prefill writes to pin until a reader.
+
+        When ``lmcache.mp.pin_prefill_writes`` is enabled, every request from
+        this endpoint carries ``lmcache.pin_prefill_writes=true`` in its
+        request configs; both full-chunk and unfull-chunk stores read the
+        marker from there. The endpoint setting wins over a caller-supplied
+        value for the same key (logged by the helper). When disabled the
+        request configs are left untouched. Lookups carry the marker too; the
+        server ignores it outside store finalization.
+        """
+        if not getattr(self, "_pin_prefill_writes", False):
+            return
+        tracker.request_configs = apply_pin_prefill_writes_config(
+            getattr(tracker, "request_configs", None),
+            request_id=getattr(tracker, "request_id", None),
+        )
 
     def _cleanup_request_tracker(self, request_id: str) -> None:
         """

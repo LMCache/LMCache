@@ -727,8 +727,13 @@ class StoreController(StorageControllerInterface):
                 )
                 continue
 
-            # Reserve read to get MemoryObj references and hold read locks
-            read_results = l1_mgr.reserve_read(target_keys)
+            # Reserve read to get MemoryObj references and hold read locks.
+            # An L2 offload is not a decode lookup, so it must not consume a
+            # pending prefill write pin on these keys.
+            reserve_read = getattr(l1_mgr, "_reserve_read_keeping_pins", None)
+            if reserve_read is None:
+                reserve_read = l1_mgr.reserve_read
+            read_results = reserve_read(target_keys)
 
             successful_keys = []
             successful_objs = []

@@ -35,6 +35,59 @@ def is_false(value: str) -> bool:
     return value.lower() in ("false", "0", "no", "n", "off")
 
 
+# Request-configuration key that asks the server to pin a store's admitted
+# keys until a lookup on the same server takes its own read lock.
+PIN_PREFILL_WRITES_CONFIG_KEY = "lmcache.pin_prefill_writes"
+
+
+def parse_pin_prefill_writes_extra_config(value: Any) -> bool:
+    """Validate the ``lmcache.mp.pin_prefill_writes`` extra-config value.
+
+    Args:
+        value: Value read from the connector extra config, or the False default.
+
+    Returns:
+        The boolean switch value.
+
+    Raises:
+        ValueError: If ``value`` is not a boolean.
+    """
+    if not isinstance(value, bool):
+        raise ValueError("lmcache.mp.pin_prefill_writes must be a boolean")
+    return value
+
+
+def apply_pin_prefill_writes_config(
+    request_configs: dict[str, Any] | None, *, request_id: str | None = None
+) -> dict[str, Any]:
+    """Return request configs with the prefill-pin marker set to true.
+
+    ``lmcache.mp.pin_prefill_writes`` describes the role of the serving
+    endpoint, so its enabled value wins over a caller-supplied value for the
+    same request-configuration key. A conflicting caller value is logged and
+    overridden. The caller decides when to call this helper; when the extra
+    config is disabled the request configuration is left untouched.
+
+    Args:
+        request_configs: The request's existing ``lmcache.*`` configs.
+        request_id: Request identifier used only for the conflict warning.
+
+    Returns:
+        A new dict containing the existing entries plus the pin marker.
+    """
+    configs = dict(request_configs or {})
+    configured = configs.get(PIN_PREFILL_WRITES_CONFIG_KEY)
+    if configured is not None and configured is not True:
+        logger.warning(
+            "Request %s sets %s=%r, overriding it with True",
+            request_id,
+            PIN_PREFILL_WRITES_CONFIG_KEY,
+            configured,
+        )
+    configs[PIN_PREFILL_WRITES_CONFIG_KEY] = True
+    return configs
+
+
 def vllm_layout_hints(vllm_config: "VllmConfig | None" = None) -> "LayoutHints":
     """Build layout_hints dict by querying vLLM at runtime."""
     hints: dict[str, str] = {}

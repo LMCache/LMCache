@@ -1390,10 +1390,22 @@ class PrefetchController(StorageControllerInterface):
                     l1_manager.get_memory_tags(), request.allowed_l1_memory_tags
                 ):
                     continue
+                # A NO_LOCK prefetch is not a reader that consumes a
+                # pending prefill write pin: it releases its locks when the
+                # request finishes, so consuming a pin would leave the key
+                # unlocked and evictable.
+                if request.lock_mode == PrefetchLockMode.NO_LOCK:
+                    reserve_read = getattr(
+                        l1_manager, "_reserve_read_keeping_pins", None
+                    )
+                    if reserve_read is None:
+                        reserve_read = l1_manager.reserve_read
+                else:
+                    reserve_read = l1_manager.reserve_read
                 result = {
                     key: reserved
                     for row in request.key_groups
-                    for key, reserved in l1_manager.reserve_read(
+                    for key, reserved in reserve_read(
                         row.keys, row.num_kv_readers
                     ).items()
                 }
@@ -1405,9 +1417,11 @@ class PrefetchController(StorageControllerInterface):
                         continue
                     res_bitmap.set(i)
                     locked_keys.append(key)
-                # Hits stay pinned for the request until it is consumed, like
-                # loads from L2, so they count against the watermark too.
-                if locked_keys:
+                # Under LOCK, hits stay pinned for the request until they are
+                # consumed, like loads from L2, so they count against the
+                # watermark too. NO_LOCK releases its own locks at finish and
+                # must not leave a hit (for example a pinned key) tracked.
+                if locked_keys and request.lock_mode == PrefetchLockMode.LOCK:
                     l1_manager.track_prefetch_locked(locked_keys)
                 l1_found_bitmap = _scatter_bitmaps_full_global(
                     res_bitmap, num_rows, num_cols
@@ -1777,8 +1791,9 @@ class PrefetchController(StorageControllerInterface):
                     l1_manager.finish_write_and_reserve_read(
                         keys, read_locks=row.num_kv_readers, tag=tag
                     )
-            # Loads count against the watermark until their reader is done.
-            if loaded_keys:
+            # Under LOCK, loads count against the watermark until their
+            # reader is done; NO_LOCK releases them when the request finishes.
+            if loaded_keys and request.lock_mode == PrefetchLockMode.LOCK:
                 l1_manager.track_prefetch_locked(loaded_keys)
             if failed_keys:
                 l1_manager.finish_write_and_delete(failed_keys, tag=tag)

@@ -103,6 +103,18 @@ class L1ObjectState:
     between (``MemoryObj.set_used_size`` after serialization) does not
     leave phantom staging bytes behind. """
 
+    pending_prefill_pin_locks: int = 0
+    """ Read-lock units held on behalf of pending prefill write pins.
+
+    A marked prefill store admits and read-locks the object atomically and
+    adds its read-lock count here. The pin lives and dies with this object
+    state: eviction, delete and clear remove the state with its pins. A real
+    reader's ``reserve_read`` hands these read-lock units over to the reader
+    and subtracts them. ``NO_LOCK`` prefetch and L2 offload reads do not
+    consume them. If the shared read lock has lapsed (TTL expired), the
+    pending count is stale and is cleared by the next lock-taking call.
+    """
+
 
 def l1_mgr_synchronized(func):
     """
@@ -310,6 +322,11 @@ class BaseL1Manager(L1ManagerInterface):
     ) -> dict[ObjectKey, L1OperationResult]:
         """Reserve read access for the given keys.
 
+        Any pending prefill write pin locks on a resident key are handed over
+        to this reader: up to ``read_locks`` pending lock units become the
+        reader's own locks instead of being added on top. The read lock is
+        refreshed either way.
+
         Args:
             keys: The list of object keys to reserve
                 read access for.
@@ -330,6 +347,38 @@ class BaseL1Manager(L1ManagerInterface):
             being written is reported as ``KEY_NOT_EXIST``.
         """
         total = validate_read_locks(read_locks)
+        return self._reserve_read_locked(keys, total, consume_pending_pins=True)
+
+    @l1_mgr_synchronized
+    def _reserve_read_keeping_pins(
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Reserve read access without consuming pending prefill write pins.
+
+        Internal reads that do not stand for a decode lookup (``NO_LOCK``
+        warm prefetch and L2 offload reads) pass through here, so the prefill
+        pin stays in place after the internal reader releases its own lock.
+
+        Args:
+            keys: The list of object keys to reserve read access for.
+            read_locks: Total read locks acquired per key.
+
+        Returns:
+            The same per-key results as :meth:`reserve_read`.
+        """
+        total = validate_read_locks(read_locks)
+        return self._reserve_read_locked(keys, total, consume_pending_pins=False)
+
+    def _reserve_read_locked(
+        self,
+        keys: list[ObjectKey],
+        total: int,
+        *,
+        consume_pending_pins: bool,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Take read locks; caller holds ``self._lock``."""
         ret: dict[ObjectKey, L1OperationResult] = {}
         successful_keys: list[ObjectKey] = []
         for key in keys:
@@ -338,11 +387,33 @@ class BaseL1Manager(L1ManagerInterface):
                 ret[key] = (L1Error.KEY_NOT_EXIST, None)
                 continue
 
+            if not entry.read_lock.is_locked():
+                # A lapsed read lock discards every previous holder,
+                # including pending pins. Clear them before taking fresh
+                # locks below, where TTLLock resets its counter.
+                entry.pending_prefill_pin_locks = 0
+
             # TODO(perf): support a count argument in
             # TTLLock.lock() to avoid Python for-loop
             # overhead (TTLLock is C++ std::atomic).
+            handover = 0
+            if consume_pending_pins and entry.pending_prefill_pin_locks > 0:
+                handover = min(entry.pending_prefill_pin_locks, total)
+            # Lock first so the reader's TTL is fresh even when all its
+            # locks are handed over, then drop the handed-over pin locks.
             for _ in range(total):
                 entry.read_lock.lock()
+            for _ in range(handover):
+                entry.read_lock.unlock()
+            entry.pending_prefill_pin_locks -= handover
+            if handover and not entry.read_lock.is_locked():
+                # The TTL lapsed between the check above and the lock()
+                # calls, so TTLLock reset the counter and the handover
+                # dropped this reader's own lock. Take fresh locks; the old
+                # pins are gone with the lapsed lock.
+                entry.pending_prefill_pin_locks = 0
+                for _ in range(total):
+                    entry.read_lock.lock()
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
             successful_keys.append(key)
 
@@ -719,6 +790,51 @@ class BaseL1Manager(L1ManagerInterface):
             always holds the object that readers see.
         """
         total = validate_read_locks(read_locks)
+        return self._finish_write_and_reserve_read_core(
+            keys, total, tag, pending_pins=False
+        )
+
+    @l1_mgr_synchronized
+    def _finish_write_and_reserve_read_with_pin(
+        self,
+        keys: list[ObjectKey],
+        read_locks: int = 1,
+        tag: str = "",
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Admit written objects, read-lock them and mark the locks as pins.
+
+        Used by marked prefill stores. Each admitted or adopted resident
+        object takes ``read_locks`` read locks and records them as pending
+        prefill pin locks on its state. The pins disappear with the object
+        state and are handed over to real readers in :meth:`reserve_read`.
+
+        Args:
+            keys: Keys to admit and pin.
+            read_locks: Read locks to hold per key as pending pins.
+            tag: The writer's tag passed to ``reserve_write``.
+
+        Returns:
+            The same per-key results as :meth:`finish_write_and_reserve_read`.
+        """
+        total = validate_read_locks(read_locks)
+        return self._finish_write_and_reserve_read_core(
+            keys, total, tag, pending_pins=True
+        )
+
+    def _finish_write_and_reserve_read_core(
+        self,
+        keys: list[ObjectKey],
+        total: int,
+        tag: str,
+        *,
+        pending_pins: bool,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Admit staging objects and read-lock the resident objects.
+
+        Caller holds ``self._lock``. When ``pending_pins`` is True, the read
+        locks taken here are recorded as pending prefill pin locks on the
+        resident object state.
+        """
         ret: dict[ObjectKey, L1OperationResult] = {}
         successful_keys: list[ObjectKey] = []
         successful_keys_meta: list[L1ObjectMeta] = []
@@ -745,8 +861,13 @@ class BaseL1Manager(L1ManagerInterface):
                 discarded.append(entry.memory_obj)
                 resident_keys.append(key)
                 entry = resident
+            if not entry.read_lock.is_locked():
+                # Lapsed locks drop all previous holders and pending pins.
+                entry.pending_prefill_pin_locks = 0
             for _ in range(total):
                 entry.read_lock.lock()
+            if pending_pins:
+                entry.pending_prefill_pin_locks += total
             ret[key] = (L1Error.SUCCESS, entry.memory_obj)
 
         self._memory_manager.free(discarded)

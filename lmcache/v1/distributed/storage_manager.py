@@ -44,7 +44,12 @@ from lmcache.v1.distributed.internal_api import (
     L1MemoryInfo,
     L1OperationResult,
 )
-from lmcache.v1.distributed.l1_manager import DevDaxL1Manager, create_l1_managers
+from lmcache.v1.distributed.l1_manager import (
+    DevDaxL1Manager,
+    ShadowL1Manager,
+    create_l1_managers,
+)
+from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import AdapterUsage, L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.config import L2AdapterConfigBase
@@ -419,6 +424,55 @@ class StorageManager:
         )
 
         # TODO: global key states update
+
+    @enable_tracing(redact=("l1_owners",))
+    def _finish_write_and_reserve_read(
+        self,
+        keys: list[ObjectKey],
+        l1_owners: dict[ObjectKey, L1ManagerId],
+        *,
+        writer_tag: str = _DEFAULT_WRITER_TAG,
+        read_locks: int = 1,
+    ) -> None:
+        """Admit written objects and pin each admitted key until a reader.
+
+        Same admission contract as :meth:`finish_write`, except each key that
+        L1 admits is atomically made resident and read-locked, and the read
+        locks are recorded as pending prefill pins on the L1 object state. A
+        real lookup's ``reserve_read`` hands the pin over to the lookup; the
+        pin disappears with the object on eviction, delete or clear.
+
+        Shadow L1 owners fall back to :meth:`finish_write` and are never
+        pinned: their borrowed views belong to the peer.
+
+        Args:
+            keys: Keys written since :meth:`reserve_write`.
+            l1_owners: The L1 manager each key was reserved in.
+            writer_tag: The tag the keys were reserved with.
+            read_locks: Read locks to reserve per admitted key.
+        """
+        finish_result: dict[ObjectKey, L1Error] = {}
+        for owner, group in self._group_by_owner(keys, l1_owners).items():
+            manager = self._l1_managers_by_id[owner]
+            if isinstance(manager, ShadowL1Manager):
+                finish_result.update(manager.finish_write(group, tag=writer_tag))
+                continue
+            finish_result.update(
+                cast(BaseL1Manager, manager)._finish_write_and_reserve_read_with_pin(
+                    group, read_locks=read_locks, tag=writer_tag
+                )
+            )
+        successful_keys = [k for k, e in finish_result.items() if e == L1Error.SUCCESS]
+        failed_keys = [k for k, e in finish_result.items() if e != L1Error.SUCCESS]
+        self._event_bus.publish(
+            Event(
+                event_type=EventType.SM_WRITE_FINISHED,
+                metadata={
+                    "succeeded_keys": successful_keys,
+                    "failed_keys": failed_keys,
+                },
+            )
+        )
 
     def abort_write(
         self,
