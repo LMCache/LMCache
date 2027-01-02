@@ -45,7 +45,7 @@ class WorkloadConfig:
     # Model name
     model: str
 
-    # Whether to include user id in request header
+    # Accepted for compatibility. Legacy traffic always includes x-user-id.
     enable_user_id: bool
 
     # Whether strictly cap active sessions at num_users
@@ -75,7 +75,7 @@ class UserConfig:
     # Num rounds
     num_rounds: int
 
-    # Whether to include user id in request header
+    # Accepted for compatibility. Legacy traffic always includes x-user-id.
     enable_user_id: bool
 
     @staticmethod
@@ -148,7 +148,7 @@ class UserSession:
             self._launch_new_request(timestamp, request_executor)
             return
 
-        if timestamp - self.last_request_time >= self.user_config.gap_between_requests:
+        if timestamp - self.last_request_time > self.user_config.gap_between_requests:
             if self.has_unfinished_request:
                 if timestamp - self.last_unfinished_log > 10:
                     logger.warning(
@@ -219,9 +219,7 @@ class UserSession:
                 self.messages,
                 max_tokens,
                 self._on_request_finished,
-                headers={"x-user-id": str(self.user_config.user_id)}
-                if self.user_config.enable_user_id
-                else None,
+                headers={"x-user-id": str(self.user_config.user_id)},
             )
             self.has_unfinished_request = True
         else:  # dry-run
@@ -259,8 +257,8 @@ class UserSessionManager:
         session_alive_time = gap_between_requests_per_user * (
             workload_config.num_rounds - 1
         )
-        # Each arriving session contributes all its turns, including its first.
-        self.gap_between_users = workload_config.num_rounds / workload_config.qps
+        # Preserve the standalone benchmark's arrival rate for comparable runs.
+        self.gap_between_users = session_alive_time / workload_config.num_users
         self.ramp_up_time = workload_config.num_users * self.gap_between_users
 
         logger.info(
@@ -295,19 +293,19 @@ class UserSessionManager:
         if self.start_time is None:
             self.start_time = timestamp
 
-        for session in self.sessions:
-            session.step(timestamp, executor)
-        self._remove_finished_sessions()
-
         if self._can_join_user(timestamp):
-            session = self._create_user_session()
+            self._create_user_session()
             self.last_user_join = timestamp
-            session.step(timestamp, executor)
             logger.info(
                 "Joined a new user %d, now active users: %d",
                 self.user_id,
                 len(self.sessions),
             )
+
+        for session in self.sessions:
+            session.step(timestamp, executor)
+
+        self._remove_finished_sessions()
 
     @staticmethod
     def process_summary(
@@ -318,11 +316,11 @@ class UserSessionManager:
         config_qps: float | None = None,
     ) -> pd.DataFrame:
         """Print rates for the time window and return its completed requests."""
-        if start_time is not None and end_time is not None:
-            launched_queries = (
-                df["launch_time"].between(start_time, end_time, inclusive="left").sum()
+        if start_time and end_time:
+            launched_queries = len(
+                df.query(f"{start_time} <= launch_time <= {end_time}")
             )
-            df = df[df["finish_time"].between(start_time, end_time, inclusive="left")]
+            df = df.query(f"{start_time} <= finish_time <= {end_time}")
         else:
             launched_queries = len(df)
 
@@ -342,7 +340,7 @@ class UserSessionManager:
             end_time = df["finish_time"].max()
         total_time = end_time - start_time
 
-        actual_qps = launched_queries / total_time
+        actual_qps = (launched_queries + pending_queries) / total_time
 
         total_finished_requests = len(df)
         finished_qps = total_finished_requests / total_time
@@ -394,20 +392,18 @@ class UserSessionManager:
         if len(self.session_summaries) == 0 and len(self.sessions) == 0:
             return pd.DataFrame()
 
-        frames = self.session_summaries + [s.summary() for s in self.sessions]
-        # Include in-flight submissions in their launch window only. Missing
-        # finish times exclude these rows from completion metrics and CSVs.
-        pending = [
-            s.last_request_time for s in self.sessions if s.has_unfinished_request
-        ]
-        if pending:
-            frames.append(pd.DataFrame({"launch_time": pending}))
-        df = pd.concat(frames)
+        df = pd.concat(
+            [s for s in self.session_summaries] + [s.summary() for s in self.sessions]
+        )
+        pending_queries = len([s for s in self.sessions if s.has_unfinished_request])
         assert self.start_time is not None
         start_time = max(self.start_time, start_time)
-        return self.process_summary(
-            df, start_time, end_time, len(pending), self.workload_config.qps
+        qps = self.workload_config.qps
+
+        df = UserSessionManager.process_summary(
+            df, start_time, end_time, pending_queries, qps
         )
+        return df
 
     def _load_sharegpt_data(self) -> None:
         with open("ShareGPT.json", "r", encoding="utf-8") as file:
@@ -416,7 +412,7 @@ class UserSessionManager:
             session
             for session in self.sharegpt_data
             if session["num_round"] == len(session["conversations"])
-            and session["num_round"] // 2 >= self.workload_config.num_rounds
+            and session["num_round"] > 2 * self.workload_config.num_rounds
         ]
         if len(self.sharegpt_data) < self.workload_config.num_users:
             raise ValueError(
@@ -460,7 +456,7 @@ class UserSessionManager:
         self.sessions = [s for s in self.sessions if not s.finished]
 
     def _can_join_user(self, timestamp: float) -> bool:
-        if timestamp - self.last_user_join < self.gap_between_users:
+        if timestamp - self.last_user_join <= self.gap_between_users:
             return False
 
         if (
@@ -497,19 +493,7 @@ async def _replay(args: argparse.Namespace, manager: UserSessionManager) -> None
         if now - last_summary_time >= args.log_interval:
             manager.summary(last_summary_time, now)
             last_summary_time = now
-        # Bound polling for blocked turns, but wake on time for new arrivals.
-        interval = min(0.1, 1.0 / args.qps)
-        next_arrival = manager.last_user_join + manager.gap_between_users
-        if next_arrival > now:
-            interval = min(interval, next_arrival - now)
-        for session in manager.sessions:
-            if session.has_unfinished_request:
-                continue
-            assert session.last_request_time is not None
-            due = session.last_request_time + session.user_config.gap_between_requests
-            interval = min(interval, max(0.0, due - now))
-        deadline = elapsed + interval
-        return min(deadline, args.time) if args.time is not None else deadline
+        return elapsed + 0.1
 
     try:
         if runner is not None:

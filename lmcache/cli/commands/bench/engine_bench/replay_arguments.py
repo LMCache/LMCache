@@ -216,7 +216,7 @@ def add_chat_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--request-with-user-id",
         action="store_true",
-        help="Whether to enable user id in the request headers",
+        help="Compatibility flag. User turns always include x-user-id.",
     )
     parser.add_argument(
         "--log-interval",

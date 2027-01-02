@@ -6,7 +6,6 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from unittest.mock import Mock
 import csv
 import json
 import subprocess
@@ -16,7 +15,6 @@ import sys
 import pytest
 
 # First Party
-from lmcache.cli.commands.bench.engine_bench.runner import RequestRunner
 from lmcache.cli.commands.bench.engine_bench.workloads.chat_replay import (
     UserSessionManager,
     WorkloadConfig,
@@ -199,9 +197,9 @@ def test_chat_replay(
     """The second turn includes the first answer and both appear in the CSV."""
     url, requests = engine
     if sharegpt:
-        conversations = [{"value": f"turn-{i}", "num_tokens": 3} for i in range(4)]
+        conversations = [{"value": f"turn-{i}", "num_tokens": 3} for i in range(6)]
         (tmp_path / "ShareGPT.json").write_text(
-            json.dumps([{"num_round": 4, "conversations": conversations}])
+            json.dumps([{"num_round": 6, "conversations": conversations}])
         )
     command = (
         CLI + ["multi-round-qa"]
@@ -210,7 +208,7 @@ def test_chat_replay(
     )
     options = ["--sharegpt", "--request-with-user-id"] if sharegpt else []
     _run_chat(tmp_path, url, command, 2, 10, *options)
-    assert requests[10]["user_header"] == ("1" if sharegpt else None)
+    assert requests[10]["user_header"] == "1"
     assert requests[11]["messages"][1] == {"role": "assistant", "content": "answer-11"}
     if sharegpt:
         assert requests[11]["messages"][-1]["content"] == "turn-2"
@@ -248,39 +246,6 @@ def test_document_rejects_empty_stream(
     assert not (tmp_path / "query_round.csv").exists()
 
 
-def test_fast_chat_replay(engine: tuple[str, list[dict]], tmp_path: Path) -> None:
-    """A fast local user can exceed ten turns per second without overlapping turns."""
-    url, requests = engine
-    _run_chat(tmp_path, url, CLI + ["multi-round-qa"], 100, 50)
-    assert len(requests[10:]) > 10
-    assert requests[-1]["messages"][-2]["content"] == f"answer-{len(requests) - 1}"
-
-
-def test_pending_turn_counted_only_in_launch_window(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A long-running turn contributes to submitted QPS once while still pending."""
-    config = WorkloadConfig(
-        num_users=1,
-        system_prompt_len=1,
-        user_info_len=1,
-        answer_len=1,
-        num_rounds=2,
-        qps=1,
-        model="test",
-        enable_user_id=False,
-        disable_ramp_up=True,
-        enforce_strict_concurrent_users=True,
-    )
-    manager = UserSessionManager(config)
-    manager.step(100.0, Mock(spec=RequestRunner))
-    for start, expected in [(100.0, "1.0000"), (101.0, "0.0000")]:
-        manager.summary(start, start + 1)
-        lines = capsys.readouterr().out.splitlines()
-        actual = next(line for line in lines if "Actual QPS" in line)
-        assert f"{expected} reqs/s" in actual
-
-
 def test_incomplete_sharegpt_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -303,26 +268,26 @@ def test_incomplete_sharegpt_session(
         UserSessionManager(config, use_sharegpt=True)
 
 
-def test_new_conversation_respects_target_rate() -> None:
-    """Two turns at one QPS leave the next user due two seconds after the first."""
+def test_legacy_chat_arrivals() -> None:
+    """At three rounds and four QPS a new user joins just after half a second."""
     config = WorkloadConfig(
         num_users=1,
         system_prompt_len=1,
         user_info_len=1,
         answer_len=1,
-        num_rounds=2,
-        qps=1,
+        num_rounds=3,
+        qps=4,
         model="test",
         enable_user_id=False,
         disable_ramp_up=True,
     )
     manager = UserSessionManager(config)
     manager.step(100.0, None)
-    manager.step(101.0, None)
+    manager.step(100.5, None)
     assert len(manager.sessions) == 1
-    manager.step(102.0, None)
-    assert len(manager.sessions) == 1
-    assert manager.sessions[0].question_id == 1
+    manager.step(100.6, None)
+    assert len(manager.sessions) == 2
+    assert manager.sessions[1].question_id == 1
 
 
 _CHAT_OPTIONS = [

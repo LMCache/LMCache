@@ -47,12 +47,12 @@ vllm serve mistralai/Mistral-7B-Instruct-v0.2
 #### Configuring the workload
 - `--num-users <int>`: The maximum number of concurrent users in the system.
 - `--num-rounds <int>`: The number of rounds per user.
-- `--qps <float>`: Target submissions per second across all users. A user waits for its previous response, so a slow engine can limit the achieved rate.
+- `--qps <float>`: Controls per-user turn spacing and user arrivals. The observed rate can differ from this value.
 - `--shared-system-prompt <int>`: Length of the system prompt shared across all users (in tokens).
 - `--user-history-prompt <int>`: Length of the user-specific context (simulating existing chat history) (in tokens).
 - `--answer-len <int>`: Length of the answer expected (in tokens).
 - `--init-user-id <int>`: The initial user ID to start the benchmark (default = 0). This is useful when you want to resume the benchmark from a specific user ID or avoid serving engine caching the request from previous runs
-- `--request-with-user-id`: If this option is present, the script will include the user ID in the request header.
+- `--request-with-user-id`: Accepted for compatibility. Each user turn includes the `x-user-id` header with or without this flag.
 - `--sharegpt`: If this option is present, the script will use ShareGPT workload instead of dummy context.
 
 *Note:* If you use ShareGPT dataset, the length of the answer expected (in tokens) will be determined by the min value of the dataset response and  `--answer-len`. You also need to follow the instructions in **ShareGPT Datasets** first.
@@ -86,7 +86,7 @@ The `multi-round-qa` profile works by:
 
 ## Benchmark Metrics
 
-- **Actual QPS** counts requests submitted in the reporting interval. Processing speed counts completed requests. A request that spans two intervals contributes once to each metric, even if it remains pending across multiple reports.
+- **Actual QPS** uses the legacy estimate including pending requests. A long-running request can contribute to multiple intervals. Processing speed counts completions.
 - **Average Prompt Throughput**: Tokens generated in the prompt per second.
 - **Average Generation Throughput**: Tokens generated as part of the response per second.
 - **Average TTFT (Time to First Token)**: Average time taken for the model to generate the first token of a response.

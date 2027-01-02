@@ -23,11 +23,10 @@ option such as `--seed 42`. Replay rejects engine-only flags with exit code 2
 before model discovery, traffic or report creation. Profile flags use their
 full spellings so `--json` cannot abbreviate `--json-output`.
 
-Chat replay checks for due turns at least once per target arrival interval
-when the event loop keeps up. An unfinished turn blocks only its own user.
-Each reporting window includes its start and excludes its end. Pending
-submissions contribute to launch rates in their original window only.
-Completed turns supply latency, token counts and CSV rows.
+Chat replay preserves the original 100 ms scheduling tick, admits users
+before retiring finished sessions, and sends `x-user-id` on every user turn.
+The gap between arrivals is `(num_rounds - 1) / qps`. The legacy periodic QPS
+estimate includes outstanding turns, even across reporting windows.
 
 If `--engine-url`, `--workload`, or either `--tokens-per-gb-kvcache` /
 `--lmcache-url` is missing, the command drops into a guided **interactive
