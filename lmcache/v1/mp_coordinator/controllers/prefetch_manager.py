@@ -16,6 +16,7 @@ from __future__ import annotations
 # Standard
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+import heapq
 import threading
 import time
 
@@ -117,6 +118,10 @@ class PrefetchManager(Controller, MetricSource):
         # from another thread, and reading expires old entries.
         self._lock = threading.Lock()
         self._submitted_at: dict[tuple[str, str], float] = {}
+        # Min-heap of (accepted_at, instance_id, request_id) for O(1) amortized
+        # TTL expiry and incremental per-instance in-flight counts.
+        self._expiry_heap: list[tuple[float, str, str]] = []
+        self._in_flight_by_instance: dict[str, int] = {}
         self._stats = PrefetchStats()
         register_metric_source(self)
 
@@ -154,14 +159,23 @@ class PrefetchManager(Controller, MetricSource):
         submit_result = "noop" if reply.get("status") == "noop" else "submitted"
         request_id = reply.get("request_id")
         with self._lock:
-            self._forget_abandoned_locked()
+            self._forget_abandoned_locked(accepted_at)
             self._stats.requests_submitted[submit_result] += 1
             self._stats.chunks_requested_per_request.observe(reply.get("chunks", 0))
             self._stats.submit_duration_seconds.observe(accepted_at - submitted_at)
             # Without a request id it cannot be polled, so there is nothing
             # to track.
             if submit_result == "submitted" and request_id:
-                self._submitted_at[(target.instance_id, request_id)] = accepted_at
+                instance_id = target.instance_id
+                key = (instance_id, request_id)
+                if key not in self._submitted_at:
+                    self._in_flight_by_instance[instance_id] = (
+                        self._in_flight_by_instance.get(instance_id, 0) + 1
+                    )
+                self._submitted_at[key] = accepted_at
+                heapq.heappush(
+                    self._expiry_heap, (accepted_at, instance_id, request_id)
+                )
         logger.info(
             "Prefetch submitted to %s: %d keys, %d tokens",
             target.instance_id,
@@ -224,9 +238,6 @@ class PrefetchManager(Controller, MetricSource):
         prefetches older than ``abandon_after_seconds``."""
         with self._lock:
             self._forget_abandoned_locked()
-            in_flight: dict[str, int] = {}
-            for instance_id, _ in self._submitted_at:
-                in_flight[instance_id] = in_flight.get(instance_id, 0) + 1
             return replace(
                 self._stats,
                 requests_submitted=dict(self._stats.requests_submitted),
@@ -234,7 +245,7 @@ class PrefetchManager(Controller, MetricSource):
                     self._stats.chunks_requested_per_request.copy()
                 ),
                 submit_duration_seconds=self._stats.submit_duration_seconds.copy(),
-                requests_in_flight=in_flight,
+                requests_in_flight=dict(self._in_flight_by_instance),
                 completion_duration_seconds=(
                     self._stats.completion_duration_seconds.copy()
                 ),
@@ -257,25 +268,62 @@ class PrefetchManager(Controller, MetricSource):
         or that the server no longer knows."""
         now = time.monotonic()
         with self._lock:
-            self._forget_abandoned_locked()
+            self._forget_abandoned_locked(now)
             self._stats.status_polls[poll_result] += 1
             if poll_result not in ("completed", "unknown_request"):
                 return
             submitted_at = self._submitted_at.pop((instance_id, request_id), None)
-            if poll_result == "completed" and submitted_at is not None:
-                self._stats.completion_duration_seconds.observe(now - submitted_at)
-                self._stats.keys_requested += body.get("total_keys", 0)
-                self._stats.keys_found += body.get("found_keys", 0)
+            if submitted_at is not None:
+                remaining = self._in_flight_by_instance[instance_id] - 1
+                if remaining <= 0:
+                    del self._in_flight_by_instance[instance_id]
+                else:
+                    self._in_flight_by_instance[instance_id] = remaining
+                if poll_result == "completed":
+                    self._stats.completion_duration_seconds.observe(now - submitted_at)
+                    self._stats.keys_requested += body.get("total_keys", 0)
+                    self._stats.keys_found += body.get("found_keys", 0)
 
-    def _forget_abandoned_locked(self) -> None:
+    def _forget_abandoned_locked(self, now: float | None = None) -> None:
         """Forget, and count, prefetches older than ``abandon_after_seconds``.
         Call holding ``self._lock``."""
-        submitted_before = time.monotonic() - self._abandon_after_seconds
-        abandoned_prefetches = [
-            prefetch
-            for prefetch, submitted_at in self._submitted_at.items()
-            if submitted_at < submitted_before
-        ]
-        for prefetch in abandoned_prefetches:
-            del self._submitted_at[prefetch]
-        self._stats.requests_abandoned += len(abandoned_prefetches)
+        heap = self._expiry_heap
+        if not heap:
+            return
+        if now is None:
+            now = time.monotonic()
+        submitted_before = now - self._abandon_after_seconds
+        if heap[0][0] < submitted_before:
+            submitted_at = self._submitted_at
+            in_flight = self._in_flight_by_instance
+            heappop = heapq.heappop
+            abandoned = 0
+            while heap and heap[0][0] < submitted_before:
+                submitted_ts, instance_id, request_id = heappop(heap)
+                key = (instance_id, request_id)
+                if submitted_at.get(key) == submitted_ts:
+                    del submitted_at[key]
+                    remaining = in_flight[instance_id] - 1
+                    if remaining <= 0:
+                        del in_flight[instance_id]
+                    else:
+                        in_flight[instance_id] = remaining
+                    abandoned += 1
+            if abandoned:
+                self._stats.requests_abandoned += abandoned
+        if len(heap) > 2 * len(self._submitted_at) + 64:
+            self._compact_expiry_heap_locked()
+
+    def _compact_expiry_heap_locked(self) -> None:
+        """Drop stale heap entries from completed or overwritten prefetches.
+        Call holding ``self._lock``."""
+        submitted_at = self._submitted_at
+        compacted: list[tuple[float, str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for submitted_ts, instance_id, request_id in self._expiry_heap:
+            key = (instance_id, request_id)
+            if submitted_at.get(key) == submitted_ts and key not in seen:
+                seen.add(key)
+                compacted.append((submitted_ts, instance_id, request_id))
+        heapq.heapify(compacted)
+        self._expiry_heap = compacted
