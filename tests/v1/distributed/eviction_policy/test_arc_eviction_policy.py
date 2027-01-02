@@ -363,3 +363,73 @@ class TestARCMPListeners:
 
         assert action.keys == [key2]
         assert policy.get_debug_state()["b1"] == [key2]
+
+
+class TestARCBatchAndBoundaryInvariants:
+    def test_duplicate_keys_in_batches_preserve_exact_counts_and_order(self) -> None:
+        policy = ARCEvictionPolicy()
+        keys = [_key(i) for i in range(1, 5)]
+
+        policy.on_keys_reserved([keys[0], keys[1], keys[0]])
+        policy.on_keys_created([keys[0], keys[1], keys[0], keys[2]])
+        policy.on_keys_touched([keys[2], keys[3], keys[2]])
+        policy.on_keys_removed([keys[0], keys[0], keys[3]])
+
+        # Batch mutations apply in reverse so the last occurrence wins:
+        # on_keys_created puts [keys[2], keys[0], keys[1]] in t1, touch promotes
+        # keys[2] to t2, and on_keys_removed removes duplicate keys[0] twice
+        # while ignoring uncreated keys[3].
+        state = policy.get_debug_state()
+        assert state["t1"] == [keys[1]]
+        assert state["t2"] == [keys[2]]
+        assert state["b1"] == []
+        assert state["b2"] == []
+        assert policy.get_num_tracked_keys() == 2
+
+    def test_boundary_victim_selection_spans_t1_and_t2_with_ghost_feedback(
+        self,
+    ) -> None:
+        policy = ARCEvictionPolicy()
+        keys = [_key(i) for i in range(1, 9)]
+
+        # on_keys_created inserts in reverse order so t1=[k4, k3, k2, k1].
+        # Evicting 0.25 (1 key) removes the oldest key (k4) into B1.
+        policy.on_keys_created(keys[:4])
+        assert _complete_eviction(policy, 0.25) == [keys[3]]
+        policy.on_keys_created([keys[3]])
+
+        # Now t1=[k3, k2, k1], t2=[k4], b1=[], target_t1_size=1.0.
+        # Selecting 0.75 (3 keys) at boundary virtual_t1_size=3 >= 1 must take
+        # k3, k2, k1 from T1 before touching T2.
+        actions = policy.get_eviction_actions(0.75)
+        assert actions[0].keys == [keys[2], keys[1], keys[0]]
+        policy.on_keys_removed(actions[0].keys)
+
+        state = policy.get_debug_state()
+        assert state["t1"] == []
+        assert state["t2"] == [keys[3]]
+        assert state["b1"] == [keys[2], keys[1], keys[0]]
+        assert state["b2"] == []
+        assert policy.get_num_tracked_keys() == 1
+
+        # Re-creating a B1 ghost promotes it to T2 and adapts target_t1_size
+        policy.on_keys_created([keys[1]])
+        state = policy.get_debug_state()
+        assert state["t2"] == [keys[3], keys[1]]
+        assert state["b1"] == [keys[2], keys[0]]
+        assert state["target_t1_size"] == 2.0
+
+    def test_filtered_eviction_skips_ineligible_and_falls_back_to_t2(self) -> None:
+        policy = ARCEvictionPolicy()
+        keys = [_key(i) for i in range(1, 7)]
+        policy.on_keys_created(keys[:4])
+        policy.on_keys_touched(keys[:2])  # t1=[k3, k4], t2=[k2, k1]
+
+        # Lock all of T1 except k4, and lock k2 in T2
+        locked = {keys[2], keys[1]}
+        actions = policy.get_eviction_actions(
+            0.75, key_eligible_filter=lambda k: k not in locked
+        )
+        # t1 yields k4 (virtual_t1_size 2 -> 1 >= 0), next step skips k3 in t1,
+        # falls back to t2 and yields k1, then exhausts both iterators.
+        assert actions[0].keys == [keys[3], keys[0]]
