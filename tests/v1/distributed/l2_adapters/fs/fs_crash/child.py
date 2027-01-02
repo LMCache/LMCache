@@ -39,6 +39,16 @@ def _key(i: int) -> ObjectKey:
     return ObjectKey(chunk_hash=i.to_bytes(32, "little"), model_name="m", kv_rank=0)
 
 
+def _long_key(i: int) -> ObjectKey:
+    return ObjectKey(
+        chunk_hash=i.to_bytes(32, "little"),
+        model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+        kv_rank=1,
+        cache_salt="s" * 64,
+        tags={"kv_dtype": "f8pth", "revision": "abc123"},
+    )
+
+
 def _install(crash_op: str, crash_at: int, mode: str) -> None:
     """Crash on the Nth logical filesystem call of one kind.
 
@@ -84,10 +94,12 @@ def main() -> int:
     ap.add_argument("--mode", choices=("store", "delete"), default="store")
     ap.add_argument("--crash-op", default="")
     ap.add_argument("--crash-at", type=int, default=0)
+    ap.add_argument("--long", action="store_true")
     args = ap.parse_args()
 
     adp = FSL2Adapter(FSL2AdapterConfig(base_path=args.dir))
-    keys = [_key(i) for i in range(args.keys)]
+    key_builder = _long_key if args.long else _key
+    keys = [key_builder(i) for i in range(args.keys)]
     if args.mode == "delete":
         # Populate without injection, then crash the delete.
         task = adp.submit_store_task(

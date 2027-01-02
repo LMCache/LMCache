@@ -19,6 +19,12 @@ import sys
 # Third Party
 import pytest
 
+# First Party
+from lmcache.v1.distributed.l2_adapters.fs_integrity import (
+    STAGING_LEFTOVER,
+    scan_fs_directory,
+)
+
 _PAYLOAD = b"x" * 4096
 _CHILD = Path(__file__).with_name("fs_crash") / "child.py"
 
@@ -27,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _run(tmp_path: Path, mode: str, op: str, at: int) -> int:
+def _run(tmp_path: Path, mode: str, op: str, at: int, *, long: bool = False) -> int:
     proc = subprocess.run(
         [
             sys.executable,
@@ -40,6 +46,7 @@ def _run(tmp_path: Path, mode: str, op: str, at: int) -> int:
             op,
             "--crash-at",
             str(at),
+            *(["--long"] if long else []),
         ],
         capture_output=True,
         text=True,
@@ -49,7 +56,7 @@ def _run(tmp_path: Path, mode: str, op: str, at: int) -> int:
 
 
 def _data_files(tmp_path: Path) -> list[Path]:
-    return sorted(p for p in tmp_path.iterdir() if p.suffix == ".data")
+    return sorted(p for p in tmp_path.rglob("*.data") if p.is_file())
 
 
 @pytest.mark.parametrize(("op", "at"), [("exists", 1), ("open", 2), ("replace", 3)])
@@ -73,3 +80,24 @@ def test_delete_crash_leaves_a_complete_or_absent_file(
         assert path.stat().st_size == len(_PAYLOAD), (path.name, path.stat().st_size)
     # A delete may complete zero or more files; each survivor must be whole.
     assert all(p.stat().st_size == len(_PAYLOAD) for p in _data_files(tmp_path))
+
+
+@pytest.mark.parametrize(("op", "at"), [("open", 3), ("replace", 4)])
+def test_long_name_store_crash_leaves_staging_not_object(
+    tmp_path: Path, op: str, at: int
+) -> None:
+    rc = _run(tmp_path, "store", op, at, long=True)
+    assert rc == 42, f"crash was not injected: rc={rc}"
+    assert all(path.stat().st_size == len(_PAYLOAD) for path in _data_files(tmp_path))
+    if op == "replace":
+        staging = list(tmp_path.rglob("*.tmp"))
+        assert staging
+        assert all(path.stat().st_size == len(_PAYLOAD) for path in staging)
+        report = scan_fs_directory(tmp_path)
+        assert report.counts() == {STAGING_LEFTOVER: len(staging)}
+
+
+def test_long_name_delete_crash_leaves_complete_or_absent_files(tmp_path: Path) -> None:
+    rc = _run(tmp_path, "delete", "stat", 1, long=True)
+    assert rc == 42, f"crash was not injected: rc={rc}"
+    assert all(path.stat().st_size == len(_PAYLOAD) for path in _data_files(tmp_path))

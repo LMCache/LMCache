@@ -19,8 +19,9 @@ import re
 
 # First Party
 from lmcache.v1.distributed.key_codec import (
-    encode_fs_filename,
-    try_decode_fs_filename,
+    FS_LONG_PATH_DIR,
+    encode_fs_path,
+    try_decode_fs_path,
 )
 
 DATA_SUFFIX = ".data"
@@ -119,19 +120,18 @@ def _inspect(path: Path, root: Path, tmp_root: Path | None) -> Finding | None:
     if path.name.endswith(STAGING_SUFFIX):
         return Finding(STAGING_LEFTOVER, relative, "staging file with a .tmp suffix")
 
-    if _DIGEST_FS_NAME_RE.fullmatch(path.name):
-        # A long key stored under its digest: healthy while non-empty; the key
-        # is just not in the name. #7047 adds the sidecar that makes it
-        # recoverable.
+    if path.parent == root and _DIGEST_FS_NAME_RE.fullmatch(path.name):
+        # A legacy long key stored under its digest: healthy while non-empty;
+        # the key is just not in the name.
         return _size_finding(path, relative)
 
-    key = try_decode_fs_filename(path.name) if path.name.endswith(DATA_SUFFIX) else None
+    key = try_decode_fs_path(relative) if path.name.endswith(DATA_SUFFIX) else None
     if key is None:
         return Finding(
             UNDECODABLE_NAME, relative, "name does not decode to an object key"
         )
     try:
-        canonical = encode_fs_filename(key)
+        canonical = encode_fs_path(key)
     except UnicodeEncodeError:
         # A name decoded with surrogate escapes cannot be re-encoded: a
         # non-UTF-8 byte in model_name.
@@ -140,7 +140,7 @@ def _inspect(path: Path, root: Path, tmp_root: Path | None) -> Finding | None:
             relative,
             "name cannot be encoded as its canonical name",
         )
-    if canonical != path.name:
+    if canonical != relative:
         return Finding(
             NON_CANONICAL_NAME,
             relative,
@@ -172,9 +172,9 @@ def scan_fs_directory(
 ) -> FsckReport:
     """Scan an FS L2 ``base_path`` without modifying it.
 
-    Only direct children are committed objects: the FS layout is flat. Files
-    under the configured staging directory are reported as leftovers, and
-    other subdirectories are not part of the cache.
+    Committed objects are direct children and files below the reserved
+    ``_long/`` hierarchy. Files under the configured staging directory are
+    reported as leftovers, and other subdirectories are not part of the cache.
 
     Args:
         root: Directory to scan.
@@ -205,10 +205,23 @@ def scan_fs_directory(
         if not tmp_root.is_dir():
             raise ValueError(f"tmp_dir is not a directory: {tmp_dir}")
 
+    def _raise(error: OSError) -> None:
+        raise error
+
     # ``scandir`` uses the directory entry type, so a regular file needs no
     # extra stat before the size check.
     with os.scandir(root_path) as entries:
         files = sorted(Path(entry.path) for entry in entries if entry.is_file())
+
+    long_root = root_path / FS_LONG_PATH_DIR
+    if long_root.is_dir():
+        for dirpath, _dirnames, filenames in os.walk(long_root, onerror=_raise):
+            for name in filenames:
+                path = Path(dirpath) / name
+                if tmp_root is not None and path.is_relative_to(tmp_root):
+                    continue
+                files.append(path)
+        files.sort()
     if tmp_root is not None:
         files.extend(sorted(_walk_staging(tmp_root)))
 

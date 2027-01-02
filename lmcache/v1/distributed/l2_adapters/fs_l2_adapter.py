@@ -43,7 +43,10 @@ from lmcache.v1.distributed.api import (
     ObjectKey,
 )
 from lmcache.v1.distributed.internal_api import L2StoreResult
-from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    encode_fs_path,
+)
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
     L2TaskId,
@@ -536,7 +539,15 @@ class FSL2Adapter(L2AdapterInterface):
         return tid
 
     def _key_to_path(self, key: ObjectKey) -> Path:
-        return self._base_path / encode_fs_filename(key)
+        return self._base_path / encode_fs_path(key)
+
+    def _key_to_candidate_paths(self, key: ObjectKey) -> list[Path]:
+        """Return the new path, plus the legacy digest path if it differs."""
+        primary = self._key_to_path(key)
+        legacy = self._base_path / encode_fs_filename(key)
+        if legacy == primary:
+            return [primary]
+        return [primary, legacy]
 
     async def _key_exists_on_disk(
         self,
@@ -548,8 +559,10 @@ class FSL2Adapter(L2AdapterInterface):
         non-blocking and always reflects the real FS state,
         which is critical for multi-node shared-FS setups.
         """
-        path = self._key_to_path(key)
-        return await aiofiles.os.path.exists(path)
+        for path in self._key_to_candidate_paths(key):
+            if await aiofiles.os.path.exists(path):
+                return True
+        return False
 
     def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
         """Return ``(final_path, tmp_path)``.
@@ -559,10 +572,10 @@ class FSL2Adapter(L2AdapterInterface):
         ``FSConnector._get_file_and_tmp_path``).  Otherwise a
         ``.tmp`` suffix is used.
         """
-        fname = encode_fs_filename(key)
-        final = self._base_path / fname
+        relpath = encode_fs_path(key)
+        final = self._base_path / relpath
         if self._relative_tmp_dir is not None:
-            tmp = self._base_path / self._relative_tmp_dir / fname
+            tmp = self._base_path / self._relative_tmp_dir / relpath
         else:
             tmp = final.with_suffix(".tmp")
         return final, tmp
@@ -685,9 +698,10 @@ class FSL2Adapter(L2AdapterInterface):
         failed = False
         for key, obj in pairs:
             file_path, tmp_path = self._key_to_file_and_tmp_path(key)
-            if os.path.exists(file_path):
+            if any(os.path.exists(p) for p in self._key_to_candidate_paths(key)):
                 continue
             try:
+                tmp_path.parent.mkdir(parents=True, exist_ok=True)
                 buf = obj.byte_array
                 size = len(buf)
                 if self._use_odirect:
@@ -708,6 +722,7 @@ class FSL2Adapter(L2AdapterInterface):
                     with open(tmp_path, "ab") as f:
                         f.write(trailer)
                     size += len(trailer)  # the file length, as delete() reports
+                file_path.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(tmp_path, file_path)
             except Exception:
                 logger.exception("FSL2Adapter failed to store %s", file_path)
@@ -837,82 +852,86 @@ class FSL2Adapter(L2AdapterInterface):
     ) -> None:
         bitmap = Bitmap(len(keys))
         for i, key in enumerate(keys):
-            file_path = self._key_to_path(key)
-            try:
-                dst_buf: Union[bytes, memoryview] = objects[i].byte_array
-                expected = len(dst_buf)
-                num_read: Optional[int] = None
+            dst_buf: Union[bytes, memoryview] = objects[i].byte_array
+            expected = len(dst_buf)
+            for file_path in self._key_to_candidate_paths(key):
+                try:
+                    num_read: Optional[int] = None
 
-                # O_DIRECT path (sync, via executor)
-                if self._use_odirect:
-                    num_read, verified = await self._loop.run_in_executor(
-                        None,
-                        self._read_with_odirect_verified,
-                        file_path,
-                        dst_buf,
-                    )
-                    if num_read != expected:
-                        logger.warning(
-                            "Incomplete O_DIRECT read for %s: expected %d, got %d",
-                            file_path.name,
-                            expected,
-                            num_read or 0,
+                    # O_DIRECT path (sync, via executor)
+                    if self._use_odirect:
+                        num_read, verified = await self._loop.run_in_executor(
+                            None,
+                            self._read_with_odirect_verified,
+                            file_path,
+                            dst_buf,
                         )
-                    elif verified:
+                        if num_read != expected:
+                            logger.warning(
+                                "Incomplete O_DIRECT read for %s: expected %d, got %d",
+                                file_path.name,
+                                expected,
+                                num_read or 0,
+                            )
+                            # The primary file exists but is damaged. Do not
+                            # treat an older digest as authoritative.
+                            break
+                        if verified:
+                            bitmap.set(i)
+                            logger.debug(
+                                "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
+                                file_path.name,
+                                num_read,
+                            )
+                            break
+                        break
+
+                    # Standard async path with optional read-ahead
+                    async with aiofiles.open(file_path, "rb") as f:
+                        if self._read_ahead_size is None:
+                            num_read = await _async_readinto_full(f, dst_buf)
+                        else:
+                            if not isinstance(dst_buf, memoryview):
+                                dst_buf = memoryview(dst_buf)
+                            # Trigger readahead with a small initial read
+                            ra = self._read_ahead_size
+                            n_head = await _async_readinto_full(f, dst_buf[:ra])
+                            if n_head == ra:
+                                n_tail = await _async_readinto_full(f, dst_buf[ra:])
+                                num_read = n_head + n_tail
+                            else:
+                                num_read = n_head
+
+                        if num_read != expected:
+                            logger.warning(
+                                "Incomplete read for %s: expected %d, got %d",
+                                file_path.name,
+                                expected,
+                                num_read,
+                            )
+                            # The primary file exists but is damaged. Do not
+                            # treat an older digest as authoritative.
+                            break
+                        if self._use_crc32 and not await self._loop.run_in_executor(
+                            None, self._crc32_matches, file_path, dst_buf
+                        ):
+                            break
+
                         bitmap.set(i)
                         logger.debug(
-                            "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
+                            "FSL2Adapter loaded key %s (%d bytes)",
                             file_path.name,
                             num_read,
                         )
+                        break
+                except FileNotFoundError:
                     continue
-
-                # Standard async path with optional
-                # read-ahead
-                expected = len(dst_buf)
-                async with aiofiles.open(file_path, "rb") as f:
-                    if self._read_ahead_size is None:
-                        num_read = await _async_readinto_full(f, dst_buf)
-                    else:
-                        if not isinstance(dst_buf, memoryview):
-                            dst_buf = memoryview(dst_buf)
-                        # Trigger readahead with a
-                        # small initial read
-                        ra = self._read_ahead_size
-                        n_head = await _async_readinto_full(f, dst_buf[:ra])
-                        if n_head == ra:
-                            n_tail = await _async_readinto_full(f, dst_buf[ra:])
-                            num_read = n_head + n_tail
-                        else:
-                            num_read = n_head
-
-                    if num_read != expected:
-                        logger.warning(
-                            "Incomplete read for %s: expected %d, got %d",
-                            file_path.name,
-                            expected,
-                            num_read,
-                        )
-                        continue
-                    if self._use_crc32 and not await self._loop.run_in_executor(
-                        None, self._crc32_matches, file_path, dst_buf
-                    ):
-                        continue
-
-                    bitmap.set(i)
-                    logger.debug(
-                        "FSL2Adapter loaded key %s (%d bytes)",
-                        file_path.name,
-                        num_read,
+                except Exception:
+                    logger.exception(
+                        "FSL2Adapter failed to load %s",
+                        file_path,
                     )
-            except FileNotFoundError:
-                continue
-            except Exception:
-                logger.exception(
-                    "FSL2Adapter failed to load %s",
-                    file_path,
-                )
-                continue
+                    break
 
         loaded_keys = [keys[i] for i in bitmap.get_indices_list()]
         if loaded_keys:
@@ -931,20 +950,26 @@ class FSL2Adapter(L2AdapterInterface):
         sem = asyncio.Semaphore(self._DELETE_CONCURRENCY)
 
         async def _delete_one(key: ObjectKey) -> tuple[ObjectKey, int] | None:
-            file_path = self._key_to_path(key)
+            total_size = 0
+            deleted = False
             async with sem:
-                try:
-                    size = (await aiofiles.os.stat(file_path)).st_size
-                    await aiofiles.os.unlink(file_path)
-                except FileNotFoundError:
-                    return None
-                except Exception:
-                    logger.exception(
-                        "FSL2Adapter failed to delete %s",
-                        file_path,
-                    )
-                    return None
-            return key, size
+                for file_path in self._key_to_candidate_paths(key):
+                    try:
+                        size = (await aiofiles.os.stat(file_path)).st_size
+                        await aiofiles.os.unlink(file_path)
+                    except FileNotFoundError:
+                        continue
+                    except Exception:
+                        logger.exception(
+                            "FSL2Adapter failed to delete %s",
+                            file_path,
+                        )
+                        continue
+                    total_size += size
+                    deleted = True
+            if not deleted:
+                return None
+            return key, total_size
 
         results = await asyncio.gather(*(_delete_one(k) for k in keys))
 

@@ -27,7 +27,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
     ObjectKey,
 )
-from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.key_codec import encode_fs_filename, encode_fs_path
 from lmcache.v1.distributed.l2_adapters.base import (
     L2AdapterInterface,
 )
@@ -310,7 +310,11 @@ def _create_fs_native_l2_adapter(
     memory_tags = MemoryTags(MemorySegment.STORAGE, residency)
 
     def file_path(key: ObjectKey) -> str:
-        return os.path.join(config.base_path, encode_fs_filename(key))
+        primary = os.path.join(config.base_path, encode_fs_path(key))
+        legacy = os.path.join(config.base_path, encode_fs_filename(key))
+        if legacy != primary and not os.path.exists(primary) and os.path.exists(legacy):
+            return legacy
+        return primary
 
     return NativeConnectorL2Adapter(
         native_client,

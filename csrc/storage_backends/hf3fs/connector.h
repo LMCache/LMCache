@@ -193,6 +193,7 @@ class Hf3fsConnector : public ConnectorBase<WorkerHf3fsConn> {
   // Path selection and key encoding
   const std::string& select_base_path(const std::string& key) const;
   std::string key_to_path(const std::string& key);
+  std::string legacy_key_to_path(const std::string& key);
 
   // Ior/Iov initialization
   void init_read_ior(hf3fs_ior& ior);

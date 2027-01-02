@@ -14,3 +14,6 @@ Centralization preserves each backend's existing untagged bytes, with and
 without salt; no persistent-data migration is needed. Encoding ignores mutable
 operational metadata. The identity model itself has no backend formatting
 methods.
+
+For the path-only layout for overlong filesystem names (Python FS adapter and native
+fs_native/HF3FS codec + scan aligned), see [long_name_path_layout.md](long_name_path_layout.md).

@@ -12,7 +12,10 @@ import pytest
 
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
-from lmcache.v1.distributed.key_codec import encode_fs_filename
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    encode_fs_path,
+)
 from lmcache.v1.distributed.l2_adapters.fs_integrity import (
     NON_CANONICAL_NAME,
     STAGING_LEFTOVER,
@@ -265,3 +268,55 @@ def test_a_crashed_delete_scans_clean(tmp_path):
 
     # A delete is either fully applied or not applied at all.
     assert scan_fs_directory(tmp_path).clean
+
+
+def _long_key() -> ObjectKey:
+    return ObjectKey(
+        chunk_hash=bytes(range(32)),
+        model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+        kv_rank=1,
+        cache_salt="s" * 64,
+        tags={"kv_dtype": "f8pth", "revision": "abc123"},
+    )
+
+
+def test_hierarchical_long_name_object_is_clean(tmp_path):
+    key = _long_key()
+    relative = encode_fs_path(key)
+    assert "/" in relative
+    _write(tmp_path, relative)
+
+    report = scan_fs_directory(tmp_path)
+
+    assert report.clean
+    assert report.files_scanned == 1
+
+
+def test_malformed_hierarchical_name_is_undecodable(tmp_path):
+    _write(tmp_path, "_long/not-a-key.data")
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [UNDECODABLE_NAME]
+
+
+def test_non_canonical_hierarchical_segmentation_is_reported(tmp_path):
+    key = _long_key()
+    parts = encode_fs_path(key).split("/")
+    assert len(parts) == 3 and parts[0] == "_long" and len(parts[1]) > 1
+    non_canonical = f"{parts[0]}/{parts[1][-1]}/{parts[1][:-1]}/{parts[2]}"
+    _write(tmp_path, non_canonical)
+
+    report = scan_fs_directory(tmp_path)
+
+    assert [item.kind for item in report.findings] == [NON_CANONICAL_NAME]
+
+
+def test_nested_staging_file_is_reported(tmp_path):
+    relative = encode_fs_path(_long_key())
+    _write(tmp_path / "staging", relative)
+
+    report = scan_fs_directory(tmp_path, tmp_dir="staging")
+
+    assert [item.kind for item in report.findings] == [STAGING_LEFTOVER]
+    assert report.findings[0].path == f"staging/{relative}"

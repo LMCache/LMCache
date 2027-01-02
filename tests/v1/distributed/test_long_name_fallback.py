@@ -18,6 +18,7 @@ import pytest
 from lmcache.v1.distributed.api import ObjectKey, ObjectKeyIdentity
 from lmcache.v1.distributed.key_codec import (
     encode_fs_filename,
+    encode_fs_path,
     encode_storage_key,
 )
 
@@ -48,8 +49,17 @@ def _key_to_filename_program(tmp_path: Path) -> Path:
 #include <iostream>
 #include "csrc/storage_backends/keys.h"
 int main(int argc, char** argv) {
-  const bool shard = argc > 2 && std::string(argv[2]) == "shard";
-  std::cout << lmcache::connector::key_to_filename(argv[1], shard) << "\\n";
+  const std::string mode = argc > 2 ? argv[2] : "";
+  const bool shard = mode == "shard" || mode == "shard-hierarchical";
+  const bool hierarchical =
+      mode == "hierarchical" || mode == "shard-hierarchical";
+  auto filename =
+      lmcache::connector::key_to_filename(argv[1], shard, hierarchical);
+  if (argc > 3 && std::string(argv[3]) == "reverse") {
+    std::cout << lmcache::connector::path_to_key(filename) << "\\n";
+  } else {
+    std::cout << filename << "\\n";
+  }
 }
 """
     )
@@ -128,3 +138,70 @@ def test_a_non_ascii_model_hashes_the_same_bytes(tmp_path: Path) -> None:
 
     assert native == encode_fs_filename(key)
     assert native.startswith("l-")
+
+
+def test_native_and_python_pick_the_same_hierarchical_path(
+    tmp_path: Path,
+) -> None:
+    executable = _key_to_filename_program(tmp_path)
+    key = _long_key()
+    wire = encode_storage_key(key)
+
+    native = subprocess.check_output(
+        [str(executable), wire, "hierarchical"], text=True
+    ).strip()
+
+    assert native == encode_fs_path(key)
+    assert len(native.encode()) <= 4096
+
+
+def test_native_sharded_hierarchical_path_matches_python(
+    tmp_path: Path,
+) -> None:
+    executable = _key_to_filename_program(tmp_path)
+    key = _long_key()
+    wire = encode_storage_key(key)
+    chunk_hex = key.chunk_hash.hex()
+
+    native = subprocess.check_output(
+        [str(executable), wire, "shard-hierarchical"], text=True
+    ).strip()
+
+    assert native == f"{chunk_hex[:2]}/{chunk_hex[2:4]}/{encode_fs_path(key)}"
+
+
+def test_native_path_to_key_recovers_hierarchical_key(tmp_path: Path) -> None:
+    executable = _key_to_filename_program(tmp_path)
+    key = _long_key()
+    wire = encode_storage_key(key)
+
+    decoded = subprocess.check_output(
+        [str(executable), wire, "hierarchical", "reverse"], text=True
+    ).strip()
+
+    assert decoded == wire
+
+
+@pytest.mark.parametrize("salt", [".", ".."])
+def test_dot_chunks_fall_back_to_digest_in_python_and_native(
+    tmp_path: Path, salt: str
+) -> None:
+    """A split ending in a dot segment must use the digest on both sides."""
+    executable = _key_to_filename_program(tmp_path)
+    key = ObjectKey(
+        identity=ObjectKeyIdentity(
+            chunk_hash=bytes(range(32)),
+            kv_rank=1,
+            model_name="m" * 171,
+            cache_salt=salt,
+        )
+    )
+    wire = encode_storage_key(key)
+
+    native = subprocess.check_output(
+        [str(executable), wire, "hierarchical"], text=True
+    ).strip()
+
+    assert encode_fs_path(key) == encode_fs_filename(key)
+    assert native == encode_fs_filename(key)
+    assert native.startswith("l-") and "/" not in native

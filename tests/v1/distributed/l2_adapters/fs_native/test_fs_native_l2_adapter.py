@@ -16,7 +16,11 @@ import torch
 # First Party
 from lmcache.v1.distributed.api import ObjectKey
 from lmcache.v1.distributed.internal_api import L2AdapterListener
-from lmcache.v1.distributed.key_codec import encode_fs_filename, encode_storage_key
+from lmcache.v1.distributed.key_codec import (
+    encode_fs_filename,
+    encode_fs_path,
+    encode_storage_key,
+)
 from lmcache.v1.distributed.l2_adapters import create_l2_adapter
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.l2_adapters.fs_native_l2_adapter import (
@@ -49,6 +53,16 @@ def _make_key(chunk_id: int) -> ObjectKey:
         chunk_hash=ObjectKey.IntHash2Bytes(chunk_id),
         model_name="test_model",
         kv_rank=0,
+    )
+
+
+def _make_long_key() -> ObjectKey:
+    return ObjectKey(
+        chunk_hash=bytes(range(32)),
+        model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+        kv_rank=1,
+        cache_salt="s" * 64,
+        tags={"kv_dtype": "f8pth", "revision": "abc123"},
     )
 
 
@@ -500,6 +514,63 @@ def test_store_reports_only_the_bytes_it_wrote(
         peer.close()
 
 
+def test_legacy_digest_long_name_is_visible_readable_and_deletable(
+    tmp_path: Path,
+) -> None:
+    """Native FS probes the pre-hierarchy digest name for an old long key."""
+    key = _make_long_key()
+    wire = encode_storage_key(key)
+    legacy = tmp_path / encode_fs_filename(key)
+    primary = tmp_path / encode_fs_path(key)
+    payload = b"legacy-digest-payload"
+    assert legacy != primary and "/" not in legacy.name
+    legacy.write_bytes(payload)
+    client = LMCacheFSClient(str(tmp_path), 1, "", False, 0, 0, 0)
+    tracker = _CompletionTracker(client)
+    try:
+        ok, err, bits = tracker.wait(client.submit_batch_exists([wire]))
+        assert ok and bits == [True], (ok, err, bits)
+
+        ok, err, bits = tracker.wait(
+            client.submit_batch_set([wire], [memoryview(payload)])
+        )
+        assert ok and bits == [False], (ok, err, bits)
+        assert not primary.exists()
+        assert legacy.read_bytes() == payload
+
+        dst = bytearray(len(payload))
+        ok, err, bits = tracker.wait(client.submit_batch_get([wire], [memoryview(dst)]))
+        assert ok and bits == [True] and bytes(dst) == payload, (ok, err, bits)
+
+        ok, err, bits = tracker.wait(client.submit_batch_delete([wire]))
+        assert ok and bits == [True], (ok, err, bits)
+        assert not legacy.exists()
+    finally:
+        client.close()
+
+
+def test_shadow_view_finds_a_legacy_digest_long_name(tmp_path: Path) -> None:
+    """Shadow binding uses the digest file when only the legacy path exists."""
+    key = _make_long_key()
+    legacy = tmp_path / encode_fs_filename(key)
+    legacy.write_bytes(bytes(16))
+    adapter = create_l2_adapter(FSNativeL2AdapterConfig(base_path=str(tmp_path)))
+    view = BorrowedMemoryObj(replace(_make_memory_obj(4).metadata))
+    try:
+        result = adapter.query_load_result(adapter.submit_load_task([key], [view]))
+        assert result is not None and result.get_indices_list() == [0]
+        assert view.source == f"file://{legacy}"
+        adapter.delete([key])
+        assert legacy.exists()
+        view.release()
+        adapter.delete([key])
+        assert not legacy.exists()
+    finally:
+        if view.is_bound:
+            view.release()
+        adapter.close()
+
+
 def test_views_hold_their_file_and_a_missing_file_is_a_miss(tmp_path: Path) -> None:
     """Two requests borrow one key: delete skips its file until both end, and
     eviction hears of each access."""
@@ -525,3 +596,27 @@ def test_views_hold_their_file_and_a_missing_file_is_a_miss(tmp_path: Path) -> N
         assert not path.exists()
     finally:
         adapter.close()
+
+
+def test_long_name_roundtrip_uses_hierarchical_path(tmp_path: Path) -> None:
+    """The native FS connector uses the same hierarchical long-name path as Python."""
+    key = _make_long_key()
+    payload = b"native-hierarchical-payload"
+    wire = encode_storage_key(key)
+    client = LMCacheFSClient(str(tmp_path), 1, "", False, 0, 0, 0)
+    tracker = _CompletionTracker(client)
+    try:
+        ok, err, _ = tracker.wait(
+            client.submit_batch_set([wire], [memoryview(payload)])
+        )
+        assert ok, err
+        path = tmp_path / encode_fs_path(key)
+        assert path.is_file()
+        assert path.read_bytes() == payload
+
+        dst = bytearray(len(payload))
+        ok, err, bits = tracker.wait(client.submit_batch_get([wire], [memoryview(dst)]))
+        assert ok and bits == [True], (ok, err, bits)
+        assert bytes(dst) == payload
+    finally:
+        client.close()
