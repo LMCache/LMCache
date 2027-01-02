@@ -121,3 +121,50 @@ def test_lookup_budget_reads_are_linear(staggered: bool) -> None:
                 assert result is not None
                 assert result.l1_hit_count == result.l2_hit_count == 0
             assert 0 < reads.call_count <= len(ids)
+
+
+def test_lookup_completion_frees_room_for_next_miss() -> None:
+    """A completed miss must give its lookup budget back to a queued read."""
+    capacity = 1 << 20
+    config = L1ManagerConfig(
+        memory_config=L1MemoryManagerConfig(
+            size_in_bytes=capacity, use_lazy=False, shm_name=""
+        )
+    )
+    adapter_config = MockL2AdapterConfig(max_size_gb=0.01, mock_bandwidth_gb=10.0)
+    layout = MemoryLayoutDesc(shapes=[torch.Size([1024])], dtypes=[torch.float32])
+    held, first, second = [
+        ObjectKey(ObjectKey.IntHash2Bytes(i), "release", 0, 0) for i in range(3)
+    ]
+    with ExitStack() as stack:
+        manager = DramL1Manager(config)
+        stack.callback(manager.close)
+        # Keep one block locked so the idle-controller exception cannot hide
+        # a leaked lookup charge. Only one more block fits under the watermark.
+        manager.reserve_write([held], [False], layout)
+        manager.finish_write([held])
+        manager.reserve_read([held])
+        stack.callback(manager.finish_read, [held])
+        manager.track_prefetch_locked([held])
+        assert manager.get_prefetch_locked_bytes() == 4096
+
+        adapter = MockL2Adapter(adapter_config)
+        stack.callback(adapter.close)
+        controller = PrefetchController(
+            l1_managers=[manager],
+            l1_manager_descriptors=[L1ManagerDescriptor(index=0, config=config)],
+            l2_adapters=[adapter],
+            adapter_descriptors=[L2AdapterDescriptor(index=0, config=adapter_config)],
+            policy=RetainPrefetchPolicy(),
+            inflight_watermark=8192 / capacity,
+        )
+        ids = [
+            controller.submit_prefetch_request(single_row_spec([key], layout))
+            for key in (first, second)
+        ]
+        controller.start()
+        stack.callback(controller.stop)
+        for request_id in ids:
+            result = wait_for_result(controller, request_id)
+            assert result is not None
+            assert result.l1_hit_count == result.l2_hit_count == 0
