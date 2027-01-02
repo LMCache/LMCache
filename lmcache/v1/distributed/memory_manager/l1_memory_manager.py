@@ -25,6 +25,9 @@ from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
 from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
     MixedMemoryAllocator,
 )
+from lmcache.v1.server_common.memory.allocators.plain_memory_allocator import (
+    PlainMemoryAllocator,
+)
 
 logger = init_logger(__name__)
 
@@ -65,11 +68,7 @@ def create_memory_allocator(
         MemoryAllocatorInterface: An instance of a memory allocator.
     """
     if transfer_engine and not l1_registration(transfer_engine).registers_with_device:
-        return MixedMemoryAllocator(
-            config.size_in_bytes,
-            align_bytes=config.align_bytes,
-            register_with_device=False,
-        )
+        return PlainMemoryAllocator(config.size_in_bytes, config.align_bytes)
     if config.use_lazy:
         logger.debug(
             "use lazy memory allocator, init size is %d bytes, "

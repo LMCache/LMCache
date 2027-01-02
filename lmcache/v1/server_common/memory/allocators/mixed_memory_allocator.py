@@ -3,7 +3,6 @@
 # Standard
 from contextlib import nullcontext
 from typing import List, Optional, Union
-import mmap
 import threading
 
 # Third Party
@@ -59,14 +58,8 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             self.shm_name = kwargs.get("shm_name", None)
 
         self.size = size
-        # False: plain memory, which the device never registers.
-        self.register_with_device = kwargs.get("register_with_device", True)
 
-        segment_bytes = (
-            memory_management.pinned_pool_segment_bytes(size)
-            if self.register_with_device
-            else None
-        )
+        segment_bytes = memory_management.pinned_pool_segment_bytes(size)
         if use_paging and segment_bytes is not None:
             # Pages are laid out back to back, so one could lie across a
             # boundary between two host registrations.
@@ -75,13 +68,9 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 "registered in more than one range"
             )
 
-        if self.register_with_device:
-            self.buffer = memory_management._allocate_cpu_memory(
-                size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
-            )
-        else:
-            # The tensor keeps the mapping alive.
-            self.buffer = torch.frombuffer(mmap.mmap(-1, size), dtype=torch.uint8)
+        self.buffer = memory_management._allocate_cpu_memory(
+            size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
+        )
 
         self._unregistered = False
 
@@ -273,7 +262,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
         if not self._unregistered:
             if torch_dev.is_available():
                 torch_dev.synchronize()
-            if self.buffer.numel() == 0 or not self.register_with_device:
+            if self.buffer.numel() == 0:
                 return
             memory_management._free_cpu_memory(
                 self.buffer,

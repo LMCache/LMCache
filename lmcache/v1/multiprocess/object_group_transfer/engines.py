@@ -23,6 +23,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
 )
 from lmcache.v1.distributed.internal_api import L1MemoryInfo
+from lmcache.v1.distributed.transfer_channel.local_region import register_local_l1
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -43,7 +44,6 @@ from lmcache.v1.multiprocess.object_group_transfer.gpu_dma import (
 from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
     NicDmaContext,
     NicDmaEngine,
-    register_local_l1,
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import (
     NvmeDmaContext,

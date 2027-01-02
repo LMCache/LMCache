@@ -16,6 +16,7 @@ import pytest
 # First Party
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
 from lmcache.v1.distributed.internal_api import L1MemoryInfo
+from lmcache.v1.distributed.transfer_channel import local_region
 from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
 from lmcache.v1.multiprocess.object_group_transfer import nic_dma
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import (
@@ -69,7 +70,8 @@ def local(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
         events.append(FakeKernelEvent())
         return events[-1]
 
-    monkeypatch.setattr(nic_dma, "get_transfer_channel_context", lambda: channel)
+    for module in (nic_dma, local_region):
+        monkeypatch.setattr(module, "get_transfer_channel_context", lambda: channel)
     monkeypatch.setattr(nic_dma, "record_completion_event", record_completion_event)
     monkeypatch.setattr(nic_dma, "synchronize_stream", lambda d, s: synchronized[0]())
     monkeypatch.setattr(nic_dma, "NIC_STAGING_BYTES", 4 * CHUNK_BYTES)
@@ -140,7 +142,7 @@ def test_a_write_that_failed_or_was_cancelled_at_its_deadline_fails_the_store(
 ) -> None:
     """The transport stopped it, so the store is failed, not unconfirmed."""
     if cancelled:
-        monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(local_region, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
         local.channel.cancellable = True
     obj = local.channel.local_obj(chunk=0)
     done = local.store(obj, 1)
@@ -160,7 +162,7 @@ def test_a_write_not_known_to_have_stopped_is_unconfirmed_and_keeps_its_half(
     """Also when the transport cannot say: the write may still run. The next
     store takes the other half. With both halves held this way a store fails
     at once and a retrieve is reported failed instead of waiting."""
-    monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(local_region, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
     monkeypatch.setattr(nic_dma, "_STORE_WAIT_S", 0.02)
     local.channel.status_raises = status_raises
     for chunk in (0, 1):
@@ -246,7 +248,7 @@ def test_close_waits_for_a_store_but_not_for_a_write_that_never_stops(
     never reports stopped holds close only for a bounded time, and its
     staging stays registered."""
     if not write_stops:
-        monkeypatch.setattr(nic_dma, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(local_region, "LOCAL_TRANSFER_TIMEOUT_S", 0.01)
         monkeypatch.setattr(nic_dma, "_STORE_WAIT_S", 0.1)
     stored = local.store(local.channel.local_obj(0), 1)
     (write,) = local.channel.wait_for_tasks(1)
@@ -338,9 +340,9 @@ def test_choosing_nic_dma_gives_a_local_dram_l1_a_channel_without_a_server(
             raise RuntimeError("not initialized")
         return channel
 
-    monkeypatch.setattr(nic_dma, "get_transfer_channel_context", get_channel)
+    monkeypatch.setattr(local_region, "get_transfer_channel_context", get_channel)
     monkeypatch.setattr(
-        nic_dma,
+        local_region,
         "initialize_transfer_channel_context",
         lambda kind, desc, **urls: created.append((kind, desc, urls)),
     )

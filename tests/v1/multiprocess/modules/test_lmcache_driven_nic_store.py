@@ -14,6 +14,7 @@ import pytest
 # First Party
 from lmcache.v1.common.kv_layer_groups import ObjectGroupInfo
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.distributed.transfer_channel import local_region
 from lmcache.v1.multiprocess.affinity_pool import AffinityThreadPool
 from lmcache.v1.multiprocess.modules import lmcache_driven_transfer as transfer
 from lmcache.v1.multiprocess.object_group_transfer import nic_dma
@@ -58,7 +59,8 @@ def test_a_store_is_completed_only_after_its_write_stopped(
     log: list[Any] = []
     channel = FakeLocalChannel(log)
     obj = channel.local_obj(chunk=6)
-    monkeypatch.setattr(nic_dma, "get_transfer_channel_context", lambda: channel)
+    for patched in (nic_dma, local_region):
+        monkeypatch.setattr(patched, "get_transfer_channel_context", lambda: channel)
     monkeypatch.setattr(nic_dma, "synchronize_stream", lambda device, stream: None)
     monkeypatch.setattr(nic_dma, "NIC_STAGING_BYTES", 4 * CHUNK_BYTES)
     monkeypatch.setattr(transfer, "DeviceHostFuncDispatcher", NoopDispatcher)

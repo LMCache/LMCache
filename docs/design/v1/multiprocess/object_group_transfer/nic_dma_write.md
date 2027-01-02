@@ -68,7 +68,9 @@ entry for both:
 | `write_many(region_id, targets)` | The write registered for the object's L1, else `NotImplementedError` | Not registered: a peer's objects cannot be written yet |
 | `can_write_many` | Whether the object's L1 has a write registered | False |
 
-`register_local_l1` registers both transfers for the DRAM L1 with
+`register_local_l1`, in the transfer channel package
+(`lmcache/v1/distributed/transfer_channel/local_region.py`), registers both
+transfers for the DRAM L1 with
 `set_l1_region_transfers`: one `submit_read` or `submit_write` on the channel's
 local client between the region and the objects' L1 offsets, with no lease. Such
 a transfer is cancelled after 30 s.
