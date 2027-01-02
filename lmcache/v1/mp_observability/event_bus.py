@@ -38,6 +38,7 @@ logger = init_logger(__name__)
 # ---------------------------------------------------------------------------
 
 EventCallback = Callable[[Event], None]
+_EMPTY_CALLBACKS: tuple[EventCallback, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +111,9 @@ class EventBus:
             config = EventBusConfig()
         self._config = config
         self._subscribers: dict[EventType, list[EventCallback]] = defaultdict(list)
+        # Copy-on-write immutable dispatch snapshot rebuilt on subscribe() so
+        # _drain_all() and has_subscribers() avoid locking and copying per batch.
+        self._dispatch_table: dict[EventType, tuple[EventCallback, ...]] = {}
         self._queue: collections.deque[Event] = collections.deque()
         self._wake = threading.Event()
         self._stop_flag = threading.Event()
@@ -119,6 +123,7 @@ class EventBus:
         self._discard_count: int = 0
         self._notified_discard_count = 0
         self._drop_callbacks: list[Callable[[], None]] = []
+        self._drop_callbacks_snapshot: tuple[Callable[[], None], ...] = ()
         self._last_discard_warning: float = 0.0
         self._subscriber_exception_counts: dict[str, int] = {}
 
@@ -155,7 +160,11 @@ class EventBus:
     def subscribe(self, event_type: EventType, callback: EventCallback) -> None:
         """Register a callback for a specific event type (thread-safe)."""
         with self._lock:
-            self._subscribers[event_type].append(callback)
+            callbacks = self._subscribers[event_type]
+            callbacks.append(callback)
+            table = dict(self._dispatch_table)
+            table[event_type] = tuple(callbacks)
+            self._dispatch_table = table
 
     def register_subscriber(self, subscriber: EventSubscriber) -> None:
         """Register an ``EventSubscriber`` and wire up its callbacks."""
@@ -171,6 +180,7 @@ class EventBus:
         """
         with self._lock:
             self._drop_callbacks.append(callback)
+            self._drop_callbacks_snapshot = tuple(self._drop_callbacks)
 
     def has_subscribers(self, event_type: EventType) -> bool:
         """Return True if at least one callback is registered for *event_type*.
@@ -181,7 +191,7 @@ class EventBus:
             if bus.has_subscribers(EventType.MP_LOOKUP):
                 bus.publish(Event(event_type=EventType.MP_LOOKUP, ...))
         """
-        return bool(self._subscribers.get(event_type))
+        return event_type in self._dispatch_table
 
     def publish_on_stream(self, stream: Any, event: Event) -> None:
         """Schedule event recording as a CUDA host function on *stream*.
@@ -224,7 +234,8 @@ class EventBus:
 
         if len(self._queue) >= self._config.max_queue_size:
             self._discard_count += 1
-            self._wake.set()
+            if not self._wake.is_set():
+                self._wake.set()
             now = time.monotonic()
             if now - self._last_discard_warning >= 1.0:
                 logger.warning(
@@ -238,7 +249,8 @@ class EventBus:
 
         event.timestamp = time.time()
         self._queue.append(event)
-        self._wake.set()
+        if not self._wake.is_set():
+            self._wake.set()
 
     def start(self) -> None:
         """Start the background drain thread.  No-op when disabled or
@@ -314,7 +326,14 @@ class EventBus:
             Snapshots the deque with a single C-level copy, as ``queue_depth``
             reads ``len``, so no bus lock is held and publishers are not blocked.
         """
-        return sum(event.event_type in event_types for event in tuple(self._queue))
+        if not event_types or not self._queue:
+            return 0
+        types = (
+            event_types
+            if isinstance(event_types, (set, frozenset))
+            else frozenset(event_types)
+        )
+        return sum(1 for event in tuple(self._queue) if event.event_type in types)
 
     def oldest_event_lag_seconds(self) -> float:
         """Wall-clock age of the oldest queued event, or 0.0 when empty.
@@ -371,39 +390,41 @@ class EventBus:
                     )
                 )
 
-        with self._lock:
-            snapshot = dict(self._subscribers)
-
-        while True:
-            try:
-                event = self._queue.popleft()
-            except IndexError:
-                break
-            for cb in snapshot.get(event.event_type, []):
+        queue = self._queue
+        dispatch = self._dispatch_table
+        if not dispatch:
+            queue.clear()
+        else:
+            popleft = queue.popleft
+            dispatch_get = dispatch.get
+            while True:
                 try:
-                    cb(event)
-                except Exception:
-                    instance = getattr(cb, "__self__", None)
-                    name = (
-                        type(instance).__name__
-                        if instance is not None
-                        else getattr(cb, "__qualname__", repr(cb))
-                    )
-                    with self._lock:
-                        self._subscriber_exception_counts[name] = (
-                            self._subscriber_exception_counts.get(name, 0) + 1
+                    event = popleft()
+                except IndexError:
+                    break
+                for cb in dispatch_get(event.event_type, _EMPTY_CALLBACKS):
+                    try:
+                        cb(event)
+                    except Exception:
+                        instance = getattr(cb, "__self__", None)
+                        name = (
+                            type(instance).__name__
+                            if instance is not None
+                            else getattr(cb, "__qualname__", repr(cb))
                         )
-                    logger.exception(
-                        "EventBus: error in callback %s for %s",
-                        name,
-                        event.event_type.value,
-                    )
+                        with self._lock:
+                            self._subscriber_exception_counts[name] = (
+                                self._subscriber_exception_counts.get(name, 0) + 1
+                            )
+                        logger.exception(
+                            "EventBus: error in callback %s for %s",
+                            name,
+                            event.event_type.value,
+                        )
 
         if self._discard_count != self._notified_discard_count:
             self._notified_discard_count = self._discard_count
-            with self._lock:
-                callbacks = list(self._drop_callbacks)
-            for callback in callbacks:
+            for callback in self._drop_callbacks_snapshot:
                 try:
                     callback()
                 except Exception:
