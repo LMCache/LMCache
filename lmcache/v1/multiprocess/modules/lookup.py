@@ -13,10 +13,13 @@ from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
+from lmcache.v1.common.utils import get_size_bytes
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     L1ManagerId,
     ObjectKey,
     PrefetchHandle,
+    PrefetchPriority,
     PrefetchTaskSpec,
     ipc_key_to_grouped_object_keys,
     ipc_key_to_object_keys,
@@ -363,6 +366,9 @@ class LookupModule(DiscoverableModule, EngineModule):
         via query_prefetch_status. When the KV load policy declines the
         request, no prefetch is submitted and the job reports zero hits.
 
+        When ``lmcache.hint.held_lookup_id`` names an earlier lookup whose
+        locks the caller retains, count shared objects only once at admission.
+
         Before a prefetch that could load from an L2 adapter, publishes the
         token bindings of the looked-up chunks for cache-event subscribers.
 
@@ -576,18 +582,23 @@ class LookupModule(DiscoverableModule, EngineModule):
                 )
             )
 
+        key_groups = ipc_key_to_grouped_object_keys(
+            key,
+            suffix_hashes,
+            list(range(attn_desc.num_object_groups)),
+            group_layout_descs,
+            attn_desc,
+            shard_replication_desc,
+        )
+        held_bytes = self._held_lookup_bytes(key, registration, key_groups)
         # Only sets an event: the callback runs on the prefetch controller's
         # thread, or on this one when the request is served from L1 alone.
         finished = threading.Event()
         spec = PrefetchTaskSpec(
-            key_groups=ipc_key_to_grouped_object_keys(
-                key,
-                suffix_hashes,
-                list(range(attn_desc.num_object_groups)),
-                group_layout_descs,
-                attn_desc,
-                shard_replication_desc,
-            ),
+            key_groups=key_groups,
+            held_bytes=held_bytes,
+            # A normal request ahead of this leg may be waiting on its locks.
+            priority=PrefetchPriority.HIGH if held_bytes else PrefetchPriority.NORMAL,
             on_prefetch_finished=lambda _hits, _l1_owners: finished.set(),
         )
         handle = self._ctx.storage_manager.submit_prefetch_task(
@@ -885,6 +896,29 @@ class LookupModule(DiscoverableModule, EngineModule):
     # -----------------------------------------------------------------
     # Internal helpers
     # -----------------------------------------------------------------
+
+    def _held_lookup_bytes(
+        self,
+        key: IPCCacheServerKey,
+        registration: LayoutDescEntry,
+        key_groups: list[GroupedObjectKeys],
+    ) -> int:
+        """Count matching objects retained by an earlier lookup of this layout."""
+        held_id = (key.request_configs or {}).get("lmcache.hint.held_lookup_id")
+        if not isinstance(held_id, str):
+            return 0
+        previous = self._ctx.session_manager.get(held_id)
+        if previous is None or previous.lookup_layout is not registration:
+            return 0
+
+        # Owners name the retained cells even for partial hits and sliding
+        # windows. L1 charges each object once regardless of its reader count.
+        owners = previous.get_prefetch_owners()
+        return sum(
+            len(owners.keys() & row.keys)
+            * get_size_bytes(row.layout_desc.shapes, row.layout_desc.dtypes)
+            for row in key_groups
+        )
 
     def _all_object_keys(
         self,

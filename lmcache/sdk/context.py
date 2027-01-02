@@ -708,6 +708,9 @@ class LMCacheSDKContext:
     ) -> tuple[torch.Tensor, RecurrentState | None] | None:
         """Retrieve cached KV or query tensors for the given token IDs.
 
+        The second lookup identifies the warm-up while its locks are live,
+        so admission can account for the pinned prefix only once.
+
         Args:
             tokens: The token IDs the cache keys are chained from, starting at
                 the chain's first token (token 0 for KV, the generate() pass's
@@ -780,11 +783,18 @@ class LMCacheSDKContext:
         # Only run max_transfers at once (self.transfer_ctx.transfer_slot).
         request_id = f"retrieve-{uuid.uuid4().hex}"
         with self.transfer_ctx.transfer_slot:
-            is_ttl_not_expired = time.monotonic() - warm_at < self._read_ttl - 30
+            warm_age = time.monotonic() - warm_at
             try:
-                # Lookup again
+                # Only the re-lookup depends on these locks. Other requests
+                # may share the caller's configs while waiting for a slot.
+                lookup_configs = request_configs
+                if warm_age < self._read_ttl:
+                    lookup_configs = {
+                        **(request_configs or {}),
+                        "lmcache.hint.held_lookup_id": warmup_id,
+                    }
                 num_prefetched_tokens = self.wait_for_lookup(
-                    request_id, tokens, cache_salt, request_configs, total_tokens
+                    request_id, tokens, cache_salt, lookup_configs, total_tokens
                 )
                 if num_prefetched_tokens <= start_token_id:
                     logger.info(
@@ -831,8 +841,8 @@ class LMCacheSDKContext:
                 return result
             finally:
                 try:
-                    # Phase 2: Release the lock if not yet expired
-                    if is_ttl_not_expired:
+                    # Keep the safety margin for releasing anonymous locks.
+                    if warm_age < self._read_ttl - 30:
                         lock_key = self._create_key(
                             token_ids=list(tokens[:warm]),
                             start=0,
