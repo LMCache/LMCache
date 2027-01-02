@@ -812,10 +812,19 @@ def test_drain_frees_completed_silent_inline_reply_after_timeout(
 
 
 def test_discarded_inline_free_sync_and_async_failures_log_without_retry(
-    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Sync or async free_lookup_locks failures on abort are logged cleanly
     and never retried twice."""
+    from lmcache.integration.vllm import mp_lookup_state as mp_lookup_state_mod
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        mp_lookup_state_mod.logger,
+        "warning",
+        lambda msg, *args: warnings.append(msg % args if args else str(msg)),
+    )
+
     sync_client = FakeClient()
     async_client = FakeClient()
 
@@ -847,15 +856,15 @@ def test_discarded_inline_free_sync_and_async_failures_log_without_retry(
     state.submit()
     # s_sync resolves inline; close() before s_async resolves, then fail both frees.
     sync_client.lookups[0].set_result(PrefetchStatus(512))
-    with caplog.at_level("WARNING"):
-        state.close()
-        async_client.lookups[0].set_result(PrefetchStatus(512))
-        async_free_future.set_exception(RuntimeError("async free failed"))
-        assert state.drain() is None
-        # Second drain must not retry either failed free.
-        assert state.drain() is None
+    state.close()
+    async_client.lookups[0].set_result(PrefetchStatus(512))
+    async_free_future.set_exception(RuntimeError("async free failed"))
+    assert state.drain() is None
+    # Second drain must not retry or re-log either failed free.
+    assert state.drain() is None
 
     assert sync_free_calls == 1
     assert len(async_client.frees) == 1
-    assert "could not be sent" in caplog.text
-    assert "FREE_LOOKUP_LOCKS for request" in caplog.text
+    assert len(warnings) == 2
+    assert any("could not be sent" in w for w in warnings)
+    assert any("async free failed" in w for w in warnings)

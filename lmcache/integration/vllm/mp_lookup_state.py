@@ -212,9 +212,13 @@ class LookupState:
 
         with self._lock:
             pending_frees = list(self._discarded_frees)
+        completed_free_ids: set[int] = set()
+        timed_out_url: str | None = None
         for url, free_future, free_deadline in pending_frees:
             if not free_future.wait(timeout=max(0.0, free_deadline - time.monotonic())):
-                return url
+                timed_out_url = url
+                break
+            completed_free_ids.add(id(free_future))
             if free_future.exception_ is not None:
                 logger.warning(
                     "FREE_LOOKUP_LOCKS for request %s to %s failed: %s",
@@ -222,7 +226,14 @@ class LookupState:
                     url,
                     free_future.exception_,
                 )
-        return None
+        if completed_free_ids:
+            with self._lock:
+                self._discarded_frees = [
+                    item
+                    for item in self._discarded_frees
+                    if id(item[1]) not in completed_free_ids
+                ]
+        return timed_out_url
 
     def on_lookup_finished(self, url: str, future: _LookupFuture) -> None:
         """Handle a completed LOOKUP, resolving inline or querying prefetch status.
