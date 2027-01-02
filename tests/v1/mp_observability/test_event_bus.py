@@ -4,6 +4,7 @@
 
 # Standard
 from unittest.mock import MagicMock, patch
+import threading
 import time
 
 # Third Party
@@ -608,3 +609,111 @@ class TestSelfMonitoringGauges:
         with patch(_REGISTER_GAUGE) as mock_register:
             EventBus(EventBusConfig(enabled=False))
             mock_register.assert_not_called()
+
+
+class TestDispatchSnapshotAndWakeCoalescing:
+    def test_cow_dispatch_table_updates_atomically_across_concurrent_subscribe(
+        self,
+    ):
+        bus = EventBus(EventBusConfig(enabled=True, max_queue_size=10_000))
+        et1 = EventType.L1_READ_FINISHED
+        et2 = EventType.L1_WRITE_FINISHED
+        assert not bus.has_subscribers(et1)
+        assert not bus.has_subscribers(et2)
+
+        seen1: list[str] = []
+        seen2: list[str] = []
+        bus.subscribe(et1, lambda e: seen1.append(e.session_id))
+        assert bus.has_subscribers(et1)
+        assert not bus.has_subscribers(et2)
+
+        errors: list[BaseException] = []
+        done = threading.Event()
+
+        def drainer() -> None:
+            try:
+                while not done.is_set():
+                    bus._drain_all()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t = threading.Thread(target=drainer)
+        t.start()
+        try:
+            for i in range(200):
+                bus.publish(_make_event(event_type=et1, session_id=f"r{i}"))
+                bus.publish(_make_event(event_type=et2, session_id=f"w{i}"))
+                if i == 100:
+                    bus.subscribe(et2, lambda e: seen2.append(e.session_id))
+                    assert bus.has_subscribers(et2)
+        finally:
+            done.set()
+            t.join(timeout=10)
+            bus._drain_all()
+
+        assert not errors
+        assert len(seen1) == 200
+        assert len(seen2) > 0
+
+    def test_coalesced_wake_delivers_all_multithreaded_events_and_drops(self):
+        bus = EventBus(EventBusConfig(enabled=True, max_queue_size=500))
+        delivered = 0
+        lock = threading.Lock()
+
+        def on_event(_e: object) -> None:
+            nonlocal delivered
+            with lock:
+                delivered += 1
+
+        drops: list[int] = []
+        bus.subscribe(EventType.L1_READ_FINISHED, on_event)
+        bus.subscribe_drops(lambda: drops.append(bus.dropped_events_count()))
+        bus.start()
+
+        def producer(n: int) -> None:
+            for _ in range(n):
+                bus.publish(_make_event(event_type=EventType.L1_READ_FINISHED))
+
+        threads = [threading.Thread(target=producer, args=(300,)) for _ in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        bus.stop()
+
+        assert delivered + bus.dropped_events_count() == 1200
+        if bus.dropped_events_count() > 0:
+            assert drops and drops[-1] == bus.dropped_events_count()
+
+    def test_drain_with_no_subscribers_clears_queue_and_notifies_drops(self):
+        bus = EventBus(EventBusConfig(enabled=True, max_queue_size=2))
+        drops: list[int] = []
+        bus.subscribe_drops(lambda: drops.append(bus.dropped_events_count()))
+        bus.subscribe_drops(lambda: drops.append(-1))
+
+        bus.publish(_make_event(session_id="s1"))
+        bus.publish(_make_event(session_id="s2"))
+        bus.publish(_make_event(session_id="s3"))  # dropped
+        bus._drain_all()
+
+        assert bus.queue_depth() == 0
+        assert drops == [1, -1]
+
+    def test_queue_depth_of_accepts_list_tuple_set_and_empty_inputs(self):
+        bus = EventBus(EventBusConfig(enabled=True, max_queue_size=100))
+        # Empty queue / empty filter fast paths.
+        assert bus.queue_depth_of([EventType.L1_READ_FINISHED]) == 0
+        bus.publish(_make_event(event_type=EventType.L1_READ_FINISHED))
+        bus.publish(_make_event(event_type=EventType.L1_WRITE_FINISHED))
+        bus.publish(_make_event(event_type=EventType.L1_READ_FINISHED))
+
+        assert bus.queue_depth_of([]) == 0
+        assert bus.queue_depth_of([EventType.L1_READ_FINISHED]) == 2
+        assert bus.queue_depth_of((EventType.L1_WRITE_FINISHED,)) == 1
+        assert (
+            bus.queue_depth_of(
+                {EventType.L1_READ_FINISHED, EventType.L1_WRITE_FINISHED}
+            )
+            == 3
+        )
+        assert bus.queue_depth_of(frozenset({EventType.L1_READ_FINISHED})) == 2
