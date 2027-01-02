@@ -139,19 +139,16 @@ def fold(
 
 
 def highest_set_bit(servable: Bitmap) -> int:
-    """Model-wide prefix hit length: the highest set bit of a fold output.
+    """Return the largest set bit index, or ``-1`` if no bit is set.
 
     Args:
-        servable: A servable-lengths bitmap from :func:`fold`.
+        servable: A bitmap of servable prefix lengths from :func:`fold`
+            or :func:`fold_grouped`.
 
     Returns:
-        The highest set bit index. On :func:`fold`'s output this is the
-        model-wide hit length, always ``>= 0`` because :func:`fold` always sets
-        bit 0 (the empty prefix is servable by every group).
-
-    Raises:
-        ValueError: If ``servable`` has no set bit. This cannot occur on
-            :func:`fold`'s output, which always sets bit 0.
+        Bit index ``j`` represents a prefix of ``j + 1`` chunks. Add one to
+        the return value to get the prefix length, including zero for
+        an empty hit.
     """
     return servable.highest_set_bit()
 

@@ -607,6 +607,16 @@ def run_l2_adapter_bench(command: "BaseCommand", args: argparse.Namespace) -> No
                     file=sys.stderr,
                 )
                 failed = True
+            moved = sum(result.round_bytes_moved)
+            expected = result.total_data_bytes_per_round * len(result.round_durations)
+            if moved < expected:
+                print(
+                    f"Warning: {result.operation.lower()} moved {moved / mb:.2f} of "
+                    f"{expected / mb:.2f} MB; throughput counts only the data that "
+                    "moved. Keys that are already stored, missing or failed move no "
+                    "data.",
+                    file=sys.stderr,
+                )
     finally:
         # Idempotent: a no-op if profiling already stopped on the normal
         # path; tears the recorder down if a phase raised.
@@ -646,7 +656,7 @@ def _strip_warmup(result: "BenchResult", warmup: int) -> "BenchResult":
     warmup_timeouts = sum(result.round_timed_out[:warmup])
     warmup_completed = warmup - warmup_timeouts
 
-    return BenchResult(
+    measured = BenchResult(
         operation=result.operation,
         in_flight=result.in_flight,
         num_keys=result.num_keys,
@@ -658,6 +668,8 @@ def _strip_warmup(result: "BenchResult", warmup: int) -> "BenchResult":
         expected_max_hit_rate=result.expected_max_hit_rate,
         expected_hit_count=result.expected_hit_count,
     )
+    measured.round_bytes_moved = result.round_bytes_moved[warmup_completed:]
+    return measured
 
 
 def _emit_l2_adapter_metrics(
@@ -707,6 +719,12 @@ def _emit_l2_adapter_metrics(
         section.add("keys_per_round", "Keys / round", r.keys_per_round)
         section.add("total_keys", "Total keys", r.total_keys)
         section.add("total_success", "Total success", r.total_success)
+        if r.data_size_bytes > 0:
+            section.add(
+                "data_moved_mb",
+                "Data moved (MB)",
+                round(sum(r.round_bytes_moved) / (1024 * 1024), 2),
+            )
         section.add(
             "duration_avg_ms",
             "Duration avg (ms)",

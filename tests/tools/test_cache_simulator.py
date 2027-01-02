@@ -69,18 +69,6 @@ class TestLRUCacheFast:
         assert cache.contains("b")
         assert cache.eviction_count == 1
 
-    def test_insert_returns_evicted_key(self) -> None:
-        """Callers can remove the same key from their secondary index."""
-        cache = LRUCacheFast(2)
-        assert cache.insert("a") is None
-        assert cache.insert("b") is None
-        assert cache.insert("a") is None
-        assert cache.insert("c") == "b"
-        assert cache.contains("a")
-        assert cache.contains("c")
-        assert not cache.contains("b")
-        assert cache.eviction_count == 1
-
     def test_invalid_capacity_raises(self) -> None:
         with pytest.raises(ValueError):
             LRUCacheFast(-1)
@@ -129,6 +117,20 @@ class TestLRUCache:
     def test_invalid_capacity_raises(self) -> None:
         with pytest.raises(ValueError):
             LRUCache(-1)
+
+
+@pytest.mark.parametrize("cache_cls", [LRUCacheFast, LRUCache])
+def test_insert_returns_evicted_key(cache_cls: type[LRUCacheFast | LRUCache]) -> None:
+    """Callers can remove the same key from their secondary index."""
+    cache = cache_cls(2)
+    assert cache.insert("a") is None
+    assert cache.insert("b") is None
+    assert cache.insert("a") is None
+    assert cache.insert("c") == "b"
+    assert cache.contains("a")
+    assert cache.contains("c")
+    assert not cache.contains("b")
+    assert cache.eviction_count == 1
 
 
 @pytest.mark.parametrize("cache_cls", [LRUCacheFast, LRUCache])
@@ -531,6 +533,21 @@ class TestSimulate:
         res = simulate(events, cache_capacity_bytes=1, kv_bytes_per_chunk=1)
         assert res["total_hit_tokens"] == 0
         assert res["eviction_count"] == 2
+
+    def test_spans_after_eviction_and_reinsertion(self) -> None:
+        """A reinserted chunk starts a new span but keeps its earlier hits."""
+        events = self._make_events(
+            [
+                (["a", "b"], 512),
+                (["a", "c", "b"], 768),
+                (["b", "a"], 512),
+                (["a"], 256),
+            ]
+        )
+        result = simulate(events, cache_capacity_bytes=2, kv_bytes_per_chunk=1)
+        assert result["hit_prefix_lengths"] == [0, 1, 1, 1]
+        assert result["global_span_distribution"] == [2, 1, 1]
+        assert result["chunk_reuse_counts"] == {"a": 2, "b": 1}
 
     def test_fast_mode_matches_normal_token_hit_rate(self):
         events = self._make_events(

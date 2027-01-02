@@ -46,6 +46,8 @@ struct WorkerFSConn {
   // If > 0, trigger filesystem readahead by issuing a small
   // initial read of this many bytes before reading the rest.
   size_t read_ahead_size = 0;
+  // One entry per key of the SET tile in progress: 1 = written, 0 = skipped.
+  std::vector<uint8_t> set_results;
 };
 
 class FSConnector : public ConnectorBase<WorkerFSConn> {
@@ -84,6 +86,7 @@ class FSConnector : public ConnectorBase<WorkerFSConn> {
                      size_t len, size_t chunk_size) override;
   void do_single_set(WorkerFSConn& conn, const std::string& key,
                      const void* buf, size_t len, size_t chunk_size) override;
+  void do_batch_set(WorkerFSConn& conn, const Request& req) override;
   bool do_single_exists(WorkerFSConn& conn, const std::string& key) override;
   DeleteResult do_single_delete_result(WorkerFSConn& conn,
                                        const std::string& key) override;
