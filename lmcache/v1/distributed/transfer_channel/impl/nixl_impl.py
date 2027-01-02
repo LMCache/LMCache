@@ -316,8 +316,12 @@ class NixlTransferChannelServer(TransferChannelServer):
         self._running = True
         self._socket = self._ctx.zmq_context.socket(zmq.REP)
         self._socket.setsockopt(zmq.LINGER, 0)
-        host, port = _parse_url(listen_url)
-        self._socket.bind(f"tcp://{host}:{port}")
+        try:
+            host, port = _parse_url(listen_url)
+            self._socket.bind(f"tcp://{host}:{port}")
+        except Exception:
+            self._socket.close(linger=0)
+            raise
 
         self._thread = threading.Thread(
             target=self._serve_loop, name="tc-nixl-server", daemon=True
@@ -431,12 +435,16 @@ class NixlTransferChannelContext(TransferChannelContext):
         self._lock = threading.Lock()
 
         # Exactly one server per context, bound eagerly at construction.
-        self._server = NixlTransferChannelServer(
-            listen_url=listen_url,
-            advertise_url=advertise_url,
-            l1_memory_desc=l1_memory_desc,
-            context=self,
-        )
+        try:
+            self._server = NixlTransferChannelServer(
+                listen_url=listen_url,
+                advertise_url=advertise_url,
+                l1_memory_desc=l1_memory_desc,
+                context=self,
+            )
+        except Exception:
+            self._release_registered_regions()
+            raise
 
     ############################################################
     # Address translation
@@ -500,18 +508,22 @@ class NixlTransferChannelContext(TransferChannelContext):
         mem_type, dev_id = ("cpu", 0) if device_id is None else ("VRAM", device_id)
         reg_descs = self.agent.get_reg_descs([(ptr, size, dev_id, "")], mem_type)
         self.agent.register_memory(reg_descs)
-        xfer_list = [
-            (addr, self._align, dev_id) for addr in range(ptr, ptr + size, self._align)
-        ]
-        xfer_descs = self.agent.get_xfer_descs(xfer_list, mem_type)
-        region = next(self._region_ids)
-        if is_l1:
-            self.serialized_xfer_descs = self.agent.get_serialized_descs(xfer_descs)
+        try:
+            xfer_list = [
+                (addr, self._align, dev_id)
+                for addr in range(ptr, ptr + size, self._align)
+            ]
+            xfer_descs = self.agent.get_xfer_descs(xfer_list, mem_type)
+            region = next(self._region_ids)
+            if is_l1:
+                self.serialized_xfer_descs = self.agent.get_serialized_descs(xfer_descs)
+            handle = self.agent.prep_xfer_dlist("", xfer_descs, mem_type)
+        except Exception:
+            self.agent.deregister_memory(reg_descs)
+            raise
         self._region_sizes[region] = size
         self._reg_descs[region] = reg_descs
-        self.local_handles[region] = self.agent.prep_xfer_dlist(
-            "", xfer_descs, mem_type
-        )
+        self.local_handles[region] = handle
         return region
 
     def deregister_memory_region(self, region: int) -> None:
@@ -630,6 +642,19 @@ class NixlTransferChannelContext(TransferChannelContext):
     ############################################################
     # Cleanup
     ############################################################
+    def _release_registered_regions(self) -> None:
+        """Best-effort release all local dlist handles and deregister regions."""
+        for region in list(self.local_handles):
+            try:
+                self.agent.release_dlist_handle(self.local_handles.pop(region))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.agent.deregister_memory(self._reg_descs.pop(region))
+            except Exception:  # noqa: BLE001
+                pass
+            self._region_sizes.pop(region, None)
+
     def close(self) -> None:
         with self._lock:
             server = self._server
@@ -641,15 +666,7 @@ class NixlTransferChannelContext(TransferChannelContext):
         for client in clients:
             client.close()
 
-        for region in list(self.local_handles):
-            try:
-                self.agent.release_dlist_handle(self.local_handles.pop(region))
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                self.agent.deregister_memory(self._reg_descs.pop(region))
-            except Exception:  # noqa: BLE001
-                pass
+        self._release_registered_regions()
 
     ############################################################
     # Helper functions
