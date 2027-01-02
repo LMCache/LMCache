@@ -416,3 +416,109 @@ def test_samples_all_collected_before_end_still_emit(exporter):
     kernel = _spans_named(exporter, "transfer.kernel_interval")
     assert len(kernel) == 1
     assert kernel[0].attributes["num_steps"] == 1
+
+
+def test_overwritten_transfer_key_keeps_fresh_transfer_past_old_ttl(exporter):
+    """Re-registering an existing transfer_key replaces the prior transfer;
+    when the old TTL expires, the newer transfer must stay alive."""
+    now = time.time()
+    sid = "req-overwrite"
+    samples = [(KERNEL, D2H, 0, 1.0, MB, sid, now + 0.052, now + 0.053)]
+    start1, _ = _store_transfer_events(sid, now, 0.001, sid)
+
+    # Keep real time advancing while the second START overwrites the same key
+    # before the first expires.
+    bus = EventBus(EventBusConfig(enabled=True, max_queue_size=100))
+    registry = SpanRegistry()
+    bus.register_subscriber(MPServerTracingSubscriber(registry))
+    bus.register_subscriber(TransferPhaseTracingSubscriber(registry, parent_ttl_s=0.05))
+    bus.start()
+    try:
+        for ev in (
+            Event(event_type=EventType.MP_REQUEST_START, session_id=sid, timestamp=now),
+            start1,
+        ):
+            bus.publish(ev)
+        time.sleep(0.03)
+        start2 = Event(
+            event_type=EventType.MP_STORE_START,
+            session_id=sid,
+            timestamp=now + 0.03,
+            metadata={
+                "device": "cuda:0",
+                "engine_id": 0,
+                "model_name": "m",
+                "transfer_key": sid,
+            },
+        )
+        bus.publish(start2)
+        time.sleep(0.03)
+        # First registration (t=0) is past 0.05s TTL; second (t=0.03) is still live.
+        bus.publish(_samples_event(samples, now + 0.06, sid, ended_key=sid))
+        time.sleep(0.1)
+    finally:
+        bus.stop()
+
+    kernel = _spans_named(exporter, "transfer.kernel_interval")
+    assert len(kernel) == 1
+    assert kernel[0].attributes["num_steps"] == 1
+
+
+def test_multiple_samples_in_same_batch_for_already_ended_transfer_all_fold(exporter):
+    """Multiple samples for the same already-ended transfer in one batch must
+    all fold before the transfer is emitted and retired."""
+    now = time.time()
+    sid = "req-ended-batch"
+    samples = [
+        (KERNEL, D2H, 0, 1.0, MB, sid, now + 0.002, now + 0.003),
+        (KERNEL, D2H, 0, 1.5, MB, sid, now + 0.004, now + 0.0055),
+        (STAGING, D2H, 0, 2.0, MB, sid, now + 0.006, now + 0.008),
+        (STAGING, D2H, 0, 2.5, MB, sid, now + 0.009, now + 0.0115),
+    ]
+    start, store_start, store_end, _ = _store_events(sid, now)
+    _run([start, store_start, store_end, _samples_event(samples, now + 0.5)])
+
+    kernel = _spans_named(exporter, "transfer.kernel_interval")
+    staging = _spans_named(exporter, "transfer.staging")
+    assert len(kernel) == 1 and len(staging) == 1
+    assert kernel[0].attributes["num_steps"] == 2
+    assert kernel[0].attributes["nbytes"] == 2 * MB
+    assert staging[0].attributes["num_steps"] == 2
+    assert staging[0].attributes["nbytes"] == 2 * MB
+
+
+def test_span_registry_clear_session_isolates_sessions_and_updates_ids():
+    """SpanRegistry.clear_session ends only the target session's spans and
+    keeps all_session_ids synchronized across open/pop/clear."""
+    ended: list[str] = []
+
+    class _FakeSpan:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def end(self) -> None:
+            ended.append(self.label)
+
+    reg = SpanRegistry()
+    reg.open("s1", "request", _FakeSpan("s1:req"), "ctx1")
+    reg.open("s1", "store", _FakeSpan("s1:store"), "ctx1s", transfer_key="s1#1")
+    reg.open("s2", "request", _FakeSpan("s2:req"), "ctx2")
+    # Overwriting an existing key keeps one entry for that key.
+    reg.open("s1", "store", _FakeSpan("s1:store2"), "ctx1s2", transfer_key="s1#1")
+
+    assert reg.all_session_ids() == {"s1", "s2"}
+    popped = reg.pop("s1", "store", transfer_key="s1#1")
+    assert popped is not None and popped[1] == "ctx1s2"
+    assert reg.get("s1", "store", transfer_key="s1#1") is None
+    assert reg.all_session_ids() == {"s1", "s2"}
+
+    reg.clear_session("s1")
+    assert reg.all_session_ids() == {"s2"}
+    assert reg.get("s1", "request") is None
+    assert reg.get_context("s2", "request") == "ctx2"
+    assert ended == ["s1:req"]
+
+    # Idempotent clear on already-cleared or unknown session.
+    reg.clear_session("s1")
+    reg.clear_session("unknown")
+    assert reg.all_session_ids() == {"s2"}
