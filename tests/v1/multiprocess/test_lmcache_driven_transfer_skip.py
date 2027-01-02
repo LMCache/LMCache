@@ -224,7 +224,6 @@ def _make_module(monkeypatch, num_chunks, num_chunks_in_sw, group_kinds=()):
     monkeypatch.setattr(mod, "downsample_and_stage_block_ids", lambda cc, b: b)
     monkeypatch.setattr(mod, "submit_callback_to_stream", lambda *a, **k: None)
     monkeypatch.setattr(mod, "torch_dev", MagicMock())
-    monkeypatch.setattr(mod, "Event", MagicMock())
 
     return module, read_calls, transfer_calls
 
@@ -342,6 +341,42 @@ def test_store_mask_checks_only_the_requested_object_groups(
     )
     assert ok
     assert mask == expected
+
+
+@pytest.mark.parametrize(
+    ("block_ids", "cache_hit"),
+    [
+        pytest.param([], True, id="rejected"),
+        pytest.param([1], True, id="hit"),
+        pytest.param([1], False, id="miss"),
+    ],
+)
+def test_retrieve_events_require_valid_block_ids(
+    monkeypatch: pytest.MonkeyPatch, block_ids: list[int], cache_hit: bool
+) -> None:
+    """Only admitted retrieves publish a complete transfer lifecycle, even on a miss."""
+    module, _, _ = _make_module(monkeypatch, 1, [-1])
+    if not cache_hit:
+        module.context.storage_manager.unsafe_read = MagicMock(return_value=([], []))
+    key = SimpleNamespace(request_id="req", cache_salt="", has_unfull_chunk=_no_unfull)
+    handle, ok = module.retrieve(key, 1, [block_ids], b"producer").result(timeout=3)
+
+    backend = module.get_and_touch_context_entry(1).event_backend
+    assert handle == backend.export_event.return_value
+    assert ok == (bool(block_ids) and cache_hit)
+    published = [
+        (method, args[-1].event_type)
+        for method, args, _ in module.context.event_bus.method_calls
+    ]
+    assert published == (
+        [
+            ("publish", EventType.MP_RETRIEVE_SUBMITTED),
+            ("publish_on_stream", EventType.MP_RETRIEVE_START),
+            ("publish_on_stream", EventType.MP_RETRIEVE_END),
+        ]
+        if block_ids
+        else []
+    )
 
 
 def test_retrieve_reads_and_transfers_only_in_window(monkeypatch):
@@ -566,19 +601,15 @@ def test_downsample_full_attention_keeps_every_block():
 _UNFULL_COPIED_BYTES = 7
 
 
-def _end_marker_bytes(event_type: EventType) -> int:
-    """``total_bytes`` of the last end marker of ``event_type``.
-
-    ``_make_module`` replaces the module's ``Event`` with a mock, so the
-    markers are read from its calls.
-    """
-    markers = [
-        built.kwargs
-        for built in cast(MagicMock, mod.Event).call_args_list
-        if built.kwargs.get("event_type") == event_type
+def _end_marker_bytes(module, event_type: EventType) -> int:
+    """Read the actual byte count delivered to the transfer event bus."""
+    events = [
+        call.args[-1]
+        for call in module.context.event_bus.publish_on_stream.call_args_list
+        if call.args[-1].event_type == event_type
     ]
-    assert markers, f"no {event_type} marker was built"
-    return markers[-1]["metadata"]["total_bytes"]
+    assert events, f"no {event_type} marker was published"
+    return events[-1].metadata["total_bytes"]
 
 
 def _unfull_key(**kwargs):
@@ -705,7 +736,7 @@ def test_store_appends_the_unfull_chunk_after_full_chunks(monkeypatch):
     full_chunk_bytes = 10 * sum(
         1 for keys, _ in reserved if keys in (["g0c0"], ["g1c0"])
     )
-    assert _end_marker_bytes(EventType.MP_STORE_END) == (
+    assert _end_marker_bytes(module, EventType.MP_STORE_END) == (
         full_chunk_bytes + 2 * _UNFULL_COPIED_BYTES
     )
 
@@ -774,7 +805,9 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     assert transfer_calls == []
     assert unfull_transfers == [0, 1]
     # The bytes of the load are what the two copies report.
-    assert _end_marker_bytes(EventType.MP_RETRIEVE_END) == (2 * _UNFULL_COPIED_BYTES)
+    assert _end_marker_bytes(module, EventType.MP_RETRIEVE_END) == (
+        2 * _UNFULL_COPIED_BYTES
+    )
 
 
 def _no_unfull(chunk_size: int) -> bool:

@@ -1455,6 +1455,8 @@ class LMCacheDrivenTransferModule(
             RuntimeError: If the backend does not support IPC event handles.
 
         Note:
+            Transfer events are published after the block ID length check passes.
+
             A key addressing an unfull chunk (``key.has_unfull_chunk``) also
             retrieves that chunk, which the lookup read-locked, in the same
             transaction; its block IDs follow the full chunks' in every group.
@@ -1513,31 +1515,6 @@ class LMCacheDrivenTransferModule(
                     instance_id,
                 )
                 return Deferred.completed((b"", False))
-            # CPU-synchronous sentinel: a GPU retrieve is about to be enqueued.
-            # Must be published via publish() (not publish_on_stream) so the
-            # drain thread sees it before MP_REQUEST_END can race MP_RETRIEVE_END.
-            self._ctx.event_bus.publish(
-                Event(
-                    event_type=EventType.MP_RETRIEVE_SUBMITTED,
-                    session_id=key.request_id,
-                    metadata={"device": str(cache_context.device)},
-                )
-            )
-
-            transfer_key = next_transfer_key(key.request_id)
-            self._ctx.event_bus.publish_on_stream(
-                cache_context.cupy_stream,
-                Event(
-                    event_type=EventType.MP_RETRIEVE_START,
-                    session_id=key.request_id,
-                    metadata={
-                        "device": str(cache_context.device),
-                        "engine_id": instance_id,
-                        "model_name": model_name,
-                        "transfer_key": transfer_key,
-                    },
-                ),
-            )
             scope.enter_context(torch_dev.device(cache_context.device))
             scope.enter_context(torch_dev.stream(cache_context.stream))
             dma_contexts = scope.enter_context(retrieve_dma_contexts())
@@ -1566,6 +1543,31 @@ class LMCacheDrivenTransferModule(
                 return Deferred.completed(
                     (event_backend.export_event(event, cache_context.device), False)
                 )
+
+            # Publish synchronously so the drain thread sees the submission
+            # before MP_REQUEST_END can race MP_RETRIEVE_END.
+            self._ctx.event_bus.publish(
+                Event(
+                    event_type=EventType.MP_RETRIEVE_SUBMITTED,
+                    session_id=key.request_id,
+                    metadata={"device": str(cache_context.device)},
+                )
+            )
+
+            transfer_key = next_transfer_key(key.request_id)
+            self._ctx.event_bus.publish_on_stream(
+                cache_context.cupy_stream,
+                Event(
+                    event_type=EventType.MP_RETRIEVE_START,
+                    session_id=key.request_id,
+                    metadata={
+                        "device": str(cache_context.device),
+                        "engine_id": instance_id,
+                        "model_name": model_name,
+                        "transfer_key": transfer_key,
+                    },
+                ),
+            )
 
             # Cut and stage all block_ids to GPU once before the transfer
             block_ids_per_group_gpu = downsample_and_stage_block_ids(
