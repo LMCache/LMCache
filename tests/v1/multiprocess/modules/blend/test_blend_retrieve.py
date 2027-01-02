@@ -1356,19 +1356,20 @@ class _PrefixAndSparseStorageManager(_LockCountingStorageManager):
 
 
 @pytest.mark.parametrize(
-    ("query_tokens", "expected_ranges"),
+    ("query_tokens", "expected_ranges", "expected_probes"),
     [
         # B occurs at [3, 7) (crosses prefix bound 4) and [4, 8).
-        ([1, 2, 3, 4, 4, 4, 4, 4], [(0, 4, 4, 8, b"hash-b")]),
+        ([1, 2, 3, 4, 4, 4, 4, 4], [(0, 4, 4, 8, b"hash-b")], 2),
         # Repeated suffix copies: [4, 8) and [8, 12) both survive.
         (
             [1, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4],
             [(0, 4, 4, 8, b"hash-b"), (0, 4, 8, 12, b"hash-b")],
+            2,
         ),
-        # Crossing match [3, 7) with no full chunk outside the prefix.
-        ([1, 2, 3, 4, 4, 4, 4], []),
+        # Crossing match [3, 7) with no full chunk outside the prefix: skip retry.
+        ([1, 2, 3, 4, 4, 4, 4], [], 1),
         # Match ending at bound 4 ([0, 4)) with copy starting at bound 4 ([4, 8)).
-        ([1, 2, 3, 4, 1, 2, 3, 4], [(0, 4, 4, 8, b"hash-a")]),
+        ([1, 2, 3, 4, 1, 2, 3, 4], [(0, 4, 4, 8, b"hash-a")], 1),
     ],
     ids=[
         "single-copy-outside",
@@ -1378,13 +1379,15 @@ class _PrefixAndSparseStorageManager(_LockCountingStorageManager):
     ],
 )
 def test_cb_unified_lookup_crossing_match_does_not_hide_suffix_copy(
+    monkeypatch: pytest.MonkeyPatch,
     query_tokens: list[int],
     expected_ranges: list[tuple[int, int, int, int, bytes]],
+    expected_probes: int,
 ) -> None:
     """A local match crossing the resolved prefix boundary must not suppress
     a reusable copy of the same chunk lying fully outside the prefix."""
     # First Party
-    from lmcache.v1.common.custom_types import IPCCacheServerKey
+    from lmcache.v1.common.custom_types import CBMatchResult, IPCCacheServerKey
     from lmcache.v1.common.token_hasher import TokenHasher
 
     chunk_size = 4
@@ -1407,6 +1410,18 @@ def test_cb_unified_lookup_crossing_match_does_not_hide_suffix_copy(
     assert blend._token_range_matcher.on_new_token_hashes(a, [b"hash-a"]) == 1
     assert blend._token_range_matcher.on_new_token_hashes(b, [b"hash-b"]) == 1
 
+    probes = 0
+    orig_match = blend._token_range_matcher.match_sub_sequence
+
+    def _counting_match(tokens: list[int]) -> list[CBMatchResult]:
+        nonlocal probes
+        probes += 1
+        return orig_match(tokens)
+
+    monkeypatch.setattr(
+        blend._token_range_matcher, "match_sub_sequence", _counting_match
+    )
+
     key = IPCCacheServerKey(
         model_name="m",
         world_size=1,
@@ -1418,6 +1433,7 @@ def test_cb_unified_lookup_crossing_match_does_not_hide_suffix_copy(
     )
     result = blend.cb_unified_lookup(key, tp_size=1)
     assert result is not None
+    assert probes == expected_probes
     assert result.prefix_coverage_tokens == chunk_size
     assert [
         (m.old_st, m.old_ed, m.cur_st, m.cur_ed, m.hash)

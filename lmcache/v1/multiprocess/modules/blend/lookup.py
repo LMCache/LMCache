@@ -673,8 +673,9 @@ class LookupMixin:
                 candidates = job.matches
                 # A local match crossing prefix_tokens can suppress a later
                 # copy of the same chunk via per-chunk next_free before the
-                # prefix filter drops it; retry on the suffix past the bound.
-                if prefix_tokens > 0 and any(
+                # prefix filter drops it; retry on the suffix past the bound
+                # when at least one full chunk remains.
+                if 0 < prefix_tokens <= job.num_tokens - chunk_size and any(
                     m.cur_st < prefix_tokens < m.cur_ed for m in candidates
                 ):
                     candidates = self._match_fingerprints(key, prefix_tokens)
