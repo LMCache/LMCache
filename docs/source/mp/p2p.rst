@@ -60,7 +60,7 @@ Requirements
   L1 buffer for RDMA, so P2P is incompatible with the GDS L1 tier
   (``--gds-l1-path``) and the Device-DAX L1 tier (``--l1-devdax-path``); the
   server refuses to start in those configurations. This also applies to
-  managed DRAM (``--l1-use-uvm``). The exception is ``--p2p-load-mode cxl``,
+  managed DRAM (``--l1-use-uvm``). The exception is ``--p2p-cxl-pool-id``,
   which needs a Device-DAX L1 and none of the RDMA setup: see
   :ref:`p2p-cxl-borrowing`.
 * **The same model name on every vLLM instance.** The model name is part of
@@ -109,11 +109,10 @@ P2P is enabled per server by the ``--p2p-advertise-url`` flag. The relevant
    * - ``--p2p-load-mode MODE``
      - ``l1`` (default) copies a peer's KV into the local L1 at lookup;
        ``gdr`` reads it straight into GPU memory at retrieve. See
-       :ref:`p2p-gpu-direct-borrowing`. ``cxl`` borrows it in place from a
-       shared CXL pool. See :ref:`p2p-cxl-borrowing`.
+       :ref:`p2p-gpu-direct-borrowing`.
    * - ``--p2p-cxl-pool-id NAME``
-     - Name of the shared CXL pool. Required with, and only with,
-       ``--p2p-load-mode cxl``.
+     - Borrow peers' KV in place from this shared CXL pool, instead of
+       through a transfer channel. See :ref:`p2p-cxl-borrowing`.
    * - ``--enable-p2p-write``
      - Also store objects into peers' memory once the local L1 fills up, and
        drop the local copy. Off by default. See :doc:`p2p_deployment`.
@@ -179,7 +178,7 @@ or to save the copy through host memory. Requirements and limits:
 CXL borrowing (experimental)
 ----------------------------
 
-When several hosts attach one CXL memory pool, ``--p2p-load-mode cxl`` lets a
+When several hosts attach one CXL memory pool, ``--p2p-cxl-pool-id`` lets a
 server read a peer's KV in place instead of copying it over the network. Each
 server's L1 is its own slab of the pool; the borrower maps the owner's slab
 and copies from it straight into GPU memory, using none of its own L1.
@@ -189,7 +188,7 @@ and copies from it straight into GPU memory, using none of its own L1.
    lmcache server ... --coordinator-url http://coord:9300 \
      --l1-devdax-path /dev/dax0.0 --l1-size-gb 64 --l1-devdax-offset-gb 0 \
      --l1-align-bytes 2097152 --no-l1-use-lazy --shm-name "" \
-     --p2p-load-mode cxl --p2p-cxl-pool-id pool0
+     --p2p-cxl-pool-id pool0
 
 Give every server the same device and pool id, and its own range: the next
 server uses ``--l1-devdax-offset-gb 64``. Servers of a pool find each other

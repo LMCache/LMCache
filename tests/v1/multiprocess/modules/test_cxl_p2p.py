@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""--p2p-load-mode cxl: servers that map one CXL pool borrow each other's KV.
+"""--p2p-cxl-pool-id: servers that map one CXL pool borrow each other's KV.
 
 Two storage managers own disjoint slabs of one file-backed pool, each with a
 real P2P controller. The coordinator listing and the peer RPC client are
@@ -143,7 +143,7 @@ def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cluste
     monkeypatch.setattr(current_device_spec, "pin_memory", lambda *args: True)
     monkeypatch.setattr(current_device_spec, "unpin_memory", lambda *args: True)
     record_l1_managers(monkeypatch)
-    p2p_config = P2PConfig(load_mode="cxl", cxl_pool_id="pool")
+    p2p_config = P2PConfig(cxl_pool_id="pool")
     instances: list[dict[str, Any]] = []
     http_client = MagicMock()
     http_client.get.return_value.json.return_value = {"instances": instances}
@@ -211,24 +211,17 @@ def cluster(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Cluste
             manager.close()
 
 
-def test_cxl_mode_needs_a_pool_but_no_transfer_endpoint() -> None:
-    """--p2p-load-mode cxl turns P2P on without --p2p-advertise-url, and never
+def test_a_cxl_pool_turns_p2p_on_without_a_transfer_endpoint() -> None:
+    """--p2p-cxl-pool-id turns P2P on without --p2p-advertise-url, and never
     stores into a peer."""
     parser = argparse.ArgumentParser()
     add_p2p_args(parser)
-    config = parse_args_to_p2p_config(
-        parser.parse_args(["--p2p-load-mode", "cxl", "--p2p-cxl-pool-id", "pool0"])
-    )
+    config = parse_args_to_p2p_config(parser.parse_args(["--p2p-cxl-pool-id", "pool0"]))
     assert config.enabled and config.cxl_pool_id == "pool0"
     for unsupported in ({"enable_write": True}, {"advertise_url": "host:1"}):
         with pytest.raises(ValueError, match="excludes"):
-            P2PConfig(load_mode="cxl", cxl_pool_id="pool0", **unsupported)
-    with pytest.raises(ValueError, match="--p2p-cxl-pool-id"):
-        P2PConfig(load_mode="cxl")
-    with pytest.raises(ValueError, match="--p2p-cxl-pool-id"):
-        P2PConfig(cxl_pool_id="pool0")
-    with pytest.raises(ValueError, match="load mode"):
-        P2PConfig(load_mode="CXL", cxl_pool_id="pool0")  # type: ignore[arg-type]
+            P2PConfig(cxl_pool_id="pool0", **unsupported)
+    assert not P2PConfig().enabled
 
 
 def test_cxl_mode_refuses_an_l1_peers_cannot_borrow_from(tmp_path: Path) -> None:
@@ -238,7 +231,7 @@ def test_cxl_mode_refuses_an_l1_peers_cannot_borrow_from(tmp_path: Path) -> None
     config = _storage_config(str(path), 0)
     assert config.l1_manager_config is not None
     config.l1_manager_config.read_ttl_seconds = 5
-    p2p_config = P2PConfig(load_mode="cxl", cxl_pool_id="pool")
+    p2p_config = P2PConfig(cxl_pool_id="pool")
     for storage_config, needs in (
         (config, "read TTL above"),
         (_storage_config(None, 0), "Device-DAX L1"),

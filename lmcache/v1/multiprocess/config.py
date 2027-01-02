@@ -22,7 +22,7 @@ from lmcache.v1.multiprocess.ext_server_module import (
 
 logger = init_logger(__name__)
 
-# Replaces the P2P controller in load mode cxl.
+# Replaces the P2P controller when a CXL pool is set.
 _CXL_CONTROLLER = "lmcache.v1.multiprocess.plugin_modules.shared_devdax_controller"
 
 
@@ -224,7 +224,7 @@ class MPServerConfig:
         if self.p2p_config.is_borrowing and self.grpc_server_mode == "sync":
             # A pending GDR retrieve would hold a sync gRPC worker thread.
             raise ValueError("--p2p-load-mode gdr excludes --grpc-server-mode sync")
-        if self.p2p_config.load_mode == "cxl" and all(
+        if self.p2p_config.cxl_pool_id and all(
             spec.module_path != _CXL_CONTROLLER for spec in self.server_modules
         ):
             self.server_modules.append(ExtServerModuleSpec(_CXL_CONTROLLER))
@@ -248,9 +248,9 @@ class RuntimePluginConfig:
 class P2PConfig:
     """Configuration for peer-to-peer KV transfer.
 
-    P2P is enabled when :attr:`advertise_url` is non-empty or
-    :attr:`load_mode` is cxl. It additionally requires a coordinator URL for
-    peer discovery (validated at startup).
+    P2P is enabled when :attr:`advertise_url` or :attr:`cxl_pool_id` is
+    non-empty. It additionally requires a coordinator URL for peer discovery
+    (validated at startup).
     """
 
     advertise_url: str = ""
@@ -273,13 +273,13 @@ class P2PConfig:
     transfer_engine: str = "nixl"
     """Transfer-channel implementation to use."""
 
-    load_mode: Literal["l1", "gdr", "cxl"] = "l1"
+    load_mode: Literal["l1", "gdr"] = "l1"
     """l1: copy peer objects into the DRAM L1 at lookup. gdr: borrow them
-    and read them into GPU memory at retrieve. cxl: borrow them in place from
-    a shared CXL pool."""
+    and read them into GPU memory at retrieve."""
 
     cxl_pool_id: str = ""
-    """The shared CXL pool (load mode cxl)."""
+    """The shared CXL pool to borrow peer objects from in place; empty turns
+    it off."""
 
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
@@ -296,18 +296,13 @@ class P2PConfig:
 
         Raises:
             ValueError: If the store timeout is not positive, the usage
-                threshold is outside (0, 1], the load mode is unknown, gdr is
-                set without P2P, with a transfer engine other than nixl or
-                with writes, or the cxl options conflict.
+                threshold is outside (0, 1], gdr is set without P2P, with a
+                transfer engine other than nixl or with writes, or a CXL pool
+                is set with an advertise URL or writes.
         """
-        if self.load_mode not in ("l1", "gdr", "cxl"):
-            raise ValueError(f"Unknown P2P load mode {self.load_mode!r}")
-        cxl = self.load_mode == "cxl"
-        if cxl != bool(self.cxl_pool_id):
-            raise ValueError("--p2p-load-mode cxl and --p2p-cxl-pool-id go together")
-        if cxl and (self.enable_write or self.advertise_url):
+        if self.cxl_pool_id and (self.enable_write or self.advertise_url):
             raise ValueError(
-                "--p2p-load-mode cxl excludes --enable-p2p-write and "
+                "--p2p-cxl-pool-id excludes --enable-p2p-write and "
                 "--p2p-advertise-url: it starts no transfer channel"
             )
         if self.is_borrowing and not self.enabled:
@@ -332,13 +327,15 @@ class P2PConfig:
     @property
     def shadow_l1_segment(self) -> MemorySegment | None:
         """The segment of the shadow L1 that indexes borrowed peer objects;
-        None when the load mode borrows nothing."""
-        return {"gdr": MemorySegment.DRAM, "cxl": MemorySegment.CXL}.get(self.load_mode)
+        None when nothing is borrowed."""
+        if self.cxl_pool_id:
+            return MemorySegment.CXL
+        return MemorySegment.DRAM if self.is_borrowing else None
 
     @property
     def enabled(self) -> bool:
-        """Whether P2P is enabled (an advertise URL or load mode cxl)."""
-        return bool(self.advertise_url) or self.load_mode == "cxl"
+        """Whether P2P is enabled (an advertise URL or a CXL pool)."""
+        return bool(self.advertise_url or self.cxl_pool_id)
 
     @property
     def effective_listen_url(self) -> str:
@@ -871,20 +868,23 @@ def add_p2p_args(
     group.add_argument(
         "--p2p-load-mode",
         type=str,
-        choices=["l1", "gdr", "cxl"],
+        choices=["l1", "gdr"],
         default="l1",
         help=(
             "l1 (default): copy a peer's objects into the DRAM L1 at lookup. "
             "gdr: borrow them and read each into GPU memory at retrieve; "
             "requires --p2p-transfer-engine nixl, excludes --enable-p2p-write "
-            "and --grpc-server-mode sync. cxl: borrow them in place from a "
-            "shared CXL pool; needs a Device-DAX L1 and --p2p-cxl-pool-id."
+            "and --grpc-server-mode sync."
         ),
     )
     group.add_argument(
         "--p2p-cxl-pool-id",
         default="",
-        help="Name of the shared CXL pool for --p2p-load-mode cxl.",
+        help=(
+            "Borrow peers' objects in place from this shared CXL pool; needs "
+            "a Device-DAX L1, excludes --p2p-advertise-url and "
+            "--enable-p2p-write."
+        ),
     )
     return parser
 

@@ -1171,7 +1171,7 @@ def test_poll_cycle_skips_peer_without_p2p_url():
 def cxl_controller(
     monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[tuple[P2PController, MagicMock]]:
-    """A controller in load mode cxl whose slab is bytes 0 to 100 of the pool,
+    """A CXL controller whose slab is bytes 0 to 100 of the pool,
     and its context."""
     monkeypatch.setattr(
         p2p_controller, "create_periodic_thread", lambda **_: MagicMock()
@@ -1196,7 +1196,7 @@ def cxl_controller(
     }
     controller = SharedDevDaxController(
         ctx,
-        P2PConfig(load_mode="cxl", cxl_pool_id="pool"),
+        P2PConfig(cxl_pool_id="pool"),
         CoordinatorConfig(url="http://coordinator"),
         instance_id="self",
     )

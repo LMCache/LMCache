@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""P2P over a shared CXL pool: replaces the P2P controller in load mode cxl."""
+"""P2P over a shared CXL pool: replaces the P2P controller when one is set."""
 
 # Standard
 from dataclasses import replace

@@ -57,8 +57,8 @@ Changed public interfaces:
 | `l1_manager/shadow.py` | `ShadowL1Manager.finish_write_and_reserve_read`, same signature: a fresh view replaces a resident one that can no longer be read and takes over its read locks; the dead view is freed with the fresh one. | Otherwise one old reader of a dead view makes every new request for the key fail. |
 | `mp_coordinator/registrar.py` | `register` and `keep_registered` take `metadata: dict[str, str] \| None = None`. | The coordinator already stores and lists instance metadata; a server publishes its slab there. |
 | `multiprocess/engine_context.py` | `MPCacheServerContext.devdax_l1_config -> L1ManagerConfig \| None`: the startup config of the one Device-DAX L1. | `StorageManager.describe_l1_memory` does not name the device range a slab is. |
-| `multiprocess/config.py` | `P2PConfig.load_mode` gains `cxl`, new field `cxl_pool_id`, and `enabled` is true in load mode cxl. CLI: `--p2p-load-mode cxl`, `--p2p-cxl-pool-id`. | Turns the mode on, with no `--p2p-advertise-url`. |
-| `multiprocess/config.py` | `P2PConfig.shadow_l1_segment -> MemorySegment \| None`: the segment of the shadow L1 a load mode needs. In load mode cxl `MPServerConfig` adds the controller's module to `server_modules`. | The server starts both borrowing modes without naming either. |
+| `multiprocess/config.py` | New field `P2PConfig.cxl_pool_id`; `enabled` is true when it is set. CLI: `--p2p-cxl-pool-id`. | Turns CXL borrowing on, with no `--p2p-advertise-url`. |
+| `multiprocess/config.py` | `P2PConfig.shadow_l1_segment -> MemorySegment \| None`: the segment of the shadow L1 that borrowing needs. With a CXL pool `MPServerConfig` adds the controller's module to `server_modules`. | The server starts both borrowing modes without naming either. |
 | `multiprocess/engine_module.py`, `multiprocess/server.py` | New protocol `DiscoveryMetadataSource` (`discovery_metadata() -> dict[str, str]`); `MPCacheServer.discovery_metadata` merges it over the modules, and the HTTP server registers the result. | A module publishes to its peers without the HTTP server knowing what. |
 
 Approval: pending.
@@ -93,7 +93,7 @@ copy from it may still be queued.
 
 ## Discovery
 
-`--p2p-load-mode cxl` turns it on. The server adds a CXL shadow L1 and
+`--p2p-cxl-pool-id` turns it on. The server adds a CXL shadow L1 and
 registers its `DevDaxSlab` (pool, range, read TTL, a session id per process)
 as coordinator metadata. `SharedDevDaxController`
 (`multiprocess/plugin_modules/shared_devdax_controller.py`) replaces the P2P
