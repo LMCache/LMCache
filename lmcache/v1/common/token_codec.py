@@ -51,7 +51,7 @@ def pack_token_ids(
     Notes:
         Some buffer-backed sequences expose slices as ``list[int]`` for
         compatibility. Reading native integer arrays through the buffer
-        protocol avoids materializing Python integers. Signed 64-bit arrays
+        protocol avoids materializing Python integers. Signed integer arrays
         are range-checked before narrowing to 32 bits.
     """
     if end is None:
@@ -67,8 +67,13 @@ def pack_token_ids(
             and token_ids.itemsize == TOKEN_STRIDE
             and token_ids.typecode in ("i", "I")
         ):
+            view = memoryview(token_ids)[start:end]
+            if token_ids.typecode == "i" and view:
+                signed = view.cast("B").cast("i")
+                if min(signed) < 0:
+                    raise OverflowError("LMCache token IDs must fit in uint32")
             words = array.array("I")
-            words.frombytes(memoryview(token_ids)[start:end].cast("B"))
+            words.frombytes(view.cast("B"))
             if _SWAP:
                 words.byteswap()
             return words.tobytes()
