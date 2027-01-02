@@ -4,7 +4,7 @@ and the copy path of each run. Copy paths are stubbed, so no CUDA build is
 needed."""
 
 # Standard
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Third Party
 import pytest
@@ -25,6 +25,7 @@ from lmcache.v1.memory_management import (
 )
 from lmcache.v1.multiprocess.object_group_transfer import (
     dispatch,
+    file_dma,
     gpu_dma,
     transfer_kv_per_object_group,
 )
@@ -538,17 +539,23 @@ def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):
         ((1, 3), {GPU, NIC}),
     ],
 )
-def test_only_the_engines_of_the_servers_l1s_get_a_context(l1_ids, built):
-    """GPU DMA always (objects no L1 owns use it); NVMe DMA only with a GDS
-    L1; NIC DMA only with a DRAM shadow L1, so a server that never borrows
-    allocates no NIC staging."""
+def test_only_the_engines_of_the_servers_l1s_get_a_context(
+    l1_ids: tuple[L1ManagerId, ...], built: set[TransferEngine]
+) -> None:
+    """Always build GPU DMA and only the other engines required by the L1s.
+
+    None of these L1s is a storage shadow, so no file backend should load.
+    """
     cache_context = MagicMock()
     attached: dict = {}
     cache_context.attach_dma_contexts = attached.update
     cache_context.dma_context = attached.__getitem__
-    build_dma_contexts(cache_context, {l1_id: _TAGS_BY_L1[l1_id] for l1_id in l1_ids})
+    tags = {l1_id: _TAGS_BY_L1[l1_id] for l1_id in l1_ids}
+    with patch.object(file_dma, "create_backend") as create_backend:
+        build_dma_contexts(cache_context, tags, file_dma_backend="phx")
+    create_backend.assert_not_called()
     assert isinstance(get_dma_context(cache_context, GPU), GpuDmaContext)
-    for engine in (GPU, NVME, NIC):
+    for engine in TransferEngine:
         if engine in built:
             get_dma_context(cache_context, engine)
         else:

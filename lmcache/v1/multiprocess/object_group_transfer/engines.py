@@ -21,6 +21,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
 )
 from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.multiprocess.config import MPServerConfig
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
     StepTransfer,
@@ -157,6 +158,8 @@ DMA_CONTEXT_TYPES: dict[TransferEngine, type[DMAContext]] = {
 def build_dma_contexts(
     cache_context: BaseCacheContext,
     l1_memory_tags: Mapping[L1ManagerId, MemoryTags],
+    *,
+    file_dma_backend: str = MPServerConfig.file_dma_backend,
 ) -> None:
     """Build and attach GPU DMA and each engine the server's L1s select.
 
@@ -167,8 +170,12 @@ def build_dma_contexts(
         cache_context: A cache context without DMA contexts.
         l1_memory_tags: The memory tags of the server's L1s by L1 manager
             id; select_engine looks an object's L1 up in it.
+        file_dma_backend: GDS backend for borrowed files. Only a STORAGE
+            shadow L1 needs one.
 
     Raises:
+        ValueError: If the selected file backend cannot serve regular files
+            or the current platform.
         RuntimeError: If contexts are attached already; what this call
             built is closed.
     """
@@ -180,11 +187,14 @@ def build_dma_contexts(
     contexts: dict[Hashable, AttachedDMA] = {
         _L1_TAG_LOOKUP: _L1TagLookup(l1_memory_tags)
     }
+    options = {TransferEngine.FILE_DMA: {"backend": file_dma_backend}}
     with ExitStack() as rollback:
         for engine, context_type in DMA_CONTEXT_TYPES.items():
             if engine not in engines:
                 continue
-            context = context_type(_ENGINES[engine], cache_context)
+            context = context_type(
+                _ENGINES[engine], cache_context, **options.get(engine, {})
+            )
             contexts[engine] = context
             rollback.callback(context.close)
         cache_context.attach_dma_contexts(contexts)

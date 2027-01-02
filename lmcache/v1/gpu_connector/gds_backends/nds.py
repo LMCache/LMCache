@@ -24,6 +24,7 @@ class Backend(FileGDSBackend):
     """NDS-backed file slab (RFC ``NDSBackend``); discovery name is ``Backend``."""
 
     name = "nds"
+    buffer_alignment = _NDS_PAGE
     _driver = SharedDriver()
 
     @classmethod

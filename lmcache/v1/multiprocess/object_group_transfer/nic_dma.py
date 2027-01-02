@@ -365,8 +365,8 @@ class NicDmaContext(DMAContext):
         """Wait for reads and queued kernels, then deregister the staging.
 
         A read that has not stopped keeps the staging registered, since bytes
-        may still land in it, until it stops; a wave in an unknown state keeps
-        it until the process exits.
+        may still land in it, until it stops. A wave in an unknown state
+        keeps staging and its associated DMA resources until process exit.
 
         Raises:
             RuntimeError: On the watcher thread, which the wait needs.
@@ -393,8 +393,10 @@ class NicDmaContext(DMAContext):
             stopped = False
         if not stopped:
             logger.error("A read did not stop: its staging stays registered")
-            _UNRELEASED_STAGING.append(self._slots)
-            if not any(wave.retired for wave in waves):
+            if any(wave.retired for wave in waves):
+                self._retain_retired_staging()
+            else:
+                _UNRELEASED_STAGING.append(self._slots)
                 self._watcher.watch(
                     lambda: all(wave.reads_stopped() for wave in waves),
                     partial(self._release_after_close, waves),
@@ -413,6 +415,10 @@ class NicDmaContext(DMAContext):
             buffer.data_ptr(), buffer.numel(), buffer.device.index
         )
         return staging
+
+    def _retain_retired_staging(self) -> None:
+        """Keep resources that a retired wave may still access until process exit."""
+        _UNRELEASED_STAGING.append(self._slots)
 
     def _deregister_staging(self) -> None:
         """Undo the registration; no read may be running."""

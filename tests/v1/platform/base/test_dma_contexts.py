@@ -69,6 +69,28 @@ def test_dma_staging_slots_start_on_the_alignment(context):
     assert staging.get_temp_object_group_buffer(1, 0).numel() == slot_bytes
 
 
+def test_buffer_alignment_preserves_object_group_stride(
+    context: CPUCacheContext,
+) -> None:
+    """Keep the context's KV stride when the chunk spans multiple file pages."""
+    slot_bytes = context.get_temp_object_group_buffer(0, 0).nbytes
+    assert slot_bytes > 4096 and slot_bytes % 4096 == 0
+    staging = context.allocate_dma_staging(3, alignment=4096, buffer_alignment=65536)
+    start = staging.buffer.data_ptr()
+    assert start % 65536 == 0
+    assert staging.buffer.nbytes == 65536
+    assert [
+        staging.get_temp_object_group_buffer(slot, 0).data_ptr() - start
+        for slot in range(3)
+    ] == [0, slot_bytes, 2 * slot_bytes]
+
+
+def test_invalid_buffer_alignment(context: CPUCacheContext) -> None:
+    """Invalid registration boundaries fail before allocation."""
+    with pytest.raises(ValueError, match="buffer_alignment"):
+        context.allocate_dma_staging(1, buffer_alignment=0)
+
+
 def test_a_dma_stream_is_not_the_contexts_stream(context):
     first, second = context.create_dma_stream(), context.create_dma_stream()
     assert len({id(first), id(second), id(context.stream)}) == 3

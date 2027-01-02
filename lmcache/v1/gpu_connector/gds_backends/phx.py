@@ -106,6 +106,10 @@ class Backend(FileGDSBackend):
     """Own the phx driver and its registration operations."""
 
     name = "phx"
+    # Phoenix FULL mode on NVIDIA requires a 64 KiB-aligned GPU
+    # base address for memory registration. phxFileBufRegister
+    # rounds up the length but does not align the base address.
+    buffer_alignment = 64 * 1024
     _driver = SharedDriver()
 
     def __init__(self) -> None:
@@ -146,7 +150,8 @@ class Backend(FileGDSBackend):
     def register_buffer(self, buf: torch.Tensor) -> None:
         """Let the shim probe FULL-mode devices for the BAR covering this buffer.
 
-        The shim owns page alignment, probe rollback, and device bookkeeping.
+        The caller aligns the base address. The shim rounds the length and
+        handles probe rollback and device bookkeeping.
         """
         if not buf.is_cuda:
             raise ValueError("register_buffer: tensor must be on a CUDA or ROCm GPU")

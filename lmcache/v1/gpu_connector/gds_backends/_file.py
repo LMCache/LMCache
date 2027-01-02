@@ -3,7 +3,7 @@
 
 # Standard
 from abc import abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 import os
 
 # First Party
@@ -31,6 +31,9 @@ class FDGDSBackend(GDSBackend):
 
 class FileGDSBackend(FDGDSBackend):
     """Create and preallocate a regular file before registering it for IO."""
+
+    buffer_alignment: ClassVar[int] = 1
+    """Byte alignment FILE_DMA needs at both ends of a registered buffer."""
 
     def open_slab(self, location: str, size: int, direct_io: bool) -> GDSHandle:
         """Create location/lmcache_gds_slab.bin and return its owning handle.
