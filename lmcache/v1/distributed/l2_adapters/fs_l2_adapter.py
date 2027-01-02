@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from lmcache.v1.memory_management import MemoryObj
 
 # Third Party
-import aiofiles
 import aiofiles.os
 
 # First Party
@@ -150,21 +149,6 @@ def _readinto_full(
     return total
 
 
-async def _async_readinto_full(
-    f,  # aiofiles async file handle
-    buf: Union[bytearray, memoryview, bytes],
-) -> int:
-    """Async version of :func:`_readinto_full`."""
-    mv = memoryview(buf) if not isinstance(buf, memoryview) else buf
-    total = 0
-    while total < len(mv):
-        n = await f.readinto(mv[total:])
-        if n is None or n == 0:
-            break
-        total += n
-    return total
-
-
 def _crc32_trailer(payload: Union[bytearray, memoryview, bytes]) -> bytes:
     return _CRC32_MAGIC + zlib.crc32(payload).to_bytes(4, "little")
 
@@ -270,6 +254,10 @@ class FSL2Adapter(L2AdapterInterface):
     """
 
     _DELETE_CONCURRENCY = 64
+    _LOOKUP_CONCURRENCY = 16
+    _LOOKUP_MIN_KEYS_PER_JOB = 16
+    _LOAD_CONCURRENCY = 16
+    _STORE_CONCURRENCY = 16
 
     # One executor job stores up to this many keys or bytes, whichever comes
     # first, so a batch cannot monopolise a worker while large objects are
@@ -538,19 +526,6 @@ class FSL2Adapter(L2AdapterInterface):
     def _key_to_path(self, key: ObjectKey) -> Path:
         return self._base_path / encode_fs_filename(key)
 
-    async def _key_exists_on_disk(
-        self,
-        key: ObjectKey,
-    ) -> bool:
-        """Check whether the file for *key* exists on disk.
-
-        Uses ``aiofiles.os.path.exists`` so the check is
-        non-blocking and always reflects the real FS state,
-        which is critical for multi-node shared-FS setups.
-        """
-        path = self._key_to_path(key)
-        return await aiofiles.os.path.exists(path)
-
     def _key_to_file_and_tmp_path(self, key: ObjectKey) -> tuple[Path, Path]:
         """Return ``(final_path, tmp_path)``.
 
@@ -759,15 +734,57 @@ class FSL2Adapter(L2AdapterInterface):
         stored_sizes: list[int] = []
 
         try:
-            for batch in self._store_batches(keys, objects):
-                try:
-                    stored, sizes, failed = await self._loop.run_in_executor(
-                        None, self._store_keys_sync, batch
-                    )
-                except Exception:
-                    logger.exception("FSL2Adapter store task %s failed", task_id)
+            # Deduplicate keys within a single store task so concurrent batches
+            # never race on the same deterministic staging tmp_path.
+            unique_keys: list[ObjectKey] = []
+            unique_objects: list["MemoryObj"] = []
+            seen: set[ObjectKey] = set()
+            for key, obj in zip(keys, objects, strict=True):
+                if key in seen:
+                    continue
+                seen.add(key)
+                unique_keys.append(key)
+                unique_objects.append(obj)
+
+            batches = list(self._store_batches(unique_keys, unique_objects))
+            if len(batches) <= 1:
+                batch_results = []
+                for batch in batches:
+                    try:
+                        batch_results.append(
+                            await self._loop.run_in_executor(
+                                None, self._store_keys_sync, batch
+                            )
+                        )
+                    except Exception:
+                        logger.exception("FSL2Adapter store task %s failed", task_id)
+                        batch_results.append(None)
+            else:
+                sem = asyncio.Semaphore(self._STORE_CONCURRENCY)
+
+                async def _store_one_batch(
+                    batch: list[tuple[ObjectKey, "MemoryObj"]],
+                ) -> tuple[list[ObjectKey], list[int], bool] | None:
+                    async with sem:
+                        try:
+                            return await self._loop.run_in_executor(
+                                None, self._store_keys_sync, batch
+                            )
+                        except Exception:
+                            logger.exception(
+                                "FSL2Adapter store task %s failed", task_id
+                            )
+                            return None
+
+                batch_results = await asyncio.gather(
+                    *(_store_one_batch(batch) for batch in batches)
+                )
+
+            for res in batch_results:
+                if res is None:
                     success = False
                     continue
+                stored, sizes, failed = res
                 stored_keys.extend(stored)
                 stored_sizes.extend(sizes)
                 bytes_written += sum(sizes)
@@ -785,16 +802,43 @@ class FSL2Adapter(L2AdapterInterface):
 
     # ---- lookup ---------------------------------------------------------
 
+    def _lookup_keys_sync(self, keys: list[ObjectKey]) -> list[bool]:
+        return [os.path.exists(self._key_to_path(key)) for key in keys]
+
     async def _execute_lookup(
         self,
         keys: list[ObjectKey],
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        for i, key in enumerate(keys):
-            if not await self._key_exists_on_disk(key):
-                continue
-            bitmap.set(i)
+        n = len(keys)
+        if n > 0:
+            num_jobs = min(
+                self._LOOKUP_CONCURRENCY,
+                max(
+                    1,
+                    (n + self._LOOKUP_MIN_KEYS_PER_JOB - 1)
+                    // self._LOOKUP_MIN_KEYS_PER_JOB,
+                ),
+            )
+            if num_jobs == 1:
+                found_flags = await self._loop.run_in_executor(
+                    None, self._lookup_keys_sync, keys
+                )
+            else:
+                chunk = (n + num_jobs - 1) // num_jobs
+                slices = [keys[i : i + chunk] for i in range(0, n, chunk)]
+                batch_flags = await asyncio.gather(
+                    *(
+                        self._loop.run_in_executor(None, self._lookup_keys_sync, sl)
+                        for sl in slices
+                    )
+                )
+                found_flags = [flag for flags in batch_flags for flag in flags]
+
+            for i, found in enumerate(found_flags):
+                if found:
+                    bitmap.set(i)
 
         with self._lock:
             self._completed_lookup_tasks[task_id] = bitmap
@@ -829,6 +873,79 @@ class FSL2Adapter(L2AdapterInterface):
             num_read == len(dst_buf) and self._crc32_matches(file_path, dst_buf)
         )
 
+    def _load_one_key_sync(self, key: ObjectKey, obj: MemoryObj) -> bool:
+        file_path = self._key_to_path(key)
+        try:
+            dst_buf: Union[bytes, memoryview] = obj.byte_array
+            expected = len(dst_buf)
+
+            # O_DIRECT path
+            if self._use_odirect:
+                num_read, verified = self._read_with_odirect_verified(
+                    file_path, dst_buf
+                )
+                if num_read != expected:
+                    logger.warning(
+                        "Incomplete O_DIRECT read for %s: expected %d, got %d",
+                        file_path.name,
+                        expected,
+                        num_read or 0,
+                    )
+                    return False
+                if verified:
+                    logger.debug(
+                        "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
+                        file_path.name,
+                        num_read,
+                    )
+                    return True
+                return False
+
+            # Standard buffered path with optional read-ahead (single executor
+            # round-trip per batch instead of open/readinto/close via aiofiles).
+            with open(file_path, "rb") as f:
+                if self._read_ahead_size is None:
+                    num_read = _readinto_full(f, dst_buf)
+                else:
+                    if not isinstance(dst_buf, memoryview):
+                        dst_buf = memoryview(dst_buf)
+                    ra = self._read_ahead_size
+                    n_head = _readinto_full(f, dst_buf[:ra])
+                    if n_head == ra:
+                        n_tail = _readinto_full(f, dst_buf[ra:])
+                        num_read = n_head + n_tail
+                    else:
+                        num_read = n_head
+
+            if num_read != expected:
+                logger.warning(
+                    "Incomplete read for %s: expected %d, got %d",
+                    file_path.name,
+                    expected,
+                    num_read,
+                )
+                return False
+            if self._use_crc32 and not self._crc32_matches(file_path, dst_buf):
+                return False
+
+            logger.debug(
+                "FSL2Adapter loaded key %s (%d bytes)",
+                file_path.name,
+                num_read,
+            )
+            return True
+        except FileNotFoundError:
+            return False
+        except Exception:
+            logger.exception(
+                "FSL2Adapter failed to load %s",
+                file_path,
+            )
+            return False
+
+    def _load_keys_sync(self, pairs: list[tuple[ObjectKey, MemoryObj]]) -> list[bool]:
+        return [self._load_one_key_sync(key, obj) for key, obj in pairs]
+
     async def _execute_load(
         self,
         keys: list[ObjectKey],
@@ -836,83 +953,28 @@ class FSL2Adapter(L2AdapterInterface):
         task_id: L2TaskId,
     ) -> None:
         bitmap = Bitmap(len(keys))
-        for i, key in enumerate(keys):
-            file_path = self._key_to_path(key)
-            try:
-                dst_buf: Union[bytes, memoryview] = objects[i].byte_array
-                expected = len(dst_buf)
-                num_read: Optional[int] = None
-
-                # O_DIRECT path (sync, via executor)
-                if self._use_odirect:
-                    num_read, verified = await self._loop.run_in_executor(
-                        None,
-                        self._read_with_odirect_verified,
-                        file_path,
-                        dst_buf,
-                    )
-                    if num_read != expected:
-                        logger.warning(
-                            "Incomplete O_DIRECT read for %s: expected %d, got %d",
-                            file_path.name,
-                            expected,
-                            num_read or 0,
-                        )
-                    elif verified:
-                        bitmap.set(i)
-                        logger.debug(
-                            "FSL2Adapter loaded key %s (%d bytes, O_DIRECT)",
-                            file_path.name,
-                            num_read,
-                        )
-                    continue
-
-                # Standard async path with optional
-                # read-ahead
-                expected = len(dst_buf)
-                async with aiofiles.open(file_path, "rb") as f:
-                    if self._read_ahead_size is None:
-                        num_read = await _async_readinto_full(f, dst_buf)
-                    else:
-                        if not isinstance(dst_buf, memoryview):
-                            dst_buf = memoryview(dst_buf)
-                        # Trigger readahead with a
-                        # small initial read
-                        ra = self._read_ahead_size
-                        n_head = await _async_readinto_full(f, dst_buf[:ra])
-                        if n_head == ra:
-                            n_tail = await _async_readinto_full(f, dst_buf[ra:])
-                            num_read = n_head + n_tail
-                        else:
-                            num_read = n_head
-
-                    if num_read != expected:
-                        logger.warning(
-                            "Incomplete read for %s: expected %d, got %d",
-                            file_path.name,
-                            expected,
-                            num_read,
-                        )
-                        continue
-                    if self._use_crc32 and not await self._loop.run_in_executor(
-                        None, self._crc32_matches, file_path, dst_buf
-                    ):
-                        continue
-
-                    bitmap.set(i)
-                    logger.debug(
-                        "FSL2Adapter loaded key %s (%d bytes)",
-                        file_path.name,
-                        num_read,
-                    )
-            except FileNotFoundError:
-                continue
-            except Exception:
-                logger.exception(
-                    "FSL2Adapter failed to load %s",
-                    file_path,
+        n = len(keys)
+        if n > 0:
+            pairs = [(keys[i], objects[i]) for i in range(n)]
+            num_jobs = min(n, self._LOAD_CONCURRENCY)
+            if num_jobs == 1:
+                hits = await self._loop.run_in_executor(
+                    None, self._load_keys_sync, pairs
                 )
-                continue
+            else:
+                chunk = (n + num_jobs - 1) // num_jobs
+                slices = [pairs[i : i + chunk] for i in range(0, n, chunk)]
+                batch_hits = await asyncio.gather(
+                    *(
+                        self._loop.run_in_executor(None, self._load_keys_sync, sl)
+                        for sl in slices
+                    )
+                )
+                hits = [hit for sub in batch_hits for hit in sub]
+
+            for i, hit in enumerate(hits):
+                if hit:
+                    bitmap.set(i)
 
         loaded_keys = [keys[i] for i in bitmap.get_indices_list()]
         if loaded_keys:

@@ -169,7 +169,8 @@ def test_store_batch_checks_the_byte_limit_before_adding(
     monkeypatch.setattr(adp, "_store_keys_sync", wrapped)
     keys = [_key(i) for i in range(5)]
     assert _store(adp, keys, [b"x" * 4 for _ in keys])
-    assert calls == [2, 2, 1]
+    # Batches run concurrently across executor threads, so compare multisets.
+    assert sorted(calls, reverse=True) == [2, 2, 1]
 
 
 def test_store_batch_skips_an_existing_file(
