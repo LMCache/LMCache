@@ -7,18 +7,22 @@ Step 2 serves that copy followed by the rest of ``P`` in its original order.
 The copy is an exact-prefix hit for the KV cache; the planner needs only token
 ids (no document boundaries).
 
-Pure Python + numpy.
-TODO(Jiayi): Needs to improve speed with numba or cpp extension.
+Uses Numba-compiled rolling hashes, an O(N) CSR hash bucket index, and
+early-exit token matching so large prompts stay within tight planning budgets.
 """
 
 # Standard
 from collections import Counter, OrderedDict
-from typing import Sequence
+from collections.abc import Sequence
 import threading
 import time
 
 # Third Party
+from numba import njit
 import numpy as np
+
+# First Party
+from lmcache.v1.common.token_hasher import rolling_hash_windows_numba
 
 # Shortest run of P that is copied as one piece. P's last LMIN tokens are never
 # copied, so the end of the prompt (the question, the assistant header) stays
@@ -35,124 +39,396 @@ class PlanBudgetExceeded(Exception):
 
 # Window hash: sum of x[j] * _MUL**(LMIN-1-j), mod 2**64.
 _MUL = 0x9E3779B97F4A7C15
-_POW = np.array([pow(_MUL, LMIN - 1 - j, 1 << 64) for j in range(LMIN)], np.uint64)
+_MUL_U64 = np.uint64(_MUL)
 
 
 def _window_hashes(x: np.ndarray) -> np.ndarray:
-    """The hash of every LMIN-token window of ``x``."""
-    m = max(len(x) - LMIN + 1, 0)
-    xu = x.astype(np.uint64)
-    h = np.zeros(m, dtype=np.uint64)
-    for j in range(LMIN):
-        h = h * np.uint64(_MUL) + xu[j : j + m]
+    """Compute the polynomial hash of every ``LMIN``-token window of ``x``.
+
+    Args:
+        x: 1-D integer token array.
+
+    Returns:
+        1-D ``uint64`` array of length ``max(len(x) - LMIN + 1, 0)``.
+    """
+    if len(x) < LMIN:
+        return np.empty(0, dtype=np.uint64)
+    return rolling_hash_windows_numba(x.astype(np.uint64), LMIN, _MUL_U64)
+
+
+@njit(cache=True)
+def _build_hash_index_numba(
+    hashes: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.uint64]:
+    """Build an O(N) CSR bucket index mapping window hashes to ascending offsets.
+
+    Buckets store window start positions in strictly ascending order, so scans
+    over a bucket naturally visit leftmost positions first without sorting.
+
+    Args:
+        hashes: 1-D ``uint64`` array of window hashes for prompt ``P``.
+
+    Returns:
+        Tuple ``(offsets, entries, mask)`` where bucket ``b = key & mask``
+        occupies ``entries[offsets[b] : offsets[b + 1]]``.
+    """
+    m = hashes.shape[0]
+    if m == 0:
+        return np.zeros(2, dtype=np.int64), np.empty(0, dtype=np.int64), np.uint64(0)
+    num_buckets = 1
+    target = m * 2
+    while num_buckets < target:
+        num_buckets <<= 1
+    mask = np.uint64(num_buckets - 1)
+    offsets = np.zeros(num_buckets + 1, dtype=np.int64)
+    for i in range(m):
+        offsets[int(hashes[i] & mask) + 1] += 1
+    for b in range(num_buckets):
+        offsets[b + 1] += offsets[b]
+    cursor = offsets[:-1].copy()
+    entries = np.empty(m, dtype=np.int64)
+    for i in range(m):
+        b = int(hashes[i] & mask)
+        pos = cursor[b]
+        entries[pos] = i
+        cursor[b] = pos + 1
+    return offsets, entries, mask
+
+
+@njit(cache=True)
+def _window_hash_at_numba(
+    arr: np.ndarray,
+    start: int,
+    lmin: int,
+    mul: np.uint64,
+) -> np.uint64:
+    """Compute the polynomial hash of ``arr[start : start + lmin]``.
+
+    Args:
+        arr: 1-D ``int64`` token array.
+        start: Inclusive window start index.
+        lmin: Window length in tokens.
+        mul: Polynomial hash multiplier.
+
+    Returns:
+        64-bit unsigned polynomial window hash.
+    """
+    h = np.uint64(0)
+    for j in range(lmin):
+        h = h * mul + np.uint64(arr[start + j])
     return h
+
+
+@njit(cache=True)
+def _longest_in_bucket_numba(
+    pn: np.ndarray,
+    hn: np.ndarray,
+    used: np.ndarray,
+    hashes: np.ndarray,
+    entries: np.ndarray,
+    lo: int,
+    hi: int,
+    key: np.uint64,
+    k: int,
+    lmin: int,
+) -> tuple[int, int]:
+    """Find the longest unused run of ``pn`` matching ``hn[k:]`` in one bucket.
+
+    Args:
+        pn: Incoming prompt token array (``int64``).
+        hn: Candidate prompt token array (``int64``).
+        used: Boolean array marking already-consumed positions of ``pn``.
+        hashes: Window hashes of ``pn`` (``uint64``).
+        entries: CSR bucket position entries sorted ascending per bucket.
+        lo: Inclusive start offset in ``entries`` for this bucket.
+        hi: Exclusive end offset in ``entries`` for this bucket.
+        key: Full 64-bit hash of ``hn[k : k + lmin]`` for collision filtering.
+        k: Starting token offset in ``hn``.
+        lmin: Minimum valid piece length.
+
+    Returns:
+        ``(best_start, best_len)``, or ``(-1, 0)`` if no valid piece exists.
+    """
+    pn_len = pn.shape[0]
+    rem_h = hn.shape[0] - k
+    best_i = -1
+    best_m = 0
+    for idx in range(lo, hi):
+        i = int(entries[idx])
+        if hashes[i] != key or used[i]:
+            continue
+        rem_p = pn_len - i
+        n = rem_p if rem_p < rem_h else rem_h
+        if best_i >= 0 and n <= best_m:
+            break
+        m = 0
+        while m < n and not used[i + m] and pn[i + m] == hn[k + m]:
+            m += 1
+        if m >= lmin and (best_i < 0 or m > best_m):
+            best_i = i
+            best_m = m
+    return best_i, best_m
+
+
+@njit(cache=True)
+def _longest_run_numba(
+    pn: np.ndarray,
+    hn: np.ndarray,
+    used: np.ndarray,
+    hashes: np.ndarray,
+    offsets: np.ndarray,
+    entries: np.ndarray,
+    mask: np.uint64,
+    k: int,
+    lmin: int,
+    mul: np.uint64,
+) -> tuple[int, int]:
+    """Find the longest unused run of ``pn`` matching ``hn[k:]``.
+
+    Args:
+        pn: Incoming prompt token array (``int64``).
+        hn: Candidate prompt token array (``int64``).
+        used: Boolean array marking already-consumed positions of ``pn``.
+        hashes: Window hashes of ``pn`` (``uint64``).
+        offsets: CSR bucket offsets.
+        entries: CSR bucket entries.
+        mask: Power-of-two bucket index mask.
+        k: Starting token offset in ``hn``.
+        lmin: Minimum valid piece length.
+        mul: Polynomial hash multiplier.
+
+    Returns:
+        ``(best_start, best_len)``, or ``(-1, 0)`` if none matches.
+    """
+    if hashes.shape[0] == 0 or k + lmin > hn.shape[0]:
+        return -1, 0
+    key = _window_hash_at_numba(hn, k, lmin, mul)
+    b = int(key & mask)
+    lo = int(offsets[b])
+    hi = int(offsets[b + 1])
+    if lo == hi:
+        return -1, 0
+    return _longest_in_bucket_numba(pn, hn, used, hashes, entries, lo, hi, key, k, lmin)
+
+
+@njit(cache=True)
+def _glue_numba(
+    pn: np.ndarray,
+    hn: np.ndarray,
+    used: np.ndarray,
+    hashes: np.ndarray,
+    offsets: np.ndarray,
+    entries: np.ndarray,
+    mask: np.uint64,
+    k: int,
+    max_piece_end: int,
+    lmin: int,
+    glue_max: int,
+    mul: np.uint64,
+) -> tuple[int, int, int, int]:
+    """Find a glue run of length ``1..glue_max`` followed by a valid piece.
+
+    Checks glue positions adjacent to already-used tokens first, then remaining
+    positions in ascending order, preserving exact tie-breaking.
+
+    Args:
+        pn: Incoming prompt token array (``int64``).
+        hn: Candidate prompt token array (``int64``).
+        used: Boolean array marking already-consumed positions of ``pn``.
+        hashes: Window hashes of ``pn`` (``uint64``).
+        offsets: CSR bucket offsets.
+        entries: CSR bucket entries.
+        mask: Power-of-two bucket index mask.
+        k: Starting token offset in ``hn``.
+        max_piece_end: Maximum end index among pieces already selected.
+        lmin: Minimum valid piece length.
+        glue_max: Maximum glue length in tokens.
+        mul: Polynomial hash multiplier.
+
+    Returns:
+        ``(glue_start, glue_end, next_start, next_len)``, or
+        ``(-1, 0, -1, 0)`` if no valid glue + piece pair exists.
+    """
+    if hashes.shape[0] == 0:
+        return -1, 0, -1, 0
+    pn_len = pn.shape[0]
+    hn_len = hn.shape[0]
+    tok0 = hn[k]
+    for gl in range(1, glue_max + 1):
+        if k + gl + lmin > hn_len:
+            break
+        next_key = _window_hash_at_numba(hn, k + gl, lmin, mul)
+        nb = int(next_key & mask)
+        nlo = int(offsets[nb])
+        nhi = int(offsets[nb + 1])
+        has_next = False
+        for idx in range(nlo, nhi):
+            if hashes[entries[idx]] == next_key:
+                has_next = True
+                break
+        if not has_next:
+            continue
+        limit_i = pn_len - gl + 1
+        for pass_idx in range(2):
+            for i in range(limit_i):
+                if used[i] or pn[i] != tok0:
+                    continue
+                is_adj = (i > 0 and used[i - 1]) or (i + gl < pn_len and used[i + gl])
+                if (pass_idx == 0 and not is_adj) or (pass_idx == 1 and is_adj):
+                    continue
+                ok = True
+                for d in range(1, gl):
+                    if used[i + d] or pn[i + d] != hn[k + d]:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                for d in range(gl):
+                    used[i + d] = True
+                nxt_i, nxt_m = _longest_in_bucket_numba(
+                    pn, hn, used, hashes, entries, nlo, nhi, next_key, k + gl, lmin
+                )
+                for d in range(gl):
+                    used[i + d] = False
+                if nxt_i >= 0:
+                    nxt_end = nxt_i + nxt_m
+                    end_cap = max_piece_end if max_piece_end > nxt_end else nxt_end
+                    if i + gl <= end_cap:
+                        return i, i + gl, nxt_i, nxt_m
+    return -1, 0, -1, 0
+
+
+@njit(cache=True)
+def _build_perm_numba(
+    pn: np.ndarray,
+    hn: np.ndarray,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    copied_len: int,
+) -> tuple[np.ndarray, bool]:
+    """Assemble the full token permutation from selected pieces and suffix.
+
+    Args:
+        pn: Incoming prompt token array (``int64``).
+        hn: Winning candidate prompt token array (``int64``).
+        starts: Inclusive start indices of copied pieces in ``pn``.
+        ends: Exclusive end indices of copied pieces in ``pn``.
+        copied_len: Total number of copied tokens across all pieces.
+
+    Returns:
+        ``(perm, changed)`` where ``perm`` is the full permutation array and
+        ``changed`` is ``False`` when ``perm`` is the identity permutation.
+    """
+    n = pn.shape[0]
+    used = np.zeros(n, dtype=np.bool_)
+    perm = np.empty(n, dtype=np.int64)
+    pos = 0
+    max_end = 0
+    for idx in range(starts.shape[0]):
+        i = int(starts[idx])
+        j = int(ends[idx])
+        if j > max_end:
+            max_end = j
+        for t in range(i, j):
+            perm[pos] = t
+            pos += 1
+            used[t] = True
+    if copied_len < hn.shape[0]:
+        target = hn[copied_len]
+        for i in range(max_end):
+            if (
+                not used[i]
+                and pn[i] == target
+                and ((i > 0 and used[i - 1]) or (i + 1 < n and used[i + 1]))
+            ):
+                perm[pos] = i
+                pos += 1
+                used[i] = True
+                break
+    for i in range(n):
+        if not used[i]:
+            perm[pos] = i
+            pos += 1
+    changed = False
+    for i in range(n):
+        if perm[i] != i:
+            changed = True
+            break
+    return perm, changed
 
 
 class _Copier:
     """Step 1 for one prompt ``P`` against any number of candidates ``H``."""
 
     def __init__(self, P: Sequence[int], deadline: float):
-        self.Pn = np.asarray(P, dtype=np.int64)
         self.deadline = deadline
-        # P's LMIN-token windows sorted by hash; a piece starts at one. A hash
-        # collision is harmless: every run is checked token by token.
-        h = _window_hashes(self.Pn)
-        self._order = np.argsort(h)
-        self._sorted = h[self._order]
         self._check()
-
-    def _starts(self, Hn: np.ndarray, k: int) -> list[int]:
-        """Ascending positions of P whose LMIN-token window has the hash of
-        H[k : k + LMIN]."""
-        if k + LMIN > len(Hn):
-            return []
-        key = (Hn[k : k + LMIN].astype(np.uint64) * _POW).sum()
-        lo = np.searchsorted(self._sorted, key, "left")
-        hi = np.searchsorted(self._sorted, key, "right")
-        return np.sort(self._order[lo:hi]).tolist()
+        self.Pn = np.asarray(P, dtype=np.int64)
+        # P's LMIN-token windows indexed in an O(N) CSR hash table; a hash
+        # collision is harmless: every run is checked token by token.
+        self._hashes = _window_hashes(self.Pn)
+        self._offsets, self._entries, self._mask = _build_hash_index_numba(self._hashes)
+        self._check()
 
     def _check(self) -> None:
         if time.monotonic() > self.deadline:
             raise PlanBudgetExceeded
 
-    def _longest(
-        self, Hn: np.ndarray, k: int, used: np.ndarray
-    ) -> tuple[int, int] | None:
-        """(start, length) of the longest unused run of P equal to H[k:], at
-        least LMIN tokens; ties keep the leftmost."""
-        best = None
-        for i in self._starts(Hn, k):
-            if used[i]:
-                continue
-            n = min(len(self.Pn) - i, len(Hn) - k)  # never grows with i
-            if best is not None and n <= best[1]:
-                break  # later windows can only tie
-            self._check()
-            stop = np.flatnonzero(
-                (self.Pn[i : i + n] != Hn[k : k + n]) | used[i : i + n]
-            )
-            m = int(stop[0]) if stop.size else n
-            if m >= LMIN and (best is None or m > best[1]):
-                best = (i, m)
-        return best
-
     def copy(self, Hn: np.ndarray, keep_prefix: int) -> list[tuple[int, int]]:
         """Pieces ``(i, j)`` of P that, laid end to end, equal the beginning
         of H. The first piece is P's first ``keep_prefix`` tokens, in place."""
-        used = np.zeros(len(self.Pn), dtype=bool)
+        if Hn.dtype != np.int64:
+            Hn = np.asarray(Hn, dtype=np.int64)
+        used = np.zeros(len(self.Pn), dtype=np.bool_)
         used[:keep_prefix] = True
         used[max(len(self.Pn) - LMIN, 0) :] = True  # the prompt's end stays last
         pieces = [(0, keep_prefix)] if keep_prefix else []
+        max_end = keep_prefix
         k = keep_prefix
-        while k < len(Hn):
-            piece = self._longest(Hn, k, used)
-            if piece is None:
-                glued = self._glue(Hn, k, used, pieces)  # glue + the piece after it
-                if glued is None:
+        hn_len = len(Hn)
+        while k < hn_len:
+            self._check()
+            i, m = _longest_run_numba(
+                self.Pn,
+                Hn,
+                used,
+                self._hashes,
+                self._offsets,
+                self._entries,
+                self._mask,
+                k,
+                LMIN,
+                _MUL_U64,
+            )
+            if i < 0:
+                gi, gj, i, m = _glue_numba(
+                    self.Pn,
+                    Hn,
+                    used,
+                    self._hashes,
+                    self._offsets,
+                    self._entries,
+                    self._mask,
+                    k,
+                    max_end,
+                    LMIN,
+                    GLUE,
+                    _MUL_U64,
+                )
+                if gi < 0:
                     break
-                (i, j), piece = glued
-                pieces.append((i, j))
-                used[i:j] = True
-                k += j - i
-            i, m = piece
-            pieces.append((i, i + m))
-            used[i : i + m] = True
+                pieces.append((gi, gj))
+                used[gi:gj] = True
+                if gj > max_end:
+                    max_end = gj
+                k += gj - gi
+            end_i = i + m
+            pieces.append((i, end_i))
+            used[i:end_i] = True
+            if end_i > max_end:
+                max_end = end_i
             k += m
         return pieces
-
-    def _glue(
-        self, Hn: np.ndarray, k: int, used: np.ndarray, pieces: list[tuple[int, int]]
-    ) -> tuple[tuple[int, int], tuple[int, int]] | None:
-        """Up to GLUE tokens of P equal to H[k:], then a piece for what follows.
-        Glue next to copied text comes first, then the leftmost; it is never
-        taken from beyond the copy (P's final run, where the question is)."""
-        L = len(self.Pn)
-        for gl in range(1, GLUE + 1):
-            if k + gl >= len(Hn):
-                break
-            if not self._starts(Hn, k + gl):
-                continue  # no piece can follow
-            cands = [
-                int(i)
-                for i in np.flatnonzero((self.Pn == Hn[k]) & ~used)
-                if i + gl <= L
-                and not used[i : i + gl].any()
-                and np.array_equal(self.Pn[i : i + gl], Hn[k : k + gl])
-            ]
-            cands.sort(
-                key=lambda i: (
-                    not ((i > 0 and used[i - 1]) or (i + gl < L and used[i + gl])),
-                    i,
-                )
-            )
-            for i in cands:
-                self._check()
-                used[i : i + gl] = True  # the next piece must not reuse the glue
-                nxt = self._longest(Hn, k + gl, used)
-                used[i : i + gl] = False
-                if nxt and i + gl <= max([j for _, j in pieces] + [nxt[0] + nxt[1]]):
-                    return (i, i + gl), nxt
-        return None
 
 
 def plan(
@@ -181,13 +457,14 @@ def plan(
         copier = _Copier(P, deadline)
         seen: set[bytes] = set()
         for H in candidates:
-            Hn = np.asarray(H)  # the store keeps uint32; numpy compares across types
-            key = Hn.tobytes()
+            raw = np.asarray(H)  # the store keeps uint32; deduplicate before widening
+            key = raw.tobytes()
             if key in seen or not np.array_equal(
-                Hn[:keep_prefix], copier.Pn[:keep_prefix]
+                raw[:keep_prefix], copier.Pn[:keep_prefix]
             ):
                 continue
             seen.add(key)
+            Hn = raw if raw.dtype == np.int64 else raw.astype(np.int64)
             pieces = copier.copy(Hn, keep_prefix)
             k = sum(j - i for i, j in pieces)
             score = (k // chunk_size, k, -len(pieces))
@@ -198,25 +475,10 @@ def plan(
     if best is None or best[0][0] <= baseline_chunks:
         return None
     (_, k, _), pieces, Hn = best
-    used = np.zeros(len(P), dtype=bool)
-    perm: list[int] = []
-    for i, j in pieces:
-        perm.extend(range(i, j))
-        used[i:j] = True
-    # Then H's next token (often a separator), if P has it beside a cut before
-    # the copy's end: served prompts keep that junction for later copies.
-    if k < len(Hn):
-        for i in range(max(j for _, j in pieces)):
-            if (
-                not used[i]
-                and P[i] == Hn[k]
-                and ((i > 0 and used[i - 1]) or (i + 1 < len(P) and used[i + 1]))
-            ):
-                perm.append(i)
-                used[i] = True
-                break
-    perm += np.flatnonzero(~used).tolist()
-    return perm if perm != list(range(len(P))) else None
+    starts = np.fromiter((i for i, _ in pieces), dtype=np.int64, count=len(pieces))
+    ends = np.fromiter((j for _, j in pieces), dtype=np.int64, count=len(pieces))
+    perm, changed = _build_perm_numba(copier.Pn, Hn, starts, ends, k)
+    return perm.tolist() if changed else None
 
 
 NS = tuple[str, int, str]  # namespace: (model_name, world_size, cache_salt)
