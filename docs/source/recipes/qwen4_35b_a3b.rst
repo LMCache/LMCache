@@ -10,127 +10,142 @@ KV and recurrent state through the engines' hybrid cache groups.
 Validated models
 ----------------
 
-- `Qwen/Qwen4-35B-A3B-FP8 <https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8>`_
-  (four NVIDIA H200 GPUs, TP=4)
+- `Qwen/Qwen4-35B-A3B-FP8 <https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8>`_ (4 GPUs)
 
-For this recipe, use the official Qwen4 image listed in the engine tab. Build
-and install LMCache from source inside that image using its PyTorch and CUDA
-toolchain before starting either process. The tested LMCache revision was
-``dev`` commit ``2b3d7c7e``. Follow the **From Source** instructions in
-:doc:`../getting_started/installation`. For general setup, see
-:doc:`../getting_started/quickstart`.
-
-Run the MP server and the engine in the same container for this example. Keep
-object-group separation enabled so the hybrid KV and recurrent state can be
-stored independently.
-
-.. code-block:: bash
-
-   lmcache server --host 127.0.0.1 --port 5555 --transport grpc \
-     --grpc-server-mode aio --http-port 8081 --l1-size-gb 16 \
-     --chunk-size 256 --separate-object-groups
+Install LMCache from source in the engine container using the
+**From Source** instructions in :doc:`../getting_started/installation`.
+Run the MP server and the engine in the same container.
 
 .. tab-set::
    :sync-group: engine
 
    .. tab-item:: vLLM
 
-      **Engine documentation.**
-      `vLLM Qwen4 recipe <https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B>`_.
+      **Engine documentation:**
+      `Qwen4-35B-A3B vLLM recipe <https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B>`_.
 
-      **Status.** Validated with the LMCache MP connector.
+      **Status:** Validated with LMCache.
 
-      .. note::
+      Use the standard ``vllm/vllm-openai`` image (tested with 0.36.0). Keep the
+      hybrid KV cache manager and object-group separation enabled so
+      LMCache can store QSA pages and GDN state independently.
 
-         `Qwen4 MoE support <https://github.com/vllm-project/vllm/pull/71659>`_
-         has merged into vLLM ``main``. As of December 9, 2026, the upstream
-         Qwen4 recipe specifies a nightly build ahead of the stable release.
-         Use the official ``vllm/vllm-openai:qwen4`` image to reproduce the
-         LMCache validation below.
-
-      Set ``VLLM_ENABLE_CUDA_COMPATIBILITY=1`` in the container environment if
-      the host driver needs CUDA forward compatibility.
+      Start the LMCache MP server.
 
       .. code-block:: bash
 
-         VLLM_SERVER_DEV_MODE=1 VLLM_USE_RUST_FRONTEND=0 \
+         lmcache server \
+             --host 127.0.0.1 \
+             --grpc-server-mode aio \
+             --http-port 8081 \
+             --chunk-size 256 \
+             --l1-size-gb 16 \
+             --eviction-policy LRU \
+             --separate-object-groups
+
+      |
+
+      Start vLLM with the LMCache MP connector (4 GPUs).
+
+      .. code-block:: bash
+
+         VLLM_USE_RUST_FRONTEND=0 \
            vllm serve Qwen/Qwen4-35B-A3B-FP8 \
-           --host 127.0.0.1 --tensor-parallel-size 4 \
-           --trust-remote-code --dtype bfloat16 --kv-cache-dtype auto \
-           --attention-config.indexer_kv_dtype fp8 --language-model-only \
-           --enable-prefix-caching --enable-prompt-tokens-details \
-           --max-model-len 16384 --max-num-seqs 4 --max-num-batched-tokens 8192 \
-           --gpu-memory-utilization 0.45 --disable-flashinfer-autotune --enforce-eager \
-           --kv-transfer-config '{
-             "kv_connector": "LMCacheMPConnector",
-             "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
-             "kv_role": "kv_both",
-             "kv_connector_extra_config": {
-               "lmcache.mp.host": "grpc://127.0.0.1",
-               "lmcache.mp.port": 5555
-             }
-           }'
+             --host 127.0.0.1 \
+             --tensor-parallel-size 4 \
+             --trust-remote-code \
+             --dtype bfloat16 \
+             --kv-cache-dtype auto \
+             --attention-config.indexer_kv_dtype fp8 \
+             --language-model-only \
+             --enable-prefix-caching \
+             --max-model-len 16384 \
+             --max-num-seqs 4 \
+             --max-num-batched-tokens 8192 \
+             --gpu-memory-utilization 0.45 \
+             --disable-flashinfer-autotune \
+             --enforce-eager \
+             --kv-transfer-config '{
+                 "kv_connector": "LMCacheMPConnector",
+                 "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
+                 "kv_role": "kv_both",
+                 "kv_connector_extra_config": {
+                     "lmcache.mp.host": "grpc://127.0.0.1",
+                     "lmcache.mp.port": 5555
+                 }
+             }'
 
-      The module path selects the connector shipped with LMCache. Leave vLLM's
-      hybrid KV cache manager enabled. In the tested configuration vLLM chose a
-      **576-token block** to accommodate the GDN state page. LMCache rounded the
-      server minimum of 256 up to a **576-token chunk** for this registration.
-      Use the engine's startup log to check the block size on other hardware
-      or KV configurations. See :doc:`/mp/chunk_size_negotiation`.
+      |
 
-      The validation sent an 8,193-token text prompt, waited for LMCache to
-      store it, and cleared the local prefix cache with
-      ``POST /reset_prefix_cache?reset_external=false``. After the reset
-      returned ``"success": true``, replaying the identical prompt reused
-      **8,064 tokens** from LMCache (14 complete chunks), as reported by the
-      ``external_kv_transfer`` source in ``vllm:prompt_tokens_by_source_total``.
+      **Chunk size.** vLLM sizes the attention block to fit a GDN state
+      page. With the settings above, vLLM selects a 576-token block and
+      LMCache rounds the 256-token minimum up to 576. Check the block size
+      in the vLLM startup log when changing the KV dtype or backend.
+      See :doc:`/mp/chunk_size_negotiation`.
 
    .. tab-item:: SGLang
 
-      **Engine documentation.**
-      `SGLang Qwen4 cookbook <https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B>`_.
+      **Engine documentation:**
+      `Qwen4-35B-A3B SGLang cookbook
+      <https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen4-35B-A3B>`_.
 
-      **Status.** Validated with LMCache through Unified Radix Cache.
+      **Status:** Validated with LMCache.
 
-      .. note::
+      Use the standard ``lmsysorg/sglang`` image (tested with 1.0.1).
+      Leave the linear attention backends at their defaults.
 
-         The `SGLang Qwen4 day-0 PR <https://github.com/sgl-project/sglang/pull/55182>`_
-         was still open on December 9, 2026. Use the official
-         ``lmsysorg/sglang:qwen4`` image for the validated Unified Radix setup.
+      Start the LMCache MP server.
 
-      In ``lmcache_config.yaml``, set the LMCache endpoint:
+      .. code-block:: bash
+
+         lmcache server \
+             --host 127.0.0.1 \
+             --grpc-server-mode aio \
+             --http-port 8081 \
+             --chunk-size 256 \
+             --l1-size-gb 16 \
+             --eviction-policy LRU \
+             --separate-object-groups
+
+      |
+
+      Set the MP server endpoint in ``lmcache_config.yaml``.
 
       .. code-block:: yaml
 
          mp_host: 127.0.0.1
          mp_port: 5555
 
+      |
+
+      Start SGLang with LMCache Unified Radix Cache (4 GPUs).
+
       .. code-block:: bash
 
          SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
            sglang serve --model-path Qwen/Qwen4-35B-A3B-FP8 \
-           --host 127.0.0.1 --tp-size 4 --trust-remote-code \
-           --max-total-tokens 32768 --context-length 16384 \
-           --max-running-requests 4 --mem-fraction-static 0.78 \
-           --linear-attn-prefill-backend flashinfer \
-           --linear-attn-decode-backend flashinfer \
-           --qsa-indexer-dtype fp8_e4m3 \
-           --enable-cache-report --enable-lmcache \
-           --lmcache-config-file "$PWD/lmcache_config.yaml"
+             --host 127.0.0.1 \
+             --tp-size 4 \
+             --trust-remote-code \
+             --max-total-tokens 32768 \
+             --context-length 16384 \
+             --max-running-requests 4 \
+             --mem-fraction-static 0.78 \
+             --qsa-indexer-dtype fp8_e4m3 \
+             --disable-flashinfer-autotune \
+             --enable-cache-report \
+             --enable-lmcache \
+             --lmcache-config-file "$PWD/lmcache_config.yaml"
 
-      The image selects a **64-token page** for compressed QSA, including when
-      a different page size is passed on the command line. The effective
-      LMCache chunk remains **256 tokens**. Check the effective page size in
-      ``/server_info``.
+      |
 
-      After LMCache stored the 8,193-token text prompt, the validation cleared
-      the local prefix cache with ``POST /flush_cache`` and replayed the same
-      prompt. The response reported **8,192 tokens** from LMCache (32 complete
-      chunks) in ``cached_tokens_details.storage``.
+      **Chunk size.** SGLang uses 64-token pages for compressed QSA.
+      The configured 256-token chunk spans four pages and needs no
+      adjustment.
 
    .. tab-item:: TRT-LLM
 
-      **Status.** LMCache validation is pending.
+      **Status:** Not validated with LMCache.
 
 CacheBlend support
 ------------------
@@ -155,7 +170,7 @@ Compression support
 MTP (speculative decoding) support
 ----------------------------------
 
-LMCache validation used standard decoding. MTP validation is pending.
+**Status:** Not yet validated with LMCache.
 
 Caveats
 -------

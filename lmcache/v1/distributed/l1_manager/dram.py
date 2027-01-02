@@ -9,6 +9,7 @@ from lmcache.v1.distributed.api import (
     MemoryTags,
 )
 from lmcache.v1.distributed.config import L1ManagerConfig
+from lmcache.v1.distributed.internal_api import L1MemoryDesc
 from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.memory_manager import L1MemoryManager
 
@@ -17,7 +18,7 @@ class DramL1Manager(BaseL1Manager):
     """L1 manager backed by a pinned host-DRAM pool.
 
     The default medium: a single registerable buffer, so every L2 adapter
-    and transfer channel can register it.
+    and transfer channel can register it. A UVM pool cannot be registered.
     """
 
     def __init__(self, config: L1ManagerConfig) -> None:
@@ -37,3 +38,9 @@ class DramL1Manager(BaseL1Manager):
     def get_memory_tags(self) -> MemoryTags:
         """Return ``(DRAM, LOCAL)``."""
         return MemoryTags(segment=MemorySegment.DRAM, residency=MemoryResidency.LOCAL)
+
+    def get_l1_memory_desc(self) -> L1MemoryDesc | None:
+        """Managed memory can migrate, so exclude it from external registration."""
+        if self.config.memory_config.use_uvm:
+            return None
+        return super().get_l1_memory_desc()

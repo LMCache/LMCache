@@ -44,8 +44,8 @@ KV-cache token hit rate. It has three actions:
      - Sweep across a range of cache capacities and save a hit-rate vs.
        capacity PNG.
    * - ``gen-dataset``
-     - Generate a ``vllm bench serve`` custom dataset (JSONL) from
-       lookup-hash JSONL logs, preserving prefix-sharing structure.
+     - Generate a synthetic ``vllm bench serve`` dataset from lookup-hash logs.
+       Re-tokenization can change prompt lengths and shared prefixes.
 
 Each action has its own flags. Run the built-in help for the full list:
 

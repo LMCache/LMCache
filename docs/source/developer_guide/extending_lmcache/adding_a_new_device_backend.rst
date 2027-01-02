@@ -47,7 +47,7 @@ Part 1 — Basic Function Enabling
 
 For the majority of devices, a ``DeviceSpec`` class plus a minimal
 ``DeviceOps`` subclass are sufficient.  LMCache ships with a complete
-torch baseline ops layer (``lmcache/v1/platform/torch_ops.py``) that
+torch baseline ops layer (``lmcache/v1/platform/torch_ops/``) that
 works on any device supporting standard PyTorch tensor operations —
 **no custom kernels required**.
 
@@ -302,7 +302,7 @@ integration. The platform registry is built once and cached for the lifetime
 of each process.
 
 None of the three models requires editing a global device-name list. All ops
-route through ``torch_ops.py`` until the backend overrides them.
+route through ``torch_ops`` until the backend overrides them.
 
 Out-of-tree plugin loading rules
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -416,7 +416,7 @@ Device-specific ops via ``bind_native``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 The ``DeviceOps`` base class delegates every op to the torch baseline
-in ``lmcache/v1/platform/torch_ops.py``.  Each vendor may replace any
+in ``lmcache/v1/platform/torch_ops/``.  Each vendor may replace any
 subset of these functions with a device-specific implementation.
 
 **How it works.** When ``ensure_native()`` calls
@@ -440,7 +440,7 @@ Regardless of how you build your ops module, the following contract
 must hold:
 
 - **Same symbol names.** Every function you override must be exposed
-  under the exact name used in ``torch_ops.py`` (e.g.
+  under the exact name used in ``torch_ops`` (e.g.
   ``multi_layer_block_kv_transfer``).
 - **Same call signature.** Positional/keyword arguments, argument
   order and semantics must match the baseline; callers invoke the
@@ -462,7 +462,7 @@ Implementation notes
 
 - ``multi_layer_block_kv_transfer`` and ``lmcache_memcpy_async`` are
   the hot entry points for both engine-driven and LMCache-driven
-  transfer; other functions in ``torch_ops.py`` can be overridden as
+  transfer; other functions in ``torch_ops`` can be overridden as
   needed.
 - If you fall back to the generic path from inside a device-specific
   wrapper (e.g. when inputs are unsupported), call the corresponding
@@ -705,7 +705,7 @@ References
    * - Device ops base
      - ``lmcache/v1/platform/base/device_ops.py``
    * - Torch ops baseline
-     - ``lmcache/v1/platform/torch_ops.py``
+     - ``lmcache/v1/platform/torch_ops/``
    * - Ops types and enums
      - ``lmcache/v1/common/ops_types.py``
    * - Event IPC base

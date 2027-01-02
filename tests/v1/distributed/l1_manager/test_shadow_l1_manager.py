@@ -233,6 +233,11 @@ def test_shadow_mirrors_its_local_medium_as_shadow(shadow: ShadowL1Manager) -> N
     assert shadow.get_l1_memory_desc() is None
 
 
+def test_a_file_shadow_reports_storage() -> None:
+    config = ShadowL1ManagerConfig(tag="fs", segment=MemorySegment.STORAGE)
+    assert ShadowL1Manager(config).report_status()["backend"] == "storage"
+
+
 def test_a_borrowing_server_gets_one_shadow_l1_with_the_read_ttl() -> None:
     """The server adds the shadow a borrowing load mode needs, after the L1
     that owns memory and with its lock TTLs; a config that has one is kept."""
@@ -346,6 +351,48 @@ def test_resident_view_of_other_bytes_serves_the_new_reader(
     assert held_lease.releases == 1
 
 
+@pytest.mark.parametrize("released_by_borrower", [False, True])
+def test_a_fresh_view_replaces_a_dead_resident_one(
+    shadow: ShadowL1Manager, released_by_borrower: bool
+) -> None:
+    """A view that can never be read again, because the peer's copy is gone or
+    the borrower closed, does not fail new readers while an older one holds
+    it: the fresh view takes over the key and the older reader's lock. The
+    dead view goes back only with the last reader, since a copy from it may
+    still be queued."""
+    dead_lease, fresh_lease = Lease(), Lease()
+    dead = _lend(shadow, dead_lease)
+    if released_by_borrower:
+        dead.release()  # reconnected to the same owner: the same bytes
+    dead_lease.valid = False
+    address = 0 if released_by_borrower else 0x1000
+
+    fresh = _lend(shadow, fresh_lease, address, tag="second")
+
+    assert shadow.unsafe_read([KEY])[KEY] == (L1Error.SUCCESS, fresh)
+    assert dead_lease.releases == int(released_by_borrower)
+    assert shadow.finish_read([KEY])[KEY] == L1Error.SUCCESS
+    assert shadow.unsafe_read([KEY])[KEY] == (L1Error.SUCCESS, fresh)
+    assert dead_lease.releases == int(released_by_borrower)
+    assert shadow.finish_read([KEY])[KEY] == L1Error.SUCCESS
+    assert (dead_lease.releases, fresh_lease.releases) == (1, 1)
+
+
+def test_every_replaced_view_goes_back_with_the_last_reader(
+    shadow: ShadowL1Manager,
+) -> None:
+    """A view replaced twice while older readers hold it: once the last
+    reader is done, every view in the chain is released."""
+    leases = [Lease(), Lease(), Lease()]
+    for i, lease in enumerate(leases):
+        _lend(shadow, lease, address=0x1000 * i, tag=f"reader-{i}")
+        if i < 2:
+            lease.valid = False
+    for _ in leases:
+        assert shadow.finish_read([KEY])[KEY] == L1Error.SUCCESS
+    assert [lease.releases for lease in leases] == [1, 1, 1]
+
+
 def test_holder_keeps_an_expired_view_until_finish_read(
     shadow: ShadowL1Manager,
 ) -> None:
@@ -368,6 +415,65 @@ def test_deletion_releases_the_view(shadow: ShadowL1Manager) -> None:
     assert lease.releases == 0
     assert shadow.delete([KEY], force=True)[KEY] == L1Error.SUCCESS
     assert lease.releases == 1
+
+
+def test_deletion_releases_replaced_views(shadow: ShadowL1Manager) -> None:
+    """Force-deleting a key releases every replaced view in its chain, while
+    deleting another key or failing to delete a locked key keeps them."""
+    leases = [Lease(), Lease(), Lease()]
+    for i, lease in enumerate(leases):
+        _lend(shadow, lease, address=0x1000 * i, tag=f"reader-{i}")
+        if i < 2:
+            lease.valid = False
+
+    other = ObjectKey(chunk_hash=b"other", model_name="shadow", kv_rank=0)
+    other_lease = Lease()
+    _lend(shadow, other_lease, key=other)
+
+    assert shadow.delete([KEY])[KEY] == L1Error.KEY_IS_LOCKED
+    assert shadow.delete([other], force=True)[other] == L1Error.SUCCESS
+    assert other_lease.releases == 1
+    assert [lease.releases for lease in leases] == [0, 0, 0]
+
+    assert shadow.delete([KEY], force=True)[KEY] == L1Error.SUCCESS
+    assert [lease.releases for lease in leases] == [1, 1, 1]
+
+
+def test_clear_releases_replaced_views(shadow: ShadowL1Manager) -> None:
+    """Clearing keeps locked replaced views when not forced, and releases
+    every replaced view in the chain when forced."""
+    leases = [Lease(), Lease(), Lease()]
+    for i, lease in enumerate(leases):
+        _lend(shadow, lease, address=0x1000 * i, tag=f"reader-{i}")
+        if i < 2:
+            lease.valid = False
+
+    shadow.clear()
+    assert [lease.releases for lease in leases] == [0, 0, 0]
+
+    shadow.clear(force=True)
+    assert [lease.releases for lease in leases] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("action", ["delete", "clear"])
+def test_non_forced_removal_releases_replaced_views_after_read_ttl_lapses(
+    shadow_1s: ShadowL1Manager, action: str
+) -> None:
+    """Once a resident view's read TTL lapses, non-forced delete or clear
+    frees both the resident view and any replaced views behind it."""
+    dead_lease, fresh_lease = Lease(), Lease()
+    _lend(shadow_1s, dead_lease)
+    dead_lease.valid = False
+    _lend(shadow_1s, fresh_lease, address=0x1000, tag="second")
+    time.sleep(1.2)
+
+    if action == "delete":
+        assert shadow_1s.delete([KEY])[KEY] == L1Error.SUCCESS
+    else:
+        shadow_1s.clear()
+
+    assert (dead_lease.releases, fresh_lease.releases) == (1, 1)
+    assert shadow_1s.unsafe_read([KEY])[KEY][0] == L1Error.KEY_NOT_EXIST
 
 
 def test_close_ends_every_lease_once(shadow: ShadowL1Manager) -> None:
