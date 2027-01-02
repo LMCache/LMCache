@@ -19,7 +19,8 @@ from __future__ import annotations
 # Standard
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
-from typing import cast
+from numbers import Real
+import math
 import threading
 
 # First Party
@@ -34,6 +35,24 @@ from lmcache.v1.mp_coordinator.persistence.durable_component import (
     PersistenceType,
 )
 from lmcache.v1.mp_coordinator.utils.encoding import decode_key, encode_key
+
+
+def _clamp_expected_ratio(expected_ratio: float) -> float:
+    """Validate ``expected_ratio`` as a finite real number and clamp to [0, 1]."""
+    if isinstance(expected_ratio, bool) or not isinstance(expected_ratio, Real):
+        raise ValueError(
+            f"expected_ratio must be a finite real number, got {expected_ratio!r}"
+        )
+    if not isinstance(expected_ratio, int):
+        try:
+            is_finite = math.isfinite(expected_ratio)
+        except OverflowError:
+            is_finite = True
+        if not is_finite:
+            raise ValueError(
+                f"expected_ratio must be a finite real number, got {expected_ratio!r}"
+            )
+    return float(max(0.0, min(1.0, expected_ratio)))
 
 
 class IsolatedLRUEvictionPolicy(EvictionPolicy, DurableComponent):
@@ -148,7 +167,8 @@ class IsolatedLRUEvictionPolicy(EvictionPolicy, DurableComponent):
             available to evict under the current filter / ratio.
 
         Raises:
-            ValueError: If ``cache_salt`` is ``None``.
+            ValueError: If ``cache_salt`` is ``None``, or if ``expected_ratio``
+                is boolean, non-finite (``NaN`` / ``Inf``), or not a real number.
 
         Notes:
             Selection holds the policy lock and scans only until enough
@@ -161,15 +181,15 @@ class IsolatedLRUEvictionPolicy(EvictionPolicy, DurableComponent):
                 "cache_salt; this policy is per-bucket and has no global "
                 "eviction path."
             )
+        clamped_ratio = _clamp_expected_ratio(expected_ratio)
         with self._lock:
             order = self._per_salt_order.get(cache_salt)
 
             if not order:
                 return []
 
-            expected_ratio = max(0.0, min(1.0, expected_ratio))
-            target_count = int(len(order) * expected_ratio)
-            if expected_ratio > 0 and target_count == 0:
+            target_count = int(len(order) * clamped_ratio)
+            if clamped_ratio > 0 and target_count == 0:
                 target_count = 1
             if target_count == 0:
                 return []
@@ -248,15 +268,29 @@ class IsolatedLRUEvictionPolicy(EvictionPolicy, DurableComponent):
         Args:
             state: A :meth:`capture` value, as decoded from the
                 checkpoint holding it.
+
+        Raises:
+            ValueError: If ``state`` does not have the expected checkpoint
+                structure.
         """
-        buckets = cast("Mapping[str, list[object]]", state["buckets"])
+        if not isinstance(state, Mapping):
+            raise ValueError("IsolatedLRU checkpoint state must be a mapping")
+        buckets = state.get("buckets")
+        if not isinstance(buckets, Mapping):
+            raise ValueError("IsolatedLRU checkpoint 'buckets' must be a mapping")
+        restored: dict[str, OrderedDict[ObjectKey, None]] = {}
+        for cache_salt, ordered in buckets.items():
+            if not isinstance(cache_salt, str):
+                raise ValueError("IsolatedLRU checkpoint bucket key must be a string")
+            if not isinstance(ordered, list):
+                raise ValueError("IsolatedLRU checkpoint bucket entries must be a list")
+            if not ordered:
+                continue
+            restored[cache_salt] = OrderedDict(
+                (decode_key(encoded), None) for encoded in ordered
+            )
         with self._lock:
-            self._per_salt_order = {
-                cache_salt: OrderedDict(
-                    (decode_key(encoded), None) for encoded in ordered
-                )
-                for cache_salt, ordered in buckets.items()
-            }
+            self._per_salt_order = restored
 
 
 # -- Internals ----------------------------------------------------------------
