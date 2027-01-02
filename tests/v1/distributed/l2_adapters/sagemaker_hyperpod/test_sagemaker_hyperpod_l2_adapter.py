@@ -830,3 +830,182 @@ def test_client_arena_mapping_is_read_only_on_linux() -> None:
     finally:
         shm.close()
         shm.unlink()
+
+
+def test_copy_from_lease_fails_when_linux_segment_unlinked() -> None:
+    """On Linux, unlinking the segment invalidates the mapping: copy_from_lease
+    must return False instead of silently reading stale bytes."""
+    # Standard
+    import os
+
+    if not os.path.isdir("/dev/shm"):
+        pytest.skip("requires /dev/shm (Linux)")
+
+    shm = shared_memory.SharedMemory(create=True, size=16)
+    client: SageMakerHyperPodClient | None = None
+    try:
+        shm.buf[:4] = b"data"
+        client = SageMakerHyperPodClient(
+            url="sagemaker-hyperpod://127.0.0.1:9200",
+            shared_memory_name=shm.name,
+        )
+        lease = SageMakerHyperPodLease("lease", ((0, 4),))
+
+        # Daemon unlinks the segment while the client still holds its mapping.
+        shm.unlink()
+        assert client.report_status()["shared_memory_current"] is False
+
+        destination = memoryview(bytearray(b"XXXX"))
+        try:
+            assert not client.copy_from_lease(lease, destination)
+            assert bytes(destination) == b"XXXX"
+        finally:
+            destination.release()
+    finally:
+        if client is not None:
+            asyncio.run(client.close())
+        shm.close()
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def test_copy_from_lease_rejects_empty_offsets() -> None:
+    """A lease with no fragments is invalid even for a zero-byte destination."""
+    shm = shared_memory.SharedMemory(create=True, size=16)
+    try:
+        client = SageMakerHyperPodClient(
+            url="sagemaker-hyperpod://127.0.0.1:9200",
+            shared_memory_name=shm.name,
+        )
+        try:
+            destination = memoryview(bytearray(0))
+            try:
+                assert not client.copy_from_lease(
+                    SageMakerHyperPodLease("lease", ()), destination
+                )
+            finally:
+                destination.release()
+        finally:
+            asyncio.run(client.close())
+    finally:
+        shm.close()
+        shm.unlink()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"id": "lease/bool-offset", "offsets": [{"offset": True, "len": 4}]},
+        {"id": "lease/bool-len", "offsets": [{"offset": 0, "len": True}]},
+        {"id": "lease/float-offset", "offsets": [{"offset": 0.5, "len": 4}]},
+        {"id": "lease/float-len", "offsets": [{"offset": 0, "len": 4.5}]},
+        {"id": None, "offsets": [{"offset": 0, "len": 4}]},
+        {"id": "", "offsets": [{"offset": 0, "len": 4}]},
+        {"id": 123, "offsets": [{"offset": 0, "len": 4}]},
+        {"id": "lease/dict-offsets", "offsets": {"offset": 0, "len": 4}},
+    ],
+)
+def test_acquire_lease_rejects_malformed_payload_fields(
+    payload: dict[str, object],
+) -> None:
+    """acquire_lease must reject bool/float offsets and missing/empty ids
+    instead of coercing them with int()/str()."""
+
+    async def scenario() -> None:
+        # Third Party
+        from aiohttp import web
+
+        released: list[str] = []
+
+        async def acquire(request: web.Request) -> web.Response:
+            del request
+            return web.json_response(payload)
+
+        async def release(request: web.Request) -> web.Response:
+            released.append(request.match_info["lease_id"])
+            return web.Response(status=200)
+
+        app = web.Application()
+        app.router.add_post("/v1/kv/{bucket}/{key:.+}/leases", acquire)
+        app.router.add_post("/v1/leases/{lease_id:.+}/release", release)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+        shm = shared_memory.SharedMemory(create=True, size=16)
+        client = SageMakerHyperPodClient(
+            url=f"sagemaker-hyperpod://127.0.0.1:{port}",
+            shared_memory_name=shm.name,
+        )
+        try:
+            assert await client.acquire_lease("k") is None
+            assert released == []
+        finally:
+            await client.close()
+            shm.close()
+            shm.unlink()
+            await runner.cleanup()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "sagemaker-hyperpod://:9200",
+        "sagemaker-hyperpod://127.0.0.1:0",
+        "sagemaker-hyperpod://127.0.0.1:65536",
+        "sagemaker-hyperpod://127.0.0.1:notaport",
+    ],
+)
+def test_normalize_url_rejects_missing_host_and_invalid_ports(bad_url: str) -> None:
+    with pytest.raises(ValueError):
+        SageMakerHyperPodClient.normalize_url(bad_url)
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    ["", "/", ".", "..", "../etc/passwd", "sub/seg", "bad\x00name"],
+)
+def test_client_rejects_invalid_shared_memory_name(bad_name: str) -> None:
+    with pytest.raises(ValueError, match="shared-memory segment name"):
+        SageMakerHyperPodClient(
+            url="sagemaker-hyperpod://127.0.0.1:9200",
+            shared_memory_name=bad_name,
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_concurrent_requests": 0},
+        {"max_concurrent_requests": True},
+        {"max_connections": 0},
+        {"max_connections": True},
+        {"max_connections_per_host": 0},
+        {"max_connections_per_host": True},
+        {"timeout_ms": 0},
+        {"timeout_ms": True},
+        {"lease_wait_timeout_ms": -1},
+        {"lease_wait_timeout_ms": True},
+        {"lease_ttl_ms": 0},
+        {"lease_ttl_ms": True},
+        {"put_stream_chunk_bytes": 0},
+        {"put_stream_chunk_bytes": True},
+        {"max_lease_size_mb": 0},
+        {"max_lease_size_mb": -1.0},
+        {"max_lease_size_mb": float("nan")},
+        {"max_lease_size_mb": float("inf")},
+        {"max_lease_size_mb": True},
+    ],
+)
+def test_client_rejects_invalid_numeric_init_params(kwargs: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        SageMakerHyperPodClient(
+            url="sagemaker-hyperpod://127.0.0.1:9200",
+            **kwargs,  # type: ignore[arg-type]
+        )
