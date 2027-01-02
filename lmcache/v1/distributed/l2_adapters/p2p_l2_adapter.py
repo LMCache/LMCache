@@ -1389,8 +1389,8 @@ class P2PL2Adapter(PeerL2AdapterBase):
             reserve_future: The answered reservation request.
 
         Returns:
-            A failure when the request failed or the peer reserved nothing,
-            else None: the transfer is in flight.
+            A failure when the request failed, the peer reserved nothing, or
+            transfer submission failed, else None: the transfer is in flight.
         """
         try:
             addresses = reserve_future.result()
@@ -1416,10 +1416,38 @@ class P2PL2Adapter(PeerL2AdapterBase):
             )
             return L2StoreResult(False, 0)
 
-        task.write_task_id = self._tc_client.submit_write(
-            self._tc_context.get_transfer_channel_address(local_extents),
-            remote_addresses,
-        )
+        try:
+            local_addresses = self._tc_context.get_transfer_channel_address(
+                local_extents
+            )
+        except Exception:
+            logger.exception(
+                "P2P store to %s failed: could not resolve local addresses for "
+                "%d key(s)",
+                self._config.peer_mq_server_url,
+                len(task.reserved_keys),
+            )
+            self._req_client.p2p_finish_write(
+                task.reserved_keys, [False] * len(task.reserved_keys)
+            )
+            return L2StoreResult(False, 0)
+
+        try:
+            task.write_task_id = self._tc_client.submit_write(
+                local_addresses,
+                remote_addresses,
+            )
+        except Exception:
+            # Do not abort the peer's reservation here: backends such as NIXL
+            # (UCX sendXferRange) can raise after posting part of the batch, so
+            # freeing peer buffers now would race with an in-flight RDMA write
+            # (#7674). Let the peer's write TTL reclaim them.
+            logger.exception(
+                "P2P store to %s failed: could not submit transfer for %d key(s)",
+                self._config.peer_mq_server_url,
+                len(task.reserved_keys),
+            )
+            return L2StoreResult(False, 0)
         return None
 
     def _check_write(

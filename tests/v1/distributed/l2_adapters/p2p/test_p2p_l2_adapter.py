@@ -1155,6 +1155,101 @@ def test_store_after_close_fails_without_asking_the_peer():
         req_client.p2p_reserve_write.assert_not_called()
 
 
+@pytest.mark.parametrize("already_answered", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    ("reservation_addrs", "expected_abort_indices"),
+    [
+        pytest.param(_PEER_BUFFERS, [0, 1], id="all-reserved"),
+        pytest.param([_PEER_BUFFERS[0], _NOT_RESERVED], [0], id="partial-reserved"),
+    ],
+)
+def test_store_address_translation_failure_aborts_reservation_and_fails(
+    already_answered: bool,
+    reservation_addrs: list[TransferChannelAddress],
+    expected_abort_indices: list[int],
+) -> None:
+    """A pre-submission address lookup failure aborts the peer's reservation
+    and completes the store immediately."""
+    keys = [_key(0), _key(1)]
+    with _adapter(write_enabled=True) as (
+        adapter,
+        req_client,
+        tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        if already_answered:
+            req_client.p2p_reserve_write.return_value = _answered(reservation_addrs)
+        else:
+            reservation: MessagingFuture = MessagingFuture()
+            req_client.p2p_reserve_write.return_value = reservation
+
+        tc_ctx.get_transfer_channel_address.side_effect = ValueError(
+            "Object is outside the registered L1 region"
+        )
+
+        task_id = adapter.submit_store_task(keys, _store_objects(2))
+        if not already_answered:
+            reservation.set_result(reservation_addrs)
+
+        tc_client.submit_write.assert_not_called()
+        assert _store_fd_signaled(adapter) is True
+        completed = adapter.pop_completed_store_tasks()
+        assert set(completed) == {task_id}
+        assert completed[task_id].is_successful() is False
+        assert completed[task_id].bytes_transferred() == 0
+        assert adapter.report_status()["in_flight_stores"] == 0
+        req_client.p2p_finish_write.assert_called_once_with(
+            [keys[i] for i in expected_abort_indices],
+            [False] * len(expected_abort_indices),
+        )
+
+
+@pytest.mark.parametrize("already_answered", [False, True], ids=["async", "sync"])
+@pytest.mark.parametrize(
+    "reservation_addrs",
+    [
+        pytest.param(_PEER_BUFFERS, id="all-reserved"),
+        pytest.param([_PEER_BUFFERS[0], _NOT_RESERVED], id="partial-reserved"),
+    ],
+)
+def test_store_submit_write_failure_fails_without_aborting_reservation(
+    already_answered: bool,
+    reservation_addrs: list[TransferChannelAddress],
+) -> None:
+    """A failure in submit_write fails the store immediately without freeing
+    peer buffers that a partial batch post may still be writing into."""
+    keys = [_key(0), _key(1)]
+    with _adapter(write_enabled=True) as (
+        adapter,
+        req_client,
+        _tc_ctx,
+        tc_client,
+        _notifier,
+    ):
+        if already_answered:
+            req_client.p2p_reserve_write.return_value = _answered(reservation_addrs)
+        else:
+            reservation: MessagingFuture = MessagingFuture()
+            req_client.p2p_reserve_write.return_value = reservation
+
+        tc_client.submit_write.side_effect = RuntimeError(
+            "Failed to submit async write"
+        )
+
+        task_id = adapter.submit_store_task(keys, _store_objects(2))
+        if not already_answered:
+            reservation.set_result(reservation_addrs)
+
+        req_client.p2p_finish_write.assert_not_called()
+        assert _store_fd_signaled(adapter) is True
+        completed = adapter.pop_completed_store_tasks()
+        assert set(completed) == {task_id}
+        assert completed[task_id].is_successful() is False
+        assert completed[task_id].bytes_transferred() == 0
+        assert adapter.report_status()["in_flight_stores"] == 0
+
+
 def test_load_missing_address_is_failure_not_raise():
     keys = [_key(0)]
     with _adapter() as (adapter, _mq, _tc_ctx, tc_client, _notifier):
