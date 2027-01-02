@@ -147,6 +147,8 @@ def create_workload(
     Raises:
         ValueError: If the workload name is not recognized.
     """
+    if config.tokens_per_gb_kvcache is None:
+        raise ValueError(f"{config.workload} requires KV capacity")
     if config.workload == "long-doc-permutator":
         ldp_workload_config = LongDocPermutatorConfig.resolve(
             num_contexts=args.ldp_num_contexts,

@@ -28,7 +28,6 @@ therefore requires a loadable tokenizer.
 
 # Standard
 from dataclasses import dataclass
-import asyncio
 import itertools
 import math
 import random
@@ -276,9 +275,6 @@ class LongDocPermutatorWorkload(BaseWorkload):
             for m in self._request_list[0][0]
         )
 
-        self._semaphore = asyncio.Semaphore(config.num_inflight_requests)
-        self._pending_tasks: set[asyncio.Task] = set()
-
         logger.debug(
             "LongDocPermutator: %d contexts x %d permutations = %d requests",
             config.num_contexts,
@@ -369,61 +365,18 @@ class LongDocPermutatorWorkload(BaseWorkload):
             0.0 to request an immediate re-call, or -1.0 when all done.
         """
         if self._request_index < len(self._request_list):
-            await self._semaphore.acquire()
+            await self._runner.wait_for_capacity(self._config.num_inflight_requests)
             req_idx = self._request_index
             messages, perm_idx = self._request_list[req_idx]
             self._request_index += 1
-
-            task = asyncio.create_task(self._dispatch(messages, perm_idx, req_idx))
-            self._pending_tasks.add(task)
-            task.add_done_callback(self._on_task_done)
+            request_id = f"perm{perm_idx}_req{req_idx}"
+            self._progress_monitor.on_request_sent(request_id)
+            self._progress_monitor.log_message(f"Dispatched permutation {perm_idx}")
+            self._runner.submit(request_id, messages, self._config.max_output_length)
             return 0.0
 
-        if self._pending_tasks:
-            await asyncio.wait(
-                self._pending_tasks,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            return 0.0
-
+        await self._runner.drain()
         return -1.0
-
-    async def _dispatch(
-        self,
-        messages: list[dict[str, str]],
-        perm_idx: int,
-        req_idx: int,
-    ) -> None:
-        """Send a single benchmark request, then release the semaphore.
-
-        Args:
-            messages: Chat messages for the request.
-            perm_idx: Index of the permutation (used for request ID).
-            req_idx: The request index captured before incrementing the counter.
-        """
-        request_id = f"perm{perm_idx}_req{req_idx}"
-        self._progress_monitor.on_request_sent(request_id)
-        self._progress_monitor.log_message(f"Dispatched permutation {perm_idx}")
-        try:
-            await self._request_sender.send_request(
-                request_id,
-                messages,
-                max_tokens=self._config.max_output_length,
-            )
-        finally:
-            self._semaphore.release()
-
-    def _on_task_done(self, task: asyncio.Task) -> None:
-        """Clean up completed tasks and log unexpected errors.
-
-        Args:
-            task: The completed asyncio Task.
-        """
-        self._pending_tasks.discard(task)
-        if not task.cancelled():
-            exc = task.exception()
-            if exc is not None:
-                self._progress_monitor.log_message(f"Dispatch task failed: {exc}")
 
     def on_request_finished(self, request_id: str, output: str) -> None:
         """No-op — this workload is stateless."""

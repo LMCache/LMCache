@@ -176,8 +176,8 @@ run_long_doc_qa() {
     echo "--- Running long_doc_qa ($description) on port $port ---"
     local output_file="$L2_RESULTS_DIR/${description}_output.txt"
 
-    python3 "$LMCACHE_DIR/benchmarks/long_doc_qa/long_doc_qa.py" \
-        --port "$port" \
+    lmcache bench engine --workload long-doc-replay \
+        --engine-url "http://localhost:$port/v1" \
         --model "$MODEL" \
         --document-length "$DOCUMENT_LENGTH" \
         --num-documents "$NUM_DOCUMENTS" \

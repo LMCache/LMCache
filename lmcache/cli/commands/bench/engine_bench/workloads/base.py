@@ -6,13 +6,13 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import asyncio
 import queue
-import time
 
 # First Party
 from lmcache.cli.commands.bench.engine_bench.config import WarmupPolicy
 from lmcache.cli.commands.bench.engine_bench.progress import ProgressMonitor
 from lmcache.cli.commands.bench.engine_bench.request_sender import RequestSender
-from lmcache.cli.commands.bench.engine_bench.stats import StatsCollector
+from lmcache.cli.commands.bench.engine_bench.runner import RequestRunner, run_schedule
+from lmcache.cli.commands.bench.engine_bench.stats import RequestResult, StatsCollector
 from lmcache.v1.common.logging import init_logger
 
 logger = init_logger(__name__)
@@ -51,6 +51,7 @@ class BaseWorkload(ABC):
         stats_collector: StatsCollector,
         progress_monitor: ProgressMonitor,
     ) -> None:
+        self._runner = RequestRunner(request_sender)
         self._request_sender = request_sender
         self._stats_collector = stats_collector
         self._progress_monitor = progress_monitor
@@ -142,22 +143,19 @@ class BaseWorkload(ABC):
         self._stats_collector.reset()
         self._drain_finished_queue()  # discard warmup completions
 
-        start_time = time.monotonic()
-
-        while True:
+        async def step(elapsed: float) -> float:
+            self._runner.check_errors()
             self._drain_finished_queue()
-            time_offset = time.monotonic() - start_time
-            next_wakeup = await self.step(time_offset)
-            if next_wakeup < 0:
-                break
-            sleep_duration = max(0.0, next_wakeup - (time.monotonic() - start_time))
-            if sleep_duration > 0:
-                await asyncio.sleep(sleep_duration)
+            return await self.step(elapsed)
 
+        try:
+            await run_schedule(step)
+        finally:
+            await self._runner.drain()
         self._drain_finished_queue()  # final drain
         self._progress_monitor.log_message("Benchmark complete")
 
-    def request_finished(self, result, response_text: str) -> None:
+    def request_finished(self, result: RequestResult, response_text: str) -> None:
         """Thread-safe callback matching ``OnFinishedCallback`` signature.
 
         Enqueues ``(request_id, response_text)`` for the loop to drain.

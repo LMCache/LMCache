@@ -2,7 +2,7 @@
 
 ## Overview
 
-This repository contains benchmarking tools for evaluating the performance of language models in various scenarios. The initial focus of this benchmark is on the multi-round QA (Question Answering) use case. The script `multi_round_qa.py` simulates multiple users interacting with a language model concurrently, allowing you to analyze the serving engine's throughput and latency.
+This repository contains benchmarking tools for evaluating the performance of language models in various scenarios. The initial focus of this benchmark is on the multi-round QA (Question Answering) use case. The command `lmcache bench engine --workload multi-round-qa` simulates multiple users interacting with a language model concurrently, allowing you to analyze the serving engine's throughput and latency.
 
 ### Current Workloads
 
@@ -14,6 +14,7 @@ This repository contains benchmarking tools for evaluating the performance of la
 1. Install the required dependencies:
    ```bash
    pip install -r requirements.txt
+   # Run from a checkout with LMCache installed, including its CLI.
    ```
 
 ## Running the Multi-Round QA Benchmark
@@ -21,7 +22,7 @@ This repository contains benchmarking tools for evaluating the performance of la
 To run the multi-round QA benchmark, use the following command:
 
 ```bash
-python3 multi_round_qa.py \
+lmcache bench engine --workload multi-round-qa \
     --num-users 10 \
     --num-rounds 5 \
     --qps 0.5 \
@@ -29,7 +30,7 @@ python3 multi_round_qa.py \
     --user-history-prompt 2000 \
     --answer-len 100 \
     --model mistralai/Mistral-7B-Instruct-v0.2 \
-    --base-url http://localhost:8000/v1
+    --engine-url http://localhost:8000/v1
 ```
 
 Use ctrl-C to terminate the benchmark at any time, and the the script will write each request's detailed stats to `summary.csv`.
@@ -46,19 +47,19 @@ vllm serve mistralai/Mistral-7B-Instruct-v0.2
 #### Configuring the workload
 - `--num-users <int>`: The maximum number of concurrent users in the system.
 - `--num-rounds <int>`: The number of rounds per user.
-- `--qps <float>`: The overall queries per second (QPS) rate for the system.
+- `--qps <float>`: Controls per-user turn spacing and user arrivals. The observed rate can differ from this value.
 - `--shared-system-prompt <int>`: Length of the system prompt shared across all users (in tokens).
 - `--user-history-prompt <int>`: Length of the user-specific context (simulating existing chat history) (in tokens).
 - `--answer-len <int>`: Length of the answer expected (in tokens).
 - `--init-user-id <int>`: The initial user ID to start the benchmark (default = 0). This is useful when you want to resume the benchmark from a specific user ID or avoid serving engine caching the request from previous runs
-- `--request-with-user-id`: If this option is present, the script will include the user ID in the request header.
+- `--request-with-user-id`: Accepted for compatibility. Each user turn includes the `x-user-id` header with or without this flag.
 - `--sharegpt`: If this option is present, the script will use ShareGPT workload instead of dummy context.
 
 *Note:* If you use ShareGPT dataset, the length of the answer expected (in tokens) will be determined by the min value of the dataset response and  `--answer-len`. You also need to follow the instructions in **ShareGPT Datasets** first.
 
 #### Configuring the serving engine connection
 - `--model <str>`: The model name (e.g., `mistralai/Mistral-7B-Instruct-v0.2`).
-- `--base-url <str>`: The URL endpoint for the language model server.
+- `--engine-url <str>`: The URL endpoint for the language model server.
 
 #### Configuring the experiment (Optional)
 - `--output <str>`: The csv file to dump the detailed stats for each query (default = summary.csv)
@@ -67,7 +68,7 @@ vllm serve mistralai/Mistral-7B-Instruct-v0.2
 - `--dry-run`: If this option is present, the script will not send requests to the endpoint (server). This option is useful when quickly verifying whether a script can properly process trace data.
 
 #### Processing previous outputs only (Optional)
-- `--process-summary <filename>`: if this option is present, the script will only process the existing output csv and print out the summary without running any experiment.
+- `--process-summary <filename>`: use `python multi-round-qa.py --process-summary summary.csv` to print statistics for a saved run.
 
 ### Example Use Case
 
@@ -77,7 +78,7 @@ Upon completion, a summary of key performance metrics (e.g., QPS, average respon
 
 ## Understanding the Benchmark Script
 
-The `multi_round_qa.py` script works by:
+The `multi-round-qa` workload works by:
 
 - Simulating multiple user sessions (`UserSessionManager`) which make requests (`UserSession`) to a specified language model concurrently.
 - Tracking key metrics such as token throughput, time to first token (TTFT), and generation times.
@@ -85,7 +86,7 @@ The `multi_round_qa.py` script works by:
 
 ## Benchmark Metrics
 
-- **Queries Per Second (QPS)**: The average number of queries processed by the model per second.
+- **Actual QPS** uses the legacy estimate including pending requests. A long-running request can contribute to multiple intervals. Processing speed counts completions.
 - **Average Prompt Throughput**: Tokens generated in the prompt per second.
 - **Average Generation Throughput**: Tokens generated as part of the response per second.
 - **Average TTFT (Time to First Token)**: Average time taken for the model to generate the first token of a response.
@@ -113,7 +114,7 @@ The `multi_round_qa.py` script works by:
     Example:
 
     ```bash
-    python3 multi_round_qa.py \
+    lmcache bench engine --workload multi-round-qa \
         --num-users 10 \
         --num-rounds 5 \
         --qps 0.3 \
@@ -121,7 +122,7 @@ The `multi_round_qa.py` script works by:
         --user-history-prompt 2000 \
         --answer-len 100 \
         --model mistralai/Mistral-7B-Instruct-v0.2 \
-        --base-url http://localhost:8000/v1 \
+        --engine-url http://localhost:8000/v1 \
         --sharegpt
     ```
 

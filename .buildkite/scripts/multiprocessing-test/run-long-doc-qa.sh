@@ -68,9 +68,10 @@ run_long_doc_qa() {
     
     local output_file="$LONG_DOC_QA_DIR/${description}_output.txt"
     
-    # Run long_doc_qa.py and capture JSON output
-    python3 "$LMCACHE_DIR/benchmarks/long_doc_qa/long_doc_qa.py" \
-        --port "$port" \
+    # This lightweight client environment has no installed lmcache executable.
+    PYTHONPATH="$LMCACHE_DIR${PYTHONPATH:+:$PYTHONPATH}" \
+        python -m lmcache.cli.main bench engine --workload long-doc-replay \
+        --engine-url "http://localhost:$port/v1" \
         --model "$MODEL" \
         --document-length "$DOCUMENT_LENGTH" \
         --num-documents "$NUM_DOCUMENTS" \
@@ -303,7 +304,7 @@ EOF
 
 # Main execution
 main() {
-    setup_venv openai pandas matplotlib
+    setup_venv -r "$LMCACHE_DIR/requirements/cli.txt"
     
     # Run benchmark against baseline vLLM (without LMCache)
     echo "============================================"

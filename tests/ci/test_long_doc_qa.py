@@ -63,14 +63,24 @@ def _run_workload(
     working_dir = tmp_path / "caller directory"
     working_dir.mkdir()
     stub_repo = working_dir / "stub repo"
-    benchmark = stub_repo / "benchmarks/long_doc_qa/long_doc_qa.py"
+    benchmark = stub_repo / "bin/benchmark.py"
     benchmark.parent.mkdir(parents=True)
     shutil.copyfile(STUB_BENCHMARK, benchmark)
+    cli = benchmark.with_name("lmcache")
+    cli.write_text(
+        "#!/bin/sh\n"
+        '[ "$1 $2 $3 $4" = "bench engine --workload long-doc-replay" ] || exit 2\n'
+        'shift 4\nexec python3 "$(dirname "$0")/benchmark.py" "$@"\n',
+        encoding="utf-8",
+    )
+    cli.chmod(0o755)
     results_dir = working_dir / "test results"
 
     environment = {
         **os.environ,
-        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+        "PATH": os.pathsep.join(
+            [str(cli.parent), str(Path(sys.executable).parent), os.environ["PATH"]]
+        ),
         "INFERENCE_ENGINE": "vllm",
         "ENGINE_PORT": "8000",
         "ENGINE_BASELINE_PORT": "9000",
@@ -168,7 +178,9 @@ def test_preserves_both_phases_after_threshold_check(
         )
         command = shlex.split(command_line)
         for flag, value in {
-            "--port": "9000" if phase == "baseline" else "8000",
+            "--engine-url": "http://localhost:9000/v1"
+            if phase == "baseline"
+            else "http://localhost:8000/v1",
             "--model": "stub-model",
             "--document-length": "10",
             "--num-documents": "2",

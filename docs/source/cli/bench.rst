@@ -159,11 +159,13 @@ General Options
    * - ``--workload TYPE``
      - Yes
      - Workload type: ``long-doc-qa``, ``multi-round-chat``,
-       ``long-doc-permutator``, ``kv-tier-pressure``,
+       ``long-doc-replay``, ``multi-round-qa``, ``long-doc-permutator``,
+       ``kv-tier-pressure``,
        ``prefix-suffix-tuner``, ``rag-qa-quality``, or ``random-prefill``.
    * - ``--tokens-per-gb-kvcache N``
      - \*
-     - Tokens per GB of KV cache. Required unless ``--lmcache-url`` is set.
+     - Tokens per GB of KV cache. Optional for ``long-doc-replay`` and
+       ``multi-round-qa``. Other workloads require this or ``--lmcache-url``.
        See :ref:`bench-tokens-per-gb` for how to find this value.
    * - ``--lmcache-url URL``
      - No
@@ -176,8 +178,9 @@ General Options
        ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
        :ref:`cli-authentication`.
    * - ``--model NAME``
-     - No
-     - Model name. Auto-detected from the engine if omitted.
+     - \*
+     - Required for ``multi-round-qa``. Other workloads detect the model
+       from the engine if omitted.
    * - ``--kv-cache-volume GB``
      - No
      - Target active KV cache volume in GB (default: 100).
@@ -313,6 +316,51 @@ semaphore-controlled concurrency.
        --ldqa-document-length 8000 \
        --ldqa-query-per-document 4 \
        --ldqa-shuffle-policy tile
+
+
+Document and conversation replay
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Select either replay with ``--workload``. Both support guided setup,
+``--export-config`` and ``--config``. Supply ``--engine-url`` when loading
+a saved configuration. The document and user counts determine the load,
+so neither workload requires a KV cache estimate or an LMCache server.
+Document replay detects the model automatically. Conversation replay
+requires ``--model``. Both run their own warmup and write workload-specific
+reports. Use ``--json-output`` for the document summary.
+
+To run the same long-document experiment as the multiprocess CI jobs:
+
+.. code-block:: bash
+
+   lmcache bench engine --workload long-doc-replay --engine-url http://localhost:8000/v1 \
+       --num-documents 4 --document-length 1024 --repeat-count 2 \
+       --repeat-mode tile --hit-miss-ratio 3:1 --json-output
+
+Five startup requests precede the warmup. The workload primes each document,
+then repeats the prompts in the requested order. It writes
+``warmup_round.csv`` and ``query_round.csv`` in the working directory.
+The final JSON line gives mean successful query TTFT and the elapsed time per
+prompt for each round, all in seconds. ``--trim-fraction`` trims both tails
+of the successful TTFT samples. The shared sender counts the first nonempty
+text or reasoning chunk. For an EOS-only stream with reported output tokens,
+it uses the first chunk arrival.
+
+To replay conversations for a fixed duration:
+
+.. code-block:: bash
+
+   lmcache bench engine --model MODEL --workload multi-round-qa \
+       --engine-url http://localhost:8000/v1 --num-users 2 --num-rounds 3 --qps 1 --time 60 \
+       --shared-system-prompt 64 --user-history-prompt 64 --answer-len 16
+
+Each user waits for its previous answer before sending the next turn.
+For compatibility, user turns always include the ``x-user-id`` header.
+The legacy scheduler checks every 100 ms and spaces new users by
+``(num_rounds - 1) / qps`` seconds. The observed rate can differ from
+``--qps``.
+``--sharegpt`` reads a prepared ``ShareGPT.json`` from the working directory.
+The per-turn measurements are written to ``summary.csv``.
 
 
 multi-round-chat
@@ -836,6 +884,8 @@ text and number prompts accept typed input with defaults shown in brackets.
        prefix-suffix-tuner    Two-pass tiered KV-cache demonstrator
        rag-qa-quality         Answer quality (F1) on real QA data
        random-prefill         Prefill-only requests fired simultaneously
+       long-doc-replay        Prime documents and replay queries
+       multi-round-qa         Replay synthetic or ShareGPT conversations
 
    LMCache Server
      Do you have a running LMCache server?

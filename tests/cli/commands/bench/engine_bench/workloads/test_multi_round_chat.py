@@ -365,11 +365,7 @@ class TestMultiRoundChatStep:
         assert abs(result - 0.1) < 1e-9
         assert w._global_index == 1
         # Wait for task
-        if w._pending_tasks:
-            # Standard
-            import asyncio
-
-            await asyncio.gather(*w._pending_tasks)
+        await w.step(6.0)
         assert sender.send_request.call_count == 1
 
     @pytest.mark.asyncio
@@ -412,13 +408,8 @@ class TestMultiRoundChatStep:
 
         # Dispatch one request at time 0
         await w.step(0.0)
-        assert len(w._pending_tasks) > 0
 
-        # Standard
-        import asyncio
-
-        # Let task finish
-        await asyncio.gather(*w._pending_tasks)
+        await w.step(6.0)
 
         # Now past duration with no pending → done
         result = await w.step(1.0)

@@ -5,9 +5,40 @@
 ## Overview
 
 `lmcache bench engine` runs sustained benchmarks against an OpenAI-compatible
-inference engine. It ships six workloads exercising different caching
-patterns; shared modules handle request sending, stats, and live progress
-while each workload controls its own scheduling.
+inference engine. Each workload defines its cache-reuse pattern. The shared
+runner schedules due requests, bounds concurrency, and drains outstanding
+streams. `RequestSender` owns TTFT measurement for chat and completions.
+
+The workloads `long-doc-replay` and `multi-round-qa` accept the
+standalone benchmarks' options and produce their historical report formats.
+For example, `lmcache bench engine --engine-url http://localhost:8000 --workload long-doc-replay --num-documents 2
+--repeat-count 2 --json-output` sends five engine warmup requests, primes
+two documents, then issues four measured queries. The priming and query rounds
+have separate stats collectors because CI consumes wall time for both rounds.
+
+### Choosing a workload
+
+Use `--workload long-doc-qa` to append different questions to a document and
+`--workload multi-round-chat` for round-robin sessions. These workloads use
+the engine's capacity-based configuration, interactive setup and reports.
+The replay workloads take explicit document or user counts. They need neither
+a KV capacity estimate nor an LMCache server URL, so the same invocation
+can measure a baseline server. Document replay repeats prompts and reports
+priming and query times separately. Conversation replay admits and retires
+users and can replay ShareGPT turns.
+
+All workloads use the same `--workload` selector, interactive setup and JSON
+configuration. Replay options are defined once in the interactive schema
+and registered as CLI options. After configuration resolution, replay runs
+its own warmup and reports through the shared request runner. Use
+`--json-output` for the document summary.
+
+Chat replay preserves the original 100 ms scheduling tick, admits users
+before retiring finished sessions, and sends `x-user-id` on every user turn.
+The gap between arrivals is `(num_rounds - 1) / qps`. The legacy periodic QPS
+estimate includes outstanding turns, even across reporting windows.
+
+### Configuring a capacity-based workload
 
 If `--engine-url`, `--workload`, or either `--tokens-per-gb-kvcache` /
 `--lmcache-url` is missing, the command drops into a guided **interactive
@@ -56,6 +87,7 @@ lmcache/cli/commands/bench/
     ├── config.py                  # EngineBenchConfig, auto-detection helpers
     ├── stats.py                   # RequestResult, StatsCollector, FinalStats
     ├── request_sender.py          # RequestSender (async streaming)
+    ├── runner.py                  # RequestRunner and monotonic scheduling loop
     ├── progress.py                # ProgressMonitor (live terminal display)
     ├── tokenizers.py              # TokenPool, single-token word pools
     ├── interactive/               # Guided TUI (schema, state, terminal)
@@ -67,6 +99,8 @@ lmcache/cli/commands/bench/
     └── workloads/
         ├── __init__.py            # create_workload() factory
         ├── base.py                # BaseWorkload (ABC + run loop), MetricSection
+        ├── document_replay.py         # Finite document phases and CI artifacts
+        ├── chat_replay.py             # Synthetic and ShareGPT session replay
         ├── long_doc_permutator.py
         ├── long_doc_qa.py
         ├── multi_round_chat.py
@@ -75,7 +109,7 @@ lmcache/cli/commands/bench/
         └── random_prefill.py
 ```
 
-All concrete workloads depend on `BaseWorkload`, `RequestSender`,
+The workloads selected by `--workload` depend on `BaseWorkload`, `RequestSender`,
 `StatsCollector`, and `ProgressMonitor` — never on each other.
 
 ---

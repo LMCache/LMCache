@@ -22,6 +22,7 @@ from lmcache.cli.commands.bench.engine_bench.config import (
     parse_args_to_config,
 )
 from lmcache.cli.commands.bench.engine_bench.interactive import run_interactive
+from lmcache.cli.commands.bench.engine_bench.interactive.schema import REPLAY_ITEMS
 from lmcache.cli.commands.bench.engine_bench.interactive.state import (
     CLI_CARRYOVER_ATTRS,
     InteractiveState,
@@ -62,6 +63,14 @@ _LDQA_MAX_OUTPUT_LENGTH_DEFAULT = 128
 # general missing-argument path gives --no-interactive, the TUI, and --config
 # replay consistent handling.
 _REQUIRED_WORKLOAD_ARGS: dict[str, tuple[tuple[str, str], ...]] = {
+    "multi-round-qa": (
+        ("model", "--model"),
+        *(
+            (item.key, "--" + item.key.replace("_", "-"))
+            for item in REPLAY_ITEMS["multi-round-qa"]
+            if item.required
+        ),
+    ),
     "rag-qa-quality": (("rag_dataset", "--rag-dataset"),),
 }
 
@@ -78,6 +87,23 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
         parser: The ``ArgumentParser`` for the engine bench subcommand.
     """
 
+    for workload, items in REPLAY_ITEMS.items():
+        group = parser.add_argument_group(f"{workload} workload options")
+        for item in items:
+            flag = "--" + item.key.replace("_", "-")
+            if item.input_type == "bool":
+                group.add_argument(flag, action="store_true", help=item.description)
+            else:
+                group.add_argument(
+                    flag,
+                    type={"text": str, "float": float, "int": int}[item.input_type],
+                    default=item.default,
+                    help=item.description,
+                )
+    parser.add_argument(
+        "--output", help="Document response log or conversation summary CSV."
+    )
+
     # --- Config file ---
     parser.add_argument(
         "--config",
@@ -89,6 +115,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
     # --- General args ---
     parser.add_argument(
         "--engine-url",
+        "--base-url",
         default=None,
         help=(
             "Inference engine URL (e.g., http://localhost:8000). "
@@ -118,6 +145,7 @@ def add_engine_arguments(parser: argparse.ArgumentParser) -> None:
             "prefix-suffix-tuner",
             "rag-qa-quality",
             "random-prefill",
+            *REPLAY_ITEMS,
         ],
         help="Workload type.",
     )
@@ -516,7 +544,8 @@ def _get_missing_args(args: argparse.Namespace) -> list[str]:
     if args.workload is None:
         missing.append("--workload")
     if (
-        args.tokens_per_gb_kvcache is None
+        args.workload not in REPLAY_ITEMS
+        and args.tokens_per_gb_kvcache is None
         and getattr(args, "lmcache_url", None) is None
     ):
         missing.append("--tokens-per-gb-kvcache or --lmcache-url")
@@ -551,7 +580,7 @@ def _resolve_args(args: argparse.Namespace) -> argparse.Namespace:
         missing = [
             flag
             for attr, flag in _REQUIRED_WORKLOAD_ARGS.get(resolved.workload, ())
-            if getattr(resolved, attr, None) is None
+            if getattr(resolved, attr, None) in (None, "")
         ]
         if missing:
             raise SystemExit(
@@ -605,7 +634,8 @@ def _export_config(
     state.set("model", config.model)
     state.set("workload", config.workload)
     state.set("kv_cache_volume", config.kv_cache_volume_gb)
-    state.set("tokens_per_gb_kvcache", config.tokens_per_gb_kvcache)
+    if config.tokens_per_gb_kvcache is not None:
+        state.set("tokens_per_gb_kvcache", config.tokens_per_gb_kvcache)
     state.set("ignore_eos", config.ignore_eos)
     state.set("no_warmup", config.warmup_policy is WarmupPolicy.SKIP)
 
@@ -750,18 +780,41 @@ def run_engine_bench(command: "BaseCommand", args: argparse.Namespace) -> None:
     # 0. Resolve args (config file / interactive / pass-through)
     args = _resolve_args(args)
 
+    if args.workload in REPLAY_ITEMS:
+        for flag in ("no_warmup", "json", "quiet", "no_csv", "ignore_eos"):
+            if getattr(args, flag, False):
+                raise SystemExit(
+                    f"--{flag.replace('_', '-')} cannot be used with {args.workload}"
+                )
+
     # 1. Parse config
     config = parse_args_to_config(args)
 
     # 1a. A max output length can only be set for workloads that have a
     # max-output-length parameter; reject it for any other workload.
-    if args.ldqa_max_output_length != _LDQA_MAX_OUTPUT_LENGTH_DEFAULT:
+    if args.ldqa_max_output_length not in (None, _LDQA_MAX_OUTPUT_LENGTH_DEFAULT):
         validate_max_output_length_supported(config.workload)
 
     # 1b. --export-config: save resolved config and exit
     export_path = getattr(args, "export_config", None)
     if export_path:
         _export_config(config, args, export_path)
+        return
+
+    # Finite replays own their warmup, scheduling and legacy reports.
+    if config.workload in REPLAY_ITEMS:
+        # First Party
+        from lmcache.cli.commands.bench.engine_bench.workloads import (
+            chat_replay,
+            document_replay,
+        )
+
+        args.model = config.model
+        runners = {
+            "long-doc-replay": document_replay.run,
+            "multi-round-qa": chat_replay.run,
+        }
+        runners[config.workload](args)
         return
 
     logger.info(

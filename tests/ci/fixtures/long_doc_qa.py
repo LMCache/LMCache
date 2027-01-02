@@ -13,7 +13,10 @@ import sys
 def main() -> None:
     """Write phase-specific benchmark outputs using the real CLI contract."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, choices=(8000, 9000), required=True)
+    baseline = "http://localhost:9000/v1"
+    parser.add_argument(
+        "--engine-url", choices=("http://localhost:8000/v1", baseline), required=True
+    )
     parser.add_argument("--model", required=True)
     for option in (
         "--document-length",
@@ -31,7 +34,7 @@ def main() -> None:
     parser.add_argument("--json-output", action="store_true", required=True)
     args = parser.parse_args()
 
-    phase = "baseline" if args.port == 9000 else "lmcache"
+    phase = "baseline" if args.engine_url == baseline else "lmcache"
     prompt_id_offset = 100 if phase == "baseline" else 200
     query_ttft = 1.0 if phase == "baseline" else float(os.environ["STUB_QUERY_TTFT"])
     query_round_time = (
