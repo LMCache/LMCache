@@ -25,7 +25,7 @@ Sample layout: see ``EventType.MP_TRANSFER_PHASE_SAMPLES``.
 from __future__ import annotations
 
 # Standard
-from typing import Any, Sequence
+from typing import Any
 
 # Third Party
 from opentelemetry import metrics
@@ -41,6 +41,13 @@ from lmcache.v1.mp_observability.event_bus import EventCallback, EventSubscriber
 _DIRECTION_NAMES = {
     int(member): name.lower() for name, member in TransferDirection.__members__.items()
 }
+
+_PHASE_KERNEL = int(TransferPhase.KERNEL)
+_PHASE_STAGING = int(TransferPhase.STAGING)
+_KERNEL_PHASE_NAME = TransferPhase.KERNEL.name.lower()
+_STAGING_PHASE_NAME = TransferPhase.STAGING.name.lower()
+_ATTR_CACHE_MAXSIZE = 256
+_UNSET = object()
 
 
 def _direction_name(direction: Any) -> str:
@@ -89,6 +96,12 @@ class TransferPhaseMetricsSubscriber(EventSubscriber):
             ),
             unit="s",
         )
+        # Bounded cache mapping (device_index, direction) ->
+        # (staging_attrs, kernel_phase_attrs, staging_phase_attrs).
+        self._attr_cache: dict[
+            tuple[Any, Any],
+            tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+        ] = {}
 
     # -- EventSubscriber interface -----------------------------------------
 
@@ -100,12 +113,7 @@ class TransferPhaseMetricsSubscriber(EventSubscriber):
     # -- Recording ----------------------------------------------------------
 
     def _on_samples(self, event: Event) -> None:
-        samples = event.metadata.get("samples", ())
-        for sample in samples:
-            self._record_sample(sample)
-
-    def _record_sample(self, sample: Sequence[Any]) -> None:
-        """Record one sample; see ``EventType.MP_TRANSFER_PHASE_SAMPLES``.
+        """Record a batch of executor timing samples.
 
         Only the first five fields (phase, direction, device_index,
         elapsed_ms, nbytes) feed metrics; the session and wall-clock fields
@@ -114,28 +122,187 @@ class TransferPhaseMetricsSubscriber(EventSubscriber):
         dropped silently so a version-skewed native module cannot break the
         drain thread.
         """
-        if len(sample) != 8:
+        samples = event.metadata.get("samples", ())
+        if not samples:
             return
-        phase, direction, device_index, elapsed_ms, nbytes = sample[:5]
-        if not isinstance(elapsed_ms, (int, float)) or not isinstance(
-            nbytes, (int, float)
-        ):
-            return
-        if elapsed_ms <= 0 or nbytes <= 0:
-            return
-        if phase not in (TransferPhase.KERNEL, TransferPhase.STAGING):
-            return
-        attrs: dict[str, Any] = {
-            "device_index": str(device_index),
-            "direction": _direction_name(direction),
-        }
-        elapsed_s = elapsed_ms / 1e3
-        if phase == TransferPhase.STAGING:
-            self._staging_hist.record(nbytes / elapsed_s / 1e9, attributes=attrs)
 
-        phase_attrs: dict[str, Any] = {
-            **attrs,
-            "phase": TransferPhase(phase).name.lower(),
-        }
-        self._bytes_counter.add(int(nbytes), attributes=phase_attrs)
-        self._elapsed_counter.add(elapsed_s, attributes=phase_attrs)
+        staging_record = self._staging_hist.record
+        attr_cache = self._attr_cache
+        last_cache_key: Any = _UNSET
+        last_attrs: tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None = None
+        last_hashable = True
+
+        first_key: Any = None
+        first_attrs_entry: (
+            tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None
+        ) = None
+        first_is_staging = False
+        first_bytes = 0
+        first_elapsed = 0.0
+        batch_totals: dict[Any, list[Any]] | None = None
+
+        for sample in samples:
+            try:
+                (
+                    phase,
+                    direction,
+                    device_index,
+                    elapsed_ms,
+                    nbytes,
+                    _,
+                    _,
+                    _,
+                ) = sample
+            except (TypeError, ValueError):
+                continue
+            if not (
+                (
+                    type(elapsed_ms) is float
+                    or type(elapsed_ms) is int
+                    or isinstance(elapsed_ms, (int, float))
+                )
+                and (
+                    type(nbytes) is int
+                    or type(nbytes) is float
+                    or isinstance(nbytes, (int, float))
+                )
+            ):
+                continue
+            if elapsed_ms <= 0 or nbytes <= 0:
+                continue
+            if phase == _PHASE_STAGING:
+                is_staging = True
+            elif phase == _PHASE_KERNEL:
+                is_staging = False
+            else:
+                continue
+
+            cache_key = (device_index, direction)
+            if cache_key != last_cache_key:
+                hashable = True
+                try:
+                    attrs_entry = attr_cache.get(cache_key)
+                except TypeError:
+                    hashable = False
+                    attrs_entry = None
+                if attrs_entry is None:
+                    dev_str = str(device_index)
+                    dir_str = _direction_name(direction)
+                    staging_attrs: dict[str, Any] = {
+                        "device_index": dev_str,
+                        "direction": dir_str,
+                    }
+                    kernel_attrs: dict[str, Any] = {
+                        "device_index": dev_str,
+                        "direction": dir_str,
+                        "phase": _KERNEL_PHASE_NAME,
+                    }
+                    staging_phase_attrs: dict[str, Any] = {
+                        "device_index": dev_str,
+                        "direction": dir_str,
+                        "phase": _STAGING_PHASE_NAME,
+                    }
+                    attrs_entry = (
+                        staging_attrs,
+                        kernel_attrs,
+                        staging_phase_attrs,
+                    )
+                    if hashable:
+                        if len(attr_cache) >= _ATTR_CACHE_MAXSIZE:
+                            attr_cache.clear()
+                        attr_cache[cache_key] = attrs_entry
+                last_cache_key = cache_key
+                last_attrs = attrs_entry
+                last_hashable = hashable
+            else:
+                attrs_entry = last_attrs
+                hashable = last_hashable
+
+            if attrs_entry is None:
+                continue
+            staging_attrs, kernel_attrs, staging_phase_attrs = attrs_entry
+            if is_staging:
+                elapsed_s = elapsed_ms / 1e3
+                staging_record(nbytes / elapsed_s / 1e9, staging_attrs)
+
+            nbytes_int = int(nbytes)
+            agg_key = (
+                cache_key
+                if hashable
+                else (
+                    staging_attrs["device_index"],
+                    staging_attrs["direction"],
+                )
+            )
+            if batch_totals is None:
+                if first_attrs_entry is None:
+                    first_key = agg_key
+                    first_attrs_entry = attrs_entry
+                    first_is_staging = is_staging
+                    first_bytes = nbytes_int
+                    first_elapsed = elapsed_ms
+                    continue
+                f_staging, f_kernel, f_staging_phase = first_attrs_entry
+                batch_totals = {
+                    first_key: [
+                        f_kernel,
+                        f_staging_phase,
+                        0 if first_is_staging else first_bytes,
+                        0.0 if first_is_staging else first_elapsed,
+                        first_bytes if first_is_staging else 0,
+                        first_elapsed if first_is_staging else 0.0,
+                    ]
+                }
+
+            totals = batch_totals.get(agg_key)
+            if totals is None:
+                if is_staging:
+                    batch_totals[agg_key] = [
+                        kernel_attrs,
+                        staging_phase_attrs,
+                        0,
+                        0.0,
+                        nbytes_int,
+                        elapsed_ms,
+                    ]
+                else:
+                    batch_totals[agg_key] = [
+                        kernel_attrs,
+                        staging_phase_attrs,
+                        nbytes_int,
+                        elapsed_ms,
+                        0,
+                        0.0,
+                    ]
+            elif is_staging:
+                totals[4] += nbytes_int
+                totals[5] += elapsed_ms
+            else:
+                totals[2] += nbytes_int
+                totals[3] += elapsed_ms
+
+        bytes_add = self._bytes_counter.add
+        elapsed_add = self._elapsed_counter.add
+        if batch_totals is None:
+            if first_attrs_entry is not None:
+                phase_attrs = (
+                    first_attrs_entry[2] if first_is_staging else first_attrs_entry[1]
+                )
+                bytes_add(first_bytes, phase_attrs)
+                elapsed_add(first_elapsed / 1e3, phase_attrs)
+            return
+
+        for (
+            kernel_attrs,
+            staging_phase_attrs,
+            kernel_bytes,
+            kernel_elapsed_ms,
+            staging_bytes,
+            staging_elapsed_ms,
+        ) in batch_totals.values():
+            if kernel_bytes:
+                bytes_add(kernel_bytes, kernel_attrs)
+                elapsed_add(kernel_elapsed_ms / 1e3, kernel_attrs)
+            if staging_bytes:
+                bytes_add(staging_bytes, staging_phase_attrs)
+                elapsed_add(staging_elapsed_ms / 1e3, staging_phase_attrs)
