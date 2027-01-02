@@ -1322,3 +1322,120 @@ def test_cb_retrieve_failed_release_enqueue_still_releases_the_read_keys():
     assert scatter_ran is False
     assert Counter(storage.released) == Counter(locked)
     assert storage.outstanding() == 0
+
+
+class _PrefixAndSparseStorageManager(_LockCountingStorageManager):
+    """Fake storage manager that returns a fixed leading prefix hit count
+    for prefix prefetches and full hits for sparse prefetches."""
+
+    def __init__(self, prefix_chunks: int) -> None:
+        super().__init__()
+        self._prefix_chunks = prefix_chunks
+
+    def submit_prefetch_task(self, spec, external_request_id=None):
+        handle = super().submit_prefetch_task(spec, external_request_id)
+        handle.fetching_policy = spec.fetching_policy
+        return handle
+
+    def query_prefetch_status(self, handle):
+        # First Party
+        from lmcache.lmcache_native import Bitmap
+        from lmcache.v1.distributed.api import PrefetchResult
+
+        if handle.fetching_policy == "prefix":
+            rows = [
+                Bitmap(len(row.keys), min(self._prefix_chunks, len(row.keys)))
+                for row in handle.key_groups
+            ]
+            return PrefetchResult(
+                hit_cells=rows,
+                l1_hit_cells=rows,
+                l2_hit_cells=[Bitmap(len(row.keys)) for row in handle.key_groups],
+            )
+        return super().query_prefetch_status(handle)
+
+
+@pytest.mark.parametrize(
+    ("query_tokens", "expected_ranges", "expected_probes"),
+    [
+        # B occurs at [3, 7) (crosses prefix bound 4) and [4, 8).
+        ([1, 2, 3, 4, 4, 4, 4, 4], [(0, 4, 4, 8, b"hash-b")], 2),
+        # Repeated suffix copies: [4, 8) and [8, 12) both survive.
+        (
+            [1, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+            [(0, 4, 4, 8, b"hash-b"), (0, 4, 8, 12, b"hash-b")],
+            2,
+        ),
+        # Crossing match [3, 7) with no full chunk outside the prefix: skip retry.
+        ([1, 2, 3, 4, 4, 4, 4], [], 1),
+        # Match ending at bound 4 ([0, 4)) with copy starting at bound 4 ([4, 8)).
+        ([1, 2, 3, 4, 1, 2, 3, 4], [(0, 4, 4, 8, b"hash-a")], 1),
+    ],
+    ids=[
+        "single-copy-outside",
+        "two-copies-outside",
+        "crossing-only",
+        "copy-at-boundary",
+    ],
+)
+def test_cb_unified_lookup_crossing_match_does_not_hide_suffix_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    query_tokens: list[int],
+    expected_ranges: list[tuple[int, int, int, int, bytes]],
+    expected_probes: int,
+) -> None:
+    """A local match crossing the resolved prefix boundary must not suppress
+    a reusable copy of the same chunk lying fully outside the prefix."""
+    # First Party
+    from lmcache.v1.common.custom_types import CBMatchResult, IPCCacheServerKey
+    from lmcache.v1.common.token_hasher import TokenHasher
+
+    chunk_size = 4
+    storage = _PrefixAndSparseStorageManager(prefix_chunks=1)
+    ctx = _unretrieved_ctx(storage)
+    ctx.default_chunk_size = chunk_size
+    ctx.default_token_hasher = TokenHasher(chunk_size, "blake3")
+    ctx.layout_desc_registry.register(
+        "m",
+        1,
+        MemoryLayoutDesc([], []),
+        chunk_size,
+        "blake3",
+        shard_replication_desc=ShardReplicationDesc(group_tp_replicas=(1,)),
+    )
+    blend = _unretrieved_blend(ctx)
+
+    a = [1, 2, 3, 4]
+    b = [4, 4, 4, 4]
+    assert blend._token_range_matcher.on_new_token_hashes(a, [b"hash-a"]) == 1
+    assert blend._token_range_matcher.on_new_token_hashes(b, [b"hash-b"]) == 1
+
+    probes = 0
+    orig_match = blend._token_range_matcher.match_sub_sequence
+
+    def _counting_match(tokens: list[int]) -> list[CBMatchResult]:
+        nonlocal probes
+        probes += 1
+        return orig_match(tokens)
+
+    monkeypatch.setattr(
+        blend._token_range_matcher, "match_sub_sequence", _counting_match
+    )
+
+    key = IPCCacheServerKey(
+        model_name="m",
+        world_size=1,
+        worker_id=None,
+        token_bytes=pack_token_ids(query_tokens),
+        start=0,
+        end=len(query_tokens),
+        request_id="req-prefix-crossing",
+    )
+    result = blend.cb_unified_lookup(key, tp_size=1)
+    assert result is not None
+    assert probes == expected_probes
+    assert result.prefix_coverage_tokens == chunk_size
+    assert [
+        (m.old_st, m.old_ed, m.cur_st, m.cur_ed, m.hash)
+        for m in result.non_prefix_segments
+    ] == expected_ranges

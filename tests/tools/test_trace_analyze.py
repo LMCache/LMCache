@@ -223,6 +223,43 @@ class TestBlendReplay:
         assert res.per_request_prefix_hit_tokens == [0, 4]
         assert res.per_request_non_prefix_hit_tokens == [0, 4]
 
+    @pytest.mark.parametrize(
+        ("query_tokens", "expected_prefix", "expected_non_prefix"),
+        [
+            # B occurs at [3, 7) (crosses prefix bound 4) and [4, 8).
+            ([1, 2, 3, 4, 4, 4, 4, 4], 4, 4),
+            # Repeated suffix copies: [4, 8) and [8, 12) both survive.
+            ([1, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4], 4, 8),
+            # Crossing match [3, 7) with no full chunk outside the prefix.
+            ([1, 2, 3, 4, 4, 4, 4], 4, 0),
+            # Match ending at bound 4 ([0, 4)) with copy starting at bound 4 ([4, 8)).
+            ([1, 2, 3, 4, 1, 2, 3, 4], 4, 4),
+        ],
+        ids=[
+            "single-copy-outside",
+            "two-copies-outside",
+            "crossing-only",
+            "copy-at-boundary",
+        ],
+    )
+    def test_crossing_match_does_not_hide_copy_outside_prefix(
+        self,
+        query_tokens: list[int],
+        expected_prefix: int,
+        expected_non_prefix: int,
+    ) -> None:
+        a = [1, 2, 3, 4]
+        b = [4, 4, 4, 4]
+        records = [
+            _record(0, a, "0"),
+            _record(1, b, "1"),
+            _record(2, query_tokens, "2"),
+        ]
+        (res,) = analyze(records, [4], [16])
+
+        assert res.per_request_prefix_hit_tokens == [0, 0, expected_prefix]
+        assert res.per_request_non_prefix_hit_tokens == [0, 0, expected_non_prefix]
+
     def test_evicted_chunks_no_longer_match(self) -> None:
         filler = _record(2, list(range(300, 312)))  # evicts all stored chunks
         shifted = _record(3, self.SHIFTED.input_ids)

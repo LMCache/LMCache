@@ -125,13 +125,30 @@ class LookupMixin:
 
         def _drain_fingerprints_sync(self) -> None: ...
 
-    def _match_fingerprints(self, key: IPCCacheServerKey) -> list[CBMatchResult]:
+    def _match_fingerprints(
+        self, key: IPCCacheServerKey, start_offset: int = 0
+    ) -> list[CBMatchResult]:
         """Drain pending registrations, then return raw fingerprint matches
-        (any order, possibly overlapping)."""
+        (any order, possibly overlapping).
+
+        When ``start_offset > 0``, probe only the suffix starting at
+        ``start_offset`` and shift each match's ``cur_st``/``cur_ed`` back
+        to request coordinates.
+        """
         self._drain_fingerprints_sync()
-        return self._token_range_matcher.match_sub_sequence(
-            unpack_token_ids(key.token_bytes)
-        )
+        tokens = unpack_token_ids(key.token_bytes)
+        if start_offset <= 0:
+            return self._token_range_matcher.match_sub_sequence(tokens)
+        return [
+            CBMatchResult(
+                old_st=m.old_st,
+                old_ed=m.old_ed,
+                cur_st=m.cur_st + start_offset,
+                cur_ed=m.cur_ed + start_offset,
+                hash=m.hash,
+            )
+            for m in self._token_range_matcher.match_sub_sequence(tokens[start_offset:])
+        ]
 
     @staticmethod
     def _non_overlapping_after_prefix(
@@ -654,6 +671,14 @@ class LookupMixin:
                     return None  # coordinator still in flight (bounded by deadline)
             else:
                 candidates = job.matches
+                # A local match crossing prefix_tokens can suppress a later
+                # copy of the same chunk via per-chunk next_free before the
+                # prefix filter drops it; retry on the suffix past the bound
+                # when at least one full chunk remains.
+                if 0 < prefix_tokens <= job.num_tokens - chunk_size and any(
+                    m.cur_st < prefix_tokens < m.cur_ed for m in candidates
+                ):
+                    candidates = self._match_fingerprints(key, prefix_tokens)
             # Under SEGMENTED_PREFIX, a same-position match the prefix leg
             # already retained rides the segmented tail -- drop it so it is
             # not scattered twice. A same-position match the tail does NOT

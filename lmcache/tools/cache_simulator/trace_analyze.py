@@ -441,8 +441,8 @@ def replay(
     """Replay a trace through one LRU cache plus the CacheBlend matcher.
 
     For each request, in order: the leading run of cached chunk hashes is
-    the prefix hit; the matcher is probed with the full prompt and its
-    matches are reconciled with :func:`select_non_prefix_segments`; the
+    the prefix hit; the matcher is probed on the suffix beyond the prefix
+    and its matches are reconciled with :func:`select_non_prefix_segments`; the
     request's chunks are then inserted in the LRU (prefix hits are touched,
     not re-inserted), and every chunk the LRU evicts is removed from the
     matcher. The request's retained suffix is registered after all insertions
@@ -479,12 +479,30 @@ def replay(
 
         non_prefix_tokens = 0
         if matcher is not None and chunk_hashes:
-            segments = select_non_prefix_segments(
-                matcher.match_sub_sequence(record.input_ids), prefix_tokens
-            )
-            # Segments are non-overlapping, so their lengths sum to the
-            # token coverage.
-            non_prefix_tokens = sum(s.cur_ed - s.cur_st for s in segments)
+            if prefix_tokens <= len(record.input_ids) - chunk_size:
+                # Probe only past the prefix so a match crossing prefix_tokens
+                # cannot suppress a fully-outside copy via per-chunk next_free.
+                suffix = (
+                    record.input_ids[prefix_tokens:]
+                    if prefix_tokens
+                    else record.input_ids
+                )
+                matches = matcher.match_sub_sequence(suffix)
+                if prefix_tokens:
+                    matches = [
+                        CBMatchResult(
+                            old_st=m.old_st,
+                            old_ed=m.old_ed,
+                            cur_st=m.cur_st + prefix_tokens,
+                            cur_ed=m.cur_ed + prefix_tokens,
+                            hash=m.hash,
+                        )
+                        for m in matches
+                    ]
+                segments = select_non_prefix_segments(matches, prefix_tokens)
+                # Segments are non-overlapping, so their lengths sum to the
+                # token coverage.
+                non_prefix_tokens = sum(s.cur_ed - s.cur_st for s in segments)
 
             for i, h in enumerate(chunk_hashes):
                 if i < hit_prefix:
