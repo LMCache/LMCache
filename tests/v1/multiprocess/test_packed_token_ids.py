@@ -57,6 +57,35 @@ class TestTokenCodec:
         assert pack_token_ids(tokens) == pack_token_ids([10, 20, 30, 40, 50])
         assert pack_token_ids(tokens, 1, 4) == pack_token_ids([20, 30, 40])
 
+    def test_native_int32_max_boundary_and_slice_use_buffer(self) -> None:
+        class BufferTokens(array):
+            def __getitem__(self, index: SupportsIndex | slice) -> Never:
+                raise AssertionError("Expected to read the native token buffer")
+
+        tokens = BufferTokens("i", [-1, 0, 258, 2**31 - 1])
+        assert pack_token_ids(tokens, 1, 4) == struct.pack(">3I", 0, 258, 2**31 - 1)
+        assert pack_token_ids(tokens, -1, None) == struct.pack(">I", 2**31 - 1)
+        assert pack_token_ids(tokens, 2, 2) == b""
+        assert pack_token_ids(array("i", [-1]), 1, 1) == b""
+
+    @pytest.mark.parametrize(
+        ("tokens", "start", "end"),
+        [
+            ([-1], 0, None),
+            ([-100], 0, None),
+            ([-(2**31)], 0, None),
+            ([0, -1, 10], 0, 2),
+            ([-1, 5], 0, -1),
+        ],
+    )
+    def test_native_int32_rejects_negative_tokens(
+        self, tokens: list[int], start: int, end: int | None
+    ) -> None:
+        """Signed int32 buffers must reject negative ids in the selected slice
+        rather than silently wrapping them into large uint32 values."""
+        with pytest.raises(OverflowError):
+            pack_token_ids(array("i", tokens), start, end)
+
     def test_native_int64_slice_uses_the_token_buffer(self) -> None:
         class BufferTokens(array):
             def __getitem__(self, index: SupportsIndex | slice) -> Never:
@@ -70,6 +99,10 @@ class TestTokenCodec:
     def test_native_int64_rejects_out_of_range_tokens(self, token_id: int) -> None:
         with pytest.raises(OverflowError):
             pack_token_ids(array("q", [token_id]))
+
+    def test_list_rejects_negative_token(self) -> None:
+        with pytest.raises(OverflowError):
+            pack_token_ids([-1])
 
     def test_ragged_buffer_rejected(self) -> None:
         with pytest.raises(ValueError, match="not a multiple"):
