@@ -23,14 +23,11 @@ from dataclasses import dataclass, field
 import threading
 
 # Third Party
+from numba import njit
 import numpy as np
 
 # First Party
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.common.token_hasher import (
-    chunk_hash_windows_numba,
-    rolling_hash_windows_numba,
-)
 from lmcache.v1.mp_coordinator.api import BlendMatch, BlendNamespace
 
 logger = init_logger(__name__)
@@ -46,6 +43,69 @@ POLY_BASE = np.uint64(0x9E3779B97F4A7C15)
 # this costs ~16 bytes per indexed chunk.
 _TABLE_GROWTH = 16
 _MIN_TABLE_SIZE = 1 << 10
+
+
+@njit(cache=True)
+def _fingerprint_chunk_numba(tokens: np.ndarray, base: np.uint64) -> np.uint64:
+    """Compute the 64-bit polynomial fingerprint of one chunk directly in its
+    native integer dtype without allocating a uint64 copy or output array."""
+    n = tokens.shape[0]
+    h = np.uint64(0)
+    for i in range(n):
+        h = h * base + np.uint64(tokens[i])
+    return h
+
+
+@njit(cache=True)
+def _rolling_hash_numba(
+    tokens: np.ndarray, chunk_size: int, base: np.uint64
+) -> np.ndarray:
+    """Compute rolling 64-bit polynomial hashes over all ``chunk_size``-token
+    windows directly in the input array's native integer dtype."""
+    n = tokens.shape[0]
+    out = np.empty(n - chunk_size + 1, dtype=np.uint64)
+
+    power = np.uint64(1)
+    for _ in range(chunk_size - 1):
+        power = power * base
+
+    h = np.uint64(0)
+    for i in range(chunk_size):
+        h = h * base + np.uint64(tokens[i])
+    out[0] = h
+
+    j = 1
+    for i in range(chunk_size, n):
+        h = (h - np.uint64(tokens[i - chunk_size]) * power) * base + np.uint64(
+            tokens[i]
+        )
+        out[j] = h
+        j += 1
+
+    return out
+
+
+@njit(cache=True)
+def _tokens_equal_numba(
+    query: np.ndarray, offset: int, ref: np.ndarray, length: int
+) -> bool:
+    """Element-wise equality check without slice or boolean-array allocation."""
+    for i in range(length):
+        if query[offset + i] != ref[i]:
+            return False
+    return True
+
+
+def _as_contiguous_int_array(tokens: np.ndarray) -> np.ndarray:
+    """Return a C-contiguous 1D integer array without widening native integer
+    dtypes to ``uint64``."""
+    if (
+        isinstance(tokens, np.ndarray)
+        and tokens.ndim == 1
+        and tokens.dtype.kind in ("i", "u")
+    ):
+        return tokens if tokens.flags.c_contiguous else np.ascontiguousarray(tokens)
+    return np.ascontiguousarray(tokens, dtype=np.uint64)
 
 
 @dataclass(frozen=True)
@@ -128,6 +188,7 @@ class BlendIndex:
         # simply admits both to the dict lookup instead of hiding one.
         self._slots = np.zeros(_MIN_TABLE_SIZE, dtype=np.uint8)
         self._mask = np.uint64(_MIN_TABLE_SIZE - 1)
+        self._slot_mask = _MIN_TABLE_SIZE - 1
         # Bits currently set; a removal leaves its bit behind (a stale bit
         # only costs a dict miss), so rebuild once they outgrow the entries.
         self._bits_set = 0
@@ -135,6 +196,7 @@ class BlendIndex:
         # a metrics scrape reads them, and walking the table under the lock
         # would stall ingest and lookups for time growing with the index.
         self._num_chunks = 0
+        self._num_claims = 0
         self._claims_by_namespace: dict[BlendNamespace, int] = {}
 
     def add(
@@ -172,7 +234,7 @@ class BlendIndex:
             if entry is None:
                 entry = _FingerprintEntry(token_ids=token_ids)
                 self._fingerprint_table[poly] = entry
-                slot = poly & int(self._mask)
+                slot = poly & self._slot_mask
                 if not self._slots[slot]:
                     self._slots[slot] = 1
                     self._bits_set += 1
@@ -275,41 +337,71 @@ class BlendIndex:
         Returns:
             Matches in ascending ``cur_st`` order, at most one per chunk.
         """
-        query = np.asarray(tokens, dtype=np.uint64)
-        if query.shape[0] < self._chunk_size:
-            return []
-        rolling = rolling_hash_windows_numba(query, self._chunk_size, POLY_BASE)
-        probe = rolling[:: self._probe_stride]
+        with self._lock:
+            if (
+                not self._fingerprint_table
+                or namespace not in self._claims_by_namespace
+            ):
+                return []
+
+        arr = _as_contiguous_int_array(tokens)
         window = self._chunk_size
+        if arr.shape[0] < window:
+            return []
+
+        stride = self._probe_stride
+        rolling = _rolling_hash_numba(arr, window, POLY_BASE)
+        probe = rolling if stride == 1 else rolling[::stride]
         matches: list[BlendMatch] = []
         seen: set[bytes] = set()
+
         with self._lock:
-            # One gather through the occupancy filter, then exact dict
+            if (
+                not self._fingerprint_table
+                or namespace not in self._claims_by_namespace
+            ):
+                return []
+            # One vectorized gather through the occupancy filter, then exact dict
             # resolution on the survivors. A shared bucket admits both
             # fingerprints, so recall stays complete.
-            occupied = self._slots[probe & self._mask]
-            for position in np.nonzero(occupied)[0].tolist():
-                entry = self._fingerprint_table.get(int(probe[position]))
+            hit_positions = np.nonzero(self._slots[probe & self._mask])[0]
+            if hit_positions.size == 0:
+                return []
+            fingerprint_table = self._fingerprint_table
+            arr_dtype = arr.dtype
+            for hit_idx, poly in enumerate(probe[hit_positions].tolist()):
+                entry = fingerprint_table.get(poly)
                 if entry is None:
                     continue  # bucket shared with another fingerprint
+                matched_chunk: bytes | None = None
+                matched_offset = 0
                 for chunk_hash, occupant in entry.occupants.items():
                     if chunk_hash in seen or namespace not in occupant.namespaces:
                         continue
-                    # Verifying only here spares foreign content the comparison.
-                    cur_st = position * self._probe_stride
-                    if not np.array_equal(
-                        query[cur_st : cur_st + window], entry.token_ids
-                    ):
-                        break  # fingerprint collision: content differs
-                    seen.add(chunk_hash)
-                    matches.append(
-                        BlendMatch(
-                            chunk_hash=chunk_hash,
-                            old_st=occupant.token_offset,
-                            cur_st=cur_st,
-                        )
+                    matched_chunk = chunk_hash
+                    matched_offset = occupant.token_offset
+                    break
+                if matched_chunk is None:
+                    continue
+                # Verifying only here spares foreign content the comparison.
+                cur_st = int(hit_positions[hit_idx]) * stride
+                if (
+                    arr_dtype == entry.token_ids.dtype
+                    and entry.token_ids.ndim == 1
+                    and entry.token_ids.dtype.kind in ("i", "u")
+                ):
+                    if not _tokens_equal_numba(arr, cur_st, entry.token_ids, window):
+                        continue  # fingerprint collision: content differs
+                elif not np.array_equal(arr[cur_st : cur_st + window], entry.token_ids):
+                    continue
+                seen.add(matched_chunk)
+                matches.append(
+                    BlendMatch(
+                        chunk_hash=matched_chunk,
+                        old_st=matched_offset,
+                        cur_st=cur_st,
                     )
-                    break  # occupants are content-identical; one suffices
+                )
         return matches
 
     def stats(self) -> BlendIndexStats:
@@ -327,7 +419,7 @@ class BlendIndex:
             return BlendIndexStats(
                 num_contents=len(self._fingerprint_table),
                 num_chunks=self._num_chunks,
-                num_claims=sum(self._claims_by_namespace.values()),
+                num_claims=self._num_claims,
                 num_namespaces=len(self._claims_by_namespace),
                 table_size=int(self._slots.shape[0]),
             )
@@ -336,13 +428,14 @@ class BlendIndex:
 
     def _fingerprint(self, token_ids: np.ndarray) -> int:
         """Return the 64-bit polynomial fingerprint of one chunk's content."""
-        window = np.asarray(token_ids, dtype=np.uint64)
-        return int(chunk_hash_windows_numba(window, self._chunk_size, POLY_BASE)[0])
+        arr = _as_contiguous_int_array(token_ids)
+        return int(_fingerprint_chunk_numba(arr, POLY_BASE))
 
     def _count_claim(self, namespace: BlendNamespace, delta: int) -> None:
         """Adjust ``namespace``'s claim count, forgetting it at zero so
         ``num_namespaces`` counts only namespaces still holding content.
         Call with the lock held."""
+        self._num_claims += delta
         count = self._claims_by_namespace.get(namespace, 0) + delta
         if count:
             self._claims_by_namespace[namespace] = count
@@ -357,6 +450,7 @@ class BlendIndex:
             size <<= 1
         self._slots = np.zeros(size, dtype=np.uint8)
         self._mask = np.uint64(size - 1)
+        self._slot_mask = size - 1
         if self._fingerprint_table:
             polys = np.fromiter(
                 self._fingerprint_table.keys(),
