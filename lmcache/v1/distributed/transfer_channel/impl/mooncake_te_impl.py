@@ -454,8 +454,12 @@ class MooncakeTeTransferChannelServer(TransferChannelServer):
         self._running = True
         self._socket = self._ctx.zmq_context.socket(zmq.REP)
         self._socket.setsockopt(zmq.LINGER, 0)
-        host, port = _parse_url(listen_url)
-        self._socket.bind(f"tcp://{host}:{port}")
+        try:
+            host, port = _parse_url(listen_url)
+            self._socket.bind(f"tcp://{host}:{port}")
+        except Exception:
+            self._socket.close(linger=0)
+            raise
 
         self._thread = threading.Thread(
             target=self._serve_loop, name="tc-mooncake_te-server", daemon=True
@@ -573,7 +577,11 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         self._mooncake_te_port = self._mooncake_te_engine.get_rpc_port()
         # Register the whole L1 buffer once (CPU/DRAM, fixed mooncake_te dev_id=0).
         ptr, size = l1_memory_desc.ptr, l1_memory_desc.size
-        self._mooncake_te_engine.register_memory(ptr, size)
+        ret = self._mooncake_te_engine.register_memory(ptr, size)
+        if ret != 0:
+            raise RuntimeError(
+                f"Failed to register mooncake_te L1 memory buffer, ret={ret}"
+            )
 
         # Build + prep a page-granular local xfer dlist over the whole buffer.
         self.zmq_context = zmq.Context.instance()
@@ -584,12 +592,17 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         self._lock = threading.Lock()
 
         # Exactly one server per context, bound eagerly at construction.
-        self._server = MooncakeTeTransferChannelServer(
-            listen_url=listen_url,
-            advertise_url=advertise_url,
-            l1_memory_desc=l1_memory_desc,
-            context=self,
-        )
+        try:
+            self._server = MooncakeTeTransferChannelServer(
+                listen_url=listen_url,
+                advertise_url=advertise_url,
+                l1_memory_desc=l1_memory_desc,
+                context=self,
+            )
+        except Exception:
+            if self._mooncake_te_engine.unregister_memory(ptr) != 0:
+                logger.warning("Failed to unregister the Mooncake memory buffer")
+            raise
 
     @property
     def advertise_host(self) -> str:
@@ -658,7 +671,6 @@ class MooncakeTeTransferChannelContext(TransferChannelContext):
         with self._lock:
             client = self._clients.get(peer_advertise_url)
             if client is not None:
-                logger.error("found client")
                 return client
 
         # Not yet known: actively connect to the peer and perform the handshake.
