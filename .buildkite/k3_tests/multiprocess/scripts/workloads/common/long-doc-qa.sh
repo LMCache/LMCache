@@ -59,8 +59,8 @@ run_long_doc_qa() {
     local phase_dir="$LONG_DOC_QA_DIR/$description"
     mkdir -p "$phase_dir"
     local -a benchmark_command=(
-        lmcache bench engine long-doc-replay
-        --port "$port"
+        lmcache bench engine --workload long-doc-replay
+        --engine-url "http://localhost:$port/v1"
         --model "$MODEL"
         --document-length "$DOCUMENT_LENGTH"
         --num-documents "$NUM_DOCUMENTS"

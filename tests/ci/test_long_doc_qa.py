@@ -68,8 +68,9 @@ def _run_workload(
     shutil.copyfile(STUB_BENCHMARK, benchmark)
     cli = benchmark.with_name("lmcache")
     cli.write_text(
-        '#!/bin/sh\n[ "$1 $2 $3" = "bench engine long-doc-replay" ] || exit 2\n'
-        'shift 3\nexec python3 "$(dirname "$0")/benchmark.py" "$@"\n',
+        "#!/bin/sh\n"
+        '[ "$1 $2 $3 $4" = "bench engine --workload long-doc-replay" ] || exit 2\n'
+        'shift 4\nexec python3 "$(dirname "$0")/benchmark.py" "$@"\n',
         encoding="utf-8",
     )
     cli.chmod(0o755)
@@ -177,7 +178,9 @@ def test_preserves_both_phases_after_threshold_check(
         )
         command = shlex.split(command_line)
         for flag, value in {
-            "--port": "9000" if phase == "baseline" else "8000",
+            "--engine-url": "http://localhost:9000/v1"
+            if phase == "baseline"
+            else "http://localhost:8000/v1",
             "--model": "stub-model",
             "--document-length": "10",
             "--num-documents": "2",

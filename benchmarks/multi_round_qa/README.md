@@ -2,7 +2,7 @@
 
 ## Overview
 
-This repository contains benchmarking tools for evaluating the performance of language models in various scenarios. The initial focus of this benchmark is on the multi-round QA (Question Answering) use case. The command `lmcache bench engine multi-round-qa` simulates multiple users interacting with a language model concurrently, allowing you to analyze the serving engine's throughput and latency.
+This repository contains benchmarking tools for evaluating the performance of language models in various scenarios. The initial focus of this benchmark is on the multi-round QA (Question Answering) use case. The command `lmcache bench engine --workload multi-round-qa` simulates multiple users interacting with a language model concurrently, allowing you to analyze the serving engine's throughput and latency.
 
 ### Current Workloads
 
@@ -22,7 +22,7 @@ This repository contains benchmarking tools for evaluating the performance of la
 To run the multi-round QA benchmark, use the following command:
 
 ```bash
-lmcache bench engine multi-round-qa \
+lmcache bench engine --workload multi-round-qa \
     --num-users 10 \
     --num-rounds 5 \
     --qps 0.5 \
@@ -30,7 +30,7 @@ lmcache bench engine multi-round-qa \
     --user-history-prompt 2000 \
     --answer-len 100 \
     --model mistralai/Mistral-7B-Instruct-v0.2 \
-    --base-url http://localhost:8000/v1
+    --engine-url http://localhost:8000/v1
 ```
 
 Use ctrl-C to terminate the benchmark at any time, and the the script will write each request's detailed stats to `summary.csv`.
@@ -59,7 +59,7 @@ vllm serve mistralai/Mistral-7B-Instruct-v0.2
 
 #### Configuring the serving engine connection
 - `--model <str>`: The model name (e.g., `mistralai/Mistral-7B-Instruct-v0.2`).
-- `--base-url <str>`: The URL endpoint for the language model server.
+- `--engine-url <str>`: The URL endpoint for the language model server.
 
 #### Configuring the experiment (Optional)
 - `--output <str>`: The csv file to dump the detailed stats for each query (default = summary.csv)
@@ -78,7 +78,7 @@ Upon completion, a summary of key performance metrics (e.g., QPS, average respon
 
 ## Understanding the Benchmark Script
 
-The `multi-round-qa` profile works by:
+The `multi-round-qa` workload works by:
 
 - Simulating multiple user sessions (`UserSessionManager`) which make requests (`UserSession`) to a specified language model concurrently.
 - Tracking key metrics such as token throughput, time to first token (TTFT), and generation times.
@@ -114,7 +114,7 @@ The `multi-round-qa` profile works by:
     Example:
 
     ```bash
-    lmcache bench engine multi-round-qa \
+    lmcache bench engine --workload multi-round-qa \
         --num-users 10 \
         --num-rounds 5 \
         --qps 0.3 \
@@ -122,7 +122,7 @@ The `multi-round-qa` profile works by:
         --user-history-prompt 2000 \
         --answer-len 100 \
         --model mistralai/Mistral-7B-Instruct-v0.2 \
-        --base-url http://localhost:8000/v1 \
+        --engine-url http://localhost:8000/v1 \
         --sharegpt
     ```
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compatibility entry point for lmcache bench engine multi-round-qa."""
+"""Compatibility entry point for lmcache bench engine --workload multi-round-qa."""
 
 # Standard
 import argparse
@@ -22,7 +22,7 @@ def main() -> None:
 
         process_output(options.process_summary)
         return
-    cli_main(["bench", "engine", "multi-round-qa", *sys.argv[1:]])
+    cli_main(["bench", "engine", "--workload", "multi-round-qa", *sys.argv[1:]])
 
 
 if __name__ == "__main__":

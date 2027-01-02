@@ -26,6 +26,7 @@ from lmcache.v1.common.logging import init_logger
 logger = init_logger(__name__)
 
 _GB = 1024**3
+REPLAY_WORKLOADS = ("long-doc-replay", "multi-round-qa")
 
 
 class WarmupPolicy(str, Enum):
@@ -58,7 +59,7 @@ class EngineBenchConfig:
     model: str
     workload: str
     kv_cache_volume_gb: float
-    tokens_per_gb_kvcache: int
+    tokens_per_gb_kvcache: int | None
     seed: int
     output_dir: str
     export_csv: bool
@@ -74,7 +75,7 @@ class EngineBenchConfig:
             raise ValueError(
                 f"kv_cache_volume_gb must be positive, got {self.kv_cache_volume_gb}"
             )
-        if self.tokens_per_gb_kvcache <= 0:
+        if self.tokens_per_gb_kvcache is not None and self.tokens_per_gb_kvcache <= 0:
             raise ValueError(
                 f"tokens_per_gb_kvcache must be positive, "
                 f"got {self.tokens_per_gb_kvcache}"
@@ -343,10 +344,12 @@ def parse_args_to_config(args: argparse.Namespace) -> EngineBenchConfig:
     Returns:
         A fully-resolved EngineBenchConfig.
     """
-    model = args.model if args.model else auto_detect_model(args.engine_url)
+    model = args.model
+    if not model or (args.workload == "long-doc-replay" and model == "auto"):
+        model = auto_detect_model(args.engine_url)
 
     tokens_per_gb = args.tokens_per_gb_kvcache
-    if tokens_per_gb is None:
+    if tokens_per_gb is None and args.workload not in REPLAY_WORKLOADS:
         lmcache_url = getattr(args, "lmcache_url", None)
         if lmcache_url is not None:
             tokens_per_gb = resolve_tokens_per_gb(

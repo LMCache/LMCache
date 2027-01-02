@@ -9,31 +9,29 @@ inference engine. Each workload defines its cache-reuse pattern. The shared
 runner schedules due requests, bounds concurrency, and drains outstanding
 streams. `RequestSender` owns TTFT measurement for chat and completions.
 
-The positional profiles `long-doc-replay` and `multi-round-qa` accept the
+The workloads `long-doc-replay` and `multi-round-qa` accept the
 standalone benchmarks' options and produce their historical report formats.
-For example, `lmcache bench engine long-doc-replay --num-documents 2
+For example, `lmcache bench engine --engine-url http://localhost:8000 --workload long-doc-replay --num-documents 2
 --repeat-count 2 --json-output` sends five engine warmup requests, primes
 two documents, then issues four measured queries. The priming and query rounds
 have separate stats collectors because CI consumes wall time for both rounds.
 
-### Choosing a workload or replay profile
+### Choosing a workload
 
 Use `--workload long-doc-qa` to append different questions to a document and
 `--workload multi-round-chat` for round-robin sessions. These workloads use
 the engine's capacity-based configuration, interactive setup and reports.
-The replay profiles take explicit document or user counts. They need neither
+The replay workloads take explicit document or user counts. They need neither
 a KV capacity estimate nor an LMCache server URL, so the same invocation
 can measure a baseline server. Document replay repeats prompts and reports
 priming and query times separately. Conversation replay admits and retires
-users and can replay ShareGPT turns. Profile-specific parsing keeps those
-options and report formats isolated while both paths share request execution.
+users and can replay ShareGPT turns.
 
-Both profiles accept `--model` on either side of the profile name. The CLI
-checks the original engine arguments before dispatch because the parsed
-namespace loses the distinction between an omitted default and an explicit
-option such as `--seed 42`. Replay rejects engine-only flags with exit code 2
-before model discovery, traffic or report creation. Profile flags use their
-full spellings so `--json` cannot abbreviate `--json-output`.
+All workloads use the same `--workload` selector, interactive setup and JSON
+configuration. Replay options are defined once in the interactive schema
+and registered as CLI options. After configuration resolution, replay runs
+its own warmup and reports through the shared request runner. Use
+`--json-output` for the document summary.
 
 Chat replay preserves the original 100 ms scheduling tick, admits users
 before retiring finished sessions, and sends `x-user-id` on every user turn.

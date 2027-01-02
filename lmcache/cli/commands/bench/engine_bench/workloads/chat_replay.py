@@ -473,7 +473,7 @@ def process_output(filename: str) -> None:
 
 
 async def _replay(args: argparse.Namespace, manager: UserSessionManager) -> None:
-    sender = None if args.dry_run else RequestSender(args.base_url, args.model)
+    sender = None if args.dry_run else RequestSender(args.engine_url, args.model)
     runner = RequestRunner(sender) if sender is not None else None
 
     def check_warmup(result: RequestResult, text: str) -> None:
@@ -508,7 +508,9 @@ async def _replay(args: argparse.Namespace, manager: UserSessionManager) -> None
         finally:
             if runner is not None:
                 await runner.drain()
-            manager.summary(0, time.time()).to_csv(args.output, index=False)
+            manager.summary(0, time.time()).to_csv(
+                args.output or "summary.csv", index=False
+            )
     finally:
         if sender is not None:
             await sender.close()

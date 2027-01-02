@@ -115,7 +115,10 @@ def engine() -> Iterator[tuple[str, list[dict]]]:
 
 @pytest.mark.parametrize(
     "command",
-    [CLI + ["long-doc-replay"], [str(ROOT / "benchmarks/long_doc_qa/long_doc_qa.py")]],
+    [
+        CLI + ["--workload", "long-doc-replay"],
+        [str(ROOT / "benchmarks/long_doc_qa/long_doc_qa.py")],
+    ],
 )
 def test_document_replay(
     command: list[str], engine: tuple[str, list[dict]], tmp_path: Path
@@ -202,7 +205,7 @@ def test_chat_replay(
             json.dumps([{"num_round": 6, "conversations": conversations}])
         )
     command = (
-        CLI + ["multi-round-qa"]
+        CLI + ["--workload", "multi-round-qa"]
         if sharegpt
         else [str(ROOT / "benchmarks/multi_round_qa/multi-round-qa.py")]
     )
@@ -227,6 +230,7 @@ def test_document_rejects_empty_stream(
         [
             sys.executable,
             *CLI,
+            "--workload",
             "long-doc-replay",
             "--base-url",
             url,
@@ -322,9 +326,11 @@ def test_replay_model_position(
         if profile == "long-doc-replay"
         else _CHAT_OPTIONS
     )
-    args = [*model, profile] if before else [profile, *model]
+    args = (
+        [*model, "--workload", profile] if before else ["--workload", profile, *model]
+    )
     result = subprocess.run(
-        [sys.executable, *CLI, *args, "--base-url", url, *options],
+        [sys.executable, *CLI, *args, "--engine-url", url, *options],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -334,21 +340,82 @@ def test_replay_model_position(
     assert requests and all(r["model"] == "long-doc-replay" for r in requests)
 
 
+@pytest.mark.parametrize("workload", ["long-doc-replay", "multi-round-qa"])
+def test_replay_config(
+    workload: str, engine: tuple[str, list[dict]], tmp_path: Path
+) -> None:
+    """Export and replay a portable workload without KV sizing or discovery."""
+    url, requests = engine
+    path = tmp_path / "config.json"
+    options = (
+        ["--num-documents", "1", "--document-length", "2", "--repeat-count", "1"]
+        if workload == "long-doc-replay"
+        else _CHAT_OPTIONS
+    )
+    for flags in (
+        [
+            "--workload",
+            workload,
+            "--model",
+            "test",
+            "--export-config",
+            str(path),
+            *options,
+        ],
+        ["--config", str(path)],
+    ):
+        result = subprocess.run(
+            [sys.executable, *CLI, "--engine-url", url, *flags],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        if "--export-config" in flags:
+            assert not requests
+            assert json.loads(path.read_text())["workload"] == workload
+    assert requests
+    if workload == "long-doc-replay":
+        assert len(requests) == 5 + 1 + 1
+
+
+@pytest.mark.parametrize("workload", ["long-doc-replay", "multi-round-qa"])
+def test_replay_setup(workload: str) -> None:
+    """Interactive replay asks for traffic parameters without capacity prompts."""
+    # First Party
+    from lmcache.cli.commands.bench.engine_bench.interactive.state import (
+        InteractiveState,
+    )
+
+    state = InteractiveState()
+    state.set("engine_url", "http://localhost:8000")
+    state.set("workload", workload)
+    missing = {item.key for item in state.get_missing_required()}
+    assert missing == (
+        set()
+        if workload == "long-doc-replay"
+        else {
+            "model",
+            "num_users",
+            "shared_system_prompt",
+            "user_history_prompt",
+            "answer_len",
+            "num_rounds",
+            "qps",
+        }
+    )
+
+
 @pytest.mark.parametrize(
     "args, invalid",
     [
-        (["--export-config", "out.json", "long-doc-replay"], "--export-config"),
-        (["--config", "missing.json", "long-doc-replay"], "--config"),
-        (["--no-warmup", "long-doc-replay"], "--no-warmup"),
-        (["--seed", "42", "long-doc-replay"], "--seed"),
-        (["--quiet", "long-doc-replay"], "--quiet"),
-        (["--json", "long-doc-replay"], "--json"),
-        (["long-doc-replay", "--json"], "--json"),
+        (["--no-warmup", "--workload", "long-doc-replay"], "--no-warmup"),
+        (["--workload", "long-doc-replay", "--json"], "--json"),
         (
-            ["--model=test", "--no-warmup", "multi-round-qa", *_CHAT_OPTIONS],
-            "--no-warmup",
+            ["--workload", "multi-round-qa", *_CHAT_OPTIONS, "--no-interactive"],
+            "--model",
         ),
-        (["multi-round-qa", *_CHAT_OPTIONS], "--model"),
     ],
 )
 def test_replay_rejects_invalid_options(
@@ -371,8 +438,8 @@ def test_replay_rejects_invalid_options(
         else []
     )
     with pytest.raises(SystemExit) as error:
-        main(["bench", "engine", *args, "--base-url", url, *options])
-    assert error.value.code == 2
-    assert invalid in capsys.readouterr().err
+        main(["bench", "engine", *args, "--engine-url", url, *options])
+    assert error.value.code
+    assert invalid in str(error.value) + capsys.readouterr().err
     assert not requests
     assert not list(tmp_path.iterdir())

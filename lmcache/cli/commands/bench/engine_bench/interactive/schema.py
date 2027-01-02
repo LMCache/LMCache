@@ -68,12 +68,12 @@ class ConfigItem:
 
 def _has_lmcache(state: dict[str, Any]) -> bool:
     """Show this item only when the user said they have LMCache."""
-    return bool(state.get("has_lmcache"))
+    return _needs_capacity(state) and bool(state.get("has_lmcache"))
 
 
 def _no_lmcache_url(state: dict[str, Any]) -> bool:
     """Show this item only when lmcache_url is not set."""
-    return not state.get("lmcache_url")
+    return _needs_capacity(state) and not state.get("lmcache_url")
 
 
 def _workload_is(name: str) -> Callable[[dict[str, Any]], bool]:
@@ -88,6 +88,227 @@ def _workload_is(name: str) -> Callable[[dict[str, Any]], bool]:
 # ---------------------------------------------------------------------------
 # ALL_ITEMS — the centralized registry
 # ---------------------------------------------------------------------------
+
+
+def _needs_capacity(state: dict[str, Any]) -> bool:
+    return state.get("workload") not in REPLAY_ITEMS
+
+
+def _replay_item(
+    workload: str,
+    key: str,
+    description: str,
+    kind: str,
+    default: object = None,
+    *,
+    required: bool = False,
+) -> ConfigItem:
+    return ConfigItem(
+        key=key,
+        display_name=key.replace("_", " ").capitalize(),
+        description=description,
+        input_type=kind,
+        default=default,
+        required=required,
+        condition=_workload_is(workload),
+        phase=PHASE_REQUIRED if required else PHASE_WORKLOAD,
+    )
+
+
+REPLAY_ITEMS: dict[str, list[ConfigItem]] = {
+    "long-doc-replay": [
+        _replay_item(
+            "long-doc-replay",
+            "document_length",
+            "Length of each document in tokens.",
+            "int",
+            20000,
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "num_documents",
+            "Number of documents to generate for testing.",
+            "int",
+            8,
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "output_len",
+            "Maximum number of tokens to generate for each prompt.",
+            "int",
+            100,
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "repeat_count",
+            "Number of times to repeat each prompt",
+            "int",
+            2,
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "repeat_mode",
+            "Repeat order (random, tile or interleave).",
+            "text",
+            "random",
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "shuffle_seed",
+            'Random seed when the repeat mode is "random"',
+            "int",
+            0,
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "max_inflight_requests",
+            "Maximum number of concurrent inflight requests",
+            "int",
+            2,
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "sleep_time_after_warmup",
+            "Sleep time after warm up iteration",
+            "float",
+            0.0,
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "completions",
+            "Use completions API instead of chat completions API",
+            "bool",
+            False,
+        ),
+        _replay_item(
+            "long-doc-replay", "visualize", "Visualize the results", "bool", False
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "hit_miss_ratio",
+            "Hit to miss ratio, e.g. 3:1 forces every fourth prompt to miss.",
+            "text",
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "eos_token_id",
+            "Suppress this EOS token to request the full output length.",
+            "int",
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "json_output",
+            "Print benchmark summary as a single JSON line to stdout.",
+            "bool",
+            False,
+        ),
+        _replay_item(
+            "long-doc-replay",
+            "trim_fraction",
+            "Fraction trimmed from each tail of successful TTFT samples.",
+            "float",
+            0.0,
+        ),
+    ],
+    "multi-round-qa": [
+        _replay_item(
+            "multi-round-qa",
+            "num_users",
+            "Max number of users in the system concurrently",
+            "int",
+            required=True,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "shared_system_prompt",
+            "Length of the shared system prompt (tokens)",
+            "int",
+            required=True,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "user_history_prompt",
+            "Length of the user-specific history prompt (tokens)",
+            "int",
+            required=True,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "answer_len",
+            "Length of the answer in one round",
+            "int",
+            required=True,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "num_rounds",
+            "Number of rounds in the conversation",
+            "int",
+            required=True,
+        ),
+        _replay_item("multi-round-qa", "qps", "Overall QPS", "float", required=True),
+        _replay_item(
+            "multi-round-qa", "time", "The time to run the simulation in seconds", "int"
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "init_user_id",
+            "The initial user id to start with",
+            "int",
+            0,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "request_with_user_id",
+            "Compatibility flag. User turns always include x-user-id.",
+            "bool",
+            False,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "log_interval",
+            "The time between two summary loggings in seconds",
+            "int",
+            30,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "verbose",
+            "Whether to enable verbose logging",
+            "bool",
+            False,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "sharegpt",
+            "Whether to use ShareGPT dataset",
+            "bool",
+            False,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "dry_run",
+            "Does not send requests to the endpoint (server)",
+            "bool",
+            False,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "enforce_strict_concurrent_users",
+            "Strictly enforce concurrent users count to match --num-users",
+            "bool",
+            False,
+        ),
+        _replay_item(
+            "multi-round-qa",
+            "disable_ramp_up",
+            "Disable the initial ramp-up phase, allowing users to join gradually",
+            "bool",
+            False,
+        ),
+    ],
+}
+
 
 ALL_ITEMS: list[ConfigItem] = [
     # ── Phase 1: Required ─────────────────────────────────────────────
@@ -131,12 +352,15 @@ ALL_ITEMS: list[ConfigItem] = [
                 "rag-qa-quality",
                 "Answer quality (F1) on real QA data with individually cached docs",
             ),
+            ("long-doc-replay", "Prime documents and replay queries"),
+            ("multi-round-qa", "Replay synthetic or ShareGPT conversations"),
             ("random-prefill", "Prefill-only requests fired simultaneously"),
         ],
         phase=PHASE_REQUIRED,
     ),
     ConfigItem(
         key="has_lmcache",
+        condition=_needs_capacity,
         display_name="LMCache Server",
         description=(
             "Do you have a running LMCache server? "
@@ -217,6 +441,7 @@ ALL_ITEMS: list[ConfigItem] = [
     ),
     ConfigItem(
         key="ignore_eos",
+        condition=_needs_capacity,
         display_name="Ignore EOS",
         description=(
             "Force generation to run for the full output length by ignoring "
@@ -229,6 +454,7 @@ ALL_ITEMS: list[ConfigItem] = [
     ),
     ConfigItem(
         key="no_warmup",
+        condition=_needs_capacity,
         display_name="Skip warmup",
         description=(
             "Skip the warmup phase and start measuring immediately. The "
@@ -589,6 +815,8 @@ ALL_ITEMS: list[ConfigItem] = [
         condition=_workload_is("random-prefill"),
         phase=PHASE_WORKLOAD,
     ),
+    *REPLAY_ITEMS["long-doc-replay"],
+    *REPLAY_ITEMS["multi-round-qa"],
 ]
 
 

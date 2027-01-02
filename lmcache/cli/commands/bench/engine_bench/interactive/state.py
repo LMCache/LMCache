@@ -18,6 +18,7 @@ from lmcache.cli.commands.bench.engine_bench.interactive.schema import (
     PHASE_REQUIRED,
     PHASE_WORKLOAD,
     ConfigItem,
+    get_item,
 )
 
 # Keys that exist on argparse.Namespace but are NOT part of the interactive
@@ -102,6 +103,8 @@ class InteractiveState:
 
     def is_ready(self) -> bool:
         """True when all required items (whose conditions are met) have values."""
+        if self.get("workload") == "multi-round-qa" and not self.get("model"):
+            return False
         for item in ALL_ITEMS:
             if not item.required:
                 continue
@@ -133,6 +136,8 @@ class InteractiveState:
             ):
                 # Only ask about LMCache when tokens_per_gb is needed
                 missing.append(item)
+        if self.get("workload") == "multi-round-qa" and not self.get("model"):
+            missing.append(get_item("model"))
         return missing
 
     def get_general_items(self) -> list[ConfigItem]:

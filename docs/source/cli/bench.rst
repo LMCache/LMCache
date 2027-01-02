@@ -159,11 +159,13 @@ General Options
    * - ``--workload TYPE``
      - Yes
      - Workload type: ``long-doc-qa``, ``multi-round-chat``,
-       ``long-doc-permutator``, ``kv-tier-pressure``,
+       ``long-doc-replay``, ``multi-round-qa``, ``long-doc-permutator``,
+       ``kv-tier-pressure``,
        ``prefix-suffix-tuner``, ``rag-qa-quality``, or ``random-prefill``.
    * - ``--tokens-per-gb-kvcache N``
      - \*
-     - Tokens per GB of KV cache. Required unless ``--lmcache-url`` is set.
+     - Tokens per GB of KV cache. Optional for ``long-doc-replay`` and
+       ``multi-round-qa``. Other workloads require this or ``--lmcache-url``.
        See :ref:`bench-tokens-per-gb` for how to find this value.
    * - ``--lmcache-url URL``
      - No
@@ -176,8 +178,9 @@ General Options
        ``LMCACHE_API_KEY_FILE`` / ``LMCACHE_API_KEY``; see
        :ref:`cli-authentication`.
    * - ``--model NAME``
-     - No
-     - Model name. Auto-detected from the engine if omitted.
+     - \*
+     - Required for ``multi-round-qa``. Other workloads detect the model
+       from the engine if omitted.
    * - ``--kv-cache-volume GB``
      - No
      - Target active KV cache volume in GB (default: 100).
@@ -318,19 +321,19 @@ semaphore-controlled concurrency.
 Document and conversation replay
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Put ``--model`` before or after the profile name. Document replay defaults to
-automatic model detection. Conversation replay requires a model. Place all
-profile-specific options after the profile name.
-
-Replay rejects engine-only options such as ``--config``, ``--export-config``
-and ``--no-warmup`` before sending requests. Use ``--json-output`` for the
-document summary.
+Select either replay with ``--workload``. Both support guided setup,
+``--export-config`` and ``--config``. Supply ``--engine-url`` when loading
+a saved configuration. The document and user counts determine the load,
+so neither workload requires a KV cache estimate or an LMCache server.
+Document replay detects the model automatically. Conversation replay
+requires ``--model``. Both run their own warmup and write workload-specific
+reports. Use ``--json-output`` for the document summary.
 
 To run the same long-document experiment as the multiprocess CI jobs:
 
 .. code-block:: bash
 
-   lmcache bench engine long-doc-replay --base-url http://localhost:8000/v1 \
+   lmcache bench engine --workload long-doc-replay --engine-url http://localhost:8000/v1 \
        --num-documents 4 --document-length 1024 --repeat-count 2 \
        --repeat-mode tile --hit-miss-ratio 3:1 --json-output
 
@@ -347,8 +350,8 @@ To replay conversations for a fixed duration:
 
 .. code-block:: bash
 
-   lmcache bench engine --model MODEL multi-round-qa \
-       --base-url http://localhost:8000/v1 --num-users 2 --num-rounds 3 --qps 1 --time 60 \
+   lmcache bench engine --model MODEL --workload multi-round-qa \
+       --engine-url http://localhost:8000/v1 --num-users 2 --num-rounds 3 --qps 1 --time 60 \
        --shared-system-prompt 64 --user-history-prompt 64 --answer-len 16
 
 Each user waits for its previous answer before sending the next turn.
@@ -881,6 +884,8 @@ text and number prompts accept typed input with defaults shown in brackets.
        prefix-suffix-tuner    Two-pass tiered KV-cache demonstrator
        rag-qa-quality         Answer quality (F1) on real QA data
        random-prefill         Prefill-only requests fired simultaneously
+       long-doc-replay        Prime documents and replay queries
+       multi-round-qa         Replay synthetic or ShareGPT conversations
 
    LMCache Server
      Do you have a running LMCache server?

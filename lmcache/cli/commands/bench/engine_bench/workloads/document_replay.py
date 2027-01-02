@@ -16,7 +16,6 @@ import time
 import pandas as pd
 
 # First Party
-from lmcache.cli.commands.bench.engine_bench.config import auto_detect_model
 from lmcache.cli.commands.bench.engine_bench.request_sender import RequestSender
 from lmcache.cli.commands.bench.engine_bench.runner import RequestRunner
 from lmcache.cli.commands.bench.engine_bench.stats import RequestResult, StatsCollector
@@ -257,8 +256,6 @@ def run(args: argparse.Namespace) -> None:
 
     Raises ValueError for invalid traffic settings and RuntimeError for failed requests.
     """
-    if args.base_url and (args.host or args.port):
-        raise ValueError("Cannot use --host/--port and --base-url together.")
     if (
         min(
             args.num_documents,
@@ -273,8 +270,6 @@ def run(args: argparse.Namespace) -> None:
         )
     if not 0 <= args.trim_fraction < 0.5:
         raise ValueError("--trim-fraction must be in [0, 0.5).")
-    url = args.base_url or f"http://{args.host or 'localhost'}:{args.port or 8000}/v1"
-    model = auto_detect_model(url) if args.model == "auto" else args.model
     body: dict[str, object] = (
         {}
         if args.eos_token_id is None
@@ -284,7 +279,10 @@ def run(args: argparse.Namespace) -> None:
         _replay(
             args,
             RequestSender(
-                url, model, completions_mode=args.completions, extra_body=body
+                args.engine_url,
+                args.model,
+                completions_mode=args.completions,
+                extra_body=body,
             ),
         )
     )

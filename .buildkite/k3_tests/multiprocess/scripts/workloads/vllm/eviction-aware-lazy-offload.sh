@@ -236,8 +236,8 @@ echo "PASS: nothing was written while the engine was idle"
 
 echo ""
 echo "=== Phase 2: pool turnover must drain ==="
-lmcache bench engine long-doc-replay \
-    --port "${VLLM_PORT}" \
+lmcache bench engine --workload long-doc-replay \
+    --engine-url "http://localhost:${VLLM_PORT}/v1" \
     --model "${MODEL}" \
     --document-length "${DOCUMENT_LENGTH}" \
     --num-documents "${NUM_DOCUMENTS}" \
