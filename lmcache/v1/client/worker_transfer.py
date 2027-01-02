@@ -3,7 +3,7 @@
 
 # Standard
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import lcm
 from typing import Any, Callable, Protocol, cast
@@ -161,6 +161,7 @@ def _build_lmcache_driven_context(
     req_client: RequestClient,
     fd_channel_path: str,
     worker_set_id: str | None,
+    cache_identity_tags: Mapping[str, str] | None,
 ) -> "TransferContext":
     """Build a :class:`LMCacheDrivenTransferContext` after capability check."""
     try:
@@ -179,7 +180,11 @@ def _build_lmcache_driven_context(
             "Use mode 'engine_driven' instead." % device_type
         )
     return LMCacheDrivenTransferContext(
-        instance_id, req_client, fd_channel_path, worker_set_id=worker_set_id
+        instance_id,
+        req_client,
+        fd_channel_path,
+        worker_set_id=worker_set_id,
+        cache_identity_tags=cache_identity_tags,
     )
 
 
@@ -582,6 +587,7 @@ class LMCacheDrivenTransferContext(TransferContext):
         fd_channel_path: str = "",
         *,
         worker_set_id: str | None = None,
+        cache_identity_tags: Mapping[str, str] | None = None,
     ) -> None:
         """Initialize a handle-path context bound to one worker.
 
@@ -591,10 +597,14 @@ class LMCacheDrivenTransferContext(TransferContext):
             fd_channel_path: Socket path of the server's fd channel
                 (:func:`~lmcache.v1.platform.fd_channel.fd_channel_path`),
                 over which registration delivers the POSIX fds of IPC
-                handles; ``""`` when the server has none for this worker.
+                handles. Use ``""`` when the server has none for this worker.
+            worker_set_id: Optional lifecycle ID for this worker set.
+            cache_identity_tags: Engine-wide identity tags advertised by the
+                KV registration.
         """
         super().__init__(instance_id, req_client, worker_set_id=worker_set_id)
         self._fd_channel_path = fd_channel_path
+        self._cache_identity_tags = dict(cache_identity_tags or {})
         self._device: torch.device | None = None
         self._event_backend: EventIPCBackend | None = None
         self._mq_timeout: float = 0.0
@@ -678,6 +688,7 @@ class LMCacheDrivenTransferContext(TransferContext):
                     lmcache_chunk_tokens,
                     self._worker_set_id,
                     engine_id,
+                    self._cache_identity_tags,
                 )
             )
             future.result(timeout=mq_timeout)
@@ -1791,6 +1802,7 @@ def create_transfer_context(
     mode: "str | MPTransferMode | None" = None,
     fd_channel_path: str = "",
     worker_set_id: str | None = None,
+    cache_identity_tags: Mapping[str, str] | None = None,
     **_kwargs: Any,
 ) -> TransferContext:
     """Create a transfer context from KV cache device type.
@@ -1812,6 +1824,9 @@ def create_transfer_context(
         fd_channel_path: Socket path of the server's fd channel, to which
             the LMCache-driven context delivers the POSIX fds of IPC handles
             (VMM memory); ``""`` when the server URL defines none.
+        worker_set_id: Optional lifecycle ID for this worker set.
+        cache_identity_tags: Engine-wide tags to advertise in a handle-based
+            KV registration.
         **kwargs: Unused placeholder for forward-compatible factory extension.
 
     Returns:
@@ -1845,7 +1860,12 @@ def create_transfer_context(
     )
     if resolved_mode is MPTransferMode.LMCACHE_DRIVEN:
         return _build_lmcache_driven_context(
-            device_type, instance_id, req_client, fd_channel_path, worker_set_id
+            device_type,
+            instance_id,
+            req_client,
+            fd_channel_path,
+            worker_set_id,
+            cache_identity_tags,
         )
     _move_to_kv_device(kv_caches)
     return _build_engine_driven_context(instance_id, req_client, worker_set_id)

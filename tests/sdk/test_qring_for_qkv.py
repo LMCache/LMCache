@@ -415,6 +415,8 @@ def _connect_with_identity_metadata(
     registrations: list[tuple[str | None, dict[str, str] | None]],
     engine_id: str | None = None,
     kind: sdk.LMCacheSDKCacheKind = sdk.LMCacheSDKCacheKind.KV,
+    *,
+    world_sizes: list[int] | None = None,
 ) -> sdk.context.LMCacheSDKContext:
     """Serve the registrations and Q rings through the public connect API."""
     kv_entries = {}
@@ -422,8 +424,11 @@ def _connect_with_identity_metadata(
     layouts = []
     kernel = {"kernel_groups": [{"tokens_per_block": CHUNK, "slots_per_block": CHUNK}]}
     model_name = kind.server_model_name("m")
-    for index, (registered_id, identity_tags) in enumerate(registrations):
-        registration = {"world_size": 1, "engine_id": registered_id}
+    sizes = [1] * len(registrations) if world_sizes is None else world_sizes
+    for index, ((registered_id, identity_tags), world_size) in enumerate(
+        zip(registrations, sizes, strict=True)
+    ):
+        registration = {"world_size": world_size, "engine_id": registered_id}
         entry: dict[str, object] = {
             **registration,
             "model_name": "m",
@@ -691,6 +696,29 @@ def test_sdk_rejects_conflicting_tags_within_one_engine_group(
             engine_id,
         )
     assert server.closed
+
+
+def test_sdk_legacy_tags_are_scoped_by_world_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accept a legacy TP1 registration alongside a different TP layout."""
+    server = FakeServer()
+    tp1_tags = {KV_DTYPE_TAG_NAME: "f16", "lmcache.tag.revision": "rev-a"}
+    tp2_tags = {KV_DTYPE_TAG_NAME: "bf16", "lmcache.tag.revision": "rev-b"}
+    key = _key(CHUNK, dict(tp1_tags))
+    server.objects[_object_key(key, key.token_bytes)] = (
+        _kv(CHUNK).view(torch.uint8).reshape(-1)
+    )
+    ctx = _connect_with_identity_metadata(
+        monkeypatch,
+        server,
+        [(None, tp1_tags), (None, tp2_tags)],
+        world_sizes=[1, 2],
+    )
+    try:
+        assert ctx.lookup(list(range(CHUNK))) == CHUNK
+    finally:
+        ctx.close()
 
 
 def test_sdk_query_cache_keeps_its_untagged_identity(

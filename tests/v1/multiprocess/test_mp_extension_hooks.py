@@ -282,6 +282,8 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
     adapter.req_client = object()
     adapter._mp_transfer_mode = "lmcache_driven"
     adapter._worker_set_id = "worker-set-1"
+    cache_identity_tags = {"lmcache.tag.revision": "rev-a"}
+    adapter._cache_identity_tags = cache_identity_tags
     adapter._server_url = "tcp://localhost:16555"
     kv_caches = {"layer.0": object()}
 
@@ -293,6 +295,7 @@ def test_default_transfer_context_hook_uses_adapter_settings(monkeypatch):
         mode="lmcache_driven",
         fd_channel_path="/dev/shm/lmcache_fd_16555.sock",
         worker_set_id="worker-set-1",
+        cache_identity_tags=cache_identity_tags,
     )
 
 

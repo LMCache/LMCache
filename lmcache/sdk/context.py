@@ -312,6 +312,7 @@ class LMCacheSDKContext:
             is_kv = self._kind is LMCacheSDKCacheKind.KV
             if is_kv:
                 identity_tags = entry.get("cache_identity_tags", {})
+                # Legacy registrations for this model are scoped by world size.
                 if any(
                     registered.get("cache_identity_tags", {}) != identity_tags
                     for registered in entries

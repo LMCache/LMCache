@@ -2,10 +2,11 @@
 """LMCache-driven KV cache transfer operations for the MPCacheServer."""
 
 # Standard
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
+from types import MappingProxyType
 from typing import Any, Sequence
 import threading
 import time
@@ -756,6 +757,7 @@ class LMCacheDrivenTransferModule(
         chunk_size: int | None = None,
         worker_set_id: str | None = None,
         engine_id: str | None = None,
+        cache_identity_tags: Mapping[str, str] = MappingProxyType({}),
     ) -> KVEventProfile | None:
         """Register the KV cache tensors for a given GPU instance ID.
 
@@ -778,6 +780,8 @@ class LMCacheDrivenTransferModule(
                 ``None`` to use the server default.
             worker_set_id: Optional opaque lifecycle ID for external set cleanup.
             engine_id: Optional engine ID scoping the cache layout.
+            cache_identity_tags: Engine-wide KV identity tags exposed to SDK
+                clients. Use an empty mapping when the engine has no tags.
 
         Returns:
             The profile recorded for this registration, or None when absent.
@@ -795,9 +799,8 @@ class LMCacheDrivenTransferModule(
         liveness refresh. Rejection leaves existing registrations untouched.
         """
         worker_set_id = worker_set_id or None
-        cache_identity_tags = (layout_hints or {}).get("cache_identity_tags", {})
-        if not isinstance(cache_identity_tags, dict):
-            raise InvalidRequestError("cache_identity_tags must be a dictionary")
+        if not isinstance(cache_identity_tags, Mapping):
+            raise InvalidRequestError("cache_identity_tags must be a mapping")
         try:
             if len(get_request_tags(cache_identity_tags)) != len(cache_identity_tags):
                 raise ValueError("cache_identity_tags must use lmcache.tag.* keys")

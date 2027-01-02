@@ -170,15 +170,15 @@ def mock_io(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(adapter_mod, "get_experimental", lambda *a, **kw: set())
     monkeypatch.setattr(adapter_mod, "HeartbeatThread", heartbeat)
     monkeypatch.setattr(adapter_mod, "set_ipc_policy", MagicMock())
-    monkeypatch.setattr(
-        adapter_mod, "create_transfer_context", lambda *a, **kw: transfer
-    )
+    transfer_factory = MagicMock(return_value=transfer)
+    monkeypatch.setattr(adapter_mod, "create_transfer_context", transfer_factory)
     monkeypatch.setattr(
         adapter_mod.RequestTelemetryFactory, "create", lambda **kw: telemetry
     )
     return SimpleNamespace(
         scheduler=scheduler,
         transfer=transfer,
+        transfer_factory=transfer_factory,
         telemetry=telemetry,
         heartbeat=heartbeat,
         pool=pool,
@@ -242,18 +242,20 @@ def test_worker_registers_its_cache_identity_tags(
         worker.register_kv_caches(mock_io.kv_caches)
         worker.on_kv_cache_ready()
         assert (
-            mock_io.transfer.register.call_args.kwargs["layout_hints"][
-                "cache_identity_tags"
-            ]
-            == expected
+            mock_io.transfer_factory.call_args.kwargs["cache_identity_tags"] == expected
+        )
+        assert (
+            "cache_identity_tags"
+            not in mock_io.transfer.register.call_args.kwargs["layout_hints"]
         )
         worker.unregister_kv_caches()
         worker.restore_kv_caches()
         assert (
-            mock_io.transfer.register.call_args.kwargs["layout_hints"][
-                "cache_identity_tags"
-            ]
-            == expected
+            mock_io.transfer_factory.call_args.kwargs["cache_identity_tags"] == expected
+        )
+        assert (
+            "cache_identity_tags"
+            not in mock_io.transfer.register.call_args.kwargs["layout_hints"]
         )
     finally:
         worker.shutdown()

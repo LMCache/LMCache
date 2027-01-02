@@ -330,17 +330,15 @@ def test_registration_reports_identity_tags_and_preserves_them_on_retry(
     server: Any = create_request_server([module], config)
     server.start()
     client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
-    first = list(_payload(1, None, engine_id="a"))
+    first = _payload(1, None, engine_id="a")
     first_tags = {KV_DTYPE_TAG_NAME: "f16", "lmcache.tag.revision": "rev-a"}
-    first[5] = {"cache_identity_tags": first_tags}
-    second = list(_payload(2, None, engine_id="b"))
+    second = _payload(2, None, engine_id="b")
     second_tags = {KV_DTYPE_TAG_NAME: "f8pth|skip:0|auto:bf16"}
-    second[5] = {"cache_identity_tags": second_tags}
     try:
-        client.register_kv_cache(*first).result(timeout=5)
-        client.register_kv_cache(*second).result(timeout=5)
+        client.register_kv_cache(*first, first_tags).result(timeout=5)
+        client.register_kv_cache(*second, second_tags).result(timeout=5)
         client.register_kv_cache(*_payload(3, None)).result(timeout=5)
-        client.register_kv_cache(*first).result(timeout=5)
+        client.register_kv_cache(*first, first_tags).result(timeout=5)
         entries = module.report_status()["cache_context_meta"]
         assert [entries[str(i)]["cache_identity_tags"] for i in (1, 2, 3)] == [
             first_tags,
@@ -349,9 +347,8 @@ def test_registration_reports_identity_tags_and_preserves_them_on_retry(
         ]
         assert len(created) == 3
 
-        first[5] = {"cache_identity_tags": replacement}
         with pytest.raises(MPRequestError) as error:
-            client.register_kv_cache(*first).result(timeout=5)
+            client.register_kv_cache(*first, replacement).result(timeout=5)
         assert error.value.code == "INVALID_ARGUMENT"
         assert "KV identity tags" in error.value.details
         assert (
@@ -361,7 +358,7 @@ def test_registration_reports_identity_tags_and_preserves_them_on_retry(
         assert len(created) == 3
 
         client.unregister_kv_cache(1).result(timeout=5)
-        client.register_kv_cache(*first).result(timeout=5)
+        client.register_kv_cache(*first, replacement).result(timeout=5)
         assert (
             module.report_status()["cache_context_meta"]["1"]["cache_identity_tags"]
             == replacement
@@ -385,10 +382,8 @@ def test_invalid_identity_tags_are_rejected_before_registration(
     invalid_tags: object,
 ) -> None:
     module, created = registration
-    payload = list(_payload())
-    payload[5] = {"cache_identity_tags": invalid_tags}
     with pytest.raises(InvalidRequestError):
-        module.register_kv_cache(*payload)
+        module.register_kv_cache(*_payload(), cast(dict[str, str], invalid_tags))
     assert created == []
     assert module.tracked_instance_count() == 0
 
@@ -418,7 +413,7 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     )
     request = codec.request_encoder(payload, {})
     assert request.SerializeToString() == old.SerializeToString()
-    assert codec.request_decoder(request) == payload
+    assert codec.request_decoder(request) == (*payload, {})
     assert codec.response_encoder(None).SerializeToString() == b""
     assert (
         codec.response_decoder(transfer_pb2.RegisterKvCacheResponse.FromString(b""))
@@ -440,4 +435,4 @@ def test_none_profile_preserves_protobuf_request_and_success_bytes() -> None:
     assert qstore.response_encoder(None).SerializeToString() == b""
     assert qstore.response_decoder(qstore.response_encoder(None)) is None
     native = codec.request_encoder(_payload(), {})
-    assert codec.request_decoder(native) == _payload()
+    assert codec.request_decoder(native) == (*_payload(), {})

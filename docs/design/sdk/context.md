@@ -130,11 +130,13 @@ end=<chunk-aligned>, request_id, cache_salt)`. The server resolves it to per-chu
 
 - `worker_id=0` is valid because the SDK is `world_size == 1` (one shard per chunk).
 - LOOKUP uses the `worker_id=None` (expand-to-all-workers) variant.
-- The KV registration may advertise the engine's `cache_identity_tags` in
-  `/status`. These engine-wide `lmcache.tag.*` request configs include vLLM's
+- The KV registration accepts a `cache_identity_tags` field beside `engine_id`
+  and reports it in `/status`. Omit the field for an engine with no identity
+  tags. These engine-wide `lmcache.tag.*` request configs include vLLM's
   `lmcache.tag.kv_dtype` and, when explicitly pinned, `lmcache.tag.revision`.
   The SDK inherits them from the selected engine group for lookups, transfers,
   and read-lock cleanup. Conflicting tags within that group fail connection.
+  Legacy registrations without an engine ID are scoped by model and world size.
   A supplied request config must agree with the registered tags when available,
   and other request configs are preserved. The transfer module rejects a
   conflicting tagged request if the worker's registered identity tags change

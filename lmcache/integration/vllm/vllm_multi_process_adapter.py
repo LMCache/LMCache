@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Standard
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, NoReturn, Protocol
@@ -1475,6 +1475,7 @@ class LMCacheMPWorkerAdapter:
         # Registered kv caches from vLLM
         self.kv_caches: dict[str, torch.Tensor] = {}
         self._layout_hints: "LayoutHints | None" = None
+        self._cache_identity_tags: dict[str, str] = {}
         self.engine_group_infos: list[EngineGroupInfo] = []
         # Transport context for transfer operations.
         self.transfer_ctx: TransferContext | None = None
@@ -1640,6 +1641,8 @@ class LMCacheMPWorkerAdapter:
         kv_caches: dict[str, torch.Tensor],
         engine_group_infos: Sequence[EngineGroupInfo] = (),
         layout_hints: "LayoutHints | None" = None,
+        *,
+        cache_identity_tags: Mapping[str, str] | None = None,
     ) -> None:
         """
         Register the kv caches with LMCache server.
@@ -1648,8 +1651,9 @@ class LMCacheMPWorkerAdapter:
             kv_caches: A dict of kv caches to register. The keys are the
                 layer names and the values are the corresponding tensors.
             engine_group_infos: LMCache-owned engine KV cache group metadata.
-            layout_hints: Engine layout hints forwarded to the server; built
-                here from the ambient vLLM config when not provided.
+            layout_hints: Engine layout hints forwarded to the server. When
+                omitted, they are built from the ambient vLLM config.
+            cache_identity_tags: Engine-wide tags used to identify KV objects.
 
         Raises:
             ConnectionError: if the server does not respond within
@@ -1675,6 +1679,7 @@ class LMCacheMPWorkerAdapter:
         self._layout_hints = (
             layout_hints if layout_hints is not None else vllm_layout_hints()
         )
+        self._cache_identity_tags = dict(cache_identity_tags or {})
         self._send_register_kv_caches_request(kv_caches)
 
     def start_heartbeat(self, *, warming_up: bool = False) -> None:
@@ -1771,6 +1776,7 @@ class LMCacheMPWorkerAdapter:
             mode=self._mp_transfer_mode,
             fd_channel_path=fd_channel_path_for_url(self._server_url),
             worker_set_id=self._worker_set_id,
+            cache_identity_tags=self._cache_identity_tags,
         )
 
     def _send_register_kv_caches_request(

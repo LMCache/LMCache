@@ -2577,7 +2577,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         # Must precede both group-info creation and transfer registration so
         # they see the same edited views.
         layout_hints = vllm_layout_hints(self._vllm_config)
-        layout_hints["cache_identity_tags"] = {
+        cache_identity_tags = {
             name: value
             for name, value in (
                 (_KV_DTYPE_TAG_KEY, self._kv_dtype_tag),
@@ -2599,6 +2599,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             kv_caches,
             engine_group_infos=engine_group_infos,
             layout_hints=layout_hints,
+            cache_identity_tags=cache_identity_tags,
         )
         if self._save_unfull_chunk and not isinstance(
             self.worker_adapter.transfer_ctx, LMCacheDrivenTransferContext
