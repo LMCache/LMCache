@@ -48,7 +48,6 @@ struct WorkerConn {
 
   static constexpr std::string_view exists_one = ":1\r\n";
   static constexpr std::string_view exists_zero = ":0\r\n";
-  static constexpr size_t exists_response_len = exists_one.size();
 
   WorkerConn()
       : get_prefix("*2\r\n$3\r\nGET\r\n"),

@@ -219,12 +219,6 @@ const std::string& WorkerConn::make_size_header(size_t batch_chunk_num_bytes) {
   return size_header_buf;
 }
 
-/*
-RESP set, get, exists are very fragile here since we make hard assumptions about
-the RESP responses. a single error could break our assumptions. we can mitigate
-this by actually parsing the headers and trailers.
-*/
-
 RedisConnector::RedisConnector(std::string host, int port, int num_workers,
                                std::string username, std::string password)
     : ConnectorBase(num_workers),
@@ -269,7 +263,7 @@ void RedisConnector::do_single_get(WorkerConn& conn, const std::string& key,
 
   // parse response in 3 steps
 
-  // 1. recv size header
+  // 1. read the size header assuming a bulk string of the expected chunk size
   std::vector<char> recv_size_header_buf(size_header.size());
   conn.recv_exactly(recv_size_header_buf.data(), size_header.size());
   if (std::memcmp(recv_size_header_buf.data(), size_header.data(),
@@ -328,20 +322,14 @@ bool RedisConnector::do_single_exists(WorkerConn& conn,
   conn.send_multipart({{conn.exists_prefix.data(), conn.exists_prefix.size()},
                        {key_header.data(), key_header.size()}});
 
-  // parse response (either :0\r\n or :1\r\n)
-  char response[WorkerConn::exists_response_len];
-  conn.recv_exactly(response, WorkerConn::exists_response_len);
-
-  if (std::memcmp(response, WorkerConn::exists_one.data(),
-                  WorkerConn::exists_response_len) == 0) {
+  const std::string response = conn.recv_line();
+  if (response == WorkerConn::exists_one) {
     return true;
-  } else if (std::memcmp(response, WorkerConn::exists_zero.data(),
-                         WorkerConn::exists_response_len) == 0) {
-    return false;
-  } else {
-    throw std::runtime_error(
-        "EXISTS returned invalid response that wasn't :0\r\n or :1\r\n");
   }
+  if (response == WorkerConn::exists_zero) {
+    return false;
+  }
+  throw std::runtime_error("EXISTS failed: " + response);
 }
 
 // RESP DEL
@@ -354,20 +342,14 @@ bool RedisConnector::do_single_delete(WorkerConn& conn,
   conn.send_multipart({{conn.del_prefix.data(), conn.del_prefix.size()},
                        {key_header.data(), key_header.size()}});
 
-  // parse response (either :0\r\n or :1\r\n, same format as EXISTS)
-  char response[WorkerConn::exists_response_len];
-  conn.recv_exactly(response, WorkerConn::exists_response_len);
-
-  if (std::memcmp(response, WorkerConn::exists_one.data(),
-                  WorkerConn::exists_response_len) == 0) {
-    return true;  // key was deleted
-  } else if (std::memcmp(response, WorkerConn::exists_zero.data(),
-                         WorkerConn::exists_response_len) == 0) {
-    return false;  // key did not exist
-  } else {
-    throw std::runtime_error(
-        "DEL returned invalid response that wasn't :0\r\n or :1\r\n");
+  const std::string response = conn.recv_line();
+  if (response == WorkerConn::exists_one) {
+    return true;
   }
+  if (response == WorkerConn::exists_zero) {
+    return false;
+  }
+  throw std::runtime_error("DEL failed: " + response);
 }
 
 void RedisConnector::shutdown_connections() {
