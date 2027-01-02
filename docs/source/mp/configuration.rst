@@ -420,6 +420,10 @@ is set, which additionally requires a coordinator URL via
      - ``""`` (P2P disabled)
      - Transfer-channel server ``host:port`` this instance advertises to
        peers. Setting it enables P2P (also requires ``--coordinator-url``).
+   * - ``--p2p-cxl-pool-id``
+     - ``""``
+     - Shared CXL pool to borrow peers' KV from in place. Setting it enables
+       P2P without ``--p2p-advertise-url``. See :ref:`p2p-cxl-borrowing`.
    * - ``--p2p-listen-url``
      - ``""``
      - Transfer-channel server ``host:port`` to bind. Defaults to

@@ -2,7 +2,7 @@
 """P2PController: peer discovery, adapter lifecycle, lookup and write serving."""
 
 # Standard
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, cast
@@ -33,11 +33,15 @@ from lmcache.v1.distributed.api import (
     PrefetchTaskSpec,
 )
 from lmcache.v1.distributed.internal_api import L1ManagerId, L1MemoryInfo
-from lmcache.v1.distributed.l2_adapters.config import get_l2_adapter_config_class
+from lmcache.v1.distributed.l2_adapters.config import (
+    L2AdapterConfigBase,
+    get_l2_adapter_config_class,
+)
 from lmcache.v1.distributed.transfer_channel import (
     delete_transfer_channel_context,
     initialize_transfer_channel_context,
 )
+from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.otel_init import register_gauge
 from lmcache.v1.multiprocess.config import CoordinatorConfig, P2PConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -162,13 +166,15 @@ class _P2PState(Enum):
 
 
 @dataclass
-class _PeerInstance:
+class PeerInstance:
     """A peer's P2P-relevant connection info parsed from ``GET /instances``."""
 
     instance_id: str
     ip: str
     p2p_advertised_url: str
     mq_port: int
+    metadata: dict[str, str] = field(default_factory=dict)
+    registration_time: float = 0.0
 
 
 @dataclass
@@ -216,6 +222,7 @@ class P2PController(DiscoverableModule, EngineModule):
 
     module_name = "p2p_controller"
     rpc_service = "p2p"
+    _l1_tags = _P2P_L1_TAGS
 
     @classmethod
     def create(cls, build_ctx: ModuleBuildContext) -> EngineModule | None:
@@ -261,11 +268,8 @@ class P2PController(DiscoverableModule, EngineModule):
 
         self._setup_metrics()
 
-    def _start_orchestration(self, coordinator_config: CoordinatorConfig) -> None:
-        """Initialize the transfer channel and start the peer-poll thread.
-
-        Args:
-            coordinator_config: Coordinator connection used for peer discovery.
+    def _start_transfer_channel(self) -> None:
+        """Register the L1 that peers read with the transfer channel.
 
         Raises:
             ValueError: There is not exactly one local DRAM L1, it exposes
@@ -293,6 +297,14 @@ class P2PController(DiscoverableModule, EngineModule):
         except ValueError:
             delete_transfer_channel_context()
             raise
+
+    def _start_orchestration(self, coordinator_config: CoordinatorConfig) -> None:
+        """Start the transfer channel and the peer-poll thread.
+
+        Args:
+            coordinator_config: Coordinator connection used for peer discovery.
+        """
+        self._start_transfer_channel()
         self._instances_url = coordinator_config.url.rstrip("/") + "/instances"
         timeout = max(1.0, coordinator_config.heartbeat_interval)
         self._http_client = httpx.Client(timeout=timeout)
@@ -386,7 +398,7 @@ class P2PController(DiscoverableModule, EngineModule):
                 PrefetchTaskSpec(
                     key_groups=key_groups,
                     fetching_policy="full",
-                    allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
+                    allowed_l1_memory_tags=frozenset({self._l1_tags}),
                     allowed_l2_memory_tags=frozenset(),
                 ),
                 external_request_id=f"p2p-{task_id}",
@@ -497,7 +509,7 @@ class P2PController(DiscoverableModule, EngineModule):
         objects, _ = self._ctx.storage_manager.reserve_write(
             keys,
             layout_desc,
-            allowed_l1_memory_tags=frozenset({_P2P_L1_TAGS}),
+            allowed_l1_memory_tags=frozenset({self._l1_tags}),
             writer_tag=_P2P_WRITER_TAG,
         )
         addresses: list[TransferChannelAddress] = []
@@ -634,11 +646,15 @@ class P2PController(DiscoverableModule, EngineModule):
         positions: dict[ObjectKey, list[int]] = {}
         for i, key in enumerate(job.keys):
             positions.setdefault(key, []).append(i)
+        unserved: list[ObjectKey] = []
         for key in found_keys:
             obj = obj_by_key.get(key)
             if obj is None:
                 # Locked but unreadable (e.g. evicted under a race); leave it
                 # marked invalid so the peer skips it.
+                continue
+            if not self._can_serve(obj):
+                unserved.append(key)
                 continue
             address = TransferChannelAddress(
                 offset=obj.shm_offset,
@@ -646,7 +662,13 @@ class P2PController(DiscoverableModule, EngineModule):
             )
             for i in positions.get(key, ()):
                 addresses[i] = address
+        # The peer skips a miss, so it would never unlock these.
+        self.p2p_unlock_objects(unserved)
         return addresses
+
+    def _can_serve(self, obj: MemoryObj) -> bool:
+        """Return whether peers can reach obj."""
+        return True
 
     # -----------------------------------------------------------------
     # Orchestration (poll thread)
@@ -682,7 +704,7 @@ class P2PController(DiscoverableModule, EngineModule):
         }
         return self._apply_state(_P2PState.REGISTERED, upstream)
 
-    def _fetch_instances(self) -> list[_PeerInstance]:
+    def _fetch_instances(self) -> list[PeerInstance]:
         """Fetch and parse the coordinator's active-instance list.
 
         Returns:
@@ -698,22 +720,24 @@ class P2PController(DiscoverableModule, EngineModule):
         body = response.json()
         if not isinstance(body, dict) or not isinstance(body.get("instances"), list):
             raise ValueError("malformed /instances response")
-        instances: list[_PeerInstance] = []
+        instances: list[PeerInstance] = []
         for raw in body["instances"]:
             instance_id = raw.get("instance_id", "")
             if not instance_id:
                 continue
             instances.append(
-                _PeerInstance(
+                PeerInstance(
                     instance_id=instance_id,
                     ip=raw.get("ip", ""),
                     p2p_advertised_url=raw.get("p2p_advertised_url", ""),
                     mq_port=int(raw.get("mq_port", 0) or 0),
+                    metadata=raw.get("metadata") or {},
+                    registration_time=float(raw.get("registration_time", 0) or 0),
                 )
             )
         return instances
 
-    def _is_self_registered(self, instances: list[_PeerInstance]) -> bool:
+    def _is_self_registered(self, instances: list[PeerInstance]) -> bool:
         """Return whether this instance appears in ``instances`` with our URL.
 
         Args:
@@ -731,7 +755,7 @@ class P2PController(DiscoverableModule, EngineModule):
     def _apply_state(
         self,
         state: _P2PState,
-        upstream: dict[str, _PeerInstance],
+        upstream: dict[str, PeerInstance],
     ) -> ThreadRunSummary:
         """Record the new state and reconcile adapters against ``upstream``.
 
@@ -754,7 +778,7 @@ class P2PController(DiscoverableModule, EngineModule):
             ),
         )
 
-    def _reconcile(self, upstream: dict[str, _PeerInstance]) -> tuple[int, int]:
+    def _reconcile(self, upstream: dict[str, PeerInstance]) -> tuple[int, int]:
         """Bring the local peer adapters in line with ``upstream``.
 
         Args:
@@ -790,7 +814,7 @@ class P2PController(DiscoverableModule, EngineModule):
         return added, removed
 
     @staticmethod
-    def _peer_changed(adapter: _PeerAdapter, inst: _PeerInstance) -> bool:
+    def _peer_changed(adapter: _PeerAdapter, inst: PeerInstance) -> bool:
         """Return whether a peer's advertised connection info changed.
 
         Args:
@@ -806,7 +830,7 @@ class P2PController(DiscoverableModule, EngineModule):
             or adapter.mq_port != inst.mq_port
         )
 
-    def _add_adapter(self, inst: _PeerInstance) -> bool:
+    def _add_adapter(self, inst: PeerInstance) -> bool:
         """Create and register a peer L2 adapter for ``inst``.
 
         Args:
@@ -825,18 +849,7 @@ class P2PController(DiscoverableModule, EngineModule):
                 inst.p2p_advertised_url,
             )
             return False
-        _, l1_info = _find_p2p_l1(self._ctx.storage_manager)
-        config = self._peer_config_type()(
-            peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
-            peer_transfer_channel_server_url=inst.p2p_advertised_url,
-            lookup_timeout_s=self._p2p_config.lookup_timeout,
-            load_timeout_s=self._p2p_config.load_timeout,
-            write_enabled=self._p2p_config.enable_write,
-            store_timeout_s=self._p2p_config.store_timeout,
-            write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
-            # Every node uses the same L1 read TTL, so the local one is the peer's.
-            read_ttl_s=l1_info.read_ttl_seconds,
-        )
+        config = self._adapter_config(inst)
         try:
             adapter_id = self._ctx.storage_manager.add_l2_adapter(config)
         except Exception:
@@ -856,6 +869,21 @@ class P2PController(DiscoverableModule, EngineModule):
             inst.p2p_advertised_url,
         )
         return True
+
+    def _adapter_config(self, inst: PeerInstance) -> L2AdapterConfigBase:
+        """Return the config of the L2 adapter that connects inst."""
+        _, l1_info = _find_p2p_l1(self._ctx.storage_manager)
+        return self._peer_config_type()(
+            peer_mq_server_url=f"grpc://{inst.ip}:{inst.mq_port}",
+            peer_transfer_channel_server_url=inst.p2p_advertised_url,
+            lookup_timeout_s=self._p2p_config.lookup_timeout,
+            load_timeout_s=self._p2p_config.load_timeout,
+            write_enabled=self._p2p_config.enable_write,
+            store_timeout_s=self._p2p_config.store_timeout,
+            write_l1_usage_threshold=self._p2p_config.write_l1_usage_threshold,
+            # Every node uses the same L1 read TTL, so the local one is the peer's.
+            read_ttl_s=l1_info.read_ttl_seconds,
+        )
 
     def _peer_config_type(self) -> "type[P2PL2AdapterConfig]":
         """The adapter config class of the configured load mode."""

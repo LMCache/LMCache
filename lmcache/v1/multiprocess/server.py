@@ -21,7 +21,6 @@ from lmcache.usage_telemetry.l2_usage import InitializeL2ConnectorUsage
 from lmcache.usage_telemetry.mp import InitializeMPUsageContext
 from lmcache.usage_telemetry.mp_continuous import InitializeMPContinuousUsage
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.distributed.config import (
     StorageManagerConfig,
     add_storage_manager_args,
@@ -58,6 +57,7 @@ from lmcache.v1.multiprocess.config import (
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
+    DiscoveryMetadataSource,
     EngineModule,
     ModuleBuildContext,
     discover_modules,
@@ -142,6 +142,16 @@ class MPCacheServer:
     def context(self) -> MPCacheServerContext:
         """Return the shared engine context."""
         return self._context
+
+    @property
+    def discovery_metadata(self) -> dict[str, str]:
+        """Return what the modules publish to peers through the coordinator."""
+        return {
+            key: value
+            for module in self._modules
+            if isinstance(module, DiscoveryMetadataSource)
+            for key, value in module.discovery_metadata().items()
+        }
 
     @property
     def mq_port(self) -> int:
@@ -468,10 +478,11 @@ def _start_cache_server(
                 )
                 mem_cfg.shm_name = ""
 
-    if mp_config.p2p_config.is_borrowing:
-        # Borrowed peer chunks are indexed by a DRAM shadow L1.
+    shadow_l1_segment = mp_config.p2p_config.shadow_l1_segment
+    if shadow_l1_segment is not None:
+        # Borrowed peer chunks are indexed by a shadow L1.
         storage_manager_config = with_shadow_l1(
-            storage_manager_config, MemorySegment.DRAM
+            storage_manager_config, shadow_l1_segment
         )
 
     # blend engine: full per-chunk SWA KV (blended chunks reuse at arbitrary

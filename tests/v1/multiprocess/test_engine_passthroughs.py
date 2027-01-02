@@ -45,6 +45,18 @@ def test_cache_contexts_unwraps_entries_from_gpu_transfer_module() -> None:
     assert engine.cache_contexts == {0: gpu0, 7: gpu1}
 
 
+def test_discovery_metadata_merges_what_the_modules_publish() -> None:
+    """Modules without discovery metadata contribute nothing."""
+
+    class Publisher:
+        def discovery_metadata(self) -> dict[str, str]:
+            return {"slab": "{}"}
+
+    modules = [MagicMock(spec=[]), Publisher()]
+    engine = MPCacheServer(MagicMock(), modules=modules)  # type: ignore[arg-type]
+    assert engine.discovery_metadata == {"slab": "{}"}
+
+
 def test_cache_contexts_returns_none_in_engine_driven_mode() -> None:
     engine = MPCacheServer(MagicMock(), modules=[MagicMock()])
     assert engine.cache_contexts is None

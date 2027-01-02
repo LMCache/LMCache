@@ -15,7 +15,7 @@ import pytest
 
 # First Party
 from lmcache.v1.multiprocess import server as server_mod
-from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig
+from lmcache.v1.multiprocess.config import CoordinatorConfig, MPServerConfig, P2PConfig
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
 from lmcache.v1.multiprocess.engine_module import (
     DiscoverableModule,
@@ -34,6 +34,10 @@ from lmcache.v1.multiprocess.modules import lookup as lookup_mod
 from lmcache.v1.multiprocess.modules import management as management_mod
 from lmcache.v1.multiprocess.modules.lmcache_driven_transfer import (
     LMCacheDrivenTransferModule,
+)
+from lmcache.v1.multiprocess.modules.p2p_controller import P2PController
+from lmcache.v1.multiprocess.plugin_modules.shared_devdax_controller import (
+    SharedDevDaxController,
 )
 from lmcache.v1.multiprocess.request_handler import iter_request_handlers
 from lmcache.v1.transport.server_module import ServerModuleCallRequest
@@ -392,6 +396,30 @@ def test_build_modules_prefers_same_named_external_subclass(
     stub_module_resources[LMCacheDrivenTransferModule].assert_not_called()
     transfers = [m for m in modules if isinstance(m, LMCacheDrivenTransferModule)]
     assert transfers == [replacement]
+
+
+@pytest.mark.parametrize("pool, replaced", [("", False), ("pool", True)])
+def test_a_cxl_pool_replaces_the_p2p_controller(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_module_resources,
+    pool: str,
+    replaced: bool,
+) -> None:
+    """Exactly one P2P controller is built: the CXL one when a pool is set."""
+    create = MagicMock(return_value=None)
+    monkeypatch.setattr(SharedDevDaxController, "create", create)
+
+    server_mod._build_modules(
+        MagicMock(name="ctx"),
+        MPServerConfig(
+            worker_reap_timeout_seconds=0,
+            p2p_config=P2PConfig(cxl_pool_id=pool),
+        ),
+        CoordinatorConfig(),
+    )
+
+    assert create.called is replaced
+    assert stub_module_resources[P2PController].called is not replaced
 
 
 def test_build_modules_rejects_same_named_external_non_subclass(

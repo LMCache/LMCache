@@ -14,12 +14,16 @@ import uuid
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
+from lmcache.v1.distributed.api import MemorySegment
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
     parse_server_module_specs,
 )
 
 logger = init_logger(__name__)
+
+# Replaces the P2P controller when a CXL pool is set.
+_CXL_CONTROLLER = "lmcache.v1.multiprocess.plugin_modules.shared_devdax_controller"
 
 
 class _DeprecatedStoreTrue(argparse.Action):
@@ -220,6 +224,10 @@ class MPServerConfig:
         if self.p2p_config.is_borrowing and self.grpc_server_mode == "sync":
             # A pending GDR retrieve would hold a sync gRPC worker thread.
             raise ValueError("--p2p-load-mode gdr excludes --grpc-server-mode sync")
+        if self.p2p_config.cxl_pool_id and all(
+            spec.module_path != _CXL_CONTROLLER for spec in self.server_modules
+        ):
+            self.server_modules.append(ExtServerModuleSpec(_CXL_CONTROLLER))
 
 
 @dataclass
@@ -240,8 +248,9 @@ class RuntimePluginConfig:
 class P2PConfig:
     """Configuration for peer-to-peer KV transfer.
 
-    P2P is enabled when :attr:`advertise_url` is non-empty. It additionally
-    requires a coordinator URL for peer discovery (validated at startup).
+    P2P is enabled when :attr:`advertise_url` or :attr:`cxl_pool_id` is
+    non-empty. It additionally requires a coordinator URL for peer discovery
+    (validated at startup).
     """
 
     advertise_url: str = ""
@@ -268,6 +277,10 @@ class P2PConfig:
     """l1: copy peer objects into the DRAM L1 at lookup. gdr: borrow them
     and read them into GPU memory at retrieve."""
 
+    cxl_pool_id: str = ""
+    """The shared CXL pool to borrow peer objects from in place; empty turns
+    it off."""
+
     enable_write: bool = False
     """Store objects into peers' L1. Enable it on only one side of a pair."""
 
@@ -283,9 +296,15 @@ class P2PConfig:
 
         Raises:
             ValueError: If the store timeout is not positive, the usage
-                threshold is outside (0, 1], or gdr is set without P2P,
-                with a transfer engine other than nixl or with writes.
+                threshold is outside (0, 1], gdr is set without P2P, with a
+                transfer engine other than nixl or with writes, or a CXL pool
+                is set with an advertise URL or writes.
         """
+        if self.cxl_pool_id and (self.enable_write or self.advertise_url):
+            raise ValueError(
+                "--p2p-cxl-pool-id excludes --enable-p2p-write and "
+                "--p2p-advertise-url: it starts no transfer channel"
+            )
         if self.is_borrowing and not self.enabled:
             raise ValueError("--p2p-load-mode gdr needs --p2p-advertise-url")
         if self.is_borrowing and self.transfer_engine != "nixl":
@@ -306,9 +325,17 @@ class P2PConfig:
         return self.load_mode == "gdr"
 
     @property
+    def shadow_l1_segment(self) -> MemorySegment | None:
+        """The segment of the shadow L1 that indexes borrowed peer objects;
+        None when nothing is borrowed."""
+        if self.cxl_pool_id:
+            return MemorySegment.CXL
+        return MemorySegment.DRAM if self.is_borrowing else None
+
+    @property
     def enabled(self) -> bool:
-        """Whether P2P is enabled (an advertise URL is configured)."""
-        return bool(self.advertise_url)
+        """Whether P2P is enabled (an advertise URL or a CXL pool)."""
+        return bool(self.advertise_url or self.cxl_pool_id)
 
     @property
     def effective_listen_url(self) -> str:
@@ -850,6 +877,15 @@ def add_p2p_args(
             "and --grpc-server-mode sync."
         ),
     )
+    group.add_argument(
+        "--p2p-cxl-pool-id",
+        default="",
+        help=(
+            "Borrow peers' objects in place from this shared CXL pool; needs "
+            "a Device-DAX L1, excludes --p2p-advertise-url and "
+            "--enable-p2p-write."
+        ),
+    )
     return parser
 
 
@@ -875,6 +911,7 @@ def parse_args_to_p2p_config(
         store_timeout=getattr(args, "p2p_store_timeout", 30.0),
         write_l1_usage_threshold=getattr(args, "p2p_write_l1_usage_threshold", 0.7),
         load_mode=getattr(args, "p2p_load_mode", "l1"),
+        cxl_pool_id=getattr(args, "p2p_cxl_pool_id", ""),
     )
 
 
