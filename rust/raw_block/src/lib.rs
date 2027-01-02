@@ -16,7 +16,7 @@
 //!   enqueuing; violations result in an immediate Python `ValueError`.
 
 use pyo3::exceptions::{
-    PyDeprecationWarning, PyMemoryError, PyOSError, PyRuntimeError, PyValueError,
+    PyDeprecationWarning, PyMemoryError, PyOSError, PyRuntimeError, PyTimeoutError, PyValueError,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
@@ -66,6 +66,10 @@ fn device_error_to_pyerr(err: DeviceError) -> PyErr {
         DeviceError::Io { errno, message } => PyOSError::new_err((errno, message)),
         DeviceError::Runtime(message) => PyRuntimeError::new_err(message),
         DeviceError::Value(message) => PyValueError::new_err(message),
+        DeviceError::NvmeStatus { status, message } => PyOSError::new_err((status, message)),
+        DeviceError::NvmeUnrecoveredRead { status, message } => {
+            NvmeUnrecoveredReadError::new_err((status, message))
+        }
     }
 }
 
@@ -420,12 +424,12 @@ fn nvme_uring_cmd_prep(
     ptr: *const u8,
     dtype: u8,
     dspec: u16,
-) -> Result<(), PyErr> {
+) -> Result<(), DeviceError> {
     let lba_size = 1usize << lba_shift;
 
     // Validate offset alignment
     if !(offset as usize).is_multiple_of(lba_size) {
-        return Err(PyValueError::new_err(format!(
+        return Err(DeviceError::value(format!(
             "offset must be aligned to LBA size ({} bytes), got offset={}",
             lba_size, offset
         )));
@@ -433,7 +437,7 @@ fn nvme_uring_cmd_prep(
 
     // Validate length alignment
     if !len.is_multiple_of(lba_size) {
-        return Err(PyValueError::new_err(format!(
+        return Err(DeviceError::value(format!(
             "length must be aligned to LBA size ({} bytes), got len={}",
             lba_size, len
         )));
@@ -441,7 +445,7 @@ fn nvme_uring_cmd_prep(
 
     // Validate non-zero length
     if len == 0 {
-        return Err(PyValueError::new_err("length must be non-zero"));
+        return Err(DeviceError::value("length must be non-zero"));
     }
 
     // Calculate SLBA (Starting LBA) and NLB (Number of LBAs)
@@ -450,7 +454,7 @@ fn nvme_uring_cmd_prep(
 
     // Validate NLB fits in NVMe field (16 bits, max 0xFFFF)
     if nlb > 0xFFFF {
-        return Err(PyValueError::new_err(format!(
+        return Err(DeviceError::value(format!(
             "NLB ({}) exceeds NVMe field maximum (65535)",
             nlb
         )));
@@ -622,7 +626,7 @@ fn release_pybuffer(mut view: pyo3::ffi::Py_buffer) {
 // Convert a batch's completion objects into a success bitmap and sparse errors.
 fn collect_iouring_completion_results(
     completions: Option<Vec<Arc<IoCompletion>>>,
-) -> IoUringBatchResults<PyErr> {
+) -> IoUringBatchResults<DeviceError> {
     let Some(completions) = completions else {
         return (Vec::new(), Vec::new());
     };
@@ -680,10 +684,10 @@ fn enqueue_if_running(
     shutdown: &AtomicBool,
     in_flight: &AtomicU64,
     submission: IoSubmission,
-) -> PyResult<()> {
-    let mut queue = queue.lock().unwrap();
+) -> Result<(), DeviceError> {
+    let mut queue = uring::lock_unpoisoned(queue);
     if shutdown.load(Ordering::Relaxed) {
-        return Err(PyRuntimeError::new_err("io_uring worker stopped"));
+        return Err(DeviceError::runtime("io_uring worker stopped"));
     }
     in_flight.fetch_add(1, Ordering::Relaxed);
     queue.push(submission);
@@ -691,7 +695,7 @@ fn enqueue_if_running(
 }
 
 fn stop_submissions(queue: &Mutex<Vec<IoSubmission>>, shutdown: &AtomicBool) {
-    let _queue = queue.lock().unwrap();
+    let _queue = uring::lock_unpoisoned(queue);
     shutdown.store(true, Ordering::Relaxed);
 }
 
@@ -701,8 +705,9 @@ fn fail_submissions(
     worker_error: &Mutex<Option<String>>,
     error: io::Error,
 ) {
-    let _queue = queue.lock().unwrap();
-    *worker_error.lock().unwrap() = Some(format!("io_uring worker submission failed: {error}"));
+    let _queue = uring::lock_unpoisoned(queue);
+    *uring::lock_unpoisoned(worker_error) =
+        Some(format!("io_uring worker submission failed: {error}"));
     shutdown.store(true, Ordering::Relaxed);
 }
 
@@ -712,17 +717,17 @@ pyo3::create_exception!(
     PyOSError
 );
 
-fn nvme_completion_error(sub: &IoSubmission, status: i32) -> PyErr {
+fn nvme_completion_error(sub: &IoSubmission, status: i32) -> DeviceError {
     if is_unrecovered_read_error(sub.nvme_cmd_data.is_some(), sub.is_write, status) {
-        NvmeUnrecoveredReadError::new_err((
+        DeviceError::nvme_unrecovered_read(
             status,
             format!(
                 "offset={} len={} status=0x{status:04x}",
                 sub.offset, sub.len
             ),
-        ))
+        )
     } else {
-        PyOSError::new_err((status, "io_uring_cmd NVMe error"))
+        DeviceError::nvme_status(status, "io_uring_cmd NVMe error")
     }
 }
 
@@ -773,6 +778,7 @@ mod unrecovered_read_error_tests {
         assert_eq!(errors.len(), 1);
         let (index, error) = &errors[0];
         assert_eq!(*index, 1);
+        let error: PyErr = error.clone().into();
         Python::with_gil(|py| {
             assert!(error.is_instance_of::<NvmeUnrecoveredReadError>(py));
             let value = error.value(py);
@@ -803,6 +809,27 @@ mod unrecovered_read_error_tests {
         ] {
             assert!(!is_unrecovered_read_error(true, false, res), "res={res}");
         }
+    }
+
+    #[test]
+    fn generic_nvme_status_maps_to_oserror() {
+        let error: PyErr = DeviceError::nvme_status(0x1234, "io_uring_cmd NVMe error").into();
+        Python::with_gil(|py| {
+            assert!(error.is_instance_of::<PyOSError>(py));
+            let value = error.value(py);
+            assert_eq!(
+                value.getattr("errno").unwrap().extract::<i32>().unwrap(),
+                0x1234
+            );
+            assert_eq!(
+                value
+                    .getattr("strerror")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "io_uring_cmd NVMe error"
+            );
+        });
     }
 
     #[test]
@@ -1196,7 +1223,7 @@ impl RawBlockDevice {
     fn worker_error(&self) -> Option<String> {
         self.uring
             .as_ref()
-            .and_then(|engine| engine.worker_error.lock().unwrap().clone())
+            .and_then(|engine| uring::lock_unpoisoned(&engine.worker_error).clone())
     }
 
     /// Get NVMe namespace ID (only available when use_uring_cmd=true)
@@ -1308,11 +1335,11 @@ impl RawBlockDevice {
         let result = unsafe {
             match ring {
                 IoUringWrapper::Standard(ring) => {
-                    let ring = ring.lock().unwrap();
+                    let ring = uring::lock_unpoisoned(ring);
                     ring.submitter().register_buffers(&iovecs)
                 }
                 IoUringWrapper::Big(ring) => {
-                    let ring = ring.lock().unwrap();
+                    let ring = uring::lock_unpoisoned(ring);
                     ring.submitter().register_buffers(&iovecs)
                 }
             }
@@ -1642,6 +1669,31 @@ impl RawBlockDevice {
         Ok(batch_id)
     }
 
+    /// Request logical cancellation of a batch.
+    ///
+    /// Pending submissions are failed without being submitted; submitted I/O is
+    /// drained to its terminal CQE and reported as cancelled. Buffers stay owned
+    /// until wait_iouring() consumes the terminal results. Returns whether the
+    /// batch was still tracked.
+    #[pyo3(signature = (batch_id))]
+    fn cancel_iouring(&self, batch_id: u64) -> bool {
+        if !self.use_iouring {
+            return false;
+        }
+        let batch_map = uring::lock_unpoisoned(&self.uring().batch_in_flight);
+        let known = batch_map.contains_key(&batch_id);
+        if known {
+            uring::lock_unpoisoned(&self.uring().batch_cancelled).insert(batch_id);
+        }
+        drop(batch_map);
+        if known {
+            if let Some(batch_ready) = &self.uring().batch_ready {
+                batch_ready.signal_producer();
+            }
+        }
+        known
+    }
+
     /// Wait for all in-flight I/O for a specific batch to complete.
     /// The method waits on a per-batch condition variable that gets signaled
     /// when the batch's in-flight count reaches 0.
@@ -1649,6 +1701,9 @@ impl RawBlockDevice {
     /// Args:
     ///     batch_id: The batch ID returned by batched_write() or batched_read().
     ///               Only completions from this batch are checked.
+    ///     timeout_ms: Optional wait timeout. A timeout raises TimeoutError and
+    ///                 leaves the batch in flight, with its buffers still owned,
+    ///                 so the caller can wait again or close().
     ///
     /// Returns a success bitmap aligned with the operations submitted in this
     /// batch and a sparse list of `(operation_index, error_message)` entries.
@@ -1656,9 +1711,14 @@ impl RawBlockDevice {
     /// request-preparation errors instead of returning a batch ID. After a
     /// batch ID is returned, I/O completion failures are reported in both
     /// returned collections.
-    #[pyo3(signature = (batch_id))]
-    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults<String>> {
-        let (results, errors) = self.wait_iouring_exceptions(py, batch_id)?;
+    #[pyo3(signature = (batch_id, timeout_ms = None))]
+    fn wait_iouring(
+        &self,
+        py: Python<'_>,
+        batch_id: u64,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<IoUringBatchResults<String>> {
+        let (results, errors) = self.wait_iouring_exceptions(py, batch_id, timeout_ms)?;
         Ok((
             results,
             errors
@@ -1670,11 +1730,12 @@ impl RawBlockDevice {
 
     /// Consume a batch like wait_iouring, returning the original Python exception
     /// objects in the sparse (operation_index, exception) list.
-    #[pyo3(signature = (batch_id))]
+    #[pyo3(signature = (batch_id, timeout_ms = None))]
     fn wait_iouring_exceptions(
         &self,
         py: Python<'_>,
         batch_id: u64,
+        timeout_ms: Option<u64>,
     ) -> PyResult<IoUringBatchResults<PyErr>> {
         if !self.use_iouring {
             return Ok((Vec::new(), Vec::new()));
@@ -1690,33 +1751,70 @@ impl RawBlockDevice {
                     // Check if there are any completions for this batch
                     let mut completions = self.uring().batched_completions.lock().unwrap();
                     let batch_completions = completions.remove(&batch_id);
+                    self.uring()
+                        .batch_cancelled
+                        .lock()
+                        .unwrap()
+                        .remove(&batch_id);
                     drop(completions);
-                    let results = collect_iouring_completion_results(batch_completions);
+                    let (success, errors) = collect_iouring_completion_results(batch_completions);
                     // Clear stored buffer objects for this batch
                     let mut stored_objs = self.uring().batched_buffer_objs.lock().unwrap();
                     stored_objs.remove(&batch_id);
-                    return Ok(results);
+                    return Ok((
+                        success,
+                        errors.into_iter().map(|(i, e)| (i, e.into())).collect(),
+                    ));
                 }
             }
         };
 
-        // Release the GIL while waiting for I/O to complete
-        py.allow_threads(move || {
+        // Release the GIL while waiting for I/O to complete. A timeout leaves the
+        // batch intact so the caller can wait again (or close) with buffers alive.
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let batch_count_for_wait = Arc::clone(&batch_count);
+        let timed_out = py.allow_threads(move || {
             let mutex = Mutex::new(());
             let mut guard = mutex.lock().unwrap();
-            while batch_count.load(Ordering::Relaxed) > 0 {
-                let (g, _) = batch_cvar
-                    .wait_timeout(guard, Duration::from_micros(10))
-                    .unwrap();
-                guard = g;
+            while batch_count_for_wait.load(Ordering::Relaxed) > 0 {
+                if let Some(deadline) = deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return true;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let wait = remaining.min(Duration::from_micros(10));
+                    let (g, _) = batch_cvar.wait_timeout(guard, wait).unwrap();
+                    guard = g;
+                } else {
+                    let (g, _) = batch_cvar
+                        .wait_timeout(guard, Duration::from_micros(10))
+                        .unwrap();
+                    guard = g;
+                }
             }
+            false
         });
+        if timed_out {
+            return Err(PyTimeoutError::new_err(format!(
+                "io_uring batch {batch_id} wait timed out"
+            )));
+        }
 
         // Check all completion results for errors for this specific batch
         let mut completions = self.uring().batched_completions.lock().unwrap();
         let batch_completions = completions.remove(&batch_id);
+        self.uring()
+            .batch_cancelled
+            .lock()
+            .unwrap()
+            .remove(&batch_id);
         drop(completions);
-        let results = collect_iouring_completion_results(batch_completions);
+        let (success, errors) = collect_iouring_completion_results(batch_completions);
+        let results = (
+            success,
+            errors.into_iter().map(|(i, e)| (i, e.into())).collect(),
+        );
 
         // Clear stored buffer objects for this batch now that I/O is complete
         let mut stored_objs = self.uring().batched_buffer_objs.lock().unwrap();
@@ -1725,6 +1823,11 @@ impl RawBlockDevice {
         // Clean up per-batch tracking
         let mut batch_map = self.uring().batch_in_flight.lock().unwrap();
         batch_map.remove(&batch_id);
+        self.uring()
+            .batch_cancelled
+            .lock()
+            .unwrap()
+            .remove(&batch_id);
 
         Ok(results)
     }
@@ -1847,7 +1950,7 @@ impl RawBlockDevice {
                 sub,
             ) {
                 release_pybuffer(view);
-                return Err(error);
+                return Err(error.into());
             }
             if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
@@ -1879,7 +1982,7 @@ impl RawBlockDevice {
                 sub,
             ) {
                 release_pybuffer(view);
-                return Err(error);
+                return Err(error.into());
             }
             if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
@@ -2008,7 +2111,7 @@ impl RawBlockDevice {
                 sub,
             ) {
                 release_pybuffer(view);
-                return Err(error);
+                return Err(error.into());
             }
             if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
@@ -2041,7 +2144,7 @@ impl RawBlockDevice {
                 sub,
             ) {
                 release_pybuffer(view);
-                return Err(error);
+                return Err(error.into());
             }
             if let Some(batch_ready) = &self.uring().batch_ready {
                 batch_ready.signal_producer();
@@ -2616,11 +2719,11 @@ impl RawBlockDevice {
                 if let Some(ring) = &self.uring().ring {
                     let _ = match ring {
                         IoUringWrapper::Standard(ring) => {
-                            let ring = ring.lock().unwrap();
+                            let ring = uring::lock_unpoisoned(ring);
                             ring.submitter().unregister_buffers()
                         }
                         IoUringWrapper::Big(ring) => {
-                            let ring = ring.lock().unwrap();
+                            let ring = uring::lock_unpoisoned(ring);
                             ring.submitter().unregister_buffers()
                         }
                     };

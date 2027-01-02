@@ -7,16 +7,16 @@ use super::{
     MAX_FIXED_BUFFER_REGION_SIZE, SUBMISSION_RETRY_INITIAL_DELAY, SUBMISSION_RETRY_MAX_DELAY,
     SUBMISSION_STALL_TIMEOUT,
 };
-use crate::uring::{UringEngine, UringNotify};
-use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
+use crate::uring::{UringEngine, UringNotify, PANIC_WORKER_PATH};
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -54,6 +54,54 @@ fn repeated_submission_and_reaping_stays_within_ring_depth() {
 enum ShutdownWait {
     Drain,
     Join,
+}
+
+fn is_safe_io_uring_unavailable(error: &PyErr, py: Python<'_>) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    let setup_error = [
+        "uringnotify init failed",
+        "register_eventfd failed",
+        "io_uring init failed",
+    ]
+    .iter()
+    .any(|marker| message.contains(marker));
+    let unavailable_errno = [libc::EPERM, libc::EACCES, libc::ENOSYS, libc::EOPNOTSUPP]
+        .iter()
+        .any(|errno| message.contains(&format!("os error {errno}")));
+
+    let expected_error_type =
+        error.is_instance_of::<PyRuntimeError>(py) || error.is_instance_of::<PyOSError>(py);
+    setup_error && unavailable_errno && expected_error_type
+}
+
+fn open_test_io_uring_device(
+    path: String,
+    queue_depth: usize,
+    test_name: &str,
+) -> Option<RawBlockDevice> {
+    match RawBlockDevice::new_internal(
+        path,
+        true,
+        false,
+        4096,
+        true,
+        false,
+        Some("io_uring".to_string()),
+        queue_depth,
+    ) {
+        Ok(device) => Some(device),
+        Err(error) => {
+            let (unavailable, description) = Python::with_gil(|py| {
+                (is_safe_io_uring_unavailable(&error, py), error.to_string())
+            });
+            if unavailable {
+                eprintln!("skipping {test_name}: {description}");
+                None
+            } else {
+                panic!("{test_name} failed to initialize io_uring: {description}");
+            }
+        }
+    }
 }
 
 fn assert_shutdown_releases_gil(method: ShutdownMethod, wait: ShutdownWait) {
@@ -699,22 +747,272 @@ fn posix_device_has_no_engine_and_reports_empty_uring_state() {
 }
 
 #[test]
-fn real_io_uring_engine_constructs_and_drops() {
-    // Skip on runners where io_uring is unavailable (container seccomp, old kernel).
+fn io_uring_test_skip_classifier_is_narrow() {
     pyo3::prepare_freethreaded_python();
-    let device = match RawBlockDevice::new_internal(
-        "/dev/null".to_string(),
-        true,
-        false,
-        4096,
-        true,
-        false,
-        Some("io_uring".to_string()),
-        1,
-    ) {
-        Ok(device) => device,
-        Err(_) => return,
+    Python::with_gil(|py| {
+        let sandbox =
+            PyRuntimeError::new_err("io_uring init failed: Operation not permitted (os error 1)");
+        assert!(is_safe_io_uring_unavailable(&sandbox, py));
+
+        let invalid_setup =
+            PyRuntimeError::new_err("io_uring init failed: Invalid argument (os error 22)");
+        assert!(!is_safe_io_uring_unavailable(&invalid_setup, py));
+
+        let unrelated = PyOSError::new_err((libc::ENOENT, "device path not found"));
+        assert!(!is_safe_io_uring_unavailable(&unrelated, py));
+    });
+}
+
+#[test]
+fn real_io_uring_engine_constructs_and_drops() {
+    pyo3::prepare_freethreaded_python();
+    let Some(device) = open_test_io_uring_device("/dev/null".to_string(), 1, "engine construction")
+    else {
+        return;
     };
     assert!(device.uring.is_some());
     drop(device);
+}
+
+#[test]
+fn wait_timeout_preserves_the_in_flight_batch() {
+    pyo3::prepare_freethreaded_python();
+    Python::with_gil(|py| {
+        let mut device = RawBlockDevice::new_internal(
+            "/dev/null".to_string(),
+            true,
+            false,
+            4096,
+            false,
+            false,
+            Some("posix".to_string()),
+            1,
+        )
+        .unwrap();
+        device.use_iouring = true;
+        device.uring = Some(UringEngine::test_stub(None, 0));
+        device
+            .uring()
+            .batch_in_flight
+            .lock()
+            .unwrap()
+            .insert(7, (Arc::new(AtomicU64::new(1)), Arc::new(Condvar::new())));
+
+        assert!(device.cancel_iouring(7));
+        assert!(device.uring().batch_cancelled.lock().unwrap().contains(&7));
+        let error = device.wait_iouring(py, 7, Some(0)).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(device
+            .uring()
+            .batch_in_flight
+            .lock()
+            .unwrap()
+            .contains_key(&7));
+
+        device.uring().batch_in_flight.lock().unwrap().remove(&7);
+    });
+}
+
+#[test]
+fn cancellation_drains_submitted_and_queued_work_once() {
+    pyo3::prepare_freethreaded_python();
+    for depth in [1usize, 2, 4, 64, 256] {
+        let objects = depth * 2 + 1;
+        let path = std::env::temp_dir().join(format!(
+            "lmcache-rawblock-cancel-{}-{depth}.bin",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len((4096u64) * (objects as u64 + 1)).unwrap();
+        drop(file);
+        let Some(mut device) = open_test_io_uring_device(
+            path.to_string_lossy().into_owned(),
+            depth,
+            "cancellation test",
+        ) else {
+            let _ = std::fs::remove_file(&path);
+            return;
+        };
+        let pause = device.uring().test_hooks.pause_after_next_submit();
+        Python::with_gil(|py| {
+            let payload = vec![0x5Au8; 4096];
+            let buffers: Vec<_> = (0..objects)
+                .map(|_| pyo3::types::PyBytes::new(py, &payload).into_any())
+                .collect();
+            let offsets: Vec<u64> = (0..objects).map(|i| (i as u64 + 1) * 4096).collect();
+            let lengths = vec![4096usize; objects];
+            let batch = device
+                .batched_write(py, offsets, buffers, lengths, None, None)
+                .unwrap();
+            assert!(
+                pause.wait_until_paused(Duration::from_secs(5)),
+                "worker did not reach the post-submit barrier"
+            );
+            assert!(device.uring().in_flight_count.load(Ordering::Relaxed) > 0);
+            assert!(device.cancel_iouring(batch));
+            assert!(device
+                .uring()
+                .batched_buffer_objs
+                .lock()
+                .unwrap()
+                .contains_key(&batch));
+            drop(pause);
+            let (success, errors) = device.wait_iouring(py, batch, Some(5000)).unwrap();
+            assert_eq!(success.len(), objects);
+            assert!(!errors.is_empty());
+            assert_eq!(
+                success.iter().filter(|ok| **ok).count() + errors.len(),
+                objects
+            );
+            let mut seen = std::collections::BTreeSet::new();
+            for (index, error) in &errors {
+                assert!(seen.insert(*index), "operation reported twice: {index}");
+                assert!(error.contains("io_uring batch cancelled"));
+            }
+            assert!(!device
+                .uring()
+                .batched_buffer_objs
+                .lock()
+                .unwrap()
+                .contains_key(&batch));
+            device.close(py).unwrap();
+        });
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn wait_timeout_then_second_wait_preserves_real_buffers() {
+    pyo3::prepare_freethreaded_python();
+    let path = std::env::temp_dir().join(format!(
+        "lmcache-rawblock-timeout-{}.bin",
+        std::process::id()
+    ));
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(4096 * 65).unwrap();
+    drop(file);
+    let Some(mut device) = open_test_io_uring_device(
+        path.to_string_lossy().into_owned(),
+        1,
+        "timeout ownership test",
+    ) else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let pause = device.uring().test_hooks.pause_after_next_submit();
+    Python::with_gil(|py| {
+        let payload = vec![0x6Bu8; 4096];
+        let buffers: Vec<_> = (0..64)
+            .map(|_| pyo3::types::PyBytes::new(py, &payload).into_any())
+            .collect();
+        let offsets: Vec<u64> = (0..64).map(|i| (i as u64 + 1) * 4096).collect();
+        let lengths = vec![4096usize; 64];
+        let batch = device
+            .batched_write(py, offsets, buffers, lengths, None, None)
+            .unwrap();
+        assert!(
+            pause.wait_until_paused(Duration::from_secs(5)),
+            "worker did not reach the post-submit barrier"
+        );
+        let timeout = device.wait_iouring(py, batch, Some(0)).unwrap_err();
+        assert!(timeout.is_instance_of::<PyTimeoutError>(py));
+        assert!(device
+            .uring()
+            .batched_buffer_objs
+            .lock()
+            .unwrap()
+            .contains_key(&batch));
+        drop(pause);
+        let (success, errors) = device.wait_iouring(py, batch, Some(5000)).unwrap();
+        assert_eq!(success.len(), 64);
+        assert!(errors.is_empty());
+        assert!(!device
+            .uring()
+            .batched_buffer_objs
+            .lock()
+            .unwrap()
+            .contains_key(&batch));
+        device.close(py).unwrap();
+    });
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn worker_panic_after_in_flight_remove_completes_and_closes() {
+    pyo3::prepare_freethreaded_python();
+    let path =
+        std::env::temp_dir().join(format!("lmcache-rawblock-panic-{}.bin", std::process::id()));
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(8192).unwrap();
+    drop(file);
+    let Some(mut device) =
+        open_test_io_uring_device(path.to_string_lossy().into_owned(), 1, "worker panic test")
+    else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    device.uring().test_hooks.panic_after_next_cqe_remove();
+
+    Python::with_gil(|py| {
+        let payload = pyo3::types::PyBytes::new(py, &[0xA5; 4096]).into_any();
+        let batch = device
+            .batched_write(py, vec![4096], vec![payload], vec![4096], None, None)
+            .unwrap();
+        let (success, errors) = device.wait_iouring(py, batch, Some(5000)).unwrap();
+        assert_eq!(success, vec![false]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].1.contains("io_uring worker panicked"));
+        assert_eq!(device.uring().in_flight_count.load(Ordering::Relaxed), 0);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while device.worker_error().is_none() && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        assert_eq!(
+            device.worker_error().as_deref(),
+            Some("io_uring worker panicked")
+        );
+        device.close(py).unwrap();
+    });
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn worker_startup_panic_is_visible_to_waiters() {
+    pyo3::prepare_freethreaded_python();
+    let path = std::env::temp_dir().join(format!(
+        "lmcache-rawblock-startup-panic-{}.bin",
+        std::process::id()
+    ));
+    std::fs::File::create(&path).unwrap();
+    *PANIC_WORKER_PATH.lock().unwrap() = Some(path.to_string_lossy().into_owned());
+    let Some(device) =
+        open_test_io_uring_device(path.to_string_lossy().into_owned(), 1, "startup panic test")
+    else {
+        *PANIC_WORKER_PATH.lock().unwrap() = None;
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while device.worker_error().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(device
+        .worker_error()
+        .as_deref()
+        .is_some_and(|error| error.contains("io_uring worker panicked")));
+    device
+        .uring()
+        .batch_in_flight
+        .lock()
+        .unwrap()
+        .insert(9, (Arc::new(AtomicU64::new(1)), Arc::new(Condvar::new())));
+    Python::with_gil(|py| {
+        let error = device.wait_iouring(py, 9, Some(5000)).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+    });
+    device.uring().batch_in_flight.lock().unwrap().remove(&9);
+    drop(device);
+    let _ = std::fs::remove_file(&path);
 }

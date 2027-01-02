@@ -13,6 +13,11 @@ pub(crate) enum DeviceError {
     Runtime(String),
     /// Invalid caller input, mapped to `ValueError`.
     Value(String),
+    /// A non-zero NVMe status word, mapped to `OSError`.
+    NvmeStatus { status: i32, message: String },
+    /// An NVMe unrecovered read error (UECC), mapped to the existing
+    /// `NvmeUnrecoveredReadError` Python subclass.
+    NvmeUnrecoveredRead { status: i32, message: String },
 }
 
 impl DeviceError {
@@ -29,5 +34,19 @@ impl DeviceError {
 
     pub(crate) fn value(message: impl Into<String>) -> Self {
         Self::Value(message.into())
+    }
+
+    pub(crate) fn nvme_status(status: i32, message: impl Into<String>) -> Self {
+        Self::NvmeStatus {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn nvme_unrecovered_read(status: i32, message: impl Into<String>) -> Self {
+        Self::NvmeUnrecoveredRead {
+            status,
+            message: message.into(),
+        }
     }
 }

@@ -31,6 +31,7 @@ RawBlockDevice = lmcache_rust_raw_block_io.RawBlockDevice
 PUBLIC_METHODS = {
     "batched_read",
     "batched_write",
+    "cancel_iouring",
     "close",
     "fetch_fdp_status",
     "fixed_buffer_status",
@@ -54,6 +55,7 @@ PUBLIC_METHOD_SIGNATURES = {
     "batched_write": (
         "(self, /, offsets, buffers, total_lens, placement_ids=None, payload_lens=None)"
     ),
+    "cancel_iouring": "(self, /, batch_id)",
     "close": "(self, /)",
     "fetch_fdp_status": "(self, /)",
     "fixed_buffer_status": "(self, /)",
@@ -65,8 +67,8 @@ PUBLIC_METHOD_SIGNATURES = {
     "read_uring": "(self, /, offset, data, payload_len, total_len=None)",
     "register_fixed_buffers": "(self, /, buffer_ptrs, buffer_sizes)",
     "size_bytes": "(self, /)",
-    "wait_iouring": "(self, /, batch_id)",
-    "wait_iouring_exceptions": "(self, /, batch_id)",
+    "wait_iouring": "(self, /, batch_id, timeout_ms=None)",
+    "wait_iouring_exceptions": "(self, /, batch_id, timeout_ms=None)",
     "worker_error": "(self, /)",
     "write_uring": (
         "(self, /, offset, data, payload_len, total_len=None, placement_id=None)"
