@@ -270,7 +270,8 @@ KVLayerGroupInfo = KernelGroupInfo  # Alias for compatibility
 class _ObjectBucket(NamedTuple):
     """Object-group bucket key under ``separate_object_groups``.
 
-    Regular groups (``extra_tag == 0``) bucket by ``(recurrent, sw_chunks)``;
+    Regular groups (``extra_tag == 0``) bucket by
+    ``(recurrent, sw_chunks, dcp_shards)``;
     tagged extras bucket by ``extra_tag`` (their other fields ride along for
     bookkeeping but extras never mix with regular groups).
     """
@@ -278,6 +279,7 @@ class _ObjectBucket(NamedTuple):
     extra_tag: int
     recurrent: bool
     sw_chunks: int
+    dcp_shards: int
 
 
 @dataclass
@@ -675,7 +677,7 @@ class KVLayerGroupsManager:
 
         Puts all kernel groups into a single object group when object-group
         separation is disabled. Otherwise groups the kernel groups by
-        (recurrent, sliding-window chunks), except that tagged
+        (recurrent, sliding-window chunks, DCP shards), except that tagged
         extra groups (``extra_object_group_tag``, connector-private) bucket
         by tag — and always sort after the regular groups, so the shared
         group ids match a registration without any extras.
@@ -695,7 +697,8 @@ class KVLayerGroupsManager:
 
         chunk_size = self._lmcache_tokens_per_chunk
         # Recurrent pages and SW attention KV never share an object even when
-        # windows coincide; tagged extras bucket by tag alone.
+        # windows coincide; tagged extras bucket by tag alone. An object is
+        # stored once per DCP shard, so a group with fewer shards gets its own.
         groups_by_bucket: dict[_ObjectBucket, list[int]] = defaultdict(list)
         bucket_sw_size: dict[_ObjectBucket, int] = {}
         for kernel_group_idx, group in enumerate(self._kernel_groups):
@@ -707,6 +710,11 @@ class KVLayerGroupsManager:
                 extra_tag=group.extra_object_group_tag,
                 recurrent=group.recurrent_state,
                 sw_chunks=sw_size_chunks,
+                dcp_shards=(
+                    engine_group_infos[kernel_group_idx].dcp_shards
+                    if engine_group_infos
+                    else 1
+                ),
             )
             groups_by_bucket[bucket].append(kernel_group_idx)
             bucket_sw_size[bucket] = sw_size_chunks

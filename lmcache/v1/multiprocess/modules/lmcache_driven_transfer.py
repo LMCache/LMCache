@@ -188,7 +188,7 @@ def _fold_shard_replication_desc(
     )
     if not any(r > 1 for r in replicas):
         return ShardReplicationDesc()
-    # DCP is deployment-wide: every replicated kernel group carries it.
+    # One sharded kernel group makes the whole object differ per shard.
     return ShardReplicationDesc(
         group_tp_replicas=replicas,
         group_dcp_shards=tuple(

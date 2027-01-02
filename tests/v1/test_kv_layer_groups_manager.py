@@ -878,6 +878,30 @@ def test_object_groups_expose_their_kernel_groups_tp_replication():
     ) == ShardReplicationDesc(group_tp_replicas=(4, 1), group_dcp_shards=(2, 1))
 
 
+@pytest.mark.parametrize(
+    "dcp_shards, expected_groups",
+    [((1, 4), [[0], [1]]), ((4, 1), [[0], [1]]), ((4, 4), [[0, 1]])],
+)
+def test_groups_with_different_dcp_shards_get_their_own_objects(
+    dcp_shards: tuple[int, int], expected_groups: list[list[int]]
+) -> None:
+    """A replicated group must not be stored once per shard of another group."""
+    tensors = [torch.randn(2, 32, 32, 8, 64, dtype=torch.float16) for _ in range(2)]
+    infos = [
+        EngineGroupInfo(i, (i,), tp_replicas=4, dcp_shards=shards)
+        for i, shards in enumerate(dcp_shards)
+    ]
+    manager = _build_manager(
+        tensors, engine_group_infos=infos, separate_object_groups=True
+    )
+
+    groups = [g.kernel_group_indices for g in manager.object_groups]
+    assert groups == expected_groups
+    assert _fold_shard_replication_desc(
+        manager.object_groups, infos
+    ).group_dcp_shards == tuple(dcp_shards[g[0]] for g in expected_groups)
+
+
 def test_bundled_object_group_is_replicated_only_if_all_kernel_groups_are():
     """Without separation one object holds every kernel group and is stored
     whole, so a replicated kernel group bundled with a sharded one leaves the

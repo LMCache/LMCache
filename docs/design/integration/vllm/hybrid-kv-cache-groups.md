@@ -272,7 +272,11 @@ the spec and the deployment-wide `dcp_size`. DCP splits a replicated group's
 tokens across each tensor-parallel group's ranks: rank `w` holds token shard `w % dcp_size`, so
 identical bytes sit on strided ranks, not consecutive ones. The connector
 sends that too, as `EngineGroupInfo.dcp_shards = dcp_size` on a replicated
-group (1 otherwise). For TP=8 on one server:
+group (1 otherwise). A group with `dcp_sharded=False` keeps `dcp_shards = 1`:
+`-dcp.indexer 4` alone shards only the indexer's cache, and the two groups get
+separate objects so the replicated one is stored once. `dcp_size` is vLLM's
+`max_dcp_size`, since every sharded cache uses the same size. For TP=8 on one
+server:
 
 | DCP | `max_tp_shards` on the MLA spec | `tp_replicas` sent | `dcp_shards` sent | MLA objects per chunk | readers per object |
 |---|---|---|---|---|---|
