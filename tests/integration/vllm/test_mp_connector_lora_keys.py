@@ -250,7 +250,7 @@ def test_store_metadata_carries_the_lora_tag():
         _FakeRequest(list(range(8)), cache_salt="user-a", lora_request=ADAPTER_B)
     )
     tracker.allocated_block_ids = {0: [0, 1]}
-    tracker.num_scheduled_tokens = 8
+    tracker.update_num_engine_computed_tokens(0, 8)
 
     metadata = LMCacheMPRequestMetadata.GetStoreMetadata(
         tracker, lmcache_tokens_per_chunk=4, group_tokens_per_block=[4]
@@ -305,7 +305,7 @@ def test_lazy_offload_keeps_request_configs_when_coalescing():
     # Two prefill steps of one block each are buffered as two store ops.
     for num_tokens in (4, 8):
         tracker.allocated_block_ids = {0: list(range(num_tokens // 4))}
-        tracker.num_scheduled_tokens = num_tokens
+        tracker.update_num_engine_computed_tokens(num_tokens - 4, 4)
         metadata = LMCacheMPRequestMetadata.GetStoreMetadata(
             tracker, lmcache_tokens_per_chunk=4, group_tokens_per_block=[4]
         )

@@ -92,14 +92,6 @@ def test_aligned_hits_are_unchanged():
     assert _store_range(tracker) == (64, 192)
 
 
-def test_without_engine_position_falls_back_to_hits():
-    """No engine position: old bound."""
-    tracker = _tracker()
-    _lookup(tracker, vllm_hit=112, lmcache_hit=64)
-    tracker.increase_num_scheduled_tokens(188)
-    assert _store_range(tracker) == (64, 192)
-
-
 def test_lookahead_holds_back_chunk_until_next_token_exists():
     """A chunk is not saved until the token after it exists."""
     token_ids = list(range(256))
@@ -124,3 +116,16 @@ def test_lookahead_holds_back_chunk_until_next_token_exists():
     tracker.increase_num_scheduled_tokens(1)
     tracker.update_num_engine_computed_tokens(256, 1)
     assert _store_range(tracker, num_hash_lookahead_tokens=1) == (192, 256)
+
+
+def test_unused_lmcache_hit_does_not_raise_the_bound():
+    """vLLM did not use the 192-token LMCache hit; [192, 256) waits until computed."""
+    tracker = _tracker()
+    _lookup(tracker, vllm_hit=0, lmcache_hit=192)
+    tracker.increase_num_scheduled_tokens(250)
+    tracker.update_num_engine_computed_tokens(0, 250)
+    assert _store_range(tracker) is None
+
+    tracker.increase_num_scheduled_tokens(50)
+    tracker.update_num_engine_computed_tokens(250, 50)
+    assert _store_range(tracker) == (192, 256)
