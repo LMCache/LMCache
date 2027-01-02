@@ -7,7 +7,7 @@ from __future__ import annotations
 # Standard
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Optional, Tuple, Union
+from typing import Optional, Sequence, Tuple, Union
 import struct
 import zlib
 
@@ -197,7 +197,7 @@ class EncodedKV:
     # ``deserialize_header``, ``payload`` is a memoryview slice over
     # the source buffer to avoid a full payload copy on the read
     # path.
-    payload: Union[bytes, memoryview] = b""
+    payload: Union[bytes, bytearray, memoryview] = b""
     header_bytes: Optional[bytes] = None
 
     @property
@@ -233,20 +233,8 @@ def _int_to_dtype(idx: int) -> Optional[torch.dtype]:
     return INT_TO_DTYPE[idx]
 
 
-def serialize_header(enc: EncodedKV) -> bytes:
-    """Pack the EncodedKV header into bytes (excludes payload).
-
-    Computes payload CRC32 from `enc.payload` and writes it as the
-    last field.  Caller is responsible for ensuring `enc.payload`
-    matches `expected_payload_len()`.
-    """
-    if len(enc.payload) != enc.expected_payload_len():
-        raise UnsupportedConfigError(
-            f"payload length {len(enc.payload)} does not match "
-            f"declared K({enc.k_payload_len}) + V({enc.v_payload_len}) "
-            f"+ scales({enc.scale_payload_len})"
-        )
-
+def _pack_header_prefix(enc: EncodedKV) -> bytes:
+    """Pack all EncodedKV header fields except the trailing 4-byte CRC."""
     fixed = struct.pack(
         _FIXED_HEADER_FMT,
         CODEC_MAGIC,
@@ -268,22 +256,48 @@ def serialize_header(enc: EncodedKV) -> bytes:
     payload_lens = struct.pack(
         "<qqq", enc.k_payload_len, enc.v_payload_len, enc.scale_payload_len
     )
-    # Hash strings
-    hash_keys = list(CodecHashes._CHECK_ORDER)
-    hash_blob = struct.pack("<H", len(hash_keys))
+    hash_keys = CodecHashes._CHECK_ORDER
+    hash_parts = [struct.pack("<H", len(hash_keys))]
     for k in hash_keys:
-        hash_blob += _pack_str(k) + _pack_str(getattr(enc.hashes, k))
+        hash_parts.append(_pack_str(k))
+        hash_parts.append(_pack_str(getattr(enc.hashes, k)))
+    return fixed + scale_shape_bytes + payload_lens + b"".join(hash_parts)
+
+
+def _serialize_header_from_parts(
+    enc: EncodedKV,
+    payload_parts: Sequence[Union[bytes, bytearray, memoryview]],
+) -> bytes:
+    """Pack an EncodedKV header by streaming CRC32 over payload parts."""
+    crc = 0
+    for part in payload_parts:
+        crc = zlib.crc32(part, crc)
+    return _pack_header_prefix(enc) + struct.pack("<I", crc & 0xFFFFFFFF)
+
+
+def serialize_header(enc: EncodedKV) -> bytes:
+    """Pack the EncodedKV header into bytes (excludes payload).
+
+    Computes payload CRC32 from `enc.payload` and writes it as the
+    last field.  Caller is responsible for ensuring `enc.payload`
+    matches `expected_payload_len()`.
+    """
+    if len(enc.payload) != enc.expected_payload_len():
+        raise UnsupportedConfigError(
+            f"payload length {len(enc.payload)} does not match "
+            f"declared K({enc.k_payload_len}) + V({enc.v_payload_len}) "
+            f"+ scales({enc.scale_payload_len})"
+        )
 
     # CRC over the actual payload bytes (the K+V+scales blob), not
     # over the header itself.  zlib.crc32 is CRC32/IEEE; if a future
     # reader needs CRC32C specifically we bump CodecVersion.
-    crc = zlib.crc32(enc.payload) & 0xFFFFFFFF
-    crc_bytes = struct.pack("<I", crc)
+    return _pack_header_prefix(enc) + struct.pack(
+        "<I", zlib.crc32(enc.payload) & 0xFFFFFFFF
+    )
 
-    return fixed + scale_shape_bytes + payload_lens + hash_blob + crc_bytes
 
-
-def deserialize_header(buf: bytes) -> EncodedKV:
+def deserialize_header(buf: Union[bytes, bytearray, memoryview]) -> EncodedKV:
     """Parse an EncodedKV header from a contiguous byte buffer.
 
     The buffer must contain header + payload.  Returns an EncodedKV
@@ -294,110 +308,122 @@ def deserialize_header(buf: bytes) -> EncodedKV:
         truncated field.
     """
     mv = memoryview(buf)
-    if len(mv) < _FIXED_HEADER_LEN:
-        raise CorruptEncodedKVError(
-            f"buffer too short for fixed header: {len(mv)} < {_FIXED_HEADER_LEN}"
-        )
-
-    fixed = struct.unpack_from(_FIXED_HEADER_FMT, mv, 0)
-    (
-        magic,
-        version,
-        scale_scope,
-        k_dtype_id,
-        v_dtype_id,
-        scale_dtype_id,
-        _reserved,
-        layer_id,
-        chunk_id,
-        chunk_size,
-        page_size,
-        kv_head_count,
-        head_dim,
-        scale_shape_n,
-    ) = fixed
-    if magic != CODEC_MAGIC:
-        raise CorruptEncodedKVError(
-            f"bad magic: got {magic!r}, expected {CODEC_MAGIC!r}"
-        )
-    if version != int(CodecVersion.V1):
-        raise CorruptEncodedKVError(
-            f"unsupported codec version {version}; this build supports "
-            f"{int(CodecVersion.V1)}"
-        )
-    if scale_shape_n < 0 or scale_shape_n > 8:
-        raise CorruptEncodedKVError(f"implausible scale_shape_n: {scale_shape_n}")
-
-    off = _FIXED_HEADER_LEN
-    if off + 8 * scale_shape_n > len(mv):
-        raise CorruptEncodedKVError(
-            f"buffer too short for scale_shape: need {8 * scale_shape_n} bytes"
-        )
-    scale_shape = tuple(struct.unpack_from(f"<{scale_shape_n}q", mv, off))
-    off += 8 * scale_shape_n
-
-    if off + 24 > len(mv):
-        raise CorruptEncodedKVError("truncated payload-lengths field")
-    k_len, v_len, s_len = struct.unpack_from("<qqq", mv, off)
-    off += 24
-
-    if off + 2 > len(mv):
-        raise CorruptEncodedKVError("truncated hashes-count field")
-    (n_hashes,) = struct.unpack_from("<H", mv, off)
-    off += 2
-
-    hashes = CodecHashes()
-    expected_keys = set(CodecHashes._CHECK_ORDER)
-    for _ in range(n_hashes):
-        key, off = _unpack_str(mv, off)
-        val, off = _unpack_str(mv, off)
-        if key in expected_keys:
-            setattr(hashes, key, val)
-
-    if off + 4 > len(mv):
-        raise CorruptEncodedKVError("truncated CRC field")
-    (crc_declared,) = struct.unpack_from("<I", mv, off)
-    off += 4
-
-    expected_payload = k_len + v_len + s_len
-    if off + expected_payload > len(mv):
-        raise CorruptEncodedKVError(
-            f"buffer truncated mid-payload: header ends at {off}, "
-            f"declared payload = {expected_payload}, buffer total "
-            f"= {len(mv)}"
-        )
-
-    payload = mv[off : off + expected_payload]
-    crc_computed = zlib.crc32(payload) & 0xFFFFFFFF
-    if crc_computed != crc_declared:
-        raise CorruptEncodedKVError(
-            f"payload CRC mismatch: declared {crc_declared:#x}, "
-            f"computed {crc_computed:#x}"
-        )
-
     try:
-        scope_enum = ScaleScope(scale_scope)
-    except ValueError:
-        raise CorruptEncodedKVError(
-            f"unknown scale_scope index {scale_scope} in encoded header"
-        ) from None
-    enc = EncodedKV(
-        k_dtype=_int_to_dtype(k_dtype_id),
-        v_dtype=_int_to_dtype(v_dtype_id),
-        scale_dtype=_int_to_dtype(scale_dtype_id),
-        scale_scope=scope_enum,
-        hashes=hashes,
-        layer_id=layer_id,
-        chunk_id=chunk_id,
-        chunk_size=chunk_size,
-        page_size=page_size,
-        kv_head_count=kv_head_count,
-        head_dim=head_dim,
-        scale_shape=scale_shape,
-        k_payload_len=k_len,
-        v_payload_len=v_len,
-        scale_payload_len=s_len,
-        payload=payload,
-        header_bytes=bytes(mv[:off]),
-    )
-    return enc
+        if len(mv) < _FIXED_HEADER_LEN:
+            raise CorruptEncodedKVError(
+                f"buffer too short for fixed header: {len(mv)} < {_FIXED_HEADER_LEN}"
+            )
+
+        fixed = struct.unpack_from(_FIXED_HEADER_FMT, mv, 0)
+        (
+            magic,
+            version,
+            scale_scope,
+            k_dtype_id,
+            v_dtype_id,
+            scale_dtype_id,
+            _reserved,
+            layer_id,
+            chunk_id,
+            chunk_size,
+            page_size,
+            kv_head_count,
+            head_dim,
+            scale_shape_n,
+        ) = fixed
+        if magic != CODEC_MAGIC:
+            raise CorruptEncodedKVError(
+                f"bad magic: got {magic!r}, expected {CODEC_MAGIC!r}"
+            )
+        if version != int(CodecVersion.V1):
+            raise CorruptEncodedKVError(
+                f"unsupported codec version {version}; this build supports "
+                f"{int(CodecVersion.V1)}"
+            )
+        if scale_shape_n < 0 or scale_shape_n > 8:
+            raise CorruptEncodedKVError(f"implausible scale_shape_n: {scale_shape_n}")
+
+        off = _FIXED_HEADER_LEN
+        if off + 8 * scale_shape_n > len(mv):
+            raise CorruptEncodedKVError(
+                f"buffer too short for scale_shape: need {8 * scale_shape_n} bytes"
+            )
+        scale_shape = tuple(struct.unpack_from(f"<{scale_shape_n}q", mv, off))
+        off += 8 * scale_shape_n
+
+        if off + 24 > len(mv):
+            raise CorruptEncodedKVError("truncated payload-lengths field")
+        k_len, v_len, s_len = struct.unpack_from("<qqq", mv, off)
+        off += 24
+        if k_len < 0 or v_len < 0 or s_len < 0:
+            raise CorruptEncodedKVError(
+                f"negative payload lengths: k={k_len}, v={v_len}, scales={s_len}"
+            )
+
+        if off + 2 > len(mv):
+            raise CorruptEncodedKVError("truncated hashes-count field")
+        (n_hashes,) = struct.unpack_from("<H", mv, off)
+        off += 2
+
+        hashes = CodecHashes()
+        expected_keys = set(CodecHashes._CHECK_ORDER)
+        for _ in range(n_hashes):
+            key, off = _unpack_str(mv, off)
+            val, off = _unpack_str(mv, off)
+            if key in expected_keys:
+                setattr(hashes, key, val)
+
+        if off + 4 > len(mv):
+            raise CorruptEncodedKVError("truncated CRC field")
+        (crc_declared,) = struct.unpack_from("<I", mv, off)
+        off += 4
+
+        expected_payload = k_len + v_len + s_len
+        if off + expected_payload > len(mv):
+            raise CorruptEncodedKVError(
+                f"buffer truncated mid-payload: header ends at {off}, "
+                f"declared payload = {expected_payload}, buffer total "
+                f"= {len(mv)}"
+            )
+
+        payload = mv[off : off + expected_payload]
+        crc_computed = zlib.crc32(payload) & 0xFFFFFFFF
+        if crc_computed != crc_declared:
+            raise CorruptEncodedKVError(
+                f"payload CRC mismatch: declared {crc_declared:#x}, "
+                f"computed {crc_computed:#x}"
+            )
+
+        try:
+            scope_enum = ScaleScope(scale_scope)
+        except ValueError:
+            raise CorruptEncodedKVError(
+                f"unknown scale_scope index {scale_scope} in encoded header"
+            ) from None
+        k_dtype = _int_to_dtype(k_dtype_id)
+        v_dtype = _int_to_dtype(v_dtype_id)
+        scale_dtype = _int_to_dtype(scale_dtype_id)
+        if k_dtype is None or v_dtype is None or scale_dtype is None:
+            raise CorruptEncodedKVError("unknown dtype index in encoded header")
+        enc = EncodedKV(
+            k_dtype=k_dtype,
+            v_dtype=v_dtype,
+            scale_dtype=scale_dtype,
+            scale_scope=scope_enum,
+            hashes=hashes,
+            layer_id=layer_id,
+            chunk_id=chunk_id,
+            chunk_size=chunk_size,
+            page_size=page_size,
+            kv_head_count=kv_head_count,
+            head_dim=head_dim,
+            scale_shape=scale_shape,
+            k_payload_len=k_len,
+            v_payload_len=v_len,
+            scale_payload_len=s_len,
+            payload=payload,
+            header_bytes=bytes(mv[:off]),
+        )
+        return enc
+    finally:
+        mv.release()

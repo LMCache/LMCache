@@ -16,7 +16,8 @@ Quant convention:
 from __future__ import annotations
 
 # Standard
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
+import warnings
 
 # Third Party
 import torch
@@ -26,6 +27,7 @@ from lmcache.v1.multiprocess.distributed.kv_codec.encoded_kv import (
     CodecHashes,
     EncodedKV,
     ScaleScope,
+    _serialize_header_from_parts,
     deserialize_header,
     serialize_header,
 )
@@ -38,6 +40,11 @@ from lmcache.v1.multiprocess.distributed.kv_codec.errors import (
 # zero.  Picking 1.0 keeps `dequant(quant(0)) == 0` exact and avoids
 # a 0/0 NaN.
 _ZERO_SCALE_SENTINEL = 1.0
+
+# Tile size (elements) for CPU FP32 scratch buffers (~1 MiB) so intermediate
+# widen/scale/clamp passes stay resident in per-core L2 cache rather than
+# spilling multi-megabyte FP32 buffers to L3/DRAM.
+_CPU_FP32_TILE_ELEMS = 262_144
 
 
 def _tensor_to_bytes_fast(t: torch.Tensor) -> bytes:
@@ -55,6 +62,187 @@ def _tensor_to_bytes_fast(t: torch.Tensor) -> bytes:
     Python level.
     """
     return t.contiguous().view(-1).view(torch.uint8).numpy().tobytes()
+
+
+def _bytes_to_owned_tensor(
+    raw: Union[bytes, bytearray, memoryview], dtype: torch.dtype
+) -> torch.Tensor:
+    """Copy raw bytes into a freshly owned writable 1-D tensor."""
+    n = len(raw)
+    if n == 0:
+        return torch.empty(0, dtype=dtype)
+    if n % dtype.itemsize != 0:
+        raise ValueError(
+            f"Buffer length {n} is not a multiple of dtype itemsize {dtype.itemsize}"
+        )
+    return torch.frombuffer(bytearray(raw), dtype=dtype)
+
+
+def _bytes_to_readonly_tensor(
+    raw: Union[bytes, bytearray, memoryview], dtype: torch.dtype
+) -> torch.Tensor:
+    """Create a zero-copy read-only 1-D view over raw bytes without warnings.
+
+    Callers must never mutate the returned tensor or expose it directly
+    without cloning.
+    """
+    n = len(raw)
+    if n == 0:
+        return torch.empty(0, dtype=dtype)
+    if n % dtype.itemsize != 0:
+        raise ValueError(
+            f"Buffer length {n} is not a multiple of dtype itemsize {dtype.itemsize}"
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return torch.frombuffer(raw, dtype=dtype)
+
+
+def _quantize_tiled_scalar(
+    v_flat: torch.Tensor,
+    s: torch.Tensor,
+    qmax: float,
+    fp8_dtype: torch.dtype,
+) -> torch.Tensor:
+    n = v_flat.numel()
+    out = torch.empty(n, dtype=fp8_dtype, device=v_flat.device)
+    if n == 0:
+        return out
+    step = min(n, _CPU_FP32_TILE_ELEMS)
+    buf = torch.empty(step, dtype=torch.float32, device=v_flat.device)
+    for start in range(0, n, step):
+        end = min(start + step, n)
+        chunk = buf[: end - start]
+        chunk.copy_(v_flat[start:end])
+        chunk.div_(s)
+        chunk.clamp_(-qmax, qmax)
+        out[start:end].copy_(chunk)
+    return out
+
+
+def _quantize_tiled_axis0(
+    v_axis0: torch.Tensor,
+    scales_vec: torch.Tensor,
+    qmax: float,
+    fp8_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Tiled CPU quantization where dim 0 indexes per-slice scales."""
+    n_slices = v_axis0.shape[0]
+    out = torch.empty(v_axis0.shape, dtype=fp8_dtype, device=v_axis0.device)
+    if n_slices == 0:
+        return out
+    slice_shape = v_axis0.shape[1:]
+    elems_per_slice = 1
+    for dim in slice_shape:
+        elems_per_slice *= dim
+    if elems_per_slice == 0:
+        return out
+
+    s_vec = scales_vec.to(torch.float32).reshape(n_slices)
+    if elems_per_slice <= _CPU_FP32_TILE_ELEMS:
+        step = max(1, _CPU_FP32_TILE_ELEMS // elems_per_slice)
+        buf = torch.empty(
+            (min(step, n_slices), *slice_shape),
+            dtype=torch.float32,
+            device=v_axis0.device,
+        )
+        view_tail = (1,) * (v_axis0.ndim - 1)
+        for start in range(0, n_slices, step):
+            end = min(start + step, n_slices)
+            count = end - start
+            chunk = buf[:count]
+            chunk.copy_(v_axis0[start:end])
+            s_view = s_vec[start:end].view(count, *view_tail)
+            chunk.div_(s_view)
+            chunk.clamp_(-qmax, qmax)
+            out[start:end].copy_(chunk)
+    else:
+        buf = torch.empty(
+            _CPU_FP32_TILE_ELEMS, dtype=torch.float32, device=v_axis0.device
+        )
+        for idx in range(n_slices):
+            vf = v_axis0[idx].view(-1)
+            of = out[idx].view(-1)
+            s = s_vec[idx]
+            for start in range(0, elems_per_slice, _CPU_FP32_TILE_ELEMS):
+                end = min(start + _CPU_FP32_TILE_ELEMS, elems_per_slice)
+                chunk = buf[: end - start]
+                chunk.copy_(vf[start:end])
+                chunk.div_(s)
+                chunk.clamp_(-qmax, qmax)
+                of[start:end].copy_(chunk)
+    return out
+
+
+def _dequantize_tiled_scalar(
+    q_flat: torch.Tensor,
+    s: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    n = q_flat.numel()
+    out = torch.empty(n, dtype=out_dtype, device=q_flat.device)
+    if n == 0:
+        return out
+    step = min(n, _CPU_FP32_TILE_ELEMS)
+    buf = torch.empty(step, dtype=torch.float32, device=q_flat.device)
+    for start in range(0, n, step):
+        end = min(start + step, n)
+        chunk = buf[: end - start]
+        chunk.copy_(q_flat[start:end])
+        chunk.mul_(s)
+        out[start:end].copy_(chunk)
+    return out
+
+
+def _dequantize_tiled_axis0(
+    q_axis0: torch.Tensor,
+    scales_vec: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Tiled CPU dequantization where dim 0 indexes per-slice scales."""
+    n_slices = q_axis0.shape[0]
+    out = torch.empty(q_axis0.shape, dtype=out_dtype, device=q_axis0.device)
+    if n_slices == 0:
+        return out
+    slice_shape = q_axis0.shape[1:]
+    elems_per_slice = 1
+    for dim in slice_shape:
+        elems_per_slice *= dim
+    if elems_per_slice == 0:
+        return out
+
+    s_vec = scales_vec.to(torch.float32).reshape(n_slices)
+    if elems_per_slice <= _CPU_FP32_TILE_ELEMS:
+        step = max(1, _CPU_FP32_TILE_ELEMS // elems_per_slice)
+        buf = torch.empty(
+            (min(step, n_slices), *slice_shape),
+            dtype=torch.float32,
+            device=q_axis0.device,
+        )
+        view_shape = (1,) * q_axis0.ndim
+        for start in range(0, n_slices, step):
+            end = min(start + step, n_slices)
+            count = end - start
+            chunk = buf[:count]
+            chunk.copy_(q_axis0[start:end])
+            s_view = s_vec[start:end].view(count, *view_shape[1:])
+            chunk.mul_(s_view)
+            out[start:end].copy_(chunk)
+    else:
+        buf = torch.empty(
+            _CPU_FP32_TILE_ELEMS, dtype=torch.float32, device=q_axis0.device
+        )
+        for idx in range(n_slices):
+            qf = q_axis0[idx].view(-1)
+            of = out[idx].view(-1)
+            s = s_vec[idx]
+            for start in range(0, elems_per_slice, _CPU_FP32_TILE_ELEMS):
+                end = min(start + _CPU_FP32_TILE_ELEMS, elems_per_slice)
+                chunk = buf[: end - start]
+                chunk.copy_(qf[start:end])
+                chunk.mul_(s)
+                of[start:end].copy_(chunk)
+    return out
 
 
 def _fp8_max(dtype: torch.dtype) -> float:
@@ -93,51 +281,46 @@ def compute_v_scales(
             PER_PAGE_HEAD  -> (n_pages, n_heads)
     """
     qmax = _fp8_max(fp8_dtype)
-    v32 = v.detach().to(torch.float32)
+    v_det = v.detach()
 
     if scope == ScaleScope.PER_TENSOR:
-        amax = v32.abs().amax()
+        lo, hi = v_det.aminmax()
+        amax = torch.maximum(lo.abs(), hi.abs()).to(torch.float32)
         return torch.where(
             amax > 0,
             amax / qmax,
-            torch.tensor(_ZERO_SCALE_SENTINEL, dtype=torch.float32, device=v.device),
+            _ZERO_SCALE_SENTINEL,
         ).reshape(())
 
     if scope == ScaleScope.PER_LAYER_HEAD:
-        # reduce over all dims except head_axis
-        ndim = v32.ndim
+        ndim = v_det.ndim
         head = head_axis if head_axis >= 0 else ndim + head_axis
         reduce_dims = tuple(d for d in range(ndim) if d != head)
-        amax = v32.abs().amax(dim=reduce_dims)  # (n_heads,)
-        scale = torch.where(
+        amax = v_det.abs().amax(dim=reduce_dims).to(torch.float32)
+        return torch.where(
             amax > 0,
             amax / qmax,
-            torch.full_like(amax, _ZERO_SCALE_SENTINEL),
+            _ZERO_SCALE_SENTINEL,
         )
-        return scale
 
     if scope == ScaleScope.PER_PAGE_HEAD:
         if page_axis is None:
             raise UnsupportedConfigError(
                 "compute_v_scales(PER_PAGE_HEAD) requires page_axis"
             )
-        ndim = v32.ndim
+        ndim = v_det.ndim
         head = head_axis if head_axis >= 0 else ndim + head_axis
         page = page_axis if page_axis >= 0 else ndim + page_axis
         keep = (page, head)
         reduce_dims = tuple(d for d in range(ndim) if d not in keep)
-        amax = v32.abs().amax(dim=reduce_dims)
-        # amax is shaped per the surviving dims in their original
-        # order; permute to (n_pages, n_heads) for the on-disk shape.
+        amax = v_det.abs().amax(dim=reduce_dims).to(torch.float32)
         if page > head:
-            # head dim came first after reduction; transpose
             amax = amax.transpose(-1, -2)
-        scale = torch.where(
+        return torch.where(
             amax > 0,
             amax / qmax,
-            torch.full_like(amax, _ZERO_SCALE_SENTINEL),
+            _ZERO_SCALE_SENTINEL,
         )
-        return scale
 
     if scope == ScaleScope.EXTERNAL:
         raise UnsupportedConfigError(
@@ -163,38 +346,77 @@ def quantize_v_fp8(
     Returns a tensor with dtype=fp8_dtype, same shape as v.
     """
     qmax = _fp8_max(fp8_dtype)
-    v32 = v.detach().to(torch.float32)
+    v_det = v.detach()
+    use_cpu_tiling = v_det.device.type == "cpu" and v_det.numel() > _CPU_FP32_TILE_ELEMS
 
     if scope == ScaleScope.PER_TENSOR:
         s = scales.to(torch.float32).reshape(())
-        scaled = v32 / s
-    elif scope == ScaleScope.PER_LAYER_HEAD:
-        ndim = v32.ndim
+        if use_cpu_tiling:
+            v_contig = v_det.contiguous()
+            return _quantize_tiled_scalar(v_contig.view(-1), s, qmax, fp8_dtype).view(
+                v_det.shape
+            )
+        v32 = v_det.to(torch.float32, copy=True)
+        v32.div_(s)
+        v32.clamp_(-qmax, qmax)
+        return v32.to(fp8_dtype)
+
+    if scope == ScaleScope.PER_LAYER_HEAD:
+        ndim = v_det.ndim
         head = head_axis if head_axis >= 0 else ndim + head_axis
-        # broadcast (n_heads,) along all other dims
+        if use_cpu_tiling:
+            v_work = v_det if head == 0 else v_det.movedim(head, 0)
+            if not v_work.is_contiguous():
+                v_work = v_work.contiguous()
+            out = _quantize_tiled_axis0(v_work, scales, qmax, fp8_dtype)
+            return out if head == 0 else out.movedim(0, head).contiguous()
+        v32 = v_det.to(torch.float32, copy=True)
         view_shape = [1] * ndim
         view_shape[head] = scales.shape[0]
         s = scales.to(torch.float32).view(*view_shape)
-        scaled = v32 / s
-    elif scope == ScaleScope.PER_PAGE_HEAD:
+        v32.div_(s)
+        v32.clamp_(-qmax, qmax)
+        return v32.to(fp8_dtype)
+
+    if scope == ScaleScope.PER_PAGE_HEAD:
         if page_axis is None:
             raise UnsupportedConfigError(
                 "quantize_v_fp8(PER_PAGE_HEAD) requires page_axis"
             )
-        ndim = v32.ndim
+        ndim = v_det.ndim
         head = head_axis if head_axis >= 0 else ndim + head_axis
         page = page_axis if page_axis >= 0 else ndim + page_axis
+        if use_cpu_tiling:
+            if page == 0 and head == 1:
+                v_work = v_det
+            else:
+                perm = [page, head] + [d for d in range(ndim) if d not in (page, head)]
+                v_work = v_det.permute(*perm)
+            if not v_work.is_contiguous():
+                v_work = v_work.contiguous()
+            flat_work = v_work.reshape(
+                v_work.shape[0] * v_work.shape[1], *v_work.shape[2:]
+            )
+            out_flat = _quantize_tiled_axis0(
+                flat_work, scales.reshape(-1), qmax, fp8_dtype
+            )
+            out_work = out_flat.view(v_work.shape)
+            if page == 0 and head == 1:
+                return out_work
+            inv_perm = [0] * ndim
+            for new_d, orig_d in enumerate(perm):
+                inv_perm[orig_d] = new_d
+            return out_work.permute(*inv_perm).contiguous()
+        v32 = v_det.to(torch.float32, copy=True)
         view_shape = [1] * ndim
         view_shape[page] = scales.shape[0]
         view_shape[head] = scales.shape[1]
         s = scales.to(torch.float32).view(*view_shape)
-        scaled = v32 / s
-    else:
-        raise UnsupportedConfigError(f"unsupported scope: {scope}")
+        v32.div_(s)
+        v32.clamp_(-qmax, qmax)
+        return v32.to(fp8_dtype)
 
-    # Saturate, then cast.
-    saturated = torch.clamp(scaled, min=-qmax, max=qmax)
-    return saturated.to(fp8_dtype)
+    raise UnsupportedConfigError(f"unsupported scope: {scope}")
 
 
 def dequantize_v_fp8(
@@ -207,33 +429,72 @@ def dequantize_v_fp8(
     page_axis: Optional[int] = None,
 ) -> torch.Tensor:
     """Inverse of quantize_v_fp8.  Returns out_dtype."""
-    q32 = q.detach().to(torch.float32)
+    q_det = q.detach()
+    use_cpu_tiling = q_det.device.type == "cpu" and q_det.numel() > _CPU_FP32_TILE_ELEMS
+
     if scope == ScaleScope.PER_TENSOR:
         s = scales.to(torch.float32).reshape(())
-        out = q32 * s
-    elif scope == ScaleScope.PER_LAYER_HEAD:
-        ndim = q32.ndim
+        if use_cpu_tiling:
+            q_contig = q_det.contiguous()
+            return _dequantize_tiled_scalar(q_contig.view(-1), s, out_dtype).view(
+                q_det.shape
+            )
+        q32 = q_det.to(torch.float32)
+        q32.mul_(s)
+        return q32.to(out_dtype)
+
+    if scope == ScaleScope.PER_LAYER_HEAD:
+        ndim = q_det.ndim
         head = head_axis if head_axis >= 0 else ndim + head_axis
+        if use_cpu_tiling:
+            q_work = q_det if head == 0 else q_det.movedim(head, 0)
+            if not q_work.is_contiguous():
+                q_work = q_work.contiguous()
+            out = _dequantize_tiled_axis0(q_work, scales, out_dtype)
+            return out if head == 0 else out.movedim(0, head).contiguous()
+        q32 = q_det.to(torch.float32)
         view_shape = [1] * ndim
         view_shape[head] = scales.shape[0]
         s = scales.to(torch.float32).view(*view_shape)
-        out = q32 * s
-    elif scope == ScaleScope.PER_PAGE_HEAD:
+        q32.mul_(s)
+        return q32.to(out_dtype)
+
+    if scope == ScaleScope.PER_PAGE_HEAD:
         if page_axis is None:
             raise UnsupportedConfigError(
                 "dequantize_v_fp8(PER_PAGE_HEAD) requires page_axis"
             )
-        ndim = q32.ndim
+        ndim = q_det.ndim
         head = head_axis if head_axis >= 0 else ndim + head_axis
         page = page_axis if page_axis >= 0 else ndim + page_axis
+        if use_cpu_tiling:
+            if page == 0 and head == 1:
+                q_work = q_det
+            else:
+                perm = [page, head] + [d for d in range(ndim) if d not in (page, head)]
+                q_work = q_det.permute(*perm)
+            if not q_work.is_contiguous():
+                q_work = q_work.contiguous()
+            flat_work = q_work.reshape(
+                q_work.shape[0] * q_work.shape[1], *q_work.shape[2:]
+            )
+            out_flat = _dequantize_tiled_axis0(flat_work, scales.reshape(-1), out_dtype)
+            out_work = out_flat.view(q_work.shape)
+            if page == 0 and head == 1:
+                return out_work
+            inv_perm = [0] * ndim
+            for new_d, orig_d in enumerate(perm):
+                inv_perm[orig_d] = new_d
+            return out_work.permute(*inv_perm).contiguous()
+        q32 = q_det.to(torch.float32)
         view_shape = [1] * ndim
         view_shape[page] = scales.shape[0]
         view_shape[head] = scales.shape[1]
         s = scales.to(torch.float32).view(*view_shape)
-        out = q32 * s
-    else:
-        raise UnsupportedConfigError(f"unsupported scope: {scope}")
-    return out.to(out_dtype)
+        q32.mul_(s)
+        return q32.to(out_dtype)
+
+    raise UnsupportedConfigError(f"unsupported scope: {scope}")
 
 
 class AsymK16V8Codec:
@@ -335,20 +596,12 @@ class AsymK16V8Codec:
                 page_axis=page_axis,
             )
 
-        # Ensure all payloads are contiguous and CPU for the byte
-        # write.  The caller may be on GPU; serialize_header runs on
-        # CPU bytes either way.
-        #
-        # `_tensor_to_bytes_fast` reinterprets via `view(uint8).numpy()`
-        # which respects the contiguous view's stride and emits exactly
-        # the slice's bytes, so `.contiguous()` after `.to("cpu")` is
-        # sufficient -- no additional `.clone()` is needed.
         k_cpu = k.detach().to("cpu").contiguous()
         v_cpu = v_quant.detach().to("cpu").contiguous()
         s_cpu = v_scales.detach().to("cpu").contiguous()
-        k_bytes = _tensor_to_bytes_fast(k_cpu)
-        v_bytes = _tensor_to_bytes_fast(v_cpu)
-        s_bytes = _tensor_to_bytes_fast(s_cpu)
+        k_len = k_cpu.numel() * k_cpu.element_size()
+        v_len = v_cpu.numel() * v_cpu.element_size()
+        s_len = s_cpu.numel() * s_cpu.element_size()
 
         enc = EncodedKV(
             k_dtype=k.dtype,
@@ -363,28 +616,37 @@ class AsymK16V8Codec:
             kv_head_count=kv_head_count,
             head_dim=head_dim,
             scale_shape=tuple(v_scales.shape),
-            k_payload_len=len(k_bytes),
-            v_payload_len=len(v_bytes),
-            scale_payload_len=len(s_bytes),
-            payload=k_bytes + v_bytes + s_bytes,
+            k_payload_len=k_len,
+            v_payload_len=v_len,
+            scale_payload_len=s_len,
+            payload=b"",
         )
-        enc.header_bytes = serialize_header(enc)
+
+        mv_k = memoryview(k_cpu.view(-1).view(torch.uint8).numpy())
+        mv_v = memoryview(v_cpu.view(-1).view(torch.uint8).numpy())
+        mv_s = memoryview(s_cpu.view(-1).view(torch.uint8).numpy())
+        try:
+            enc.header_bytes = _serialize_header_from_parts(enc, (mv_k, mv_v, mv_s))
+            enc.payload = b"".join((mv_k, mv_v, mv_s))
+        finally:
+            mv_k.release()
+            mv_v.release()
+            mv_s.release()
         return enc
 
     def to_bytes(self, enc: EncodedKV) -> bytes:
         """Concatenate header + payload for on-disk write."""
         if enc.header_bytes is None:
             enc.header_bytes = serialize_header(enc)
-        # `enc.payload` may be a memoryview on the read path; coerce
-        # to bytes so the returned object satisfies the bytes contract
-        # callers rely on.
+        # Join header and payload in one allocation even when payload is a
+        # memoryview, avoiding an intermediate bytes(enc.payload) copy.
         if isinstance(enc.payload, memoryview):
-            return enc.header_bytes + bytes(enc.payload)
+            return b"".join((enc.header_bytes, enc.payload))
         return enc.header_bytes + enc.payload
 
     def from_bytes(
         self,
-        buf: bytes,
+        buf: Union[bytes, bytearray, memoryview],
         *,
         expected_hashes: Optional[CodecHashes] = None,
     ) -> EncodedKV:
@@ -438,32 +700,37 @@ class AsymK16V8Codec:
         v_bytes = enc.payload[v_off:s_off]
         s_bytes = enc.payload[s_off:]
 
-        # K: read-only view over the source bytes, then own the
-        # destination via .clone() (single memcpy total).
-        k_tensor = torch.frombuffer(k_bytes, dtype=enc.k_dtype).clone()
         if out_k_dtype != enc.k_dtype:
-            k_tensor = k_tensor.to(out_k_dtype)
-        k_tensor = k_tensor.to(device)
+            k_tensor = _bytes_to_readonly_tensor(k_bytes, enc.k_dtype).to(
+                device=device, dtype=out_k_dtype
+            )
+        else:
+            k_tensor = _bytes_to_owned_tensor(k_bytes, enc.k_dtype)
+            if device.type != "cpu":
+                k_tensor = k_tensor.to(device)
 
-        # Scales
-        scale_tensor = (
-            torch.frombuffer(s_bytes, dtype=enc.scale_dtype)
-            .clone()
-            .reshape(enc.scale_shape)
+        scale_tensor = _bytes_to_owned_tensor(s_bytes, enc.scale_dtype).reshape(
+            enc.scale_shape
         )
-        scale_tensor = scale_tensor.to(device)
-
-        # V: read as fp8, optionally dequantize
-        v_q = torch.frombuffer(v_bytes, dtype=enc.v_dtype).clone().to(device)
+        if device.type != "cpu":
+            scale_tensor = scale_tensor.to(device)
 
         if out_v_dtype is None or out_v_dtype == enc.v_dtype:
+            v_q = _bytes_to_owned_tensor(v_bytes, enc.v_dtype)
+            if device.type != "cpu":
+                v_q = v_q.to(device)
             return k_tensor, v_q, scale_tensor
 
-        # Dequantize.  Caller specifies a higher-precision dtype.
         if not out_v_dtype.is_floating_point:
             raise UnsupportedConfigError(
                 f"decode: out_v_dtype {out_v_dtype} is not floating-point"
             )
+
+        # Dequantize directly from a zero-copy read-only FP8 view so we do not
+        # clone V bytes before widening.
+        v_q = _bytes_to_readonly_tensor(v_bytes, enc.v_dtype)
+        if device.type != "cpu":
+            v_q = v_q.to(device)
         v_dq = dequantize_v_fp8(
             v_q,
             scale_tensor,
