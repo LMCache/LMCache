@@ -2,8 +2,8 @@
 """Adaptive Replacement Cache eviction policy for MP mode."""
 
 # Standard
-from collections import OrderedDict
 from collections.abc import Callable, Iterator
+import itertools
 import threading
 
 # First Party
@@ -13,6 +13,8 @@ from lmcache.v1.distributed.internal_api import (
     EvictionAction,
     EvictionDestination,
 )
+
+_MISSING = object()
 
 
 class ARCEvictionPolicy(EvictionPolicy):
@@ -51,10 +53,12 @@ class ARCEvictionPolicy(EvictionPolicy):
                 registered by an eviction controller.
         """
         self._lock = threading.Lock()
-        self._t1: OrderedDict[ObjectKey, None] = OrderedDict()
-        self._t2: OrderedDict[ObjectKey, None] = OrderedDict()
-        self._b1: OrderedDict[ObjectKey, None] = OrderedDict()
-        self._b2: OrderedDict[ObjectKey, None] = OrderedDict()
+        self._t1: dict[ObjectKey, None] = {}
+        self._t2: dict[ObjectKey, None] = {}
+        self._b1: dict[ObjectKey, None] = {}
+        self._b2: dict[ObjectKey, None] = {}
+        self._resident_count = 0
+        self._tracked_count = 0
         self._pending_admissions: set[ObjectKey] = set()
         self._pending_evictions: set[ObjectKey] = set()
         self._target_t1_size = 0.0
@@ -85,22 +89,63 @@ class ARCEvictionPolicy(EvictionPolicy):
         if not keys:
             return
         with self._lock:
-            for key in reversed(keys):
-                self._pending_evictions.discard(key)
-                if key in self._pending_admissions:
-                    self._pending_admissions.remove(key)
-                    continue
-                if key in self._t1:
-                    del self._t1[key]
-                    self._t2[key] = None
-                elif key in self._t2:
-                    self._t2.move_to_end(key)
-                elif not self._admit_ghost_hit(key):
-                    self._remove_key(key)
-                    self._t1[key] = None
+            t1 = self._t1
+            t2 = self._t2
+            b1 = self._b1
+            b2 = self._b2
+            pending_evictions = self._pending_evictions
+            pending_admissions = self._pending_admissions
+            has_pending_evictions = bool(pending_evictions)
+            has_pending_admissions = bool(pending_admissions)
+            cap = self._capacity
+            res = self._resident_count
+            trk = self._tracked_count
 
-                self._capacity = max(self._capacity, self._resident_size())
-                self._trim_ghost_lists()
+            for key in reversed(keys):
+                if has_pending_evictions:
+                    pending_evictions.discard(key)
+                if has_pending_admissions and key in pending_admissions:
+                    pending_admissions.remove(key)
+                    continue
+                if key in t1:
+                    del t1[key]
+                    t2[key] = None
+                elif key in t2:
+                    del t2[key]
+                    t2[key] = None
+                elif key in b1:
+                    self._target_t1_size = min(
+                        cap,
+                        self._target_t1_size + max(1.0, len(b2) / len(b1)),
+                    )
+                    del b1[key]
+                    t2[key] = None
+                    res += 1
+                    if res > cap:
+                        cap = res
+                elif key in b2:
+                    self._target_t1_size = max(
+                        0.0,
+                        self._target_t1_size - max(1.0, len(b1) / len(b2)),
+                    )
+                    del b2[key]
+                    t2[key] = None
+                    res += 1
+                    if res > cap:
+                        cap = res
+                else:
+                    t1[key] = None
+                    res += 1
+                    trk += 1
+                    if res > cap:
+                        cap = res
+
+                if cap > 0 and ((b1 and len(t1) + len(b1) > cap) or trk > 2 * cap):
+                    trk = self._trim_ghost_lists_inline(t1, b1, b2, cap, trk)
+
+            self._capacity = cap
+            self._resident_count = res
+            self._tracked_count = trk
 
     def on_keys_reserved(self, keys: list[ObjectKey]) -> None:
         """Track reserved keys while preserving ARC ghost-hit promotion.
@@ -117,17 +162,58 @@ class ARCEvictionPolicy(EvictionPolicy):
         if not keys:
             return
         with self._lock:
-            for key in reversed(keys):
-                self._pending_evictions.discard(key)
-                self._pending_admissions.add(key)
-                if key in self._t2:
-                    self._t2.move_to_end(key)
-                elif not self._admit_ghost_hit(key):
-                    self._remove_key(key)
-                    self._t1[key] = None
+            t1 = self._t1
+            t2 = self._t2
+            b1 = self._b1
+            b2 = self._b2
+            pending_evictions = self._pending_evictions
+            pending_admissions = self._pending_admissions
+            has_pending_evictions = bool(pending_evictions)
+            cap = self._capacity
+            res = self._resident_count
+            trk = self._tracked_count
 
-                self._capacity = max(self._capacity, self._resident_size())
-                self._trim_ghost_lists()
+            for key in reversed(keys):
+                if has_pending_evictions:
+                    pending_evictions.discard(key)
+                pending_admissions.add(key)
+                if key in t2:
+                    del t2[key]
+                    t2[key] = None
+                elif key in b1:
+                    self._target_t1_size = min(
+                        cap,
+                        self._target_t1_size + max(1.0, len(b2) / len(b1)),
+                    )
+                    del b1[key]
+                    t2[key] = None
+                    res += 1
+                    if res > cap:
+                        cap = res
+                elif key in b2:
+                    self._target_t1_size = max(
+                        0.0,
+                        self._target_t1_size - max(1.0, len(b1) / len(b2)),
+                    )
+                    del b2[key]
+                    t2[key] = None
+                    res += 1
+                    if res > cap:
+                        cap = res
+                else:
+                    if t1.pop(key, _MISSING) is _MISSING:
+                        res += 1
+                        trk += 1
+                        if res > cap:
+                            cap = res
+                    t1[key] = None
+
+                if cap > 0 and ((b1 and len(t1) + len(b1) > cap) or trk > 2 * cap):
+                    trk = self._trim_ghost_lists_inline(t1, b1, b2, cap, trk)
+
+            self._capacity = cap
+            self._resident_count = res
+            self._tracked_count = trk
 
     def on_keys_touched(self, keys: list[ObjectKey]) -> None:
         """Promote touched resident keys to the frequent list.
@@ -138,12 +224,15 @@ class ARCEvictionPolicy(EvictionPolicy):
         if not keys:
             return
         with self._lock:
+            t1 = self._t1
+            t2 = self._t2
             for key in reversed(keys):
-                if key in self._t1:
-                    del self._t1[key]
-                    self._t2[key] = None
-                elif key in self._t2:
-                    self._t2.move_to_end(key)
+                if key in t2:
+                    del t2[key]
+                    t2[key] = None
+                elif key in t1:
+                    del t1[key]
+                    t2[key] = None
 
     def on_keys_removed(self, keys: list[ObjectKey]) -> None:
         """Apply completed removals to resident and ghost state.
@@ -158,14 +247,50 @@ class ARCEvictionPolicy(EvictionPolicy):
         if not keys:
             return
         with self._lock:
+            t1 = self._t1
+            t2 = self._t2
+            b1 = self._b1
+            b2 = self._b2
+            pending_evictions = self._pending_evictions
+            pending_admissions = self._pending_admissions
+            has_pending_evictions = bool(pending_evictions)
+            has_pending_admissions = bool(pending_admissions)
+            res = self._resident_count
+            trk = self._tracked_count
+
             for key in keys:
-                if key in self._pending_evictions:
-                    self._retire(key)
-                else:
-                    self._remove_key(key)
-                self._pending_admissions.discard(key)
-                self._pending_evictions.discard(key)
-            self._trim_ghost_lists()
+                if has_pending_evictions and key in pending_evictions:
+                    pending_evictions.remove(key)
+                    if key in t1:
+                        del t1[key]
+                        b1[key] = None
+                        res -= 1
+                    elif key in t2:
+                        del t2[key]
+                        b2[key] = None
+                        res -= 1
+                elif key in t1:
+                    del t1[key]
+                    res -= 1
+                    trk -= 1
+                elif key in t2:
+                    del t2[key]
+                    res -= 1
+                    trk -= 1
+                elif key in b1:
+                    del b1[key]
+                    trk -= 1
+                elif key in b2:
+                    del b2[key]
+                    trk -= 1
+                if has_pending_admissions:
+                    pending_admissions.discard(key)
+
+            cap = self._capacity
+            if cap > 0 and ((b1 and len(t1) + len(b1) > cap) or trk > 2 * cap):
+                trk = self._trim_ghost_lists_inline(t1, b1, b2, cap, trk)
+            self._resident_count = res
+            self._tracked_count = trk
 
     def get_eviction_actions(
         self,
@@ -188,7 +313,7 @@ class ARCEvictionPolicy(EvictionPolicy):
         """
         del cache_salt
         with self._lock:
-            resident_size = self._resident_size()
+            resident_size = self._resident_count
             if resident_size == 0:
                 return []
 
@@ -201,39 +326,29 @@ class ARCEvictionPolicy(EvictionPolicy):
 
             self._capacity = max(self._capacity, resident_size)
             self._target_t1_size = min(self._target_t1_size, self._capacity)
-            self._trim_ghost_lists()
+            if self._tracked_count > 2 * self._capacity:
+                self._tracked_count = self._trim_ghost_lists_inline(
+                    self._t1, self._b1, self._b2, self._capacity, self._tracked_count
+                )
 
-            selected: set[ObjectKey] = set()
-            victims: list[ObjectKey] = []
             virtual_t1_size = len(self._t1)
             t1_iter = iter(self._t1)
             t2_iter = iter(self._t2)
+            t2_empty = not self._t2
 
-            while len(victims) < target_count:
-                candidate = None
-                # MP eviction is decoupled from the incoming write, so use the
-                # request-independent equality rule used by vLLM's ARC policy.
-                if virtual_t1_size >= int(self._target_t1_size):
-                    candidate = self._next_eligible(
-                        t1_iter, selected, key_eligible_filter
-                    )
-                    if candidate is not None:
-                        virtual_t1_size -= 1
-                if candidate is None:
-                    candidate = self._next_eligible(
-                        t2_iter, selected, key_eligible_filter
-                    )
-                if candidate is None:
-                    candidate = self._next_eligible(
-                        t1_iter, selected, key_eligible_filter
-                    )
-                    if candidate is not None:
-                        virtual_t1_size -= 1
-                if candidate is None:
-                    break
-
-                selected.add(candidate)
-                victims.append(candidate)
+            if key_eligible_filter is None:
+                victims = self._select_unfiltered(
+                    t1_iter, t2_iter, t2_empty, virtual_t1_size, target_count
+                )
+            else:
+                victims = self._select_filtered(
+                    t1_iter,
+                    t2_iter,
+                    t2_empty,
+                    virtual_t1_size,
+                    target_count,
+                    key_eligible_filter,
+                )
 
             if not victims:
                 return []
@@ -251,7 +366,7 @@ class ARCEvictionPolicy(EvictionPolicy):
     def get_num_tracked_keys(self) -> int:
         """Return the number of resident keys, excluding ghost history."""
         with self._lock:
-            return self._resident_size()
+            return self._resident_count
 
     def get_debug_state(self) -> dict[str, object]:
         """Return a copy of ARC state for tests and diagnostics."""
@@ -265,76 +380,91 @@ class ARCEvictionPolicy(EvictionPolicy):
                 "target_t1_size": self._target_t1_size,
             }
 
-    def _next_eligible(
+    def _select_unfiltered(
         self,
-        entries: Iterator[ObjectKey],
-        selected: set[ObjectKey],
-        key_eligible_filter: Callable[[ObjectKey], bool] | None,
-    ) -> ObjectKey | None:
-        for key in entries:
-            if key in selected:
-                continue
-            if key_eligible_filter is not None and not key_eligible_filter(key):
-                continue
-            return key
-        return None
+        t1_iter: Iterator[ObjectKey],
+        t2_iter: Iterator[ObjectKey],
+        t2_empty: bool,
+        virtual_t1_size: int,
+        target_count: int,
+    ) -> list[ObjectKey]:
+        """Select up to ``target_count`` victims in bulk when no filter is set."""
+        victims: list[ObjectKey] = []
+        need = target_count
+        target_t1 = int(self._target_t1_size)
+        if virtual_t1_size > 0 and virtual_t1_size >= target_t1 and need > 0:
+            take = min(need, virtual_t1_size - target_t1 + 1)
+            victims.extend(itertools.islice(t1_iter, take))
+            need = target_count - len(victims)
+        if need > 0 and not t2_empty:
+            victims.extend(itertools.islice(t2_iter, need))
+            need = target_count - len(victims)
+        if need > 0 and virtual_t1_size > 0:
+            victims.extend(itertools.islice(t1_iter, need))
+        return victims
 
-    def _admit_ghost_hit(self, key: ObjectKey) -> bool:
-        """Apply ARC ghost feedback and promote ``key`` to ``T2`` if present."""
-        if key in self._b1:
-            self._target_t1_size = min(
-                self._capacity,
-                self._target_t1_size + self._adaptation_delta(self._b1, self._b2),
-            )
-            del self._b1[key]
-            self._t2[key] = None
-            return True
-        if key in self._b2:
-            self._target_t1_size = max(
-                0.0,
-                self._target_t1_size - self._adaptation_delta(self._b2, self._b1),
-            )
-            del self._b2[key]
-            self._t2[key] = None
-            return True
-        return False
-
-    def _retire(self, key: ObjectKey) -> None:
-        if key in self._t1:
-            del self._t1[key]
-            self._b1[key] = None
-        elif key in self._t2:
-            del self._t2[key]
-            self._b2[key] = None
-
-    def _remove_key(self, key: ObjectKey) -> None:
-        self._t1.pop(key, None)
-        self._t2.pop(key, None)
-        self._b1.pop(key, None)
-        self._b2.pop(key, None)
+    def _select_filtered(
+        self,
+        t1_iter: Iterator[ObjectKey],
+        t2_iter: Iterator[ObjectKey],
+        t2_empty: bool,
+        virtual_t1_size: int,
+        target_count: int,
+        key_eligible_filter: Callable[[ObjectKey], bool],
+    ) -> list[ObjectKey]:
+        """Select eligible victims while preserving the T1/T2 adaptive boundary."""
+        victims: list[ObjectKey] = []
+        target_t1 = int(self._target_t1_size)
+        while len(victims) < target_count:
+            candidate: ObjectKey | None = None
+            if virtual_t1_size >= target_t1:
+                for key in t1_iter:
+                    if key_eligible_filter(key):
+                        candidate = key
+                        break
+                if candidate is not None:
+                    virtual_t1_size -= 1
+            if candidate is None and not t2_empty:
+                for key in t2_iter:
+                    if key_eligible_filter(key):
+                        candidate = key
+                        break
+            if candidate is None:
+                for key in t1_iter:
+                    if key_eligible_filter(key):
+                        candidate = key
+                        break
+                if candidate is not None:
+                    virtual_t1_size -= 1
+            if candidate is None:
+                break
+            victims.append(candidate)
+        return victims
 
     @staticmethod
-    def _adaptation_delta(
-        hit_list: OrderedDict[ObjectKey, None],
-        other_list: OrderedDict[ObjectKey, None],
-    ) -> float:
-        return max(1.0, len(other_list) / len(hit_list))
+    def _trim_ghost_lists_inline(
+        t1: dict[ObjectKey, None],
+        b1: dict[ObjectKey, None],
+        b2: dict[ObjectKey, None],
+        capacity: int,
+        tracked_count: int,
+    ) -> int:
+        """Pop oldest ghost entries until ARC ghost bounds hold."""
+        if capacity <= 0:
+            return tracked_count
 
-    def _trim_ghost_lists(self) -> None:
-        if self._capacity <= 0:
-            return
+        while b1 and len(t1) + len(b1) > capacity:
+            del b1[next(iter(b1))]
+            tracked_count -= 1
 
-        while len(self._t1) + len(self._b1) > self._capacity and self._b1:
-            self._b1.popitem(last=False)
-
-        while self._tracked_size() > 2 * self._capacity:
-            ghost_list = self._b2 if self._b2 else self._b1
-            if not ghost_list:
+        limit = 2 * capacity
+        while tracked_count > limit:
+            if b2:
+                del b2[next(iter(b2))]
+                tracked_count -= 1
+            elif b1:
+                del b1[next(iter(b1))]
+                tracked_count -= 1
+            else:
                 break
-            ghost_list.popitem(last=False)
-
-    def _resident_size(self) -> int:
-        return len(self._t1) + len(self._t2)
-
-    def _tracked_size(self) -> int:
-        return self._resident_size() + len(self._b1) + len(self._b2)
+        return tracked_count
