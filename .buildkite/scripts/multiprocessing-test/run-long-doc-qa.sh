@@ -304,7 +304,7 @@ EOF
 
 # Main execution
 main() {
-    setup_venv -r "$LMCACHE_DIR/requirements/cli.txt" pandas
+    setup_venv -r "$LMCACHE_DIR/requirements/cli.txt"
     
     # Run benchmark against baseline vLLM (without LMCache)
     echo "============================================"

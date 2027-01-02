@@ -76,10 +76,10 @@ def engine() -> Iterator[tuple[str, list[dict]]]:
             if self.path.endswith("/chat/completions"):
                 choices = [
                     {"delta": {"role": "assistant"}},
-                    {"delta": {"content": answer}},
+                    {"delta": {"content": answer}, "finish_reason": "stop"},
                 ]
             else:
-                choices = [{"text": ""}, {"text": answer}]
+                choices = [{"text": ""}, {"text": answer, "finish_reason": "stop"}]
             chunks: list[dict[str, object]] = [
                 {"choices": [choice]} for choice in choices
             ]

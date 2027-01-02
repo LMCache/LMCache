@@ -77,6 +77,9 @@ jobs:
                 # Pure-Python surface must import without torch / native ops.
                 python -c "import lmcache"
 
+                # Replay modules load lazily, so --help cannot detect missing dependencies.
+                python -I -c "from lmcache.cli.commands.bench.engine_bench.workloads import chat_replay, document_replay"
+
                 # Native CUDA ops must be unreachable from the slim wheel.
                 if python -c "import lmcache.cuda_ops" 2>/dev/null; then
                   echo "::error::CLI wheel can import lmcache.cuda_ops; native ops must be absent from the pure-Python wheel"

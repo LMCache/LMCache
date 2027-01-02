@@ -318,7 +318,6 @@ semaphore-controlled concurrency.
 Document and conversation replay
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Install the benchmark dependencies with ``pip install pandas openai``.
 Put ``--model`` before or after the profile name. Document replay defaults to
 automatic model detection. Conversation replay requires a model. Place all
 profile-specific options after the profile name.
