@@ -18,6 +18,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 import ctypes
 import importlib.util
+import random
+import threading
 
 # Third Party
 import pytest
@@ -811,3 +813,204 @@ class TestSpdkSubmitChunking:
         monkeypatch.setattr(
             spdk_io_engine, "_SPDK_IO_CONCURRENCY_FACTOR", _SPDK_IO_CONCURRENCY_FACTOR
         )
+
+
+class TestSpdkRegionLookupAndBufferPtr:
+    """Tests for indexed DMA region membership, pool concurrency, and
+    ``_buffer_ptr`` across buffer types."""
+
+    def test_header_pool_contains_ptr_boundaries_growth_and_cleanup(self):
+        """contains_ptr matches exact base, interior, and boundary addresses
+        across initial allocation, dynamic growth, and cleanup."""
+        mock_spdk = MagicMock()
+        allocated: list[int] = []
+
+        def mock_allocate(size, align, numa_id=-1):
+            ptr = 0x200000000 + len(allocated) * size
+            allocated.append(ptr)
+            return ptr
+
+        mock_spdk.allocate_spdk_memory.side_effect = mock_allocate
+        mock_spdk.free_spdk_memory.return_value = None
+
+        pool = HeaderBufferPool(header_size=4096, pool_size=3, spdk_engine=mock_spdk)
+        try:
+            assert pool.contains_ptr(allocated[0] - 1) is False
+            assert pool.contains_ptr(allocated[-1] + 4096) is False
+            for ptr in allocated:
+                assert pool.contains_ptr(ptr) is True
+                assert pool.contains_ptr(ptr + 2048) is True
+                assert pool.contains_ptr(ptr + 4095) is True
+
+            # Grow past initial pool_size and verify newly allocated region.
+            acquired = [pool.acquire() for _ in range(5)]
+            new_ptr = allocated[-1]
+            assert pool.contains_ptr(new_ptr) is True
+            assert pool.contains_ptr(new_ptr + 100) is True
+            assert pool.contains_ptr(new_ptr + 4096) is False
+            for buf in acquired:
+                pool.release(buf)
+        finally:
+            pool.cleanup()
+
+        for ptr in allocated:
+            assert pool.contains_ptr(ptr) is False
+
+    def test_header_pool_concurrent_acquire_release_and_contains(self):
+        """Concurrent acquire, release, and contains_ptr preserve pool stats."""
+        mock_spdk = MagicMock()
+        lock = threading.Lock()
+        allocated: list[int] = []
+
+        def mock_allocate(size, align, numa_id=-1):
+            with lock:
+                ptr = 0x300000000 + len(allocated) * size
+                allocated.append(ptr)
+                return ptr
+
+        mock_spdk.allocate_spdk_memory.side_effect = mock_allocate
+        mock_spdk.free_spdk_memory.return_value = None
+
+        pool = HeaderBufferPool(header_size=4096, pool_size=8, spdk_engine=mock_spdk)
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                for _ in range(40):
+                    bufs = [pool.acquire() for _ in range(4)]
+                    for buf in bufs:
+                        ptr = SpdkBlockIO._buffer_ptr(buf)
+                        assert pool.contains_ptr(ptr)
+                        assert pool.contains_ptr(ptr + 1)
+                    for buf in bufs:
+                        pool.release(buf)
+            except BaseException as exc:
+                errors.append(exc)
+
+        try:
+            threads = [threading.Thread(target=worker) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert not errors
+            stats = pool.stats()
+            assert stats["in_use"] == 0
+            assert stats["available"] == stats["total"]
+            assert stats["total"] == len(allocated)
+        finally:
+            pool.cleanup()
+
+    def test_is_buffer_registered_overlapping_and_fresh_dma_fuzz(self, tmp_path):
+        """Indexed membership matches linear scan across overlapping external
+        regions, pooled buffers, and out-of-order fresh DMA lifecycles."""
+        mock_spdk = MagicMock()
+        allocated_ptrs: list[int] = []
+
+        def mock_allocate(size, align, numa_id=-1):
+            ptr = 0x400000000 + len(allocated_ptrs) * 0x100000
+            allocated_ptrs.append(ptr)
+            return ptr
+
+        mock_spdk.allocate_spdk_memory.side_effect = mock_allocate
+        mock_spdk.free_spdk_memory.return_value = None
+        mock_spdk.register_external_memory.return_value = 0
+        mock_spdk.get_device_size.return_value = 0x40000000
+        mock_spdk.get_max_io_depth.return_value = 0
+        mock_spdk.get_max_transfer_size.return_value = 0
+
+        engine = SpdkBlockIO(
+            transport_type="tcp",
+            target_ip="127.0.0.1",
+            target_port="4420",
+            target_nqn="nqn.2016-06.io.spdk:cnode1",
+            block_align=RAW_BLOCK_CI_BLOCK_ALIGN,
+            header_bytes=RAW_BLOCK_CI_HEADER_BYTES,
+            header_pool_size=4,
+            spdk_ffi=mock_spdk,
+        )
+        pooled_size = engine._header_buffer_size
+        pooled_ptrs = list(allocated_ptrs)
+        try:
+            # Deliberately overlapping external regions to exercise fallback path.
+            regions = [
+                (0x100000000, 0x10000),
+                (0x100004000, 0x2000),  # nested inside first
+                (0x100008000, 0x10000),  # overlaps first, extends further
+                (0x200000000, 0x4000),
+            ]
+            engine.register_io_buffers(
+                [start for start, _ in regions], [size for _, size in regions]
+            )
+
+            pooled = engine._acquire_buffer(RAW_BLOCK_CI_HEADER_BYTES)
+            pooled_ptr = SpdkBlockIO._buffer_ptr(pooled)
+            fresh_size = pooled_size + 4096
+            fresh_bufs = [engine._acquire_buffer(fresh_size) for _ in range(8)]
+            fresh_ptrs = [SpdkBlockIO._buffer_ptr(b) for b in fresh_bufs]
+
+            rng = random.Random(12345)
+            probes = [
+                0x0FFF_FFFF,
+                0x100000000,
+                0x10000FFFF,
+                0x100010000,
+                0x100010001,
+                0x200000000,
+                0x200003FFF,
+                0x200004000,
+                pooled_ptr,
+                pooled_ptr + pooled_size - 1,
+                pooled_ptr + pooled_size,
+            ]
+            bases = [0x100000000, 0x200000000, fresh_ptrs[0], 0x900000000]
+            for _ in range(200):
+                base = rng.choice(bases)
+                probes.append(base + rng.randint(-8192, 0x20000))
+
+            def _expected(ptr: int) -> bool:
+                if any(s <= ptr < s + sz for s, sz in regions):
+                    return True
+                if any(pp <= ptr < pp + pooled_size for pp in pooled_ptrs):
+                    return True
+                if any(fp <= ptr < fp + fresh_size for fp in fresh_ptrs):
+                    return True
+                return False
+
+            for p in probes:
+                assert engine.is_buffer_registered(p) is _expected(p)
+
+            # Release out of order (middle, first, last) and re-verify.
+            for idx in (4, 0, 7, 2, 5, 1, 6, 3):
+                engine._release_buffer(fresh_bufs[idx])
+            for fp in fresh_ptrs:
+                assert engine.is_buffer_registered(fp) is False
+                assert engine.is_buffer_registered(fp + fresh_size - 1) is False
+
+            engine._release_buffer(pooled)
+            # Pooled buffers remain registered with the pool until close.
+            assert engine.is_buffer_registered(pooled_ptr) is True
+        finally:
+            engine.close()
+
+    def test_buffer_ptr_buffer_types(self):
+        """_buffer_ptr returns exact base address for ctypes, bytearray, and
+        memoryview buffers (including empty and sliced views) and 0 otherwise."""
+        c_arr = (ctypes.c_ubyte * 64)()
+        assert SpdkBlockIO._buffer_ptr(c_arr) == ctypes.addressof(c_arr)
+
+        empty_ba = bytearray(0)
+        assert SpdkBlockIO._buffer_ptr(empty_ba) == ctypes.addressof(
+            (ctypes.c_ubyte * 0).from_buffer(empty_ba)
+        )
+
+        ba = bytearray(128)
+        expected_ba = ctypes.addressof((ctypes.c_ubyte * 128).from_buffer(ba))
+        assert SpdkBlockIO._buffer_ptr(ba) == expected_ba
+
+        mv = memoryview(ba)[32:96]
+        expected_mv = ctypes.addressof((ctypes.c_ubyte * 64).from_buffer(mv))
+        assert SpdkBlockIO._buffer_ptr(mv) == expected_mv
+
+        assert SpdkBlockIO._buffer_ptr(b"immutable") == 0
+        assert SpdkBlockIO._buffer_ptr(object()) == 0

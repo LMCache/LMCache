@@ -19,6 +19,7 @@ used by :class:`RawBlockCore` for its batched slot-header recovery path.
 from __future__ import annotations
 
 # Standard
+from bisect import bisect_left, bisect_right, insort
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional
 import ctypes
@@ -47,6 +48,10 @@ logger = init_logger(__name__)
 
 # SPDK requires DMA buffers aligned to a 4 KiB boundary.
 _SPDK_DMA_ALIGNMENT = 4096
+
+# Reusable zero-length ctypes view for resolving buffer base addresses without
+# constructing and caching a distinct ``c_ubyte * N`` array type per size.
+_CTYPES_UBYTE_0 = ctypes.c_ubyte * 0
 
 # Default read-batch size used when the controller's max I/O depth is unknown.
 _DEFAULT_SPDK_READ_BATCH_KEYS = 256
@@ -215,10 +220,21 @@ class HeaderBufferPool:
         self._lock = threading.Lock()
 
         self._available: list[object] = []
-        self._in_use: list[object] = []
+        self._in_use: dict[int, object] = {}
         self._spdk_ptrs: list[int] = []
+        self._ptr_index: tuple[frozenset[int], tuple[int, ...]] = (frozenset(), ())
+        self._ptr_index_dirty: bool = False
 
         self._allocate_all()
+
+    def _rebuild_ptr_index_locked(self) -> None:
+        """Publish an immutable base-address set and sorted tuple for lock-free
+        membership queries. Caller holds ``self._lock``."""
+        self._ptr_index = (
+            frozenset(self._spdk_ptrs),
+            tuple(sorted(self._spdk_ptrs)),
+        )
+        self._ptr_index_dirty = False
 
     def _allocate_all(self) -> None:
         """Pre-allocate all buffers using SPDK DMA memory."""
@@ -236,6 +252,7 @@ class HeaderBufferPool:
             buf = (ctypes.c_ubyte * self.header_size).from_address(ptr)
             self._available.append(buf)
             self._spdk_ptrs.append(ptr)
+        self._rebuild_ptr_index_locked()
 
     def _free_all_allocated(self) -> None:
         """Free all SPDK-allocated buffers (used on partial failure and cleanup)."""
@@ -245,6 +262,8 @@ class HeaderBufferPool:
             except Exception:
                 pass
         self._spdk_ptrs.clear()
+        self._ptr_index = (frozenset(), ())
+        self._ptr_index_dirty = False
         self._available.clear()
         self._in_use.clear()
 
@@ -273,9 +292,10 @@ class HeaderBufferPool:
                 buf = (ctypes.c_ubyte * self.header_size).from_address(ptr)
                 self._available.append(buf)
                 self._spdk_ptrs.append(ptr)
+                self._ptr_index_dirty = True
                 self.pool_size += 1
             acquired = self._available.pop()
-            self._in_use.append(acquired)
+            self._in_use[id(acquired)] = acquired
             return acquired
 
     def release(self, buf: object) -> None:
@@ -289,10 +309,8 @@ class HeaderBufferPool:
             ValueError: If ``buf`` was not acquired from this pool.
         """
         with self._lock:
-            try:
-                self._in_use.remove(buf)
-            except ValueError:
-                raise ValueError("Buffer not from this HeaderBufferPool") from None
+            if self._in_use.pop(id(buf), None) is None:
+                raise ValueError("Buffer not from this HeaderBufferPool")
             self._available.append(buf)
 
     def contains_ptr(self, ptr: int) -> bool:
@@ -306,11 +324,17 @@ class HeaderBufferPool:
             pool's allocated ``(ptr, header_size)`` regions.
         """
         ptr = int(ptr)
-        with self._lock:
-            return any(
-                reg_ptr <= ptr < reg_ptr + self.header_size
-                for reg_ptr in self._spdk_ptrs
-            )
+        if self._ptr_index_dirty:
+            with self._lock:
+                if self._ptr_index_dirty:
+                    self._rebuild_ptr_index_locked()
+        ptr_set, starts = self._ptr_index
+        if ptr in ptr_set:
+            return True
+        if not starts:
+            return False
+        idx = bisect_right(starts, ptr) - 1
+        return idx >= 0 and ptr - starts[idx] < self.header_size
 
     def stats(self) -> dict[str, int]:
         """Return pool utilization statistics.
@@ -405,6 +429,11 @@ class SpdkBlockIO(RawBlockIO):
         self._ffi: "SpdkIoEngineFFI | None" = None
         self._header_pool: "HeaderBufferPool | None" = None
         self._registered_regions: list[tuple[int, int]] = []
+        # Sorted parallel start/end arrays plus prefix-max ends for O(log R)
+        # interval queries in is_buffer_registered.
+        self._registered_starts: list[int] = []
+        self._registered_ends: list[int] = []
+        self._registered_max_ends: list[int] = []
         self._max_io_depth_value: int | None = None
         self._max_transfer_size_value: int | None = None
         self._spdk_max_chunk_bytes: int = 0
@@ -412,10 +441,10 @@ class SpdkBlockIO(RawBlockIO):
         # Byte address of each freshly DMA-allocated buffer, keyed by the buffer
         # object id, so release_buffer can free exactly the memory it leased.
         self._dma_buffers: dict[int, int] = {}
-        # Byte address and size of each freshly DMA-allocated buffer, so
-        # is_buffer_registered can recognize them. SPDK DMA memory is already
-        # DMA-accessible and needs no separate registration.
-        self._fresh_dma_regions: list[tuple[int, int]] = []
+        # Sorted base addresses and size map of freshly DMA-allocated buffers
+        # for O(log B) membership queries and O(log B) removal on release.
+        self._fresh_dma_starts: list[int] = []
+        self._fresh_dma_sizes: dict[int, int] = {}
         # Largest pooled buffer size; buffers no larger than this are leased from
         # the header pool, larger ones (variable-size payloads) are DMA-allocated.
         self._header_buffer_size = 0
@@ -734,7 +763,8 @@ class SpdkBlockIO(RawBlockIO):
                     f"Buffer at offset={offset} is not registered with SPDK; "
                     "zero-copy I/O requires all buffers to be registered"
                 )
-            if len(memoryview(buf)) < payload_len:
+            buf_len = buf.nbytes if isinstance(buf, memoryview) else len(buf)
+            if buf_len < payload_len:
                 raise ValueError("output buffer shorter than payload_len")
             buf_ptrs.append(buf_ptr)
 
@@ -801,6 +831,7 @@ class SpdkBlockIO(RawBlockIO):
                     "(ptr=0x%x, size=%d, rc=%d)" % (int(ptr), int(size), rc)
                 )
             self._registered_regions.append((int(ptr), int(size)))
+        self._rebuild_registered_index()
 
     @property
     def use_odirect(self) -> bool:
@@ -922,7 +953,8 @@ class SpdkBlockIO(RawBlockIO):
                 except Exception:
                     pass
         self._dma_buffers.clear()
-        self._fresh_dma_regions.clear()
+        self._fresh_dma_starts.clear()
+        self._fresh_dma_sizes.clear()
 
         if self._ffi is not None:
             try:
@@ -932,6 +964,9 @@ class SpdkBlockIO(RawBlockIO):
             self._ffi = None
 
         self._registered_regions.clear()
+        self._registered_starts.clear()
+        self._registered_ends.clear()
+        self._registered_max_ends.clear()
         self._max_io_depth_value = None
         self._max_transfer_size_value = None
         self._spdk_max_chunk_bytes = 0
@@ -974,14 +1009,16 @@ class SpdkBlockIO(RawBlockIO):
             raise RuntimeError("SPDK engine not initialized")
         if self._header_pool is not None and size <= self._header_buffer_size:
             return self._header_pool.acquire()
+        dma_size = int(size)
         dma_ptr = self._ffi.allocate_spdk_memory(
-            int(size), _SPDK_DMA_ALIGNMENT, numa_id=-1
+            dma_size, _SPDK_DMA_ALIGNMENT, numa_id=-1
         )
         if dma_ptr == 0:
             raise RuntimeError("Failed to allocate SPDK DMA buffer")
-        buf = (ctypes.c_ubyte * int(size)).from_address(dma_ptr)
+        buf = (ctypes.c_ubyte * dma_size).from_address(dma_ptr)
         self._dma_buffers[id(buf)] = dma_ptr
-        self._fresh_dma_regions.append((dma_ptr, int(size)))
+        insort(self._fresh_dma_starts, dma_ptr)
+        self._fresh_dma_sizes[dma_ptr] = dma_size
         return buf
 
     def _release_buffer(self, buf: Any) -> None:
@@ -1050,16 +1087,28 @@ class SpdkBlockIO(RawBlockIO):
             ``True`` when the address is inside a registered region.
         """
         ptr = int(ptr)
-        for reg_ptr, reg_size in self._registered_regions:
-            if reg_ptr <= ptr < reg_ptr + reg_size:
-                return True
+        reg_starts = self._registered_starts
+        if reg_starts:
+            idx = bisect_right(reg_starts, ptr) - 1
+            if idx >= 0 and ptr < self._registered_max_ends[idx]:
+                reg_ends = self._registered_ends
+                if ptr < reg_ends[idx]:
+                    return True
+                max_ends = self._registered_max_ends
+                while idx >= 0 and max_ends[idx] > ptr:
+                    if ptr < reg_ends[idx]:
+                        return True
+                    idx -= 1
         if self._header_pool is not None and self._header_pool.contains_ptr(ptr):
             return True
-        if any(
-            reg_ptr <= ptr < reg_ptr + reg_size
-            for reg_ptr, reg_size in self._fresh_dma_regions
-        ):
-            return True
+        fresh_starts = self._fresh_dma_starts
+        if fresh_starts:
+            idx = bisect_right(fresh_starts, ptr) - 1
+            if (
+                idx >= 0
+                and ptr - fresh_starts[idx] < self._fresh_dma_sizes[fresh_starts[idx]]
+            ):
+                return True
         return False
 
     @staticmethod
@@ -1073,20 +1122,42 @@ class SpdkBlockIO(RawBlockIO):
             The buffer's base address, or ``0`` when ``buf`` is not a supported
             buffer type.
         """
-        if isinstance(buf, (memoryview, bytearray, ctypes.Array)):
-            return ctypes.addressof((ctypes.c_ubyte * len(buf)).from_buffer(buf))
+        if isinstance(buf, ctypes.Array):
+            return ctypes.addressof(buf)
+        if isinstance(buf, (memoryview, bytearray)):
+            return ctypes.addressof(_CTYPES_UBYTE_0.from_buffer(buf))
         return 0
 
+    def _rebuild_registered_index(self) -> None:
+        """Build sorted parallel arrays and prefix-max ends for registered
+        external regions so membership queries run in O(log R) time."""
+        if not self._registered_regions:
+            self._registered_starts = []
+            self._registered_ends = []
+            self._registered_max_ends = []
+            return
+        sorted_regions = sorted(self._registered_regions, key=lambda r: r[0])
+        self._registered_starts = [start for start, _ in sorted_regions]
+        self._registered_ends = [start + size for start, size in sorted_regions]
+        max_ends: list[int] = []
+        running_max = 0
+        for start, size in sorted_regions:
+            end = start + size
+            if end > running_max:
+                running_max = end
+            max_ends.append(running_max)
+        self._registered_max_ends = max_ends
+
     def _remove_dma_region(self, ptr: int) -> None:
-        """Drop a freshly DMA-allocated buffer's region from the tracking list.
+        """Drop a freshly DMA-allocated buffer's region from the tracking index.
 
         Args:
             ptr: Base address of the buffer whose region should be removed.
         """
-        for i, (reg_ptr, _reg_size) in enumerate(self._fresh_dma_regions):
-            if reg_ptr == ptr:
-                del self._fresh_dma_regions[i]
-                return
+        if self._fresh_dma_sizes.pop(ptr, None) is None:
+            return
+        idx = bisect_left(self._fresh_dma_starts, ptr)
+        del self._fresh_dma_starts[idx]
 
     def _record_submission_failure(self, op_name: str) -> None:
         """Record the terminal submission-path failure for :meth:`worker_error`.
