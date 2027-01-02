@@ -47,8 +47,9 @@ def _payload(
     profile: KVEventProfile | None = PROFILE,
     chunk_size: int | None = None,
     engine_id: str | None = None,
+    cache_identity_tags: dict[str, str] | None = None,
 ) -> tuple[Any, ...]:
-    return (
+    payload: tuple[Any, ...] = (
         instance,
         [],
         "model",
@@ -61,6 +62,9 @@ def _payload(
         None,
         engine_id,
     )
+    if cache_identity_tags is None:
+        return payload
+    return (*payload, cache_identity_tags)
 
 
 @pytest.fixture
@@ -330,15 +334,18 @@ def test_registration_reports_identity_tags_and_preserves_them_on_retry(
     server: Any = create_request_server([module], config)
     server.start()
     client = RequestClientFactory.create(f"grpc://127.0.0.1:{server.bound_port}")
-    first = _payload(1, None, engine_id="a")
     first_tags = {KV_DTYPE_TAG_NAME: "f16", "lmcache.tag.revision": "rev-a"}
-    second = _payload(2, None, engine_id="b")
     second_tags = {KV_DTYPE_TAG_NAME: "f8pth|skip:0|auto:bf16"}
+    first = _payload(1, None, engine_id="a", cache_identity_tags=first_tags)
+    second = _payload(2, None, engine_id="b", cache_identity_tags=second_tags)
+    replacement_payload = _payload(
+        1, None, engine_id="a", cache_identity_tags=replacement
+    )
     try:
-        client.register_kv_cache(*first, first_tags).result(timeout=5)
-        client.register_kv_cache(*second, second_tags).result(timeout=5)
+        client.register_kv_cache(*first).result(timeout=5)
+        client.register_kv_cache(*second).result(timeout=5)
         client.register_kv_cache(*_payload(3, None)).result(timeout=5)
-        client.register_kv_cache(*first, first_tags).result(timeout=5)
+        client.register_kv_cache(*first).result(timeout=5)
         entries = module.report_status()["cache_context_meta"]
         assert [entries[str(i)]["cache_identity_tags"] for i in (1, 2, 3)] == [
             first_tags,
@@ -348,7 +355,7 @@ def test_registration_reports_identity_tags_and_preserves_them_on_retry(
         assert len(created) == 3
 
         with pytest.raises(MPRequestError) as error:
-            client.register_kv_cache(*first, replacement).result(timeout=5)
+            client.register_kv_cache(*replacement_payload).result(timeout=5)
         assert error.value.code == "INVALID_ARGUMENT"
         assert "KV identity tags" in error.value.details
         assert (
@@ -358,7 +365,7 @@ def test_registration_reports_identity_tags_and_preserves_them_on_retry(
         assert len(created) == 3
 
         client.unregister_kv_cache(1).result(timeout=5)
-        client.register_kv_cache(*first, replacement).result(timeout=5)
+        client.register_kv_cache(*replacement_payload).result(timeout=5)
         assert (
             module.report_status()["cache_context_meta"]["1"]["cache_identity_tags"]
             == replacement
@@ -383,7 +390,9 @@ def test_invalid_identity_tags_are_rejected_before_registration(
 ) -> None:
     module, created = registration
     with pytest.raises(InvalidRequestError):
-        module.register_kv_cache(*_payload(), cast(dict[str, str], invalid_tags))
+        module.register_kv_cache(
+            *_payload(cache_identity_tags=cast(dict[str, str], invalid_tags))
+        )
     assert created == []
     assert module.tracked_instance_count() == 0
 
