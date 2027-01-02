@@ -1655,3 +1655,95 @@ def test_add_device_fails_closed_without_sysfs_size(
         assert len(manager.get_arena_statuses()) == 1
     finally:
         manager.close()
+
+
+def test_batched_free_reaps_draining_arena_and_drops_views(tmp_path: Path) -> None:
+    """Freeing objects across multiple arenas releases buffer views and reaps
+    draining arenas once their last allocation is freed."""
+    primary = _make_mmap_file(tmp_path, size=8192, name="primary.bin")
+    second = _make_mmap_file(tmp_path, size=8192, name="second.bin")
+    third = _make_mmap_file(tmp_path, size=8192, name="third.bin")
+    allocator = DevDaxMemoryAllocator(size=8192, device_path=primary, align_bytes=4096)
+    try:
+        allocator.add_device(second, 8192)
+        allocator.add_device(third, 8192)
+
+        objs = allocator.batched_allocate(torch.Size([4096]), torch.uint8, 6)
+        assert objs is not None and len(objs) == 6
+
+        status = allocator.remove_device(second)
+        assert status.state is DevDaxArenaState.DRAINING
+
+        # Free all objects spanning primary, draining second, and active third.
+        allocator.batched_free(objs)
+        assert all(obj.raw_data.numel() == 0 for obj in objs)
+        assert [s.device_path for s in allocator.arena_statuses()] == [
+            primary,
+            third,
+        ]
+        used, total = allocator.get_memory_usage()
+        assert used == 0
+        assert total == 16384
+        assert allocator.memcheck()
+    finally:
+        allocator.close()
+
+
+def test_single_arena_batched_free_rejects_foreign_object(tmp_path: Path) -> None:
+    """Single-arena fast-path batched_free rejects objects owned elsewhere."""
+    primary = _make_mmap_file(tmp_path, size=8192, name="primary.bin")
+    other_path = _make_mmap_file(tmp_path, size=4096, name="other.bin")
+    allocator = DevDaxMemoryAllocator(size=8192, device_path=primary, align_bytes=4096)
+    other = DevDaxMemoryAllocator(size=4096, device_path=other_path, align_bytes=4096)
+    try:
+        own = allocator.allocate(torch.Size([4096]), torch.uint8)
+        foreign = other.allocate(torch.Size([4096]), torch.uint8)
+        assert own is not None and foreign is not None
+        with pytest.raises(ValueError, match="do not belong to DevDaxMemoryAllocator"):
+            allocator.batched_free([own, foreign])
+        # First object must not have been invalidated by the rejected batch.
+        assert own.is_valid()
+        allocator.free(own)
+        other.free(foreign)
+        assert allocator.memcheck()
+        assert other.memcheck()
+    finally:
+        allocator.close()
+        other.close()
+
+
+def test_concurrent_batched_allocate_and_free_accounting(tmp_path: Path) -> None:
+    """Concurrent batched allocations and frees preserve exact accounting."""
+    primary = _make_mmap_file(tmp_path, size=64 * 4096, name="primary.bin")
+    extra = _make_mmap_file(tmp_path, size=64 * 4096, name="extra.bin")
+    allocator = DevDaxMemoryAllocator(
+        size=64 * 4096, device_path=primary, align_bytes=4096
+    )
+    try:
+        allocator.add_device(extra, 64 * 4096)
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                for _ in range(40):
+                    batch = allocator.batched_allocate(
+                        torch.Size([4096]), torch.uint8, 4
+                    )
+                    if batch is not None:
+                        allocator.batched_free(batch)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors
+        used, total = allocator.get_memory_usage()
+        assert used == 0
+        assert total == 128 * 4096
+        assert allocator.memcheck()
+    finally:
+        allocator.close()
