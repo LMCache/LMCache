@@ -1763,3 +1763,70 @@ def test_load_event_of_the_bind_waits_for_earlier_stream_work_only(
     else:
         assert values == {2.0}
         assert forward_was_done
+
+
+def test_replayssm_only_accepts_eager_full_prompt_pages() -> None:
+    """Partial or deferred saves may read a running recurrent state."""
+    transfer = KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    assert LMCacheMPConnector.supports_replayssm(transfer)
+    for key in ("save_decode_cache", "save_unfull_chunk", "lazy_offload"):
+        transfer.kv_connector_extra_config = {f"lmcache.mp.{key}": True}
+        assert not LMCacheMPConnector.supports_replayssm(transfer)
+
+
+def test_replayssm_cache_identity(
+    mock_io: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both MP roles must agree and avoid pages with a different ring layout."""
+    factory = MagicMock(return_value=mock_io.scheduler)
+    monkeypatch.setattr(connector_mod, "LMCacheMPSchedulerAdapter", factory)
+
+    def identity(ring: int, drafts: int, block: int = 4, recover: bool = False) -> str:
+        config = _config(
+            KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+        )
+        cache = cast(Any, config.cache_config)
+        cache.use_replayssm = bool(ring)
+        cache.replayssm_buffer_len = ring
+        cache.use_kda_recoverssm = recover
+        cache.block_size = block
+        config.speculative_config = cast(
+            Any, SimpleNamespace(num_speculative_tokens=drafts)
+        )
+        scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+        worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+        try:
+            name = factory.call_args.kwargs["model_name"]
+            assert worker.worker_adapter.model_name == name
+            return name
+        finally:
+            worker.shutdown()
+            scheduler.shutdown()
+
+    assert identity(0, 4) == "test-model"
+    assert identity(8, 4, recover=True) == "test-model"
+    assert (
+        len(
+            {
+                identity(0, 4),
+                identity(8, 4),
+                identity(16, 4),
+                identity(8, 2),
+                identity(8, 4, block=2),
+            }
+        )
+        == 5
+    )
+
+
+def test_replayssm_requires_prefix_checkpoints(mock_io: SimpleNamespace) -> None:
+    """A running state is not a prefix checkpoint, even on a full chunk."""
+    config = _config(
+        KVTransferConfig(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    )
+    cache = cast(Any, config.cache_config)
+    cache.use_replayssm = True
+    cache.replayssm_buffer_len = 8
+    cache.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="requires prefix caching"):
+        LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
