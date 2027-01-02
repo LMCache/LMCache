@@ -7,6 +7,7 @@ Unit tests for :class:`IsolatedLRUEvictionPolicy`.
 import tracemalloc
 
 # Third Party
+import numpy as np
 import pytest
 
 # First Party
@@ -101,6 +102,55 @@ class TestScopedEviction:
         p.on_keys_created([_key(1, "alice")])
         with pytest.raises(ValueError, match="cache_salt"):
             p.get_eviction_actions(expected_ratio=1.0, cache_salt=None)
+
+    @pytest.mark.parametrize(
+        "bad_ratio",
+        [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            np.float32("nan"),
+            np.float64("inf"),
+            True,
+            False,
+            None,
+            "0.5",
+            1 + 0j,
+        ],
+    )
+    @pytest.mark.parametrize("salt", ["alice", "empty_salt"])
+    def test_invalid_expected_ratio_raises(self, bad_ratio: object, salt: str) -> None:
+        """Non-finite, boolean, or non-real ratios must raise ValueError
+        rather than silently clamping NaN/Inf to a full bucket wipe."""
+        p = IsolatedLRUEvictionPolicy()
+        p.on_keys_created([_key(i, "alice") for i in range(5)])
+        with pytest.raises(ValueError, match="expected_ratio"):
+            p.get_eviction_actions(
+                expected_ratio=bad_ratio,  # type: ignore[arg-type]
+                cache_salt=salt,
+            )
+
+    @pytest.mark.parametrize(
+        ("ratio", "expected_count"),
+        [
+            (-(10**400), 0),
+            (-1.0, 0),
+            (-0.0, 0),
+            (0, 0),
+            (1, 5),
+            (2.0, 5),
+            (10**400, 5),
+        ],
+    )
+    def test_extreme_finite_ratios_clamp_safely(
+        self, ratio: float, expected_count: int
+    ) -> None:
+        """Finite out-of-range ratios, including huge integers, clamp to [0, 1]."""
+        p = IsolatedLRUEvictionPolicy()
+        p.on_keys_created([_key(i, "alice") for i in range(5)])
+        actions = p.get_eviction_actions(expected_ratio=ratio, cache_salt="alice")
+        evicted = [k for action in actions for k in action.keys]
+        assert len(evicted) == expected_count
 
 
 class TestEvictionAmount:
@@ -218,6 +268,41 @@ class TestDurableState:
         assert [key.chunk_hash for key in victims[0].keys] == [
             ObjectKey.IntHash2Bytes(2)
         ]
+
+    def test_restore_skips_empty_buckets(self) -> None:
+        """Empty restored buckets must not appear in ``get_tracked_salts``."""
+        policy = IsolatedLRUEvictionPolicy()
+        policy.restore(
+            {"buckets": {"empty": [], "alice": [encode_key(_key(1, "alice"))]}}
+        )
+        assert policy.get_tracked_salts() == ["alice"]
+        assert policy.get_num_tracked_keys("empty") == 0
+        assert policy.get_num_tracked_keys("alice") == 1
+
+    @pytest.mark.parametrize(
+        "bad_state",
+        [
+            None,
+            [],
+            {},
+            {"buckets": None},
+            {"buckets": []},
+            {"buckets": {123: []}},
+            {"buckets": {"alice": "not-a-list"}},
+            {"buckets": {"alice": None}},
+        ],
+    )
+    def test_restore_rejects_malformed_state_without_mutating(
+        self, bad_state: object
+    ) -> None:
+        """Malformed checkpoint sections must raise ValueError and leave
+        existing buckets intact."""
+        policy = IsolatedLRUEvictionPolicy()
+        policy.on_keys_created([_key(1, "alice")])
+        before = policy.capture()
+        with pytest.raises(ValueError):
+            policy.restore(bad_state)  # type: ignore[arg-type]
+        assert policy.capture() == before
 
 
 class TestSectionName:
