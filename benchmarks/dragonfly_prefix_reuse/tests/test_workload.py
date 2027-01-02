@@ -1,4 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# Standard
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 # Third Party
 import workload
 

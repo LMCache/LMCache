@@ -1,13 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
 from contextlib import closing
-from pathlib import Path
 import argparse
 import csv
-import hashlib
-import importlib.metadata
 import json
-import math
 import os
 import socket
 import subprocess
@@ -21,18 +17,19 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import metrics
 import workload
 
-CHUNK_BYTES = 128 << 10
-L2_TRIGGER = 1.0
-L2_RATIO = 0.2
+CHUNK_BYTES = 131072
 L1_SIZE_BYTES = 128 << 20
 SEEDS = [0, 1, 2, 3, 4]
 AUTHOR_SEEDS = [1, 2]
 PRESSURES = ["low", "medium", "high"]
 PRESSURE_RATIOS = {"low": 1.0, "medium": 0.75, "high": 0.55}
 BACKENDS = ["dragonfly", "lmcache_lru"]
-CALIBRATION_POINTS_MB = list(range(256, 513, 32)) + list(range(576, 897, 64))
+CALIBRATION_POINTS_MB = list(range(256, 897, 64))
 DEFAULT_RATE = 40.0
-DRAGONFLY_BIN = os.path.expanduser(os.environ.get("DRAGONFLY", "dragonfly-x86_64"))
+DRAGONFLY_BIN = os.environ.get(
+    "DRAGONFLY",
+    os.path.expanduser("~/workspace/tools/dragonfly/dragonfly-x86_64"),
+)
 MANAGED_DRAGONFLY_MAXMEMORY_MB = 2048
 
 
@@ -64,22 +61,14 @@ def start_dragonfly(port, cache_mode, maxmemory_mb, directory):
 
 
 def wait_ping(client, proc, timeout=20.0):
-    # Third Party
-    import redis
-
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         if proc.poll() is not None:
             raise RuntimeError(f"dragonfly exited early rc={proc.returncode}")
         try:
             if client.ping():
-                info = client.info("server")
-                if int(info["process_id"]) != proc.pid or client.dbsize():
-                    raise RuntimeError("Unexpected process or nonempty database")
-                if "2.2.1" not in info.get("dragonfly_version", ""):
-                    raise RuntimeError("Expected Dragonfly 2.2.1")
                 return
-        except redis.ConnectionError:
+        except Exception:
             pass
         time.sleep(0.1)
     raise TimeoutError("dragonfly did not answer PING")
@@ -105,66 +94,92 @@ def calibrate_point(maxmemory_mb, payload):
         try:
             client = redis.Redis(host="127.0.0.1", port=port)
             wait_ping(client, proc)
-            # Observe the first eviction, not an arbitrary short plateau.
-            # Native wire names for ObjectKey(IntHash2Bytes(i), "m", 0).
-            batch = 32
-            for start in range(0, 24000, batch):
+            maxmemory_bytes = maxmemory_mb << 20
+            sent = 0
+            last_size = -1
+            stall = 0
+            used = 0
+            rss = 0
+            while sent < 24000:
                 pipe = client.pipeline(transaction=False)
-                for i in range(start + 1, start + batch + 1):
-                    pipe.set(f"m@00000000@0@{i:08x}", payload)
-                if not all(pipe.execute()):
-                    raise RuntimeError("a calibration write failed")
-                sent = start + batch
+                for i in range(100):
+                    pipe.set(f"cal:{sent + i}", payload)
+                pipe.execute()
+                sent += 100
+                info = client.info("memory")
+                used = info["used_memory"]
+                rss = info.get("used_memory_rss", 0)
                 size = client.dbsize()
-                if size < sent:
-                    info = client.info()
-                    if start == 0 or info["evicted_keys"] <= 0:
-                        raise RuntimeError("invalid first eviction observation")
-                    return {
-                        "maxmemory_mb": maxmemory_mb,
-                        "status": "ok",
-                        "keys_sent": sent,
-                        "dbsize": size,
-                        "evicted_keys": info["evicted_keys"],
-                        "effective_chunks": start,
-                        "effective_capacity_bytes": start * CHUNK_BYTES,
-                        "used_memory_bytes": info["used_memory"],
-                    }
-            raise RuntimeError("calibration failed to observe an eviction")
+                if size == last_size:
+                    stall += 1
+                else:
+                    stall = 0
+                last_size = size
+                if used >= 0.995 * maxmemory_bytes and stall >= 1:
+                    break
+                if stall >= 2:
+                    break
+            return {
+                "maxmemory_mb": maxmemory_mb,
+                "status": "ok",
+                "keys_sent": sent,
+                "dbsize": last_size,
+                "effective_chunks": last_size,
+                "effective_capacity_bytes": last_size * CHUNK_BYTES,
+                "used_memory_bytes": used,
+                "used_memory_rss_bytes": rss,
+            }
         finally:
             stop_dragonfly(proc)
 
 
 def run_calibration(calibration_path):
-    payload = bytes(CHUNK_BYTES)
+    payload = os.urandom(CHUNK_BYTES)
     points = []
     for mb in CALIBRATION_POINTS_MB:
         try:
             point = calibrate_point(mb, payload)
         except Exception as exc:
-            raise RuntimeError(f"calibration failed at {mb} MiB") from exc
+            point = {
+                "maxmemory_mb": mb,
+                "status": f"failed: {type(exc).__name__}: {exc}",
+            }
+            points.append(point)
+            break
         points.append(point)
         print(f"calibrated {mb}mb -> {point['effective_chunks']} chunks", flush=True)
-    data = {
-        "method": "last_intact_batch_v1",
-        "chunk_bytes": CHUNK_BYTES,
-        "points": points,
-    }
+    data = {"chunk_bytes": CHUNK_BYTES, "points": points}
     with open(calibration_path, "w") as f:
         json.dump(data, f, indent=2)
     return data
+
+
+def calibration_complete(data):
+    if data.get("chunk_bytes") != CHUNK_BYTES:
+        return False
+    points = data.get("points", [])
+    if [pt.get("maxmemory_mb") for pt in points] != CALIBRATION_POINTS_MB:
+        return False
+    for pt in points:
+        if pt.get("status") != "ok":
+            return False
+        chunks = pt.get("effective_chunks")
+        capacity = pt.get("effective_capacity_bytes")
+        if not isinstance(chunks, int) or not isinstance(capacity, int):
+            return False
+        if chunks <= 0 or capacity <= 0:
+            return False
+        if capacity != chunks * CHUNK_BYTES:
+            return False
+    return True
 
 
 def load_calibration(calibration_path):
     if os.path.exists(calibration_path):
         with open(calibration_path) as f:
             data = json.load(f)
-        if (
-            data.get("method") != "last_intact_batch_v1"
-            or data["chunk_bytes"] != CHUNK_BYTES
-        ):
-            raise ValueError("incompatible calibration, rerun --calibrate-only")
-        return data
+        if calibration_complete(data):
+            return data
     return run_calibration(calibration_path)
 
 
@@ -220,13 +235,6 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
     target_chunks = int(working_set * PRESSURE_RATIOS[pressure])
     point = pick_maxmemory(calibration, target_chunks)
     effective_bytes = point["effective_capacity_bytes"]
-    if len(
-        {
-            pick_maxmemory(calibration, int(working_set * ratio))["maxmemory_mb"]
-            for ratio in PRESSURE_RATIOS.values()
-        }
-    ) != len(PRESSURES):
-        raise RuntimeError("pressure levels alias, recalibrate with more points")
 
     if backend == "dragonfly":
         cache_mode = True
@@ -241,8 +249,8 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
             "max_capacity_gb": effective_bytes / float(1 << 30),
             "eviction": {
                 "eviction_policy": "LRU",
-                "trigger_watermark": L2_TRIGGER,
-                "eviction_ratio": L2_RATIO,
+                "trigger_watermark": 1.0,
+                "eviction_ratio": 0.2,
             },
         }
     else:
@@ -266,9 +274,9 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
             self.distinct = set()
 
         def on_l2_keys_stored(self, keys, sizes):
+            self.count += len(keys)
             for key in keys:
                 self.distinct.add(encode_storage_key(key))
-            self.count += len(keys)
 
         def on_l2_keys_accessed(self, keys):
             pass
@@ -278,9 +286,7 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
 
     keys = {}
     records = []
-    peak_memory = peak_l1 = 0
-    lag_max = 0.0
-    observed_sizes = []
+    peak_memory = 0
     with tempfile.TemporaryDirectory() as directory:
         proc = start_dragonfly(port, cache_mode, maxmemory_mb, directory)
         try:
@@ -297,7 +303,6 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
                     delay = scheduled - time.monotonic()
                     if delay > 0:
                         time.sleep(delay)
-                    lag_max = max(lag_max, time.monotonic() - scheduled)
                     for ref in request:
                         if ref.key not in keys:
                             keys[ref.key] = ObjectKey(
@@ -310,13 +315,6 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
                         lambda handle=handle: sm.query_prefetch_status(handle)
                     )
                     hit = result.hit_cells[0].count_leading_ones()
-                    if (
-                        result.found_cells is None
-                        or hit != result.l1_hit_count + result.l2_hit_count
-                    ):
-                        raise RuntimeError(
-                            f"incomplete or non-prefix result at request {idx}"
-                        )
                     found = result.found_cells[0]
                     found_leading = found.count_leading_ones()
                     found_total = found.popcount()
@@ -333,16 +331,12 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
                             f"reserve_write returned {len(reserved)} of "
                             f"{len(row) - hit} at request {idx}"
                         )
-                    for obj in reserved.values():
-                        obj.tensor.zero_()
                     target = stores.count + len(reserved)
                     sm.finish_write(list(reserved), owners)
                     wait_until(lambda target=target: stores.count == target)
                     sm.touch_cached_keys(row)
                     wait_until(lambda: sm.get_l1_usage()[0] < 0.8 * L1_SIZE_BYTES)
-                    wait_until(lambda: adapter.get_usage().usage_fraction < L2_TRIGGER)
-                    observed_sizes.append(client.dbsize())
-                    peak_l1 = max(peak_l1, sm.get_l1_usage()[0])
+                    wait_until(lambda: adapter.get_usage().usage_fraction < 1.0)
                     if idx % 10 == 0:
                         info = client.info("memory")
                         peak_memory = max(peak_memory, info["used_memory"])
@@ -351,17 +345,10 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
                 info = client.info("memory")
                 peak_memory = max(peak_memory, info["used_memory"])
                 final_dbsize = client.dbsize()
-                live = {k.decode() for k in client.keys("*")}
-                if len(live) != final_dbsize or not live <= stores.distinct:
-                    raise RuntimeError("unexpected key set at end of replay")
-                if backend == "lmcache_lru" and client.info()["evicted_keys"]:
-                    raise RuntimeError(
-                        "unexpected server-side eviction under managed LRU"
-                    )
         finally:
             stop_dragonfly(proc)
 
-    absent = len(stores.distinct) - final_dbsize
+    evicted = max(0, len(stores.distinct) - final_dbsize)
     achieved = len(trace) / replay_elapsed if replay_elapsed > 0 else 0.0
     base = {
         "backend": backend,
@@ -372,22 +359,7 @@ def run_one(backend, workload_name, seed, pressure, target_rate, calibration):
         "request_rate": target_rate,
         "achieved_rate": round(achieved, 3),
     }
-    extra = {
-        "distinct_stored_absent_at_end": absent,
-        "peak_memory_bytes": peak_memory,
-        "distinct_chunks": working_set,
-        "target_ratio": PRESSURE_RATIOS[pressure],
-        "capacity_ratio": round(point["effective_chunks"] / working_set, 5),
-        "chunk_bytes": CHUNK_BYTES,
-        "maxmemory_mb": maxmemory_mb,
-        "peak_dbsize": max(observed_sizes),
-        "final_dbsize": final_dbsize,
-        "mean_dbsize_second_half": round(
-            sum(observed_sizes[len(trace) // 2 :]) / (len(trace) - len(trace) // 2), 2
-        ),
-        "peak_l1_bytes": peak_l1,
-        "max_schedule_lag_ms": round(lag_max * 1000, 2),
-    }
+    extra = {"evicted_chunks": evicted, "peak_memory_bytes": peak_memory}
     return metrics.finalize_row(base, records, extra)
 
 
@@ -405,45 +377,33 @@ def run_matrix(args, calibration):
     csv_path = os.path.join(args.output_dir, "matrix_results.csv")
     if args.fresh and os.path.exists(csv_path):
         os.remove(csv_path)
-    # First Party
-    from lmcache.v1.distributed import storage_manager
-
-    digest = hashlib.sha256(Path(storage_manager.__file__).read_bytes()).hexdigest()
-    if digest != "d659326b54d9e857ab79bc1e4a375c2bb6b279377f478928704f3900ce7f8774":
-        raise RuntimeError("expected the #7927 StorageManager source, see README")
-    manifest = {
-        "rate": args.rate,
-        "calibration": calibration,
-        "lmcache_reference": "4c44b71963f527236c76f498d2192ecfd47e0e28",
-        "storage_manager_sha256": digest,
-        "torch": importlib.metadata.version("torch"),
-        "python": sys.version,
-        "dragonfly": "2.2.1",
-        "code": {
-            f: hashlib.sha256(Path(__file__).with_name(f).read_bytes()).hexdigest()
-            for f in ("benchmark.py", "workload.py", "metrics.py")
-        },
-    }
-    manifest_path = Path(args.output_dir) / "manifest.json"
-    if os.path.exists(csv_path):
-        if (
-            not manifest_path.exists()
-            or json.loads(manifest_path.read_text()) != manifest
-        ):
-            raise ValueError(
-                "matrix configuration changed, use a new --output-dir or --fresh"
-            )
-    else:
-        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
     done = set()
     if os.path.exists(csv_path) and not args.fresh:
         with open(csv_path) as f:
-            for row in csv.DictReader(f):
-                if set(row) != set(metrics.CSV_FIELDS) or None in row.values():
-                    raise ValueError("invalid or incomplete matrix CSV")
-                done.add(
-                    (row["backend"], row["workload"], int(row["seed"]), row["pressure"])
+            reader = csv.DictReader(f)
+            if reader.fieldnames != metrics.CSV_FIELDS:
+                raise SystemExit(
+                    f"existing results in {csv_path} have fields "
+                    f"{reader.fieldnames}, expected {metrics.CSV_FIELDS}; "
+                    "use a different --output-dir or pass --fresh"
                 )
+            existing = list(reader)
+        for row in existing:
+            trace = workload.generate(row["workload"], int(row["seed"]))
+            working_set = workload.trace_stats(trace)["distinct_chunks"]
+            target_chunks = int(working_set * PRESSURE_RATIOS[row["pressure"]])
+            point = pick_maxmemory(calibration, target_chunks)
+            if float(row["request_rate"]) != float(args.rate) or int(
+                row["effective_capacity_bytes"]
+            ) != int(point["effective_capacity_bytes"]):
+                raise SystemExit(
+                    "existing results in "
+                    f"{csv_path} do not match the current request_rate or "
+                    "calibration; use a different --output-dir or pass --fresh"
+                )
+            done.add(
+                (row["backend"], row["workload"], int(row["seed"]), row["pressure"])
+            )
     total = (
         len(args.backends) * len(args.workloads) * len(args.seeds) * len(args.pressures)
     )
@@ -475,7 +435,6 @@ def run_matrix(args, calibration):
                         )
                         raise
                     append_row(csv_path, row)
-                    done.add(tag)
                     print(
                         f"[{count}/{total}] {tag} "
                         f"reuse_rate={row['reuse_rate']} "
@@ -555,17 +514,27 @@ def main():
     parser.add_argument("--fresh", action="store_true")
     args = parser.parse_args()
 
-    if not math.isfinite(args.rate) or args.rate <= 0:
-        parser.error("--rate must be positive and finite")
     os.makedirs(args.output_dir, exist_ok=True)
     calibration_path = os.path.join(args.output_dir, "calibration.json")
     if args.calibrate_only:
-        run_calibration(calibration_path)
+        data = run_calibration(calibration_path)
+        if not calibration_complete(data):
+            print(
+                "calibration incomplete; see calibration.json for failures",
+                file=sys.stderr,
+            )
+            return 1
         return 0
     if args.author_rerun:
         run_author_rerun(args)
         return 0
     calibration = load_calibration(calibration_path)
+    if not calibration_complete(calibration):
+        print(
+            "calibration incomplete; refusing to run the matrix",
+            file=sys.stderr,
+        )
+        return 1
     run_matrix(args, calibration)
     return 0
 

@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Replay the example from https://github.com/LMCache/LMCache/issues/7927."""
-
 # Standard
 from contextlib import closing
 import argparse
@@ -32,9 +30,7 @@ from lmcache.v1.distributed.config import (
 )
 from lmcache.v1.distributed.internal_api import L2AdapterListener
 from lmcache.v1.distributed.key_codec import encode_storage_key
-from lmcache.v1.distributed.l2_adapters.config import (
-    parse_args_to_l2_adapters_config,
-)
+from lmcache.v1.distributed.l2_adapters.config import parse_args_to_l2_adapters_config
 from lmcache.v1.distributed.storage_manager import StorageManager
 
 arm, seed = sys.argv[1:]
@@ -93,8 +89,8 @@ adapters = parse_args_to_l2_adapters_config(
 mem = L1MemoryManagerConfig(size_in_bytes=128 << 20, use_lazy=False)
 config = StorageManagerConfig(L1ManagerConfig(mem), EvictionConfig("LRU"), adapters)
 layout = MemoryLayoutDesc(shapes=[torch.Size([16384])], dtypes=[torch.float32])
-keys = {}
-seen = {}
+keys: dict[tuple[int, int], ObjectKey] = {}
+seen: dict[int, int] = {}
 old = missed = loaded = skipped = 0
 with tempfile.TemporaryDirectory() as d:
     server = subprocess.Popen(

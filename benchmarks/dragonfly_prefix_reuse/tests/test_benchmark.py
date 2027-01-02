@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
+# Standard
+from unittest.mock import patch
+
 # Third Party
 import analyze
 import benchmark
@@ -22,11 +25,12 @@ def test_invalid_counts_do_not_silently_contaminate_results(counts):
         metrics.record_request(*counts)
 
 
-def test_incompatible_calibration_rejected(tmp_path):
+def test_incompatible_calibration_is_recomputed(tmp_path):
     path = tmp_path / "calibration.json"
     path.write_text('{"chunk_bytes":65536,"points":[]}')
-    with pytest.raises(ValueError, match="incompatible"):
-        benchmark.load_calibration(path)
+    with patch.object(benchmark, "run_calibration") as recalibrate:
+        assert benchmark.load_calibration(path) is recalibrate.return_value
+        recalibrate.assert_called_once_with(path)
 
 
 def test_pressure_levels_do_not_collapse():
@@ -72,21 +76,27 @@ def test_pressure_levels_do_not_collapse():
             )
 
 
-def test_unpaired_rows_excluded_and_duplicates_rejected():
-    row = dict(workload="middle_gap", pressure="high", seed="0", backend="dragonfly")
-    assert list(analyze.checked_pairs([row])) == [(("middle_gap", "high", 0), None)]
-    with pytest.raises(ValueError, match="duplicate"):
-        list(analyze.checked_pairs([row, row]))
-
-
-def test_budget_mismatch_rejected():
-    row = dict(
+@pytest.fixture
+def matrix_row():
+    row = dict.fromkeys(metrics.CSV_FIELDS, "0")
+    row.update(
         workload="middle_gap",
         pressure="high",
-        seed="0",
         backend="dragonfly",
         effective_capacity_bytes="2",
+        request_rate="18",
+        total_requests="1",
     )
-    other = dict(row, backend="lmcache_lru", effective_capacity_bytes="3")
-    with pytest.raises(ValueError, match="mismatched"):
-        list(analyze.checked_pairs([row, other]))
+    return row
+
+
+def test_unpaired_rows_excluded_and_duplicates_rejected(matrix_row):
+    assert analyze.checked_pairs([matrix_row]) == []
+    with pytest.raises(ValueError, match="duplicate"):
+        analyze.checked_pairs([matrix_row, matrix_row])
+
+
+def test_budget_mismatch_rejected(matrix_row):
+    other = dict(matrix_row, backend="lmcache_lru", effective_capacity_bytes="3")
+    with pytest.raises(ValueError, match="capacity mismatch"):
+        analyze.checked_pairs([matrix_row, other])

@@ -1,98 +1,150 @@
-# LMCache #7927 — Dragonfly prefix reuse
+# LMCache #7927 — real-backend prefix reuse benchmark
 
-This reproducer runs a CPU StorageManager, native RESP adapter and isolated local
-Dragonfly 2.2.1 server for each arm. It measures synthetic prefix reuse. It does
-not evaluate a new eviction policy, model latency or production throughput.
+This suite re-runs the comparison behind LMCache issue #7927 with both real
+backends in the loop: a real Dragonfly process doing its own eviction, and
+LMCache's `StorageManager` managing an LRU budget over the same RESP
+adapter. It replaces the first version's in-process cache simulators; the
+simulator stays in `../lmcache7927/` as a supporting experiment.
 
-## Two separate experiments
+## Layout
 
-- **Issue replay.** `author_replay.py` uses the [reporter's settings](https://github.com/LMCache/LMCache/issues/7927)
-  and logic. Seeds 1 and 2 each run in cache and managed mode. Both servers use
-  320 MiB, managed L2 has a 240 MiB budget, chunks are 64 KiB, L1 is 128 MiB and
-  measurement starts after 2.5 simulated hours. Keep the default LRU trigger.
-- **Synthetic matrix.** Each workload has 1,200 requests. The plan is three
-  workloads × five seeds × three pressure levels × two backends. The matrix
-  uses 128 KiB chunks so that short traces can still encounter pressure above
-  Dragonfly's 256 MiB minimum. Every arm starts cold, uses the same 128 MiB L1,
-  and is paced against the same nominal schedule. Inspect the recorded row
-  count in the generated `comparison.md` before drawing conclusions.
+- `benchmark.py` — main driver: capacity calibration, the 90-run matrix,
+  and the author-seed reruns.
+- `workload.py` — trace generators for `full_prefix`, `middle_gap`,
+  `shared_prefix`. Every chunk reference is tagged with whether it is the
+  first appearance of that chunk in the trace or a repeat.
+- `metrics.py` — per-run aggregation and the derived ratios.
+- `analyze.py` — builds `results/comparison.md` from the CSVs.
+- `author_replay.py` — the issue author's own replay script, reproduced
+  from issue #7927, used only for the seed 1/2 reruns under the original
+  settings.
+- `tests/` — pytest unit tests for the metric formulas and the workload
+  generators.
+- `results/` — calibration data, CSVs, logs, and the comparison report.
 
-## Reproduce
+## Experiment matrix
 
-Use Linux x86-64, Python 3.12, CPU PyTorch 2.14.0+cpu, redis 8.2.1 and
-Dragonfly v2.2.1. The SHA-256 of the official dragonfly-x86_64.tar.gz used
-here is `1a2aa305387a8797218a8824be7d3af9f77961479f41c1453bc16fbc5aa3c88b`.
-Use the issue's [LMCache revision](https://github.com/LMCache/LMCache/tree/4c44b71963f527236c76f498d2192ecfd47e0e28)
-with CPU extensions. The PyPI 0.6.0 release has a different read completion API
-and a different return type for `reserve_write`.
+- Backend × Workload × Seed × Memory pressure
+  = 2 × 3 × 5 × 3 = 90 runs.
+- Backends: `dragonfly` (Dragonfly `--cache_mode=true`, RESP adapter
+  `max_capacity_gb=0`, eviction delegated to Dragonfly) and `lmcache_lru`
+  (adapter budget set from the calibrated effective capacity, eviction
+  policy LRU, Dragonfly cache mode off).
+- Seeds 0–4. Every run starts from an empty cache: a fresh Dragonfly
+  process and a fresh `StorageManager`.
+- Memory pressure is a target ratio of effective capacity to the
+  workload's working set: low = 1.00, medium = 0.75, high = 0.55. The
+  Dragonfly `--maxmemory` for a run is the calibration point whose
+  measured effective capacity is closest to the target; the managed
+  backend gets exactly that measured effective capacity as its budget.
+  The recorded `effective_capacity_bytes` is always the measured value,
+  never the nominal `--maxmemory`.
+- Request pacing: requests are issued on a fixed schedule (default
+  40 requests/second, `--rate`). The throttle only ever sleeps; if the
+  backend falls behind, the run records the achieved rate
+  (`achieved_rate` = requests / replay wall time) instead of the nominal
+  one.
 
-With the matching build and runtime dependencies already installed, build
-inside that LMCache checkout. A C++20 toolchain is required.
+Independently of the matrix, the author's two seeds are rerun under the
+original settings from the issue: seeds 1 and 2, Dragonfly v2.2.1 with
+`--maxmemory=320mb`, 240 MiB LMCache budget for the managed arm, 128 MiB
+L1, 64 KiB per chunk, counts taken after the 2.5-hour mark of the
+compressed 10-hour trace. See `benchmark.py --author-rerun`.
 
-```bash
-python lmcache/v1/transport/grpc/_proto_gen/_generate.py
-NO_GPU_EXT=1 MAX_JOBS=2 python setup.py build_ext --inplace
-export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+## Metrics
+
+Per request, the driver records how many chunks were previously seen
+(first appearance tracked by the workload generator), the length of the
+leading found prefix across L1+L2 (`found_cells`), and how many requested
+chunks were found anywhere in the two tiers.
+
+- `previously_seen_chunks` — references to chunks that appeared in an
+  earlier request.
+- `reusable_prefix_chunks` — sum of leading found prefix lengths.
+- `stored_but_unusable_chunks` — found chunks sitting past the first gap.
+- `resident_requested_chunks` — all found requested chunks.
+- `cache_misses` — requested chunks minus the reusable prefix.
+- `seen_misses = previously_seen_chunks - reusable_prefix_chunks`
+- `loaded_seen_misses = previously_seen_chunks - loaded_prefix_chunks`,
+  where the loaded prefix is the `hit_cells` count: chunks actually
+  loaded, not just found.
+- `found_not_loaded_prefix_chunks = loaded_seen_misses - seen_misses`:
+  chunks that were found as a reusable prefix but never loaded.
+- `reuse_rate = reusable_prefix_chunks / previously_seen_chunks`
+  (`None` when the denominator is 0)
+- `stranded_ratio = stored_but_unusable_chunks / resident_requested_chunks`
+  (`None` when the denominator is 0)
+- `evicted_chunks` — distinct keys the L2 listener saw stored, minus the
+  final `DBSIZE`. Both backends are measured the same way.
+- `peak_memory_bytes` — peak Dragonfly `used_memory` sampled during the
+  replay (L1's fixed 128 MiB reservation is not included).
+
+One deliberate difference from the issue author's accounting: the author
+counts a miss from the loaded prefix (`hit_cells`), while this suite
+counts reuse from the found prefix (`found_cells`), matching the first
+version's simulator definition. The author reruns keep the author's own
+accounting, so the two result sets stay comparable to their own
+references.
+
+## Environment
+
+- Linux x86_64, Python 3.12, ~2 GiB of free RAM for the largest
+  calibration point used here (896 MiB `--maxmemory` plus overhead).
+- Dragonfly v2.2.1 binary at `~/workspace/tools/dragonfly/dragonfly-x86_64`
+  by default; set the `DRAGONFLY` environment variable to use a binary
+  elsewhere (both `benchmark.py` and `author_replay.py` honour it).
+  (release tarball sha256
+  `1a2aa305387a8797218a8824be7d3af9f77961479f41c1453bc16fbc5aa3c88b`,
+  the same checksum the issue lists). Dragonfly refuses to start with
+  `--maxmemory` below roughly 256 MiB per proactor thread, which sets
+  the floor for the pressure range.
+- A virtualenv with CPU PyTorch, `lmcache`, `redis`, and `pytest`:
+
+```
+python3 -m venv ../venv
+TMPDIR=$PWD/../.tmp ../venv/bin/pip install "torch==2.14.0+cpu" \
+    --index-url https://download.pytorch.org/whl/cpu
+TMPDIR=$PWD/../.tmp ../venv/bin/pip install lmcache redis pytest
 ```
 
-From this benchmark directory point `DRAGONFLY` at your local executable.
-Use a separate directory for each configuration.
+Point `TMPDIR` at a disk-backed directory: `/tmp` on this machine is a
+512 MiB tmpfs and pip runs out of space unpacking wheels there.
 
-```bash
-export DRAGONFLY=/path/to/dragonfly-x86_64
-export LMCACHE_LOG_LEVEL=ERROR DO_NOT_TRACK=1 LMCACHE_TRACK_USAGE=false
-python -m pytest -q tests
-out=results/local
-OMP_NUM_THREADS=1 python benchmark.py --output-dir "$out" --calibrate-only
-OMP_NUM_THREADS=1 python benchmark.py --output-dir "$out" --workloads middle_gap --pressures high --seeds 0 --rate 40
-OMP_NUM_THREADS=1 python benchmark.py --output-dir "$out" --rate 40
-OMP_NUM_THREADS=8 python benchmark.py --output-dir "$out" --author-rerun
-python analyze.py --results-dir "$out"
+## Capacity calibration
+
+`maxmemory` is not the storable capacity: Dragonfly spends part of it on
+its own tables. Calibration (`benchmark.py --calibrate-only`, cached in
+`results/calibration.json`) starts Dragonfly in cache mode at each
+candidate `--maxmemory`, writes 128 KiB values (the matrix chunk size)
+with unique keys in pipelined batches of 100 until `DBSIZE` plateaus
+while `used_memory` sits at the limit, and records:
+
+- `effective_chunks` = plateau `DBSIZE`
+- `effective_capacity_bytes` = plateau `DBSIZE` × 131072
+
+The candidate points are 256 MiB to 896 MiB in 64 MiB steps (11 points),
+wide enough that the three pressure targets land on distinct points for
+every workload. A cached calibration is only reused when its chunk
+size, point list, and per-point capacities all match the current
+configuration; anything else recalibrates. Per-point measurements live
+in `results/calibration.json`. The LMCache-managed backend
+tracks value sizes itself, so its budget is set in payload bytes
+directly and needs no such conversion; its end-of-run `DBSIZE` is still
+recorded through `evicted_chunks` as a cross-check.
+
+## Running
+
+```
+cd dragonfly_prefix_reuse
+../venv/bin/python -m pytest tests/ -q
+../venv/bin/python benchmark.py --calibrate-only
+../venv/bin/python benchmark.py                 # full 90-run matrix
+../venv/bin/python benchmark.py --author-rerun  # seeds 1 and 2, original settings
+../venv/bin/python analyze.py
 ```
 
-The full matrix reuses compatible completed rows. Use separate directories
-for different rates, source versions or calibrations. Never run concurrent
-writers in one directory. The matrix stores a manifest, checks the reference
-StorageManager digest and rejects mixed configurations on resume.
-`--fresh` discards the matrix CSV and `--author-rerun` replaces the author CSV and log.
-Analysis excludes unpaired arms and rejects duplicate rows or unequal budgets
-within a pair. Regenerate the report with `python analyze.py --results-dir "$out"`.
-
-## Capacity and pacing
-
-The working set is the number of distinct keys actually requested by each
-trace, including one-off scans. The low, medium and high targets are 100%,
-75% and 55% of that count. For each Dragonfly memory setting, calibration
-writes zeroed payloads under the same wire-key format in batches of 32. It
-records the last intact batch before observing an eviction and verifies the
-eviction counter. The closest calibration determines the target for both
-arms. `effective_capacity_bytes` is the resulting **reference payload budget**.
-It is an estimate. Values can vary with server timing and allocator behavior.
-
-Dragonfly cache mode delegates eviction to the server. Managed mode sets a
-2 GiB server ceiling with cache mode disabled, sets the same reference budget
-on the RESP adapter and explicitly triggers LRU at 100% with a 20% batch.
-The benchmark rejects unexpected server eviction on that arm. The common
-budget does not imply identical occupancy. Compare `peak_dbsize`,
-`final_dbsize`, `mean_dbsize_second_half` and `peak_l1_bytes`. These are
-post-request samples. `peak_memory_bytes` samples server memory every ten
-requests and at the end. L1 and L2 may duplicate keys.
-
-Requests follow a fixed schedule and wait for storage and eviction to settle.
-Delayed requests may catch up. Compare `achieved_rate` and
-`max_schedule_lag_ms`. Re-run with a slower fixed schedule if needed.
-Cold references are counted in `cache_misses` but excluded from both seen
-miss metrics.
-
-## Counters
-
-- `loaded_seen_misses` subtracts the actual leading hits from previously
-  seen references, matching the issue's accounting.
-- `seen_misses` subtracts the leading found prefix. `reuse_rate` is the
-  found prefix divided by seen references. `found_not_loaded_prefix_chunks`
-  records the difference between the two prefixes.
-- `stored_but_unusable_chunks` counts found references past the first gap.
-  `stranded_ratio` divides that count by all found requested references.
-  A zero denominator yields no ratio.
-- `distinct_stored_absent_at_end` counts distinct stored keys absent at the
-  final snapshot. Repeated evictions of one key do not accumulate here.
+The matrix appends one CSV row per finished run and skips runs already
+present in `results/matrix_results.csv`, so an interrupted matrix can be
+resumed by rerunning the same command (`--fresh` deletes the existing
+CSV and runs everything again). Subsets can be
+selected with `--backends`, `--workloads`, `--seeds`, and `--pressures`.

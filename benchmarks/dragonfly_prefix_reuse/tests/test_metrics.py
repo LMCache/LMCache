@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+# Standard
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 # Third Party
 import metrics
 
 
-def rec(n, seen, leading, total):
-    return metrics.record_request(n, seen, leading, total)
+def rec(n, seen, leading, total, hit=0):
+    return metrics.record_request(n, seen, leading, total, hit)
 
 
 def test_empty_records():
@@ -74,12 +80,27 @@ def test_aggregation_across_requests():
 
 def test_finalize_row_merges_fields():
     base = {"backend": "dragonfly", "seed": 3}
-    row = metrics.finalize_row(
-        base, [rec(1, 1, 1, 1)], {"distinct_stored_absent_at_end": 9}
-    )
+    row = metrics.finalize_row(base, [rec(1, 1, 1, 1)], {"evicted_chunks": 9})
     assert row["backend"] == "dragonfly"
     assert row["seed"] == 3
-    assert row["distinct_stored_absent_at_end"] == 9
+    assert row["evicted_chunks"] == 9
     assert row["reuse_rate"] == 1.0
-    assert set(row) <= set(metrics.CSV_FIELDS)
-    assert "loaded_seen_misses" in row
+    for field in metrics.CSV_FIELDS:
+        if field in (
+            "achieved_rate",
+            "request_rate",
+            "workload",
+            "pressure",
+            "effective_capacity_bytes",
+            "peak_memory_bytes",
+        ):
+            continue
+        assert field in row
+
+
+def test_loaded_seen_misses_counts_only_loaded_hits():
+    m = metrics.compute_run_metrics([rec(5, 5, 2, 2, 1)])
+    assert m["previously_seen_chunks"] == 5
+    assert m["reusable_prefix_chunks"] == 2
+    assert m["seen_misses"] == 3
+    assert m["loaded_seen_misses"] == 4
