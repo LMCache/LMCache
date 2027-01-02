@@ -371,16 +371,16 @@ def _prepare_first_l1(
             "and the device itself, such as qstore, is slow or fails on it",
             engine_name,
         )
-    # Only the default segment name is dropped: one the L1's entry gave is
-    # refused by the config.
+    # Only the default segment name is dropped; a named one is refused.
     memory_config = first_l1.memory_config
     default_shm_name = L1MemoryManagerConfig(0, use_lazy=False).shm_name
-    first_l1.memory_config = replace(
-        memory_config,
-        use_lazy=False,
-        shm_name=memory_config.shm_name.replace(default_shm_name, ""),
-        register_with_device=False,
-    )
+    shm_name = memory_config.shm_name.replace(default_shm_name, "")
+    if shm_name or memory_config.use_hugepages or memory_config.devdax_path:
+        raise ValueError(
+            f"An L1 whose transfer_engine is {engine_name} cannot use SHM, "
+            "hugepages or Device-DAX"
+        )
+    first_l1.memory_config = replace(memory_config, use_lazy=False, shm_name="")
 
 
 def run_cache_server(

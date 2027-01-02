@@ -17,6 +17,7 @@ from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryObj,
 )
+from lmcache.v1.multiprocess.object_group_transfer.engines import l1_registration
 from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
     LazyMemoryAllocator,
     mlock_on_fault,
@@ -49,16 +50,26 @@ def _unlink_stale_shm(shm_name: str) -> None:
         )
 
 
-def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInterface:
+def create_memory_allocator(
+    config: L1MemoryManagerConfig, transfer_engine: str = ""
+) -> MemoryAllocatorInterface:
     """
     Create a memory allocator based on the provided configuration.
 
     Args:
         config (L1MemoryManagerConfig): Configuration for the memory manager.
+        transfer_engine: The L1's transfer_engine. An engine that registers
+            the L1 itself gets plain memory, allocated at once.
 
     Returns:
         MemoryAllocatorInterface: An instance of a memory allocator.
     """
+    if transfer_engine and not l1_registration(transfer_engine).registers_with_device:
+        return MixedMemoryAllocator(
+            config.size_in_bytes,
+            align_bytes=config.align_bytes,
+            register_with_device=False,
+        )
     if config.use_lazy:
         logger.debug(
             "use lazy memory allocator, init size is %d bytes, "
@@ -98,7 +109,6 @@ def create_memory_allocator(config: L1MemoryManagerConfig) -> MemoryAllocatorInt
             config.size_in_bytes,
             align_bytes=config.align_bytes,
             use_hugepages=config.use_hugepages,
-            register_with_device=config.register_with_device,
         )
 
 
@@ -112,8 +122,8 @@ class L1MemoryManager(L1MemoryManagerProtocol):
     2. Active allocations
     """
 
-    def __init__(self, config: L1MemoryManagerConfig):
-        self._allocator = create_memory_allocator(config)
+    def __init__(self, config: L1MemoryManagerConfig, transfer_engine: str = ""):
+        self._allocator = create_memory_allocator(config, transfer_engine)
         self._size_in_bytes = config.size_in_bytes
         self._align_bytes = config.align_bytes
         if config.mlock and isinstance(self._allocator, MixedMemoryAllocator):

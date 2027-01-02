@@ -595,23 +595,9 @@ def test_use_hugepages_rejects_lazy_allocation():
         )
 
 
-@pytest.mark.parametrize(
-    "conflict",
-    [{"use_lazy": True}, {"shm_name": "lmcache_l1_pool_test"}, {"use_hugepages": True}],
-)
-def test_an_l1_not_registered_with_the_device_rejects_other_backings(conflict):
-    options = {"use_lazy": False, "shm_name": "", **conflict}
-    with pytest.raises(ValueError, match="not registered with the device cannot"):
-        L1MemoryManagerConfig(
-            size_in_bytes=1 << 30, register_with_device=False, **options
-        )
-
-
-def test_an_l1_not_registered_with_the_device_allocates_and_keeps_bytes(basic_layout):
-    config = L1MemoryManagerConfig(
-        size_in_bytes=64 << 20, use_lazy=False, shm_name="", register_with_device=False
-    )
-    manager = L1MemoryManager(config)
+def test_an_l1_that_registers_itself_allocates_and_keeps_bytes(basic_layout):
+    config = L1MemoryManagerConfig(size_in_bytes=64 << 20, use_lazy=False, shm_name="")
+    manager = L1MemoryManager(config, "nic_dma")
     try:
         assert manager.get_l1_memory_desc().size == 64 << 20
         error, (first, second) = manager.allocate(basic_layout, count=2)

@@ -109,8 +109,9 @@ has an `L1Registration` in `engines.py`:
 | `GPU_DMA` | True: the pinned allocation is the GPU's registration | Nothing more to do |
 | `NIC_DMA` | False | `register_local_l1`: registers the L1 with the transfer channel and gives its objects `read_many` and `write_many` |
 
-At startup the server asks `l1_registration(name).registers_with_device` before the L1
-is allocated, and after P2P has created its transfer channel calls
+The DRAM L1 hands its `transfer_engine` to its memory manager, which asks
+`l1_registration(name).registers_with_device` when it allocates. After P2P has
+created its transfer channel the server calls
 `choose_l1_engine(name, id, description)`, which runs the engine's `register`
 and records the engine for that L1's id. A name without a registration is
 refused. Another engine joins by adding its registration; the server does not
@@ -150,10 +151,10 @@ KV cache. With `nic_dma` it does not: the registration counts only against the
 host's locked-memory limit and the NIC's translation entries.
 
 So a `nic_dma` L1 is not registered with the GPU; there is no separate flag.
-Because its registration says `registers_with_device = False`, the server sets
-`L1MemoryManagerConfig.register_with_device = False` and turns lazy allocation off:
-the arena is plain anonymous memory, allocated at once. SHM and hugepages are
-rejected for it.
+Because its registration says `registers_with_device = False`, the L1's memory
+manager allocates plain anonymous memory at once, and the server turns lazy
+allocation off for it. SHM, hugepages and Device-DAX are rejected for it. No
+config field carries this: it follows from `transfer_engine` alone.
 
 Code that copies between L1 host memory and the device outside the transfer
 engines has no registration to rely on there. The server refuses

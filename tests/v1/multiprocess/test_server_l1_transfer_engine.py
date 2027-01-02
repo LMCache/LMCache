@@ -70,9 +70,8 @@ def test_the_server_refuses_a_named_shm_segment_for_a_nic_dma_l1(where: str) -> 
 
 @pytest.mark.cuda
 def test_a_nic_dma_first_l1_is_allocated_plain_and_registered_with_a_channel() -> None:
-    """The server turns device registration and lazy allocation off for the
-    L1, gives it a transfer channel with a local client, and deletes the
-    channel at close."""
+    """The server turns lazy allocation off for the L1, gives it a transfer
+    channel with a local client, and deletes the channel at close."""
     pytest.importorskip("nixl")
     if not (torch_dev.is_available() and torch_device_type == "cuda"):
         pytest.skip("requires available CUDA runtime")
@@ -88,7 +87,7 @@ def test_a_nic_dma_first_l1_is_allocated_plain_and_registered_with_a_channel() -
     server, engine = started
     try:
         memory_config = config.l1_manager_config.memory_config
-        assert not memory_config.register_with_device and not memory_config.use_lazy
+        assert not memory_config.use_lazy and not memory_config.shm_name
         assert get_transfer_channel_context().get_local_transfer_channel_client()
     finally:
         server.close()

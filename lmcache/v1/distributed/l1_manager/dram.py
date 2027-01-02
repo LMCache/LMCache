@@ -27,7 +27,9 @@ class DramL1Manager(BaseL1Manager):
             config: L1 settings; ``gds_l1_config`` and ``devdax_path`` must be
                 unset (the factory picks another medium for those).
         """
-        super().__init__(config, L1MemoryManager(config.memory_config))
+        super().__init__(
+            config, L1MemoryManager(config.memory_config, config.transfer_engine)
+        )
 
     @property
     def backend_type(self) -> L1BackendType:
