@@ -104,12 +104,15 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
 
     One thread polls the consumer and offers each record's batches to the
     gate, so a partition's records -- one instance's stream -- arrive in
-    order. A record's offset is recorded into ``position`` only after the
-    gate has seen it, so delivery is at-least-once; the gate's sequence
-    dedup makes redelivery harmless. A record that cannot be decoded, or
-    whose ingest raises, is logged and skipped -- and still recorded -- so
-    one bad record cannot stall its partition. A consumer that raises is
-    handled by the broadcaster and does not reach here.
+    order. That thread also samples the assigned partitions' high
+    watermarks after every poll and publishes them as a snapshot, so
+    :meth:`stats` never touches the consumer. A record's offset is recorded
+    into ``position`` only after the gate has seen it, so delivery is
+    at-least-once; the gate's sequence dedup makes redelivery harmless. A
+    record that cannot be decoded, or whose ingest raises, is logged and
+    skipped -- and still recorded -- so one bad record cannot stall its
+    partition. A consumer that raises is handled by the broadcaster and
+    does not reach here.
 
     ``confluent-kafka`` is the optional ``lmcache[kafka]`` extra and is
     imported only here.
@@ -143,11 +146,16 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         self._topic = config.topic
         self._position = position
         self._kafka_exception: type[Exception] = KafkaException
-        # Counts written by the poll thread; unread_records is computed when
-        # stats() is read.
+        # Counts written by the poll thread; unread_records is assembled from
+        # the snapshots published under ``_lock`` when stats() is read.
         self._stats = KafkaSourceStats()
-        # Replaced whole by each assignment, never changed in place.
+        # Both snapshots are replaced whole, never changed in place, and read
+        # under ``_lock`` by stats() on another thread. The consumer is
+        # touched only by the poll thread, so the high-watermark lookup runs
+        # there too and publishes its result here.
         self._assigned: list["TopicPartition"] = []
+        self._watermarks: dict[tuple[str, int], int] = {}
+        self._lock = threading.Lock()
         self._consumer = Consumer(
             {
                 "bootstrap.servers": config.bootstrap_servers,
@@ -205,10 +213,10 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         """Return a copy of what the source has read; see
         :class:`KafkaSourceStats`.
 
-        ``unread_records`` is computed here, on the caller's thread, from
-        each assigned partition's high watermark in the consumer's cache
-        (updated by every fetch, no broker round trip). A failure there
-        reaches only the caller, never the poll thread doing the ingest.
+        ``unread_records`` and ``next_offsets`` are assembled from the
+        snapshots the poll thread publishes -- assigned partitions and high
+        watermarks -- plus the checkpoint cursor. This call never touches
+        the consumer, which belongs to the poll thread.
         """
         return replace(
             self._stats,
@@ -246,7 +254,8 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             )
             partition.offset = OFFSET_BEGINNING if next_offset is None else next_offset
         consumer.assign(partitions)
-        self._assigned = list(partitions)
+        with self._lock:
+            self._assigned = list(partitions)
         self._stats.partitions_assigned = len(partitions)
         logger.info(
             "Kafka ingest assigned %d partition(s): %s",
@@ -259,6 +268,10 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
         """Poll until :meth:`stop`, offering every record to the gate in order."""
         while not self._stop.is_set():
             message = self._consumer.poll(_POLL_TIMEOUT_SECONDS)
+            # Refreshed after every poll, including the empty ones: the lag
+            # snapshot has to follow a growing topic even while no record
+            # is being delivered.
+            self._refresh_watermarks()
             if message is None:
                 continue
             error = message.error()
@@ -277,6 +290,44 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
             self._position.record(
                 message.topic(), message.partition(), message.offset()
             )
+
+    def _refresh_watermarks(self) -> None:
+        """Refresh the high-watermark snapshot; runs on the poll thread.
+
+        The consumer has a single owning thread, so this is the only place
+        its watermarks are read. A partition whose lookup fails is skipped
+        rather than ending the poll loop: the lag metric is observability,
+        not the ingest path, and losing it must not stall the partition. The
+        new dict replaces the old whole, never in place, so a reader on
+        another thread sees either the old snapshot or the new one.
+        """
+        with self._lock:
+            assigned = list(self._assigned)
+        watermarks: dict[tuple[str, int], int] = {}
+        for partition in assigned:
+            try:
+                _, high_watermark = self._consumer.get_watermark_offsets(
+                    partition, cached=True
+                )
+            except self._kafka_exception:
+                logger.debug(
+                    "No cached high watermark for %s[%d]",
+                    partition.topic,
+                    partition.partition,
+                )
+                continue
+            except Exception:
+                logger.exception(
+                    "Unexpected error reading the high watermark for %s[%d]",
+                    partition.topic,
+                    partition.partition,
+                )
+                continue
+            # A negative watermark means none fetched yet.
+            if high_watermark >= 0:
+                watermarks[(partition.topic, partition.partition)] = high_watermark
+        with self._lock:
+            self._watermarks = watermarks
 
     def _ingest(self, message: "Message") -> None:
         """Decode one record and offer its batches to the gate.
@@ -312,8 +363,10 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
 
     def _next_offsets(self) -> dict[int, int]:
         """Return the next offset to read, per assigned partition that has one."""
+        with self._lock:
+            assigned = list(self._assigned)
         next_offsets: dict[int, int] = {}
-        for partition in self._assigned:
+        for partition in assigned:
             next_offset = self._position.next_offset(
                 partition.topic, partition.partition
             )
@@ -323,25 +376,23 @@ class KafkaCacheEventSource(CacheEventSource, MetricSource):
 
     def _unread_records(self) -> dict[int, int]:
         """Return the records not yet read, per assigned partition whose
-        high watermark and next offset are both known."""
+        high watermark and next offset are both known.
+
+        Built from the poll thread's published snapshots plus the checkpoint
+        cursor, never from the consumer.
+        """
+        with self._lock:
+            assigned = list(self._assigned)
+            watermarks = self._watermarks
         unread_records: dict[int, int] = {}
-        for partition in self._assigned:
-            try:
-                _, high_watermark = self._consumer.get_watermark_offsets(
-                    partition, cached=True
-                )
-            except self._kafka_exception:
-                logger.debug(
-                    "No cached high watermark for %s[%d]",
-                    partition.topic,
-                    partition.partition,
-                )
+        for partition in assigned:
+            high_watermark = watermarks.get((partition.topic, partition.partition))
+            if high_watermark is None:
                 continue
             next_offset = self._position.next_offset(
                 partition.topic, partition.partition
             )
-            # A negative watermark means none fetched yet.
-            if high_watermark >= 0 and next_offset is not None:
+            if next_offset is not None:
                 unread_records[partition.partition] = max(
                     0, high_watermark - next_offset
                 )

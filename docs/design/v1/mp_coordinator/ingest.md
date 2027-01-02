@@ -124,8 +124,9 @@ state does not contain them. One cursor, moved only by a checkpoint, has
 no such gap. The cost: `kafka-consumer-groups --describe` shows this
 group no progress, so the source reports its own lag instead:
 `lmcache_coordinator.kafka.unread_records` per partition (the high
-watermark from the consumer's fetch cache, minus the next offset to read,
-computed when metrics are read so it can never stall ingest), plus `kafka.partitions_assigned` and
+watermark sampled by the poll thread after each poll, minus the next offset
+to read). The sample is published as a snapshot, so reading metrics never
+touches the Consumer. Metrics also report `kafka.partitions_assigned` and
 `kafka.records_read`.
 
 Because the restored view and the resume point cannot disagree, nothing
