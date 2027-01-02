@@ -47,18 +47,13 @@ def _make_ctx(found=None):
     ctx = mock.Mock()
     ctx.storage_manager = storage_manager
     ctx.event_bus = mock.Mock()
+    ctx.session_manager.destroy_listeners = []
     ctx.default_chunk_size = 256
     return ctx
 
 
 def _make_module(ctx):
-    # Bypass __init__ (which wires up otel metrics needing a full context); the
-    # handler methods only touch _ctx, _prefetch_jobs, and _prefetch_job_lock.
-    module = object.__new__(LookupModule)
-    module._ctx = ctx
-    module._prefetch_jobs = {}
-    module._prefetch_job_lock = threading.Lock()
-    return module
+    return LookupModule(ctx)
 
 
 def test_wait_prefetch_status_returns_count_and_consumes_job():

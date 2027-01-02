@@ -355,7 +355,8 @@ class LookupModule(DiscoverableModule, EngineModule):
         key: IPCCacheServerKey,
         tp_size: int,
         engine_id: str | None = None,
-    ) -> None:
+        return_status: bool = False,
+    ) -> PrefetchStatus | None:
         """Submit a prefix lookup.
 
         Hashes the key, submits a prefetch task to the storage manager,
@@ -370,6 +371,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             key: Cache key with request_id embedded.
             tp_size: Legacy wire field; ignored (kept for payload arity).
             engine_id: Optional ID shared with the registering workers.
+            return_status: Return an already-finished status inline if ready.
 
         Raises:
             ValueError: If ``key`` carries chunk hashes while cache events
@@ -400,12 +402,12 @@ class LookupModule(DiscoverableModule, EngineModule):
                 model_name,
                 world_size,
             )
-            self._register_empty_prefetch_job(
+            return self._register_empty_prefetch_job(
                 key,
                 token_hasher=self._ctx.default_token_hasher,
                 early_exit_reason="no_gpu_context",
+                return_status=return_status,
             )
-            return
 
         token_hasher = registration.token_hasher
         chunk_size = token_hasher.chunk_size
@@ -415,12 +417,12 @@ class LookupModule(DiscoverableModule, EngineModule):
         # on: the empty job below probes the tail stored inside chunk 0. An
         # aligned end (0 here) asks for no tail, so it returns now.
         if not chunk_hashes and key.end % chunk_size == 0:
-            self._register_empty_prefetch_job(
+            return self._register_empty_prefetch_job(
                 key,
                 token_hasher=token_hasher,
                 early_exit_reason="empty_chunk_hashes",
+                return_status=return_status,
             )
-            return
 
         # Chunk-aligned tokens submitted for lookup; the full-chunk prefetch
         # and the load policy work on these.
@@ -478,12 +480,12 @@ class LookupModule(DiscoverableModule, EngineModule):
                 model_name,
                 world_size,
             )
-            self._register_empty_prefetch_job(
+            return self._register_empty_prefetch_job(
                 key,
                 token_hasher=token_hasher,
                 early_exit_reason="no_group_layout_descs",
+                return_status=return_status,
             )
-            return
 
         if not self._load_policy.should_load(
             KVLoadContext(
@@ -498,7 +500,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             # and no read lock is taken, so the engine has nothing to release.
             # requested_tokens stays non-zero so hit-rate metrics count the
             # declined tokens as unserved.
-            self._register_empty_prefetch_job(
+            return self._register_empty_prefetch_job(
                 key,
                 requested_tokens=looked_up_tokens,
                 token_hasher=token_hasher,
@@ -506,8 +508,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 attn_desc=attn_desc,
                 engine_covered_chunks=start_chunk,
                 early_exit_reason="load_policy_recompute",
+                return_status=return_status,
             )
-            return
 
         # Keep the covered prefix's recency without locking or prefetching
         # it. After the load policy, so a declined lookup leaves no trace.
@@ -532,7 +534,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             # Every full chunk is engine-covered, or there is none: nothing to
             # lock or prefetch. The empty job still reports the covered prefix
             # as the hit and probes the unfull chunk after it.
-            self._register_empty_prefetch_job(
+            return self._register_empty_prefetch_job(
                 key,
                 requested_tokens=probed_tokens,
                 token_hasher=token_hasher,
@@ -541,8 +543,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 start_chunk=start_chunk,
                 engine_covered_chunks=start_chunk,
                 probe_unfull_chunk=True,
+                return_status=return_status,
             )
-            return
 
         # The prefetch can commit chunks to L1 that this server's engine never
         # stored: copies loaded from a shared L2 or a P2P peer. Bind their
@@ -594,7 +596,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             spec,
             external_request_id=key.request_id,
         )
-        self._register_prefetch_job(
+        return self._finalize_prefetch_job(
             _PrefetchJob(
                 handle=handle,
                 row_windows=tuple(row.sliding_window_size for row in spec.key_groups),
@@ -615,7 +617,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 cache_salt=key.cache_salt,
                 unfull_chunk_lookup_key=key,
                 finished=finished,
-            )
+            ),
+            return_status=return_status,
         )
 
     @request_handler(HandlerType.BLOCKING)
@@ -919,9 +922,16 @@ class LookupModule(DiscoverableModule, EngineModule):
         )
         return [obj_key for group_keys in per_group for obj_key in group_keys]
 
-    def _register_prefetch_job(self, job: _PrefetchJob) -> None:
+    def _finalize_prefetch_job(
+        self, job: _PrefetchJob, *, return_status: bool
+    ) -> PrefetchStatus | None:
+        if return_status and job.finished.is_set():
+            status = self._consume_prefetch_result(job)
+            if status is not None:
+                return status
         with self._prefetch_job_lock:
             self._prefetch_jobs[job.request_id] = job
+        return None
 
     def _register_empty_prefetch_job(
         self,
@@ -934,7 +944,8 @@ class LookupModule(DiscoverableModule, EngineModule):
         engine_covered_chunks: int = 0,
         early_exit_reason: str = "",
         probe_unfull_chunk: bool = False,
-    ) -> None:
+        return_status: bool = False,
+    ) -> PrefetchStatus | None:
         """Register a job that resolves immediately without a prefetch.
 
         Args:
@@ -954,10 +965,11 @@ class LookupModule(DiscoverableModule, EngineModule):
             probe_unfull_chunk: Probe the unfull chunk after the hit prefix;
                 set when every full chunk is engine-covered or the prompt has
                 no full chunk.
+            return_status: Whether to consume and return the status inline.
         """
         finished = threading.Event()
         finished.set()
-        self._register_prefetch_job(
+        return self._finalize_prefetch_job(
             _PrefetchJob(
                 handle=PrefetchHandle(
                     prefetch_request_id=-1,
@@ -984,7 +996,8 @@ class LookupModule(DiscoverableModule, EngineModule):
                 early_exit_reason=early_exit_reason,
                 unfull_chunk_lookup_key=key if probe_unfull_chunk else None,
                 finished=finished,
-            )
+            ),
+            return_status=return_status,
         )
 
     def _consume_prefetch_result(self, job: _PrefetchJob) -> PrefetchStatus | None:

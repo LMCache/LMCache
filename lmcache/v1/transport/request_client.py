@@ -164,8 +164,12 @@ class RequestClient(Protocol):
 
     @rpc_method
     def lookup(
-        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
-    ) -> MessagingFuture[None]: ...
+        self,
+        key: IPCCacheServerKey,
+        tp_size: int,
+        engine_id: str | None = None,
+        return_status: bool = False,
+    ) -> MessagingFuture[PrefetchStatus | None]: ...
 
     @rpc_method
     def query_prefetch_status(self, request_id: str) -> MessagingFuture[PrefetchStatus]:

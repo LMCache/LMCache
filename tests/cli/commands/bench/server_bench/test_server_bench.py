@@ -801,9 +801,13 @@ def test_lookup_and_poll_prefetch_over_grpc() -> None:
     class Lookup:
         @request_handler()
         def lookup(
-            self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
-        ) -> None:
-            pass
+            self,
+            key: IPCCacheServerKey,
+            tp_size: int,
+            engine_id: str | None = None,
+            return_status: bool = False,
+        ) -> PrefetchStatus | None:
+            return None
 
         @request_handler()
         def query_prefetch_status(self, request_id: str) -> PrefetchStatus:

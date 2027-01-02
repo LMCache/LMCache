@@ -58,6 +58,7 @@ class FakeClient:
 
     def __init__(self) -> None:
         self.lookups: list[MessagingFuture[Any]] = []
+        self.lookup_return_status: list[bool] = []
         self.queries: list[MessagingFuture[Any]] = []
         self.frees: list[IPCCacheServerKey] = []
         self.next_lookups: deque[MessagingFuture[Any]] = deque()
@@ -66,10 +67,15 @@ class FakeClient:
         self.lock = threading.Lock()
 
     def lookup(
-        self, key: IPCCacheServerKey, tp_size: int, engine_id: str | None = None
+        self,
+        key: IPCCacheServerKey,
+        tp_size: int,
+        engine_id: str | None = None,
+        return_status: bool = False,
     ) -> MessagingFuture[Any]:
         """Return the next prepared LOOKUP future, or a pending one."""
         assert tp_size == 1
+        self.lookup_return_status.append(return_status)
         future = self.next_lookups.popleft() if self.next_lookups else MessagingFuture()
         self.lookups.append(future)
         return future
@@ -127,7 +133,10 @@ def make_key(num_tokens: int = 256) -> IPCCacheServerKey:
 
 
 def make_state(
-    count: int = 1, timeout: float = 5.0, blocking_lookup: bool = False
+    count: int = 1,
+    timeout: float = 5.0,
+    blocking_lookup: bool = False,
+    return_status: bool = True,
 ) -> tuple[LookupState, list[FakeClient]]:
     """Return a lookup state over ``count`` fake servers."""
     clients = [FakeClient() for _ in range(count)]
@@ -138,6 +147,7 @@ def make_state(
         tokens_per_chunk=TOKENS_PER_CHUNK,
         timeout=timeout,
         blocking_lookup=blocking_lookup,
+        return_status=return_status,
     )
     return state, clients
 
@@ -498,3 +508,363 @@ def test_full_hit_is_the_chunks_every_server_holds() -> None:
 
     assert state.get_result() == 0
     assert state.get_full_hit_tokens() == 3 * TOKENS_PER_CHUNK
+
+
+@pytest.mark.parametrize("chunks", [0, 3])
+def test_inline_lookup_status_resolves_two_ready_servers_without_status_rpcs(
+    chunks: int,
+) -> None:
+    state, (first, second) = make_state(2)
+    state.submit()
+    assert first.lookup_return_status == [True]
+    assert second.lookup_return_status == [True]
+
+    first.lookups[0].set_result(
+        PrefetchStatus(chunks * TOKENS_PER_CHUNK, 4 * TOKENS_PER_CHUNK)
+    )
+    assert state.get_result() is None
+    assert not first.queries and not second.queries
+
+    second.lookups[0].set_result(
+        PrefetchStatus(chunks * TOKENS_PER_CHUNK, 5 * TOKENS_PER_CHUNK)
+    )
+    assert state.get_result() == chunks * TOKENS_PER_CHUNK
+    assert state.get_full_hit_tokens() == 4 * TOKENS_PER_CHUNK
+    assert not first.queries and not second.queries
+    assert len(first.lookups) + len(second.lookups) == 2
+    assert state.on_scheduler_check() == []
+    assert not first.queries and not second.queries
+
+
+def test_mixed_inline_ready_and_pending_servers_query_only_pending_server() -> None:
+    state, (ready_srv, pending_srv) = make_state(2)
+    state.submit()
+
+    ready_srv.lookups[0].set_result(PrefetchStatus(4 * TOKENS_PER_CHUNK))
+    assert not ready_srv.queries and not pending_srv.queries
+    assert state.get_result() is None
+
+    pending_srv.lookups[0].set_result(None)
+    assert not ready_srv.queries
+    assert len(pending_srv.queries) == 1
+
+    pending_srv.queries[0].set_result(PrefetchStatus())
+    assert state.on_scheduler_check() == []
+    assert len(pending_srv.queries) == 2
+    pending_srv.queries[1].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+    assert not ready_srv.queries
+    assert [(key.start, key.end) for key in ready_srv.frees] == [(128, 256)]
+    assert not pending_srv.frees
+
+
+def test_legacy_server_returning_none_to_opt_in_client_falls_back_to_status() -> None:
+    state, (client,) = make_state()
+    state.submit()
+    assert client.lookup_return_status == [True]
+
+    client.lookups[0].set_result(None)
+    assert len(client.queries) == 1
+    client.queries[0].set_result(
+        PrefetchStatus(2 * TOKENS_PER_CHUNK, 3 * TOKENS_PER_CHUNK)
+    )
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+    assert state.get_full_hit_tokens() == 3 * TOKENS_PER_CHUNK
+
+
+def test_return_status_false_sends_opt_out_and_polls_status() -> None:
+    state, (first, second) = make_state(2, return_status=False)
+    state.submit()
+    assert first.lookup_return_status == [False]
+    assert second.lookup_return_status == [False]
+
+    first.lookups[0].set_result(None)
+    second.lookups[0].set_result(PrefetchStatus(3 * TOKENS_PER_CHUNK))
+    assert len(first.queries) == 1 and len(second.queries) == 1
+
+    first.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    second.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+
+
+def test_silent_inline_lookup_reply_resolves_at_check_without_status_rpc() -> None:
+    state, (high, low) = make_state(2)
+    silent = [SilentFuture(), SilentFuture()]
+    for client, future in zip((high, low), silent, strict=True):
+        client.next_lookups.append(future)
+    state.submit()
+    high.lookups[0].set_result(PrefetchStatus(4 * TOKENS_PER_CHUNK))
+    low.lookups[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+
+    assert state.on_scheduler_check() == []
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+    assert not high.queries and not low.queries
+    for future in silent:
+        future.fire()
+    assert len(high.frees) == 1 and not low.frees
+
+
+def test_already_completed_inline_lookup_futures_resolve_inside_submit() -> None:
+    state, clients = make_state(2)
+    for client in clients:
+        client.next_lookups.append(ready(PrefetchStatus(3 * TOKENS_PER_CHUNK)))
+    run_bounded(state.submit)
+    assert state.get_result() == 3 * TOKENS_PER_CHUNK
+    assert not any(client.queries for client in clients)
+
+
+def test_failed_inline_lookup_recovers_hit_via_status_and_trims_peer_tail() -> None:
+    state, (inline_srv, dropped_srv) = make_state(2)
+    state.submit()
+
+    inline_srv.lookups[0].set_result(
+        PrefetchStatus(3 * TOKENS_PER_CHUNK, 4 * TOKENS_PER_CHUNK)
+    )
+    dropped_srv.lookups[0].set_exception(ConnectionError("reply lost"))
+    assert not inline_srv.queries
+    assert len(dropped_srv.queries) == 1
+
+    dropped_srv.queries[0].set_result(
+        PrefetchStatus(2 * TOKENS_PER_CHUNK, 3 * TOKENS_PER_CHUNK)
+    )
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+    assert state.get_full_hit_tokens() == 3 * TOKENS_PER_CHUNK
+    assert [(k.start, k.end) for k in inline_srv.frees] == [(128, 192)]
+    assert not dropped_srv.frees
+
+
+def test_close_before_inline_lookup_reply_frees_discarded_hit_once() -> None:
+    state, (client,) = make_state()
+    state.submit()
+    state.close()
+    client.lookups[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    state.on_lookup_finished("s0", client.lookups[0])
+    assert state.drain() is None
+    assert state.get_result() == 0
+    assert not client.queries
+    assert [(k.start, k.end) for k in client.frees] == [(0, 128)]
+
+
+@pytest.mark.parametrize("reply", [None, PrefetchStatus(0)])
+def test_close_before_empty_or_zero_lookup_reply_emits_no_free_rpc(
+    reply: PrefetchStatus | None,
+) -> None:
+    state, (client,) = make_state()
+    state.submit()
+    state.close()
+    client.lookups[0].set_result(reply)
+    assert state.drain() is None
+    assert state.get_result() == 0
+    assert not client.queries
+    assert not client.frees
+
+
+def test_close_keeps_an_inline_resolved_result_without_freeing() -> None:
+    state, (client,) = make_state()
+    state.submit()
+    client.lookups[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+    state.close()
+    assert state.drain() is None
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+    assert not client.frees
+
+
+def test_drain_frees_discarded_inline_hit_when_lookup_finishes_during_drain() -> None:
+    state, (client,) = make_state()
+    lookup_future = WaitRecorder()
+    client.next_lookups.append(lookup_future)
+    state.submit()
+
+    drained: list[str | None] = []
+    thread = threading.Thread(target=lambda: drained.append(state.drain()))
+    thread.start()
+    try:
+        assert lookup_future.waiting.wait(1)
+        lookup_future.set_result(PrefetchStatus(3 * TOKENS_PER_CHUNK))
+        thread.join(2)
+        assert not thread.is_alive()
+    finally:
+        lookup_future.set_result(PrefetchStatus(3 * TOKENS_PER_CHUNK))
+        thread.join(5)
+    assert drained == [None]
+    assert state.get_result() == 0
+    assert not client.queries
+    assert [(k.start, k.end) for k in client.frees] == [(0, 192)]
+
+
+def test_late_inline_lookup_reply_after_timeout_frees_discarded_hit_once(
+    clock: list[float],
+) -> None:
+    state, (client,) = make_state(timeout=5)
+    state.submit()
+    clock[0] += 5
+    assert state.on_scheduler_check() == ["s0"]
+    assert state.get_result() == 0
+    assert not client.frees
+
+    client.lookups[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    state.on_lookup_finished("s0", client.lookups[0])
+    assert not client.queries
+    assert [(k.start, k.end) for k in client.frees] == [(0, 128)]
+
+
+@pytest.mark.parametrize("abort_mode", ["close", "timeout"])
+def test_partial_inline_resolved_peer_is_freed_once_when_lookup_aborts(
+    clock: list[float],
+    abort_mode: str,
+) -> None:
+    state, (fast, slow) = make_state(2, timeout=5)
+    state.submit()
+    fast.lookups[0].set_result(PrefetchStatus(4 * TOKENS_PER_CHUNK))
+    assert state.get_result() is None
+    assert not fast.frees and not slow.frees
+
+    if abort_mode == "close":
+        state.close()
+    else:
+        clock[0] += 5
+        assert state.on_scheduler_check() == ["s1"]
+
+    assert state.get_result() == 0
+    assert [(k.start, k.end) for k in fast.frees] == [(0, 256)]
+    assert not slow.frees
+
+    # If the slow peer later delivers an inline hit too, it is also freed once.
+    slow.lookups[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    assert [(k.start, k.end) for k in fast.frees] == [(0, 256)]
+    assert [(k.start, k.end) for k in slow.frees] == [(0, 128)]
+
+
+def test_inline_pending_status_envelope_falls_back_to_query_prefetch_status() -> None:
+    state, (client,) = make_state()
+    state.submit()
+    client.lookups[0].set_result(PrefetchStatus(restorable_hit_tokens=None))
+    assert len(client.queries) == 1
+    client.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    assert state.get_result() == 2 * TOKENS_PER_CHUNK
+
+
+def test_drain_reports_timed_out_server_when_lookup_still_pending(
+    clock: list[float],
+) -> None:
+    """After LOOKUP times out while still unanswered on
+    the server, ``drain()`` must return that server URL rather than ``None`` so
+    the caller does not send ``END_SESSION`` ahead of a late inline reply."""
+    state, (client,) = make_state(timeout=5)
+    state.submit()
+    clock[0] += 5
+    assert state.on_scheduler_check() == ["s0"]
+    assert state.get_result() == 0
+    assert state.drain() == "s0"
+
+    # Once the late reply arrives, its inline hit is freed and drain() returns None.
+    client.lookups[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    assert [(k.start, k.end) for k in client.frees] == [(0, 128)]
+    assert state.drain() is None
+
+
+def test_drain_reports_server_when_discarded_inline_free_times_out() -> None:
+    """If ``free_lookup_locks`` for a discarded inline hit
+    does not complete before its deadline, ``drain()`` must report that server
+    URL rather than returning ``None``."""
+    state, (client,) = make_state(timeout=0.05)
+    pending_free: MessagingFuture[Any] = MessagingFuture()
+
+    def slow_free(key: IPCCacheServerKey, tp_size: int) -> MessagingFuture[Any]:
+        client.frees.append(key)
+        return pending_free
+
+    client.free_lookup_locks = slow_free  # type: ignore[method-assign]
+    state.submit()
+    state.close()
+    client.lookups[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    assert [(k.start, k.end) for k in client.frees] == [(0, 128)]
+    assert run_bounded(state.drain) == "s0"
+
+    pending_free.set_result(None)
+    assert run_bounded(state.drain) is None
+
+
+def test_drain_frees_completed_silent_inline_reply_after_timeout(
+    clock: list[float],
+) -> None:
+    """If an inline LOOKUP reply arrives after timeout while its callback has
+    not run yet, ``drain()`` must still free its discarded locks and wait for
+    the free RPC rather than returning ``None`` early."""
+    state, (client,) = make_state(timeout=5)
+    silent = SilentFuture()
+    client.next_lookups.append(silent)
+    state.submit()
+    clock[0] += 5
+    assert state.on_scheduler_check() == ["s0"]
+    assert state.get_result() == 0
+    assert not client.frees
+
+    silent.set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
+    assert not client.frees
+    assert state.drain() is None
+    assert [(k.start, k.end) for k in client.frees] == [(0, 128)]
+
+    silent.fire()
+    assert [(k.start, k.end) for k in client.frees] == [(0, 128)]
+
+
+def test_discarded_inline_free_sync_and_async_failures_log_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sync or async free_lookup_locks failures on abort are logged cleanly
+    and never retried twice."""
+    from lmcache.integration.vllm import mp_lookup_state as mp_lookup_state_mod
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        mp_lookup_state_mod.logger,
+        "warning",
+        lambda msg, *args: warnings.append(msg % args if args else str(msg)),
+    )
+
+    sync_client = FakeClient()
+    async_client = FakeClient()
+
+    sync_free_calls = 0
+
+    def _sync_fail(_key: IPCCacheServerKey, _tp_size: int) -> MessagingFuture[None]:
+        nonlocal sync_free_calls
+        sync_free_calls += 1
+        raise RuntimeError("sync channel closed")
+
+    async_free_future: MessagingFuture[None] = MessagingFuture()
+
+    def _async_fail(key: IPCCacheServerKey, _tp_size: int) -> MessagingFuture[None]:
+        async_client.frees.append(key)
+        return async_free_future
+
+    sync_client.free_lookup_locks = _sync_fail  # type: ignore[method-assign]
+    async_client.free_lookup_locks = _async_fail  # type: ignore[method-assign]
+
+    state = LookupState(
+        make_key(512),
+        {"s_sync": sync_client, "s_async": async_client},  # type: ignore[dict-item]
+        tp_size=1,
+        tokens_per_chunk=256,
+        timeout=5.0,
+        blocking_lookup=False,
+        return_status=True,
+    )
+    state.submit()
+    # s_sync resolves inline; close() before s_async resolves, then fail both frees.
+    sync_client.lookups[0].set_result(PrefetchStatus(512))
+    state.close()
+    async_client.lookups[0].set_result(PrefetchStatus(512))
+    async_free_future.set_exception(RuntimeError("async free failed"))
+    assert state.drain() is None
+    # Second drain must not retry or re-log either failed free.
+    assert state.drain() is None
+
+    assert sync_free_calls == 1
+    assert len(async_client.frees) == 1
+    assert len(warnings) == 2
+    assert any("could not be sent" in w for w in warnings)
+    assert any("async free failed" in w for w in warnings)
