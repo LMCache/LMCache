@@ -12,6 +12,7 @@ from __future__ import annotations
 # Standard
 from typing import TYPE_CHECKING, Any, Optional
 import importlib
+import math
 
 if TYPE_CHECKING:
     from lmcache.v1.distributed.internal_api import (
@@ -33,6 +34,18 @@ from lmcache.v1.distributed.l2_adapters.factory import (
 )
 
 logger = init_logger(__name__)
+
+
+def _validate_max_capacity_gb(max_capacity_gb: float) -> float:
+    """Validate ``max_capacity_gb`` as a finite non-negative number."""
+    if (
+        isinstance(max_capacity_gb, bool)
+        or not isinstance(max_capacity_gb, (int, float))
+        or (isinstance(max_capacity_gb, float) and not math.isfinite(max_capacity_gb))
+        or max_capacity_gb < 0
+    ):
+        raise ValueError("max_capacity_gb must be a finite non-negative number")
+    return float(max_capacity_gb)
 
 
 class NativePluginL2AdapterConfig(L2AdapterConfigBase):
@@ -58,10 +71,20 @@ class NativePluginL2AdapterConfig(L2AdapterConfigBase):
         adapter_params: dict[str, Any] | None = None,
         max_capacity_gb: float = 0,
     ):
+        super().__init__()
+        if not isinstance(module_path, str) or not module_path:
+            raise ValueError("module_path must be a non-empty string")
+        if not isinstance(class_name, str) or not class_name:
+            raise ValueError("class_name must be a non-empty string")
+        if adapter_params is not None and not isinstance(adapter_params, dict):
+            raise ValueError("adapter_params must be a dict")
+
         self.module_path = module_path
         self.class_name = class_name
-        self.adapter_params = adapter_params or {}
-        self.max_capacity_gb = max_capacity_gb
+        self.adapter_params: dict[str, Any] = (
+            {} if adapter_params is None else dict(adapter_params)
+        )
+        self.max_capacity_gb = _validate_max_capacity_gb(max_capacity_gb)
 
     @classmethod
     def from_dict(cls, d: dict) -> "NativePluginL2AdapterConfig":
@@ -77,15 +100,13 @@ class NativePluginL2AdapterConfig(L2AdapterConfigBase):
         if not isinstance(adapter_params, dict):
             raise ValueError("adapter_params must be a dict")
 
-        max_capacity_gb = d.get("max_capacity_gb", 0)
-        if not isinstance(max_capacity_gb, (int, float)) or max_capacity_gb < 0:
-            raise ValueError("max_capacity_gb must be a non-negative number")
+        max_capacity_gb = _validate_max_capacity_gb(d.get("max_capacity_gb", 0))
 
         return cls(
             module_path=module_path,
             class_name=class_name,
             adapter_params=adapter_params,
-            max_capacity_gb=float(max_capacity_gb),
+            max_capacity_gb=max_capacity_gb,
         )
 
     @classmethod
@@ -185,17 +206,28 @@ def _create_native_plugin_l2_adapter(
             config.class_name,
         )
 
+    try:
+        adapter = NativeConnectorL2Adapter(
+            native_client,
+            MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE),
+            max_capacity_gb=config.max_capacity_gb,
+        )
+    except Exception:
+        logger.exception(
+            "Failed to initialize NativeConnectorL2Adapter for %s.%s; closing client",
+            config.module_path,
+            config.class_name,
+        )
+        native_client.close()
+        raise
+
     logger.info(
         "Created native plugin L2 adapter: %s.%s (params=%s)",
         config.module_path,
         config.class_name,
         config.adapter_params,
     )
-    return NativeConnectorL2Adapter(
-        native_client,
-        MemoryTags(MemorySegment.STORAGE, MemoryResidency.REMOTE),
-        max_capacity_gb=config.max_capacity_gb,
-    )
+    return adapter
 
 
 register_l2_adapter_type("native_plugin", NativePluginL2AdapterConfig)

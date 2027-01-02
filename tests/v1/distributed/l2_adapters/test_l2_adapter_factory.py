@@ -926,6 +926,118 @@ class TestNativePluginFactory:
         name = get_type_name_for_config(cfg)
         assert name == "native_plugin"
 
+    @pytest.mark.parametrize(
+        "bad_capacity",
+        [
+            True,
+            False,
+            -1,
+            -0.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "10",
+            None,
+        ],
+    )
+    def test_from_dict_rejects_invalid_max_capacity_gb(self, bad_capacity):
+        """from_dict() must reject booleans, non-finite floats, and negatives."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.native_plugin_l2_adapter import (
+            NativePluginL2AdapterConfig,
+        )
+
+        with pytest.raises(ValueError, match="max_capacity_gb"):
+            NativePluginL2AdapterConfig.from_dict(
+                {
+                    "module_path": "x",
+                    "class_name": "X",
+                    "max_capacity_gb": bad_capacity,
+                }
+            )
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"module_path": "", "class_name": "X"},
+            {"module_path": 123, "class_name": "X"},
+            {"module_path": "x", "class_name": ""},
+            {"module_path": "x", "class_name": None},
+            {"module_path": "x", "class_name": "X", "adapter_params": ["bad"]},
+            {"module_path": "x", "class_name": "X", "adapter_params": "bad"},
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": True},
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": False},
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": -1},
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": float("nan")},
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": float("inf")},
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": float("-inf")},
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": "10"},
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": None},
+        ],
+    )
+    def test_init_rejects_invalid_fields(self, kwargs):
+        """Direct construction must enforce the same validation as from_dict()."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.native_plugin_l2_adapter import (
+            NativePluginL2AdapterConfig,
+        )
+
+        with pytest.raises(ValueError):
+            NativePluginL2AdapterConfig(**kwargs)
+
+    def test_valid_max_capacity_gb_and_params_isolation(self):
+        """Valid capacities succeed and adapter_params is defensively copied."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.native_plugin_l2_adapter import (
+            NativePluginL2AdapterConfig,
+        )
+
+        raw_params = {"host": "localhost"}
+        cfg = NativePluginL2AdapterConfig.from_dict(
+            {
+                "module_path": "x",
+                "class_name": "X",
+                "adapter_params": raw_params,
+                "max_capacity_gb": 2.5,
+            }
+        )
+        assert cfg.max_capacity_gb == 2.5
+        raw_params["host"] = "mutated"
+        assert cfg.adapter_params == {"host": "localhost"}
+
+        cfg_zero = NativePluginL2AdapterConfig.from_dict(
+            {"module_path": "x", "class_name": "X", "max_capacity_gb": 0}
+        )
+        assert cfg_zero.max_capacity_gb == 0.0
+
+    def test_connector_closed_when_adapter_init_fails(self, monkeypatch):
+        """If NativeConnectorL2Adapter init fails, native_client.close() runs."""
+        # First Party
+        from lmcache.v1.distributed.l2_adapters.native_plugin_l2_adapter import (
+            NativePluginL2AdapterConfig,
+        )
+
+        closed: list[bool] = []
+
+        class _BrokenEventFdConnector(_FakeNativeConnector):
+            def event_fd(self):
+                raise RuntimeError("eventfd failed")
+
+            def close(self):
+                closed.append(True)
+
+        fake_mod = types.ModuleType("broken_efd_mod")
+        fake_mod.Client = _BrokenEventFdConnector  # type: ignore[attr-defined]
+        monkeypatch.setattr("importlib.import_module", lambda p: fake_mod)
+
+        cfg = NativePluginL2AdapterConfig(
+            module_path="broken_efd_mod",
+            class_name="Client",
+        )
+        with pytest.raises(RuntimeError, match="eventfd failed"):
+            create_l2_adapter_from_registry(cfg)
+        assert closed == [True]
+
 
 # =========================================================
 # Tests: FSNativeL2AdapterConfig factory
