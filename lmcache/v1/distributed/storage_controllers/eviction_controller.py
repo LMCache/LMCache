@@ -40,6 +40,10 @@ _L1_DELETE_BATCH_KEYS = 256
 eviction blocks L1 readers and writers.
 """
 
+# Consecutive failed eviction cycles before report_status() marks the
+# controller unhealthy while keeping the daemon thread alive for recovery.
+_MAX_CONSECUTIVE_FAILURES = 3
+
 
 class EvictionController(StorageControllerInterface):
     """
@@ -116,11 +120,15 @@ class L1EvictionController(EvictionController):
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
         self._last_extra_log = time.monotonic()
+        self._consecutive_failures = 0
 
     def report_status(self) -> dict:
+        thread_alive = self._thread.is_alive()
         return {
-            "is_healthy": self._thread.is_alive(),
-            "thread_alive": self._thread.is_alive(),
+            "is_healthy": (
+                thread_alive and self._consecutive_failures < _MAX_CONSECUTIVE_FAILURES
+            ),
+            "thread_alive": thread_alive,
             "eviction_policy": self._eviction_config.eviction_policy,
             "trigger_watermark": self._eviction_config.trigger_watermark,
             "eviction_ratio": self._eviction_config.eviction_ratio,
@@ -171,31 +179,37 @@ class L1EvictionController(EvictionController):
         eviction_ratio = self._eviction_config.eviction_ratio
 
         while not self._stop_flag.wait(1):
-            used_bytes, total_bytes = self._l1_manager.get_memory_usage()
-            if self._eviction_config.extra_logging_enabled:
-                self._maybe_log_memory_usage(used_bytes, total_bytes)
-            usage = 0 if total_bytes == 0 else used_bytes / total_bytes
-            if usage < watermark:
-                logger.debug(
-                    "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
+            try:
+                used_bytes, total_bytes = self._l1_manager.get_memory_usage()
+                if self._eviction_config.extra_logging_enabled:
+                    self._maybe_log_memory_usage(used_bytes, total_bytes)
+                usage = 0 if total_bytes == 0 else used_bytes / total_bytes
+                if usage < watermark:
+                    logger.debug(
+                        "L1 memory usage %.2f below watermark %.2f; skipping eviction.",
+                        usage,
+                        watermark,
+                    )
+                    self._publish_skipped(usage, watermark)
+                    self._consecutive_failures = 0
+                    continue
+
+                logger.info(
+                    "L1 memory usage %.2f above watermark %.2f; triggering eviction.",
                     usage,
                     watermark,
                 )
-                self._publish_skipped(usage, watermark)
-                continue
-
-            logger.info(
-                "L1 memory usage %.2f above watermark %.2f; triggering eviction.",
-                usage,
-                watermark,
-            )
-            actions = self._eviction_policy.get_eviction_actions(
-                eviction_ratio,
-                key_eligible_filter=self._l1_manager.is_key_evictable,
-            )
-            for action in actions:
-                self._execute_eviction_action(action)
-            self._publish_triggered(usage, watermark)
+                actions = self._eviction_policy.get_eviction_actions(
+                    eviction_ratio,
+                    key_eligible_filter=self._l1_manager.is_key_evictable,
+                )
+                for action in actions:
+                    self._execute_eviction_action(action)
+                self._publish_triggered(usage, watermark)
+                self._consecutive_failures = 0
+            except Exception:
+                self._consecutive_failures += 1
+                logger.exception("Unexpected error during L1 eviction cycle.")
 
     def _execute_eviction_action(self, action: EvictionAction) -> None:
         if action.destination != EvictionDestination.DISCARD:
@@ -248,6 +262,7 @@ class L2EvictionController(StorageControllerInterface):
         self._quota_manager = quota_manager
         # Guards _adapter_states against concurrent runtime add/remove.
         self._states_lock = threading.Lock()
+        self._consecutive_failures = 0
         self._stop_flag = threading.Event()
         self._thread = threading.Thread(
             target=self._eviction_loop,
@@ -302,9 +317,12 @@ class L2EvictionController(StorageControllerInterface):
                     "num_cache_salt_buckets": len(usage.bytes_by_cache_salt),
                 }
             )
+        thread_alive = self._thread.is_alive()
         return {
-            "is_healthy": self._thread.is_alive(),
-            "thread_alive": self._thread.is_alive(),
+            "is_healthy": (
+                thread_alive and self._consecutive_failures < _MAX_CONSECUTIVE_FAILURES
+            ),
+            "thread_alive": thread_alive,
             "adapters": adapter_statuses,
         }
 
@@ -313,9 +331,21 @@ class L2EvictionController(StorageControllerInterface):
             # Hold the lock across the whole pass so remove_adapter_state
             # cannot detach (and the caller close) an adapter while we are
             # calling into it.
+            cycle_failed = False
             with self._states_lock:
                 for state in self._adapter_states:
-                    self._check_and_evict(state)
+                    try:
+                        self._check_and_evict(state)
+                    except Exception:
+                        cycle_failed = True
+                        logger.exception(
+                            "Unexpected error during L2 eviction for adapter %d.",
+                            state.adapter_id,
+                        )
+            if cycle_failed:
+                self._consecutive_failures += 1
+            else:
+                self._consecutive_failures = 0
 
     def _check_and_evict(self, state: L2AdapterEvictionState):
         if state.eviction_policy.support_isolation and self._quota_manager is not None:
