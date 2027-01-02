@@ -194,10 +194,18 @@ class FileDynamicNixlStorageAgent(DynamicNixlStorageAgent):
         reg_list = [(0, file_size, fd, "")]
         xfer_desc = [(offset * page_size, page_size, fd) for offset in range(num_pages)]
         reg_descs = self.nixl_agent.register_memory(reg_list, mem_type="FILE")
-        xfer_descs = self.nixl_agent.get_xfer_descs(xfer_desc, mem_type="FILE")
-        xfer_handler = self.nixl_agent.prep_xfer_dlist(
-            self.agent_name, xfer_descs, mem_type="FILE"
-        )
+        try:
+            xfer_descs = self.nixl_agent.get_xfer_descs(xfer_desc, mem_type="FILE")
+            xfer_handler = self.nixl_agent.prep_xfer_dlist(
+                self.agent_name, xfer_descs, mem_type="FILE"
+            )
+        except BaseException:
+            # The caller takes ownership only once both handles are ready.
+            try:
+                self.nixl_agent.deregister_memory(reg_descs)
+            except Exception:
+                logger.exception("Failed to deregister file after NIXL setup failed")
+            raise
         return reg_descs, xfer_handler
 
     def _deregister_file(self, reg_descs: Any, xfer_handler: Any) -> None:

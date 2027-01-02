@@ -2,16 +2,17 @@
 
 """L1 failure metrics subscriber — OTel counters for L1 allocation and read failures.
 
-These counters cover the health-monitoring surface for L1 (see LM-291):
+These counters cover the health-monitoring surface for L1:
 
 - ``lmcache_mp.l1_allocation_failure`` — L1 memory allocation failures (OOM)
   during reserve_write. Tagged by ``during`` (``l1_store`` vs ``l2_prefetch``)
   to distinguish user-initiated stores from prefetch-triggered allocations.
-- ``lmcache_mp.l1_read_failure`` — L1 reserve_read failures. This is an
-  anomaly counter, not a cache-miss counter: in MP mode ``reserve_read`` is
-  only called after a successful lookup, so any failure here indicates a
-  lookup/reserve race or unexpected eviction and should stay near zero in
-  healthy operation.
+- ``lmcache_mp.l1_read_failure`` — L1 read failures after a successful
+  lookup: the store controller's ``reserve_read`` (``during=l2_store``) and
+  ``StorageManager.unsafe_read`` (``during=l1_retrieve``, from
+  ``SM_READ_FAILED``). This is an anomaly counter, not a cache-miss counter:
+  any failure here indicates a lookup/reserve race or unexpected eviction and
+  should stay near zero in healthy operation.
 
 All counters carry ``model_name`` extracted from each ``ObjectKey`` so operators
 can slice by model on the Prometheus ``/metrics`` endpoint.
@@ -49,7 +50,7 @@ class L1FailureMetricsSubscriber(EventSubscriber):
         self._read_counter = meter.create_counter(
             "lmcache_mp.l1_read_failure",
             description=(
-                "Count of L1 reserve_read failures (post-lookup anomaly). "
+                "Count of L1 read failures (post-lookup anomaly). "
                 "Tagged by ``during`` = l2_store | l1_retrieve, ``reason`` = "
                 "not_found | write_locked, and ``model_name``. Should stay "
                 "near zero in healthy operation; non-zero indicates a "
@@ -62,6 +63,7 @@ class L1FailureMetricsSubscriber(EventSubscriber):
         return {
             EventType.L1_ALLOCATION_FAILED: self._on_allocation_failed,
             EventType.L1_READ_FAILED: self._on_read_failed,
+            EventType.SM_READ_FAILED: self._on_sm_read_failed,
         }
 
     def _on_allocation_failed(self, event: Event) -> None:
@@ -74,9 +76,19 @@ class L1FailureMetricsSubscriber(EventSubscriber):
             )
 
     def _on_read_failed(self, event: Event) -> None:
-        during: str = event.metadata["during"]
-        reason: str = event.metadata["reason"]
-        keys: list[ObjectKey] = event.metadata["keys"]
+        self._count_read_failure(
+            event.metadata["during"], event.metadata["reason"], event.metadata["keys"]
+        )
+
+    def _on_sm_read_failed(self, event: Event) -> None:
+        # The StorageManager read path keeps its l1_retrieve series.
+        self._count_read_failure(
+            "l1_retrieve", event.metadata["reason"], event.metadata["keys"]
+        )
+
+    def _count_read_failure(
+        self, during: str, reason: str, keys: list[ObjectKey]
+    ) -> None:
         for model_name, count in Counter(k.model_name for k in keys).items():
             self._read_counter.add(
                 count,

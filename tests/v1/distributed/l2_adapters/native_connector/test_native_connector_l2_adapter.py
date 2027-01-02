@@ -121,10 +121,16 @@ class MockNativeConnector:
       - close()
     """
 
-    def __init__(self, store: dict[str, bytes] | None = None):
+    def __init__(
+        self,
+        store: dict[str, bytes] | None = None,
+        set_results: list[bool] | None = None,
+    ):
         # Pass a shared ``store`` to simulate storage outliving the process.
+        # ``set_results`` is the per-key result of every SET.
         self._efd = create_event_notifier()
         self._store: dict[str, bytes] = {} if store is None else store
+        self._set_results = set_results
         self._next_id = 1
         self._completions: list[tuple[int, bool, str, list[bool] | None]] = []
         self._lock = threading.Lock()
@@ -141,7 +147,7 @@ class MockNativeConnector:
         try:
             for key, mv in zip(keys, memoryviews, strict=False):
                 self._store[key] = bytes(mv)
-            self._push_completion(fid, True, "", None)
+            self._push_completion(fid, True, "", self._set_results)
         except Exception as e:
             self._push_completion(fid, False, str(e), None)
 
@@ -561,6 +567,41 @@ class TestStoreInterface:
 
         completed = adapter.pop_completed_store_tasks()
         assert completed[task_id].is_successful()
+
+    @pytest.mark.parametrize(
+        ("set_results", "transferred"),
+        [
+            # Not reported: only the first store of a key counts.
+            (None, [1200, 0]),
+            ([], [1200, 0]),
+            # Reported: only the keys the connector wrote count.
+            ([False, True], [800, 800]),
+            # Wrong length: ignored, so only the first store of a key counts.
+            ([True], [1200, 0]),
+            ([False, True, True], [1200, 0]),
+        ],
+    )
+    def test_bytes_transferred_follows_reported_set_results(
+        self, set_results, transferred
+    ):
+        """A store counts the keys the connector says it wrote, and usage still
+        covers every stored key."""
+        adp = NativeConnectorL2Adapter(
+            MockNativeConnector(set_results=set_results), _MEMORY_TAGS
+        )
+        keys = [create_object_key(1), create_object_key(2)]
+        objs = [create_memory_obj(size=100), create_memory_obj(size=200)]
+        try:
+            reported = []
+            for _ in range(2):
+                task_id = adp.submit_store_task(keys, objs)
+                assert wait_for_event_fd(adp.get_store_event_fd())
+                result = adp.pop_completed_store_tasks()[task_id]
+                reported.append(result.bytes_transferred())
+            assert reported == transferred
+            assert adp.get_usage().total_bytes_used == 1200
+        finally:
+            adp.close()
 
 
 # =============================================================================
@@ -1342,6 +1383,20 @@ class TestFSNativeL2AdapterConfig:
 # =============================================================================
 
 
+class _DeleteRecorder(L2AdapterListener):
+    def __init__(self) -> None:
+        self.deleted: list[ObjectKey] = []
+
+    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
+        pass
+
+    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
+        pass
+
+    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
+        self.deleted.extend(keys)
+
+
 class TestDeleteInterface:
     def test_delete_existing_key(self, adapter):
         key = create_object_key(1)
@@ -1401,6 +1456,135 @@ class TestDeleteInterface:
             assert bitmap.test(i) is True
         adapter.submit_unlock(keys[3:])
 
+    def test_delete_skips_locked_key(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        key = create_object_key(10)
+        obj = create_memory_obj(size=100, fill_value=3.0)
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task([key], [obj])
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        tid = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm = adp.query_lookup_and_lock_result(tid)
+        assert bm is not None and bm.test(0) is True
+
+        # Delete while locked must be skipped cleanly.
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 400
+        assert recorder.deleted == []
+
+        dst = create_memory_obj(size=100, fill_value=0.0)
+        load_tid = adp.submit_load_task([key], [dst])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        load_bm = adp.query_load_result(load_tid)
+        assert load_bm is not None and load_bm.test(0) is True
+        assert torch.equal(dst.tensor, obj.tensor)
+
+        # Unlock, then delete succeeds.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [key]
+
+        tid2 = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm2 = adp.query_lookup_and_lock_result(tid2)
+        assert bm2 is not None and bm2.test(0) is False
+
+    def test_delete_skips_locked_keys_in_mixed_batch(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        keys = [create_object_key(i) for i in range(20, 23)]
+        objs = [create_memory_obj(size=100, fill_value=float(i + 1)) for i in range(3)]
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task(keys, objs)
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        # Lock k0 and k2; leave k1 unlocked.
+        tid = adp.submit_lookup_and_lock_task([keys[0], keys[2]], {0: _EMPTY_LAYOUT})
+        assert wait_for_event_fd(lookup_fd, timeout=5.0)
+        bm = adp.query_lookup_and_lock_result(tid)
+        assert bm is not None and bm.test(0) is True and bm.test(1) is True
+
+        adp.delete(keys)
+        assert recorder.deleted == [keys[1]]
+        assert adp.get_usage().total_bytes_used == 800
+
+        dsts = [create_memory_obj(size=100, fill_value=0.0) for _ in range(3)]
+        load_kept_tid = adp.submit_load_task([keys[0], keys[2]], [dsts[0], dsts[2]])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        kept_bm = adp.query_load_result(load_kept_tid)
+        assert (
+            kept_bm is not None and kept_bm.test(0) is True and kept_bm.test(1) is True
+        )
+        assert torch.equal(dsts[0].tensor, objs[0].tensor)
+        assert torch.equal(dsts[2].tensor, objs[2].tensor)
+
+        load_deleted_tid = adp.submit_load_task([keys[1]], [dsts[1]])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        deleted_bm = adp.query_load_result(load_deleted_tid)
+        assert deleted_bm is not None and deleted_bm.test(0) is False
+
+        adp.submit_unlock([keys[0], keys[2]])
+        adp.delete([keys[0], keys[2]])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [keys[1], keys[0], keys[2]]
+
+    def test_delete_respects_multiple_lock_refcounts(self, adapter_with_capacity):
+        adp = adapter_with_capacity
+        recorder = _DeleteRecorder()
+        adp.register_listener(recorder)
+
+        key = create_object_key(30)
+        obj = create_memory_obj(size=100, fill_value=7.0)
+        store_fd = adp.get_store_event_fd()
+        lookup_fd = adp.get_lookup_and_lock_event_fd()
+        load_fd = adp.get_load_event_fd()
+
+        adp.submit_store_task([key], [obj])
+        assert wait_for_event_fd(store_fd, timeout=5.0)
+        adp.pop_completed_store_tasks()
+
+        # Acquire lock twice (refcount = 2).
+        for _ in range(2):
+            tid = adp.submit_lookup_and_lock_task([key], {0: _EMPTY_LAYOUT})
+            assert wait_for_event_fd(lookup_fd, timeout=5.0)
+            bm = adp.query_lookup_and_lock_result(tid)
+            assert bm is not None and bm.test(0) is True
+
+        # Unlock once (refcount = 1): key must still remain protected.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 400
+        assert recorder.deleted == []
+
+        dst = create_memory_obj(size=100, fill_value=0.0)
+        load_tid = adp.submit_load_task([key], [dst])
+        assert wait_for_event_fd(load_fd, timeout=5.0)
+        load_bm = adp.query_load_result(load_tid)
+        assert load_bm is not None and load_bm.test(0) is True
+        assert torch.equal(dst.tensor, obj.tensor)
+
+        # Unlock second time (refcount = 0): delete now removes the key.
+        adp.submit_unlock([key])
+        adp.delete([key])
+        assert adp.get_usage().total_bytes_used == 0
+        assert recorder.deleted == [key]
+
 
 # =============================================================================
 # Delete Backward Compatibility Tests
@@ -1450,20 +1634,6 @@ class TestDeleteBackwardCompatibility:
 # =============================================================================
 # Delete After Restart Tests
 # =============================================================================
-
-
-class _DeleteRecorder(L2AdapterListener):
-    def __init__(self) -> None:
-        self.deleted: list[ObjectKey] = []
-
-    def on_l2_keys_stored(self, keys: list[ObjectKey], sizes: list[int]) -> None:
-        pass
-
-    def on_l2_keys_accessed(self, keys: list[ObjectKey]) -> None:
-        pass
-
-    def on_l2_keys_deleted(self, keys: list[ObjectKey]) -> None:
-        self.deleted.extend(keys)
 
 
 class TestDeleteAfterRestart:

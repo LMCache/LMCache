@@ -3,17 +3,22 @@
 use super::{
     build_fixed_buffer_regions, check_nvme_ioctl_result, fail_submissions, placement_id_to_u16,
     prepare_iouring_write_buffer, record_submission_result, resolve_fixed_buffer_idx,
-    submission_capacity, FixedBufferRegion, RawBlockDevice, SubmissionRetry, UringNotify,
+    submission_capacity, FixedBufferRegion, RawBlockDevice, SubmissionRetry,
     MAX_FIXED_BUFFER_REGION_SIZE, SUBMISSION_RETRY_INITIAL_DELAY, SUBMISSION_RETRY_MAX_DELAY,
     SUBMISSION_STALL_TIMEOUT,
 };
+use crate::uring::{UringEngine, UringNotify};
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use std::collections::VecDeque;
+use std::ffi::CString;
 use std::io;
+use std::os::unix::io::RawFd;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 enum ShutdownMethod {
     Close,
@@ -66,22 +71,17 @@ fn assert_shutdown_releases_gil(method: ShutdownMethod, wait: ShutdownWait) {
         )
         .unwrap();
         device.use_iouring = true;
-        device.queue = Some(Arc::default());
-        device.shutdown = Some(Arc::new(AtomicBool::new(false)));
-        device.in_flight_count.store(
-            match wait {
-                ShutdownWait::Drain => 1,
-                ShutdownWait::Join => 0,
-            },
-            Ordering::Relaxed,
-        );
-
-        let in_flight_count = Arc::clone(&device.in_flight_count);
-        let in_flight_cvar = Arc::clone(&device.in_flight_cvar);
+        let in_flight = match wait {
+            ShutdownWait::Drain => 1,
+            ShutdownWait::Join => 0,
+        };
+        let mut engine = UringEngine::test_stub(None, in_flight);
+        let in_flight_count = Arc::clone(&engine.in_flight_count);
+        let in_flight_cvar = Arc::clone(&engine.in_flight_cvar);
         let python_progress = Arc::new(AtomicBool::new(false));
         let worker_progress = Arc::clone(&python_progress);
         let (progress_sender, progress_receiver) = mpsc::channel();
-        device.worker = Some(thread::spawn(move || {
+        engine.worker = Some(thread::spawn(move || {
             let progressed = progress_receiver
                 .recv_timeout(Duration::from_secs(5))
                 .is_ok();
@@ -89,6 +89,7 @@ fn assert_shutdown_releases_gil(method: ShutdownMethod, wait: ShutdownWait) {
             in_flight_count.store(0, Ordering::Relaxed);
             in_flight_cvar.notify_all();
         }));
+        device.uring = Some(engine);
 
         let device = Bound::new(py, device).unwrap();
         let python_thread = thread::spawn(move || {
@@ -342,17 +343,15 @@ fn terminal_worker_failure_is_visible_to_python_before_cleanup() {
         )
         .unwrap();
         assert!(device.worker_error().is_none());
-        let queue = Arc::new(Mutex::new(Vec::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let engine = UringEngine::test_stub(None, 0);
         fail_submissions(
-            &queue,
-            &shutdown,
-            &device.worker_error,
+            &engine.queue,
+            &engine.shutdown,
+            &engine.worker_error,
             io::Error::from_raw_os_error(libc::EIO),
         );
         device.use_iouring = true;
-        device.queue = Some(queue);
-        device.shutdown = Some(shutdown);
+        device.uring = Some(engine);
         let device = Bound::new(py, device).unwrap();
         let error = device
             .call_method0("worker_error")
@@ -496,4 +495,226 @@ fn build_fixed_buffer_regions_rejects_invalid_inputs() {
 
     let too_many = usize::from(u16::MAX) + 2;
     assert!(build_fixed_buffer_regions(&vec![1; too_many], &vec![1; too_many]).is_err());
+}
+
+fn temp_path(tag: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "lmcache-rawblock-{tag}-{}-{nanos}",
+        std::process::id()
+    ))
+}
+
+fn open_temp(path: &PathBuf) -> RawFd {
+    let cpath = CString::new(path.to_str().unwrap()).unwrap();
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+            0o600,
+        )
+    };
+    assert!(fd >= 0, "open failed: {}", io::Error::last_os_error());
+    fd
+}
+
+#[test]
+fn device_error_mapping_preserves_exception_type_and_errno() {
+    pyo3::prepare_freethreaded_python();
+    Python::with_gil(|py| {
+        let err = super::device_error_to_pyerr(super::DeviceError::Io {
+            errno: 5,
+            message: "pwrite failed".into(),
+        });
+        assert!(err.is_instance_of::<PyOSError>(py));
+        let args: (i32, String) = err.value(py).getattr("args").unwrap().extract().unwrap();
+        assert_eq!(args, (5, "pwrite failed".to_string()));
+
+        let runtime =
+            super::device_error_to_pyerr(super::DeviceError::Runtime("unexpected EOF".into()));
+        assert!(runtime.is_instance_of::<PyRuntimeError>(py));
+
+        let value = super::device_error_to_pyerr(super::DeviceError::Value("bad input".into()));
+        assert!(value.is_instance_of::<PyValueError>(py));
+    });
+}
+
+#[test]
+fn fd_guard_close_is_idempotent_and_disarm_transfers_ownership() {
+    let path = temp_path("guard");
+    let fd = open_temp(&path);
+    let mut guard = crate::posix::FdGuard::new(fd);
+    guard.close().unwrap();
+    assert_eq!(guard.fd(), -1);
+    guard.close().unwrap();
+    drop(guard);
+
+    let fd = open_temp(&path);
+    let guard = crate::posix::FdGuard::new(fd);
+    let raw = guard.disarm();
+    assert!(unsafe { libc::fcntl(raw, libc::F_GETFD) } >= 0);
+    unsafe {
+        libc::close(raw);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn device_read_past_eof_is_a_runtime_error() {
+    let path = temp_path("eof");
+    let fd = open_temp(&path);
+    let mut device = crate::device::Device::new(fd, 4);
+    let payload = b"abcd";
+    unsafe {
+        device.write(0, payload.as_ptr(), payload.len()).unwrap();
+        let mut buffer = [0u8; 8];
+        let err = device
+            .read(0, buffer.as_mut_ptr(), buffer.len())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            crate::error::DeviceError::Runtime("unexpected EOF".into())
+        );
+        device.close().unwrap();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn device_round_trip_covers_multiple_offsets_and_lengths() {
+    let path = temp_path("roundtrip");
+    let fd = open_temp(&path);
+    let mut device = crate::device::Device::new(fd, 9);
+    let chunks: [&[u8]; 3] = [b"abc", b"defg", b"hi"];
+    let offsets = [0u64, 3, 7];
+    unsafe {
+        for (chunk, offset) in chunks.iter().zip(offsets) {
+            device.write(offset, chunk.as_ptr(), chunk.len()).unwrap();
+        }
+        let mut out = [0u8; 9];
+        device.read(0, out.as_mut_ptr(), out.len()).unwrap();
+        assert_eq!(&out, b"abcdefghi");
+        device.close().unwrap();
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn fd_size_bytes_uses_fstat_fallback_for_regular_file() {
+    let path = temp_path("size");
+    let fd = open_temp(&path);
+    let payload = vec![7u8; 123];
+    unsafe {
+        assert_eq!(
+            libc::write(fd, payload.as_ptr() as *const libc::c_void, payload.len()),
+            payload.len() as isize
+        );
+    }
+    assert_eq!(
+        crate::posix::fd_size_bytes(fd).unwrap(),
+        payload.len() as u64
+    );
+    unsafe {
+        libc::close(fd);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn sync_retry_policy_only_retries_eintr() {
+    assert!(crate::posix::retryable_sync_errno(libc::EINTR));
+    assert!(!crate::posix::retryable_sync_errno(libc::EIO));
+    assert!(!crate::posix::retryable_sync_errno(libc::EAGAIN));
+}
+
+#[test]
+fn device_core_types_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::device::Device>();
+    assert_send_sync::<crate::error::DeviceError>();
+}
+
+#[test]
+fn device_read_after_close_reports_ebadf() {
+    let path = temp_path("closed");
+    let fd = open_temp(&path);
+    let mut device = crate::device::Device::new(fd, 4);
+    device.close().unwrap();
+    let mut buffer = [0u8; 4];
+    let err = unsafe { device.read(0, buffer.as_mut_ptr(), buffer.len()) }.unwrap_err();
+    assert_eq!(
+        err,
+        crate::error::DeviceError::Io {
+            errno: libc::EBADF,
+            message: "pread failed".into(),
+        }
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn device_rejects_offset_above_i64_max() {
+    let path = temp_path("offset");
+    let fd = open_temp(&path);
+    let mut device = crate::device::Device::new(fd, 4);
+    let mut buffer = [0u8; 4];
+    let err = unsafe { device.read(1u64 << 63, buffer.as_mut_ptr(), buffer.len()) }.unwrap_err();
+    assert_eq!(
+        err,
+        crate::error::DeviceError::Io {
+            errno: libc::EINVAL,
+            message: "pread failed".into(),
+        }
+    );
+    device.close().unwrap();
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn uring_engine_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<UringEngine>();
+}
+
+#[test]
+fn posix_device_has_no_engine_and_reports_empty_uring_state() {
+    pyo3::prepare_freethreaded_python();
+    let device = RawBlockDevice::new_internal(
+        "/dev/null".to_string(),
+        true,
+        false,
+        4096,
+        false,
+        false,
+        Some("posix".to_string()),
+        1,
+    )
+    .unwrap();
+    assert!(device.uring.is_none());
+    assert!(device.worker_error().is_none());
+    assert_eq!(device.fixed_buffer_status(), (false, 0));
+}
+
+#[test]
+fn real_io_uring_engine_constructs_and_drops() {
+    // Skip on runners where io_uring is unavailable (container seccomp, old kernel).
+    pyo3::prepare_freethreaded_python();
+    let device = match RawBlockDevice::new_internal(
+        "/dev/null".to_string(),
+        true,
+        false,
+        4096,
+        true,
+        false,
+        Some("io_uring".to_string()),
+        1,
+    ) {
+        Ok(device) => device,
+        Err(_) => return,
+    };
+    assert!(device.uring.is_some());
+    drop(device);
 }

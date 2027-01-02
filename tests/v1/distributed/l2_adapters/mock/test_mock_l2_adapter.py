@@ -7,7 +7,9 @@ Tests only use public methods and do not access private fields.
 """
 
 # Standard
+import asyncio
 import select
+import threading
 import time
 
 # Third Party
@@ -594,6 +596,32 @@ class TestCloseInterface:
         # Should not raise
         adapter.close()
 
+    def test_close_before_event_loop_starts(self, monkeypatch):
+        """Immediate close must schedule shutdown before joining the thread."""
+        loop = asyncio.new_event_loop()
+        queued = threading.Event()
+        run = loop.run_forever
+        schedule = loop.call_soon_threadsafe
+
+        def delayed_run():
+            if not queued.wait(timeout=2):
+                loop.stop()  # Avoid hanging the suite if close skips shutdown.
+            run()
+
+        def notify(*args, **kwargs):
+            result = schedule(*args, **kwargs)
+            queued.set()
+            return result
+
+        monkeypatch.setattr(loop, "run_forever", delayed_run)
+        monkeypatch.setattr(loop, "call_soon_threadsafe", notify)
+        monkeypatch.setattr(asyncio, "new_event_loop", lambda: loop)
+        config = MockL2AdapterConfig(max_size_gb=0.001, mock_bandwidth_gb=10.0)
+        adapter = MockL2Adapter(config)
+        adapter.close()
+        assert queued.is_set()
+        assert loop.is_closed()
+
     def test_close_after_operations(self):
         """close() should work after store/lookup/load operations."""
         config = MockL2AdapterConfig(max_size_gb=0.001, mock_bandwidth_gb=10.0)
@@ -886,3 +914,40 @@ class TestEvictionInterface:
 
         assert len(l1.stored) == 1
         assert len(l2.stored) == 1
+
+
+def _create_multi_shape_obj(fill: int) -> TensorMemoryObj:
+    """An object packing two shapes in one buffer, as a hybrid model's
+    state object packs several kernel groups: ``meta.shape`` is only the
+    first shape, the size covers both."""
+    shapes = [torch.Size([2, 4]), torch.Size([3, 4])]
+    raw_data = torch.full((20,), fill, dtype=torch.uint8)
+    metadata = MemoryObjMetadata(
+        shape=shapes[0],
+        dtype=torch.uint8,
+        address=0,
+        phy_size=20,
+        fmt=MemoryFormat.KV_2LTD,
+        ref_count=1,
+        shapes=shapes,
+        dtypes=[torch.uint8, torch.uint8],
+    )
+    return TensorMemoryObj(raw_data, metadata, parent_allocator=None)
+
+
+def test_load_of_a_multi_shape_object_copies_every_byte(adapter):
+    key = create_object_key(7)
+    stored = _create_multi_shape_obj(fill=9)
+    loaded = _create_multi_shape_obj(fill=0)
+    adapter.submit_store_task([key], [stored])
+    assert wait_for_event_fd(adapter.get_store_event_fd(), timeout=5.0)
+    adapter.pop_completed_store_tasks()
+
+    task_id = adapter.submit_load_task([key], [loaded])
+
+    assert wait_for_event_fd(adapter.get_load_event_fd(), timeout=5.0), (
+        "the load never completed"
+    )
+    bitmap = adapter.query_load_result(task_id)
+    assert bitmap is not None and bitmap.test(0)
+    assert torch.equal(loaded.raw_data, stored.raw_data)

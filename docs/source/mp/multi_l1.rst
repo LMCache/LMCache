@@ -67,9 +67,11 @@ TTLs must be positive integers. Unknown fields are rejected.
      - Backend fields
    * - ``DRAM``
      - ``use_lazy`` (true), ``init_size_gb`` (20, capped at capacity),
-       ``shm_name`` (empty), ``use_hugepages`` (false), ``mlock`` (false,
-       see :doc:`configuration`). Shared memory and
+       ``shm_name`` (empty), ``use_hugepages`` (false), ``use_uvm`` (false),
+       ``mlock`` (false, see :doc:`configuration`). Shared memory and
        hugepages require eager allocation. Shared-memory names must be unique.
+       With ``"use_uvm": true``, ``use_lazy`` defaults to false and must remain
+       false. See :ref:`mp-uvm-l1` for compatibility requirements.
    * - ``DEVDAX``
      - Required ``path``; optional ``offset_gb`` (0), the offset into the
        device where the mapping starts, so several servers can share one
@@ -147,7 +149,8 @@ Status and Prometheus
 
 - ``l1_managers``: status keyed by L1 tag, including object/lock counts,
   staging bytes, used/allocated/configured memory, and the manager's
-  ``backend`` (``dram``, ``devdax`` or ``gds``).
+  ``backend`` (``dram``, ``devdax``, ``gds``, or ``storage`` for a shadow L1
+  of files).
 - ``store_controllers`` and ``l1_eviction_controllers``: controller health
   and progress keyed by tag.
 - ``l1_usage``: aggregate ``[used_bytes, allocated_bytes]``. For lazy DRAM,
@@ -164,7 +167,7 @@ Prometheus exports ``lmcache_mp_l1_memory_usage_bytes``,
 ``l1_tag`` alongside existing cache-salt labels. Optional lifecycle histograms
 also use ``l1_tag`` and track each manager's copy independently. Sum across
 ``l1_tag`` for server totals; do not sum usage ratios. Each manager has one
-medium, so ``backend`` is ``dram``, ``devdax`` or ``gds``.
+medium, so ``backend`` is ``dram``, ``devdax``, ``gds`` or ``storage``.
 
 Limits and serving validation
 -----------------------------

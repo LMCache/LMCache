@@ -337,6 +337,15 @@ def _dec_set(items: list) -> set:
     return {decode_value(x) for x in items}
 
 
+def _enc_frozenset(s: frozenset) -> list:
+    # Sorted so the same set always encodes to the same record.
+    return sorted((encode_value(x) for x in s), key=repr)
+
+
+def _dec_frozenset(items: list) -> frozenset:
+    return frozenset(decode_value(x) for x in items)
+
+
 register_codec(
     ObjectKey,
     TypeCodec(tag="ObjectKey", encode=_enc_object_key, decode=_dec_object_key),
@@ -400,4 +409,8 @@ register_codec(
 register_codec(
     set,
     TypeCodec(tag="set", encode=_enc_set, decode=_dec_set),
+)
+register_codec(
+    frozenset,
+    TypeCodec(tag="frozenset", encode=_enc_frozenset, decode=_dec_frozenset),
 )

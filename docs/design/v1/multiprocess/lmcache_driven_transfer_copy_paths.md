@@ -11,10 +11,10 @@ planning) driven from `lmcache/v1/multiprocess/modules/lmcache_driven_transfer.p
 | `staged_copy.py` | the `kernel` path: as one native plan, or one batch at a time (`run_staged_loop`) |
 | `engines.py` | which transfer engine moves an object, the split of a group into same-engine runs, the `DMAEngine` protocol, the context class of each engine (`DMA_CONTEXT_TYPES`), `build_dma_contexts` / `get_dma_context`, and `maybe_execute_bulky_transfer` / `run_step`, which give a run or a step to the engine's context, and `maybe_execute_unfull_chunk_transfer`, which offers it the unfull chunk |
 | `api.py` | The data a transfer is made of: `BulkyTransfer` (a run of consecutive chunks of one engine, offered to the engine as a whole), `UnfullChunkBulkyTransfer` (the unfull chunk's object, offered the same way, with the fitted host block ids and where each block run sits in the object), `StepTransfer` (one batch of it: objects, kernels, direction), and the `StagingBuffer` a step lands in |
-| `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `maybe_execute_unfull_chunk_transfer`, `run_step`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
+| `dma_context.py` | `DMAContext`: one engine's side of a cache context (`maybe_execute_bulky_transfer`, `maybe_execute_unfull_chunk_transfer`, `run_step`, `settle`, `flush`, `close`), and `retrieve_dma_contexts` / `RetrieveDMAContexts` (the contexts one retrieve uses). See [multi_l1_transfer.md](multi_l1_transfer.md) |
 | `gpu_dma.py` | `GpuDmaEngine`: host/GPU copies queued on the stream; `GpuDmaContext`, which picks the direct copy and the native plan for a run, and the direct copy for the unfull chunk |
 | `nvme_dma.py` | `NvmeDmaEngine`: GDS slab reads and writes; `NvmeDmaContext`, which stages every batch through `run_step` |
-| `nic_dma.py` | `NicDmaEngine`, a placeholder: its `stage` raises `NotImplementedError`; `NicDmaContext`, whose `run_step` raises `NotImplementedError` too |
+| `nic_dma.py` | `NicDmaContext`: reads objects a peer owns into its own staging slots and queues their kernels after the reads landed; `NicDmaEngine`: the thread that watches those reads |
 | `dispatch.py` | `transfer_kv_per_object_group`: gives each run to its engine's context, else stages it per batch |
 | `unfull_chunk.py` | the request's trailing unfull chunk |
 
@@ -41,9 +41,9 @@ so the three keep the same interface. Each is a class in its own module:
 `GpuDmaEngine` queues host/GPU copies and `NvmeDmaEngine` queues GDS slab
 reads and writes, both on the stream. `engines.stage(engine, ...)` looks the
 engine up and calls it. They are separate because their tuning and failure handling differ,
-even where the code is short today. `nic_dma.py` is a placeholder: objects a
-peer owns select `NicDmaEngine`, whose `stage` raises
-`NotImplementedError` until the engine is added.
+even where the code is short today. Objects a peer owns cannot be staged
+on the stream, so `NicDmaEngine.stage` raises `NotImplementedError`;
+`NicDmaContext` reads them (see "NIC DMA").
 
 ### Retrieve steps: on-stream and off-stream
 
@@ -76,45 +76,52 @@ class DMAContext:                    # the on-stream default
         )
         step.launch_kernels(self._staging, step.block_ids)
     def flush(self, on_done):        # once per retrieve; nothing is pending
-        on_done(True)
+        on_done(DMAFlushResult.OK)
 ```
 
 | Engine | When its bytes are in the staging | Its context |
 |---|---|---|
-| GPU DMA, NVMe DMA (on-stream) | The copy is queued on the stream, which orders the kernels after it. | The default `run_step`: staged and launched at once, in the engine's own slots. |
-| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it will keep each step in `run_step` and submit one batched read and the kernels in `flush`. The engine is not implemented yet, so `run_step` raises `NotImplementedError`. |
+| GPU DMA, NVMe DMA in order (on-stream) | The copy is queued on the stream, which orders the kernels after it. | The default `run_step`: staged and launched at once, in the engine's own slots. |
+| NVMe DMA with `io_concurrency` > 0 (off-stream) | Each read is checked on the host before its scatter is queued. | `NvmeDmaContext`: runs and steps are queued for its pipeline thread; `flush` reports once nothing of the retrieve is in flight. See [multi_l1_transfer.md](multi_l1_transfer.md#nvme-dma-overlapped-aligned-io). |
+| NIC DMA (off-stream) | They arrive by a path the stream does not wait for (a NIC writing into GPU memory), so the kernels cannot be queued yet. | `NicDmaContext`: it keeps each step in `run_step`; `flush` reads them, one batched read per peer, and queues the kernels once the reads landed. `settle` does the same and waits. |
+| File DMA (off-stream) | As NIC DMA, with file reads. | `FileDmaContext`, see [file_dma.md](object_group_transfer/file_dma.md). |
 
 `engines.DMA_CONTEXT_TYPES` maps each `TransferEngine` to its context class;
 with `_ENGINES` it is the only place that pairs an engine with its behaviour.
 A new off-stream engine subclasses `DMAContext`, overrides `run_step` and
 `flush`, and is listed there. Contexts are built once per cache context
-(`build_dma_contexts`); `RetrieveDMAContexts` notes the ones a retrieve used.
+(`build_dma_contexts`), for GPU DMA and for each engine the server's L1s
+select; `RetrieveDMAContexts` notes the ones a retrieve used.
 
 A caller that can wait does not tell the two apart. It runs the transfers of
 one retrieve inside `retrieve_dma_contexts()` and asks to be called back
-once all of the retrieve's device work is queued on the stream:
+once the outcome of all its device work is known:
 
 ```python
 with retrieve_dma_contexts() as dma_contexts:
     ...  # the retrieve's transfers
-    dma_contexts.flush(transfers_ran, on_done)
+    dma_contexts.flush(handler_outcome, on_done)
 ```
 
-`RetrieveDMAContexts` holds the context of each engine the retrieve used.
+`RetrieveDMAContexts` holds each context the retrieve used. `flush` flushes
+each once, also after a transfer raised (work may still be in flight), then
+calls `on_done` once with the worst of `handler_outcome` and the contexts'
+results. With only on-stream steps that is before `flush` returns.
 
-| The retrieve | `dma_contexts.flush` |
-|---|---|
-| ran every transfer | flushes each context once and calls `on_done` once, after all of them called back: True if all reported True. With only on-stream steps that is before `flush` returns. |
-| had a failed transfer (`transfers_ran` False) | flushes nothing and calls `on_done(False)` now |
+| `DMAFlushResult` | Meaning | What the retrieve does |
+|---|---|---|
+| `OK` | every step's kernels are queued behind its bytes | completes |
+| `FAILED` | a transfer failed; the cache context's stream waits for anything still in flight | fails; its read locks are released behind the completion event |
+| `UNCONFIRMED` | a DMA may still be running and nothing waits for it | answers with `UnconfirmedDMAError`; its read locks are kept |
 
 A context that defers takes a completion callback and knows nothing about
 requests or responses. Its contract:
 
-- It calls `on_done` once; a failure is `on_done(False)`. A second call is
-  ignored.
-- It may call `on_done` after `flush` returned and from any thread.
-  `RetrieveDMAContexts.flush` counts each context once under a lock, and
-  `_RetrieveCompletion.finish` may run on any thread.
+- It calls `on_done` once, on any thread, possibly after `flush` returned;
+  a second call is ignored.
+- It reports once the cache context's stream waits for whatever of this
+  flush is still in flight, or `UNCONFIRMED`.
+- When closed, it reports what it still holds.
 - Every step is described against a staging whose slots start at 0, and the
   next step reuses them. A context that keeps several steps therefore stages
   each in slots of its own, and passes that staging to the step's
@@ -131,16 +138,34 @@ A store is a step with direction D2H: `run_step` queues the kernels first
 and stages out after them.
 
 **The RETRIEVE handler** (`lmcache_driven_transfer.py`) has no branch for
-either kind. It passes `_RetrieveCompletion.finish(succeeded)` to
+either kind. It passes `_RetrieveCompletion.finish(outcome)` to
 `dma_contexts.flush`; `finish` records the completion event behind the last
 kernel, queues the read-lock release, publishes `MP_RETRIEVE_END` and
-answers, once. A context that reports after its flush returned does so after
-the handler returned, so the handler returns a `Deferred[tuple[bytes, bool]]`
+answers, once. On `UNCONFIRMED` it releases nothing: the reply is an
+`UnconfirmedDMAError` and the engine gets no completion event.
+
+Before it queues the unfull chunk, the handler compares its block ids with
+the full chunks'. If a kernel group has a block in both, it calls
+`dma_contexts.settle()` first: a context that is still scattering full
+chunks returns only once they ran, so a late scatter cannot overwrite the
+unfull chunk. `DMAContext.settle` does nothing for on-stream work.
+
+A context that reports after its flush returned does so after the handler
+returned, so the handler returns a `Deferred[tuple[bytes, bool]]`
 (`lmcache/v1/multiprocess/deferred.py`) that `finish` completes; while it is
 pending the pool holds the client's later handlers (see
-[request_transport.md](transport/request_transport.md)).
+[request_transport.md](transport/request_transport.md)). The handler lifts
+that with `Deferred.allow_overlap()` when every context of the retrieve
+answers `requests_may_overlap()` with True (default False): such a context
+keeps its own slots, streams and block ids, so the next handler shares
+nothing in flight. Replies may then arrive out of request order.
 
-A late report, as the NIC engine of part 4 will make it:
+STORE does not use `retrieve_dma_contexts()`: each transfer returns with
+nothing in flight, and the handler commits and answers before it returns.
+Answering later was measured and dropped: stores then queued faster than
+the disk took them.
+
+A late report, as the NIC engine makes it:
 
 ```mermaid
 sequenceDiagram
@@ -157,15 +182,15 @@ sequenceDiagram
     T ->> P: submit(handler), returns a future
     P ->> H: retrieve(...)
     Note over H: inside entry.running_retrieve(): run the transfers, build C, entry.add_pending_retrieve(C)
-    H ->> D: flush(transfers_ran, C.finish)
+    H ->> D: flush(handler_outcome, C.finish)
     D ->> E: flush(on_done), once per context
     Note over E: keeps its steps and starts the reads (on-stream contexts call on_done here)
     E -->> D: returns without reporting
     D -->> H: returns, C.finish not called yet
     H -->> P: Deferred, not completed
-    Note over P: the worker serves other clients, this client's next request waits
-    E ->> D: on_done(True) once its kernels are queued, from any thread
-    D ->> C: finish(True) after the last context reported
+    Note over P: the worker serves other clients, this client's next request waits (unless the Deferred allows overlap)
+    E ->> D: on_done(OK) once its kernels are queued, from any thread
+    D ->> C: finish(OK) after the last context reported
     Note over C: record the event behind the kernels, release the read locks, publish MP_RETRIEVE_END
     C ->> P: Deferred.set_result((event handle, True)) posts a resume
     P -->> T: the worker completes the future, then runs the waiting requests
@@ -180,32 +205,32 @@ A retrieve is always answered and its read locks released once: a flush
 that raises or an error while completing answers False or the error.
 Unregister, reap and shutdown close the `ContextEntry`, which waits for
 handlers inside `ContextEntry.running_retrieve` (all of a retrieve's device
-work), fails its pending retrieves, then closes the cache context; a handler
+work), closes the DMA contexts so each reports what it had in flight, fails
+the retrieves nobody reported, then closes the cache context; a handler
 that gets there after the close is refused without touching the context.
 Neither the reply nor the completion holds the entry, so IPC memory is still
 reclaimed.
 
-Not solved yet, for the NIC engine to settle: a failed or closed retrieve
-does not yet tell an off-stream context to drop the steps it kept or stop
-its reads. Nothing times out a context that never reports: its retrieve
-stays unanswered and keeps its read locks, so an off-stream engine must
-report every flush.
+A retrieve that failed is flushed too, so `NicDmaContext` reads the steps it
+kept before the request ends as failed. Nothing in the
+handler times out a context that never reports, so an off-stream engine
+bounds its own wait: `NicDmaContext` reports `FAILED` when a lease ends while
+its read is unfinished.
 
-**Status.** NIC DMA has no engine yet, so a retrieve of a peer-owned
-object fails at its first such step with `NotImplementedError`, as before
-(no tokens reported, read locks released, the reply is False). Every
-context reports before its flush returns, so every `Deferred` is completed
-before the handler returns today.
+**Status.** The NVMe context with `io_concurrency` > 0 and `NicDmaContext`
+report after their flush returned, so a retrieve that uses one of them is
+answered later. Every other context reports before, so those `Deferred`s
+are completed before the handler returns.
 
 | Memory tags of the object's L1 | Engine | `stage` | Full-chunk copy path |
 |---|---|---|---|
 | `(DRAM, LOCAL)`, `(CXL, LOCAL)` (Device-DAX), `(CXL, SHADOW)` (a borrow from shared CXL memory); also an object no L1 owns | GPU DMA | host/GPU copy on the stream | `direct` when usable, else `kernel` (native plan, or per batch without it) |
 | `(GDS, LOCAL)` | NVMe DMA | file read or write on the stream | `kernel`, per batch |
-| `(DRAM, SHADOW)`: owned by a peer | NIC DMA | not implemented; raises `NotImplementedError` | none |
+| `(DRAM, SHADOW)`: owned by a peer | NIC DMA | none: read off the stream by `NicDmaContext` | `kernel`, per batch, after the reads landed |
 
-`select_engine` reads the owner id on the object (`get_l1_manager`), asks
-the storage manager for that L1's tags (`StorageManager.get_l1_memory_tags`,
-handed over in `build_dma_contexts`) and looks the engine up in
+`select_engine` reads the owner id on the object (`get_l1_manager`), looks
+that L1's tags up in the mapping handed over in `build_dma_contexts` (the
+tags of the server's L1s by id) and looks the engine up in
 `ENGINE_BY_MEMORY_TAGS`. The object's class decides nothing: a
 `BorrowedMemoryObj` of a `(CXL, SHADOW)` L1 has a host pointer and is moved by
 GPU DMA. Tags without an entry raise `KeyError`.
@@ -245,7 +270,7 @@ flowchart TD
     GD["run_direct_transfer<br/>one batched copy per chunk,<br/>host memory to or from the pages"]
     GP["run_object_group_transfer_plan<br/>staging copies and kernels<br/>in one native call"]
     L["run_staged_loop, per batch"]
-    ST["stage: the run's engine<br/>GPU DMA: host copy<br/>NVMe DMA: file read or write<br/>NIC DMA: not implemented"]
+    ST["stage: the run's engine<br/>GPU DMA: host copy<br/>NVMe DMA: file read or write<br/>NIC DMA: read by its context"]
     K["block transfer kernel<br/>staging slots to or from the pages"]
     E{"more runs?"}
     Q["work is queued on the context's stream"]
@@ -290,9 +315,8 @@ flowchart TD
   memcpy available, `direct_transfer_supported`); the other contexts keep
   the default, which declines. A declined object is one step, staged as
   drawn above. See `unfull_chunk.md`.
-- **NIC DMA** is not implemented: a step of objects a peer owns, retrieve
-  or store, reaches `NicDmaContext.run_step`, which raises
-  `NotImplementedError`.
+- **NIC DMA** always uses the per-batch loop, on retrieve only: a store
+  step of objects a peer owns raises `NotImplementedError`.
 - **Errors.** A retrieve raises on a missing object; a store skips the batch
   that contains one.
 - **Partial work.** When a later run raises, the earlier runs are already
@@ -300,23 +324,49 @@ flowchart TD
 - **One thread per context.** The handlers' client affinity makes one thread
   drive a context's stream and staging slots; the engines rely on it. A
   retrieve that returned a pending `Deferred` keeps that: the client's later
-  handlers wait for it.
+  handlers wait for it, unless the `Deferred` allows overlap (NVMe: its
+  pipeline thread alone drives the slots).
 
 ### NIC DMA
 
-An object of a `(DRAM, SHADOW)` L1 is owned by a peer and has no local bytes. The planned engine
-is off-stream (see "Retrieve steps"): it reads the objects of a step into
-slots of a staging buffer it owns, over the transfer channel, and launches
-the step's kernels once the reads landed:
+An object of a `(DRAM, SHADOW)` L1 is owned by a peer
+(`--p2p-load-mode gdr`, see
+[GDR peer adapter](../distributed/l2_adapters/gdr_peer_l2_adapter.md)).
+`NicDmaContext` reads it over the transfer channel into staging slots of
+its own, and the step's kernels scatter it from there.
 
-```
-peer DRAM --transfer channel--> engine's staging slot --kernel--> paged KV
+```mermaid
+sequenceDiagram
+    participant W as affinity worker
+    participant N as watcher thread
+    participant P as peer
+    W->>W: run_step: keep the step, copy its block ids
+    W->>P: flush: read_many per peer, wave 1 into half A
+    W->>P: wave 2 into half B
+    Note over W: handler returns a pending Deferred
+    N->>N: wave 1 landed: queue its kernels, record event
+    N->>P: event complete, half A is free: wave 3 into half A
+    N->>N: last wave landed: queue its kernels, on_done(OK)
 ```
 
-That engine is not part of this package yet. `select_engine` already routes
-peer-owned objects to `NIC_DMA`, and its steps already go to
-`NicDmaContext`, so the copy paths do not change when it arrives
-(RFC #6399).
+- **Slots.** Two halves of `max(max_batch_size, 512 MiB / chunk bytes / 2)`
+  slots, registered when the engine registers its KV cache. A wave fills one
+  half; a half is reused once the event after its kernels completes.
+- **Threads.** A watcher thread polls reads, leases and events; when a wave
+  landed it queues the kernels and calls `on_done` (the flush contract
+  allows any thread). The retrieve's pending `Deferred` keeps the instance's
+  other handlers off the stream meanwhile, and a lock orders the watcher
+  against the next flush. No stream waits on a host-written value.
+- **Failure.** A failed read, or a lease that ends mid-read, reports `FAILED`.
+  A half is reused only after its read stopped.
+- **Settle** reads the steps kept so far and waits until their kernels are
+  queued, so an unfull chunk that shares a block with a full chunk is copied
+  after it.
+- **Close** waits for reads and kernels, then deregisters; a retrieve in
+  progress reports `FAILED`. It does not wait for a read past its lease: those
+  bytes land only in this context's staging, which stays registered until the
+  read stops (until the process exits if a wave's end cannot be told), and are
+  never scattered. Store is not supported.
 
 ## Problem
 
@@ -470,7 +520,8 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   reaches its context at the flush, and `flush` reports each case (CPU only).
 - `tests/v1/multiprocess/modules/test_retrieve_completion.py`: the RETRIEVE
   handler completes a retrieve once and answers when its last context
-  reports, also when a flush fails or raises (CPU only).
+  reports, also when a flush fails or raises; an unconfirmed DMA keeps the
+  read locks (CPU only).
 - `tests/v1/multiprocess/test_deferred_response.py`: a handler's `Deferred`
   reply is sent when it completes (CPU only).
 - `tests/v1/multiprocess/object_group_transfer/test_staged_loop.py`: the
@@ -480,3 +531,6 @@ moves strided 2-D rows more slowly than 1-D entries of the same size
   a group split across engines gives the same bytes as one engine moving it
   whole, with the skipped prefix in a direct or a staged run and host runs on
   the direct copy or the native plan.
+- `tests/v1/multiprocess/test_nvme_dma_context.py`: the NVMe context's
+  overlap and its pipeline: queued runs, the flush outcomes, requests
+  sharing the slots, close (CPU only, fakes).

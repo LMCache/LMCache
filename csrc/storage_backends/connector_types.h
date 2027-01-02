@@ -57,10 +57,10 @@ struct BatchState {
   // For GET: 1 = read succeeded, 0 = read failed (e.g. file
   //   not found).  This enables per-key error tolerance on loads.
   // For DELETE: a DeleteResult value.
+  // For SET: 1 = written, 0 = skipped because the key is already stored.
+  //   Empty unless the connector fills it, holding err_mu to resize it.
   // IMPORTANT: not vector<bool> due to concurrent write data race
   std::vector<uint8_t> per_key_results;
-
-  Op batch_op;
 };
 
 /*
@@ -103,7 +103,7 @@ struct Completion {
 
   // for EXISTS operations, store boolean results as
   // bytes (0/1). Single EXISTS will have 1 element, batch EXISTS will have N
-  // elements. No result in the completion for SET and GET.
+  // elements. A SET has results only if the connector reports what it wrote.
   std::vector<uint8_t> result_bytes;
 
   std::string error;

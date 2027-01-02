@@ -1215,6 +1215,12 @@ clears the server-side job once the load finishes.
 Submit a warm prefetch of keys, or a token sequence, on one named server.
 Supply exactly one of ``keys`` / ``token_ids``.
 
+.. warning::
+
+   Upgrade the target MP server first, then the Coordinator, before relying
+   on ``engine_id``. An older Coordinator can drop the ID. An older MP server
+   can ignore it and return ``202`` using the legacy layout.
+
 **Request body:**
 
 .. list-table::
@@ -1227,6 +1233,11 @@ Supply exactly one of ``keys`` / ``token_ids``.
    * - ``instance_id``
      - string
      - Target MP server; must be registered.
+   * - ``engine_id``
+     - string
+     - Optional for both forms. Selects a layout matching the model and world
+       size. Without an ID, the server prefers the legacy registration, then
+       a single match or equivalent layouts.
    * - ``keys``
      - list[object]
      - Keys form. Each key, in the wire form ``GET /directory/keys`` returns,
@@ -1276,7 +1287,9 @@ submitted to warm (keys form: the distinct chunks the keys name).
 
 - ``200``: submitted (or a ``noop`` as above).
 - ``404``: unknown ``instance_id`` (not registered).
-- ``502``: the target server was unreachable or rejected the submit.
+- ``502``: the target server was unreachable or rejected the submit. This
+  includes a ``503`` when the ID does not match the model and world size or
+  the server cannot choose between conflicting registrations.
 - ``422``: request body fails field-level validation, supplies both or neither
   of ``keys`` / ``token_ids``, omits ``model_name`` or ``world_size`` in the
   tokens form, carries more than 10,000 keys, or has keys that disagree on
@@ -1634,13 +1647,13 @@ chunk's keys removes the whole chunk, not one rank's share. When a non-force
 delete touches L2, a pin protects all ranks and groups with the same full set
 of tags. Other tag variants can still be deleted. The expanded keys are sent to
 the server in batches of at most 10,000, the most it accepts per request.
-``affected`` and
-``skipped`` are **totals across the tiers acted on**: ``affected`` counts L1 keys
-removed by the node plus L2 keys removed by the coordinator, and ``skipped``
-counts L1 keys the node refused plus L2 keys held back for an L2 pin (non-force
-only). A chunk resident in both tiers (``tier=all``) contributes to both counts,
-so ``affected`` can exceed ``requested``. A sub-chunk sequence returns
-``status`` ``"noop"``.
+``affected`` counts the keys the server accepted for deletion, and ``skipped``
+counts the L2 keys held back for an L2 pin (non-force only). Neither says which
+keys were removed: the server does not report that in its reply (a key that is
+absent, or kept because it is locked in L1, is still counted in ``affected``),
+and removals reach the coordinator as delete events. A chunk expands to one key
+per object group and kv rank, so ``affected`` can exceed ``requested``. A
+sub-chunk sequence returns ``status`` ``"noop"``.
 
 **HTTP status codes:**
 
@@ -1651,7 +1664,7 @@ so ``affected`` can exceed ``requested``. A sub-chunk sequence returns
   tokens form, carries more than 10,000 keys, or supplies ``optional_tags``
   with ``keys`` or with an invalid tag name.
 - ``502``: the target server was unreachable or rejected a batch. Earlier
-  batches stay deleted, and ``detail`` says how many keys were removed.
+  batches stay accepted, and ``detail`` says how many keys they carried.
 - ``503``: a forced delete removed the keys, but dropping their pins could not
   be written to the metadata file; the pins are kept.
 

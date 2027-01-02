@@ -38,11 +38,11 @@ from lmcache.v1.common.engine_dtype import (
     kv_dtype_tag_code,
 )
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, pack_token_ids
+from lmcache.v1.transport.futures import MessagingFuture
 
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.client.worker_transfer import TransferContext
-    from lmcache.v1.transport.futures import MessagingFuture
 
 logger = logging.getLogger(__name__)
 
@@ -355,6 +355,20 @@ class UnifiedLMCacheMPConnector:
             self._engine_group_info_specs,
             self._kernel_group_to_engine_group,
         ) = self._build_engine_group_info_specs()
+        # A pipeline stage can have no recurrent layers. Agree on the lookup
+        # status tensor shape across the mesh when sharing the leader ID.
+        lookup_config = torch.tensor(
+            [
+                self.instance_id if self.is_lookup_leader else 0,
+                int(any(group.recurrent_state for group in self._kv_groups)),
+            ],
+            dtype=torch.int64,
+            device="cpu",
+        )
+        self._parallel_all_reduce(lookup_config, dist.ReduceOp.MAX)
+        leader_id, has_recurrent_groups = lookup_config.tolist()
+        self._engine_id = f"sglang-{leader_id}"
+        self._report_full_prefetch_hits = bool(has_recurrent_groups)
         self._req_client = RequestClientFactory.create(self.server_url)
         self._transfer_ctx: Optional["TransferContext"] = None
         self._transfer_ctx_lock = threading.Lock()
@@ -365,8 +379,10 @@ class UnifiedLMCacheMPConnector:
         self._health_event.set()
         self._lookups: dict[str, LMCacheLookupOperation] = {}
         self._active_sessions: set[str] = set()
+        self._pending_end_sessions: set[str] = set()
         self._store_submitted_tokens: dict[str, int] = {}
         self._control_futures: list[Any] = []
+        self._unlock_futures: dict[str, list[MessagingFuture[None]]] = {}
         self._heartbeat: Optional[HeartbeatThread] = None
         self._heartbeat_lock = threading.Lock()
         self._needs_store_progress_reset = False
@@ -661,6 +677,7 @@ class UnifiedLMCacheMPConnector:
                 engine_group_infos=engine_group_infos,
                 engine_type=EngineType.SGLANG,
                 lmcache_chunk_tokens=self.chunk_size,
+                engine_id=self._engine_id,
             )
         except Exception:
             try:
@@ -868,7 +885,7 @@ class UnifiedLMCacheMPConnector:
                     },
                 )
                 operation.submission_future = self._req_client.lookup(
-                    key, self.kv_world_size
+                    key, self.kv_world_size, self._engine_id
                 )
             except Exception:
                 logger.exception("LMCache lookup submission failed for %s", request_id)
@@ -882,10 +899,14 @@ class UnifiedLMCacheMPConnector:
         return operation
 
     def poll_lookup(self, operation: LMCacheLookupOperation) -> Optional[int]:
-        """Return total hit tokens, or ``None`` while lookup+prefetch runs."""
+        """Return total hit tokens, or ``None`` while lookup+prefetch runs.
+
+        With recurrent state on any stage, also record advisory FULL coverage
+        on the completed operation on every rank.
+        """
         if operation.total_hit_tokens is not None:
             return operation.total_hit_tokens
-        result = -1
+        result = full_result = -1
         # LOOKUP is leader-owned, so its status reduction also carries health.
         if self.is_lookup_leader and not self.is_healthy:
             result = 0
@@ -904,27 +925,36 @@ class UnifiedLMCacheMPConnector:
                 elif not operation.completion_future.query():
                     result = -1
                 else:
-                    matched_tokens = operation.completion_future.result(timeout=0)
-                    # QUERY_PREFETCH_STATUS returns None while the server-side
-                    # prefetch is still running. Retire this short-lived query
-                    # future so a later scheduler pass submits another poll;
-                    # unlike WAIT_PREFETCH_STATUS, no server worker remains
-                    # blocked for the lifetime of the prefetch operation.
+                    status = operation.completion_future.result(timeout=0)
+                    # A later scheduler pass polls again while the server
+                    # reports no restorable boundary.
                     operation.completion_future = None
-                    result = -1 if matched_tokens is None else int(matched_tokens)
+                    if status.restorable_hit_tokens is not None:
+                        result = status.restorable_hit_tokens
+                    if status.full_hit_tokens is not None:
+                        full_result = status.full_hit_tokens
             except Exception:
                 logger.exception(
                     "LMCache lookup completion failed for %s", operation.request_id
                 )
                 result = 0
 
-        result = self._sync_leader_int(result)
+        if self._report_full_prefetch_hits:
+            hit_counts = torch.tensor(
+                [result, full_result], dtype=torch.int64, device="cpu"
+            )
+            self._parallel_all_reduce(hit_counts, dist.ReduceOp.MAX)
+            result, full_result = hit_counts.tolist()
+        else:
+            result = self._sync_leader_int(result)
         if result < 0:
             return None
         aligned_end = (
             _token_count(operation.token_ids) // self.chunk_size * self.chunk_size
         )
         operation.total_hit_tokens = min(max(result, 0), aligned_end)
+        if self._report_full_prefetch_hits:
+            operation.full_hit_tokens = min(max(result, full_result), aligned_end)
         operation.locks_held = operation.total_hit_tokens > 0
         previous_store_end = self._store_submitted_tokens.get(operation.request_id, 0)
         if operation.total_hit_tokens > previous_store_end:
@@ -1385,8 +1415,11 @@ class UnifiedLMCacheMPConnector:
         # STORE also creates a server-side Session via resolve_obj_keys().
         # Track it only after an RPC was actually submitted. MAX is required:
         # one successful TP/PP worker is enough for the shared Session to exist.
-        if self._sync_leader_int(int(submitted)) > 0:
-            self._active_sessions.add(request_id)
+        # Skip the extra collective when every rank already tracks the session
+        # in lockstep from an earlier lookup or store.
+        if request_id not in self._active_sessions:
+            if self._sync_leader_int(int(submitted)) > 0:
+                self._active_sessions.add(request_id)
         if event is not None:
             future.retain_reference(event)
         self._store_submitted_tokens[request_id] = aligned_end
@@ -1450,32 +1483,105 @@ class UnifiedLMCacheMPConnector:
         if start >= end:
             return
 
-        if self.is_lookup_leader:
-            key = self._create_key(operation, start=start, end=end, worker_id=None)
-            self._track_control_future(
-                self._req_client.free_lookup_locks(key, self.kv_world_size)
+        # The server releases an unfull chunk at any unaligned end, and this
+        # lookup's chunk-aligned hit locked none: send whole chunks only. The
+        # chunk holding ``end`` stays locked for the retrieve.
+        release_end = end // self.chunk_size * self.chunk_size
+        if self.is_lookup_leader and start < release_end:
+            key = self._create_key(
+                operation, start=start, end=release_end, worker_id=None
             )
+            future = self._req_client.free_lookup_locks(key, self.kv_world_size)
+            self._unlock_futures.setdefault(request_id, []).append(future)
         operation.lock_start = end
         if end == operation.total_hit_tokens:
             operation.locks_held = False
             self._lookups.pop(request_id, None)
+
+    def _end_after_unlocks(self, request_id: str) -> MessagingFuture[None]:
+        """Keep the session alive until its independent unlock RPCs succeed."""
+        remaining: int
+
+        def submit_end() -> MessagingFuture[None]:
+            # All unlocks have completed. Never discard the server's lock
+            # ownership metadata if any release failed.
+            for unlock in unlocks:
+                try:
+                    unlock.result(timeout=0)
+                except Exception:
+                    logger.exception("LMCache unlock failed for %s", request_id)
+                    return unlock
+            return self._req_client.end_session(request_id)
+
+        def finish(done: MessagingFuture[None]) -> None:
+            try:
+                done.result(timeout=0)
+            except Exception as exc:
+                closed.set_exception(exc)
+            else:
+                closed.set_result(None)
+
+        def on_unlock(_: MessagingFuture[None]) -> None:
+            nonlocal remaining
+            with lock:
+                remaining -= 1
+                if remaining:
+                    return
+            try:
+                submit_end().add_done_callback(finish)
+            except Exception as exc:
+                logger.exception("Cannot close LMCache session %s", request_id)
+                closed.set_exception(exc)
+
+        unlocks = self._unlock_futures.pop(request_id, [])
+        if not unlocks:
+            return self._req_client.end_session(request_id)
+
+        # Only the scheduler touches the per-request map. Callbacks can run
+        # inline or on a transport thread, and RPCs may finish out of order.
+        pending = [f for f in unlocks if not f.query()]
+        if not pending:
+            return submit_end()
+
+        closed = MessagingFuture[None]()
+        remaining = len(pending)
+        lock = threading.Lock()
+        for future in pending:
+            future.add_done_callback(on_unlock)
+        return closed
 
     def end_session(self, request_id: str) -> None:
         # A local lookup object can represent an aligned-empty lookup for
         # which no LOOKUP RPC was sent. Only _active_sessions proves that a
         # LOOKUP or STORE reached the server and requires END_SESSION.
         was_active = request_id in self._active_sessions
-        self._lookups.pop(request_id, None)
-        if was_active and self.is_lookup_leader:
-            self._track_control_future(self._req_client.end_session(request_id))
+        # Discard before the leader-only RPC so a leader submission failure
+        # cannot break _active_sessions rank-lockstep symmetry.
         self._active_sessions.discard(request_id)
+        self._lookups.pop(request_id, None)
+        if self.is_lookup_leader and (
+            was_active or request_id in self._pending_end_sessions
+        ):
+            try:
+                future = self._end_after_unlocks(request_id)
+            except BaseException:
+                self._pending_end_sessions.add(request_id)
+                raise
+            self._pending_end_sessions.discard(request_id)
+            self._track_control_future(future)
 
     def finish_request(self, request_id: str) -> None:
         self.end_session(request_id)
         self._store_submitted_tokens.pop(request_id, None)
 
     def end_all_sessions(self) -> None:
-        for request_id in list(self._active_sessions):
+        request_ids = list(self._active_sessions | self._pending_end_sessions)
+        if not request_ids:
+            return
+        self._active_sessions.clear()
+        if self.is_lookup_leader:
+            self._pending_end_sessions.update(request_ids)
+        for request_id in request_ids:
             self.end_session(request_id)
 
     def clear(self) -> bool:

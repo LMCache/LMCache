@@ -108,7 +108,7 @@ def test_declined_lookup_reports_miss_without_prefetch() -> None:
     module.lookup(_key({"lmcache.hint.engine_computed_tokens": 300}), tp_size=1)
 
     ctx.storage_manager.submit_prefetch_task.assert_not_called()
-    assert module.query_prefetch_status("req-1") == 0
+    assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
     metadata = _end_metadata(ctx)
     assert metadata["early_exit_reason"] == "load_policy_recompute"
     # Declined tokens still count as requested, so hit rate shows them unserved.
@@ -125,7 +125,7 @@ def test_declined_lookup_keeps_engine_covered_prefix_out_of_requested() -> None:
 
     module.lookup(_key(None, start_chunks=1), tp_size=1)
 
-    assert module.query_prefetch_status("req-1") == 0
+    assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
     metadata = _end_metadata(ctx)
     assert metadata["early_exit_reason"] == "load_policy_recompute"
     assert metadata["requested_tokens"] == (len(CHUNK_HASHES) - 1) * CHUNK_SIZE
@@ -146,7 +146,7 @@ def test_declined_lookup_reports_request_level_fields_from_hint() -> None:
         tp_size=1,
     )
 
-    assert module.query_prefetch_status("req-1") == 0
+    assert module.query_prefetch_status("req-1").restorable_hit_tokens == 0
     metadata = _end_metadata(ctx)
     assert metadata["prompt_tokens"] == len(CHUNK_HASHES) * CHUNK_SIZE
     assert metadata["engine_hit_tokens"] == engine_hit

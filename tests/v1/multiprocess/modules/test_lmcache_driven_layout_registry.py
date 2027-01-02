@@ -40,6 +40,13 @@ class _FakeGPUContext:
     num_layers: int = 2
     kv_layer_groups_manager: _FakeKVLayerGroupsManager = _FakeKVLayerGroupsManager()
 
+    def report_status(self) -> dict[str, Any]:
+        """Return an empty layout for the registration metadata check."""
+        return {}
+
+    def close_dma_contexts(self) -> None:
+        """No DMA contexts to close."""
+
     def close(self) -> None:
         """No-op teardown (real GPUCacheContext.close deregisters its GDS buffer)."""
 
@@ -183,6 +190,7 @@ def test_lmcache_registration_uses_effective_chunk_size_until_last_instance(
     )
     entry = module.get_and_touch_context_entry(1)
     assert entry is not None and entry.chunk_size == 512
+    assert module.report_status()["cache_context_meta"]["1"]["chunk_size"] == 512
     assert ctx.layout_desc_registry.get_chunk_size("shared-model", 1) == 512
     assert ctx.layout_desc_registry.find("shared-model", 1) is layout_desc
 

@@ -7,7 +7,11 @@ from __future__ import annotations
 # Standard
 from typing import Callable, Optional, Protocol, TypedDict, runtime_checkable
 
+# First Party
+from lmcache.v1.common.frozen_interface import deprecated_interface
 
+
+@deprecated_interface()
 class L2ReconfigureError(RuntimeError):
     """HTTP-mappable runtime L2 reconfiguration error."""
 

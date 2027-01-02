@@ -153,6 +153,24 @@ def test_aborted_write_is_never_readable(l1: L1ManagerInterface) -> None:
     assert l1.reserve_write([key(2)], [False], LAYOUT)[key(2)][0] is L1Error.SUCCESS
 
 
+@pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned"])
+def test_aborted_write_returns_its_memory_to_the_allocator(
+    l1: L1ManagerInterface, pinned: bool
+) -> None:
+    """A discard frees the staged object in every case; a pin does not hold it."""
+    used_before, _ = l1.get_memory_usage()
+    error, obj = l1.reserve_write([key(20)], [False], LAYOUT)[key(20)]
+    assert error is L1Error.SUCCESS and obj is not None
+    assert l1.get_memory_usage()[0] > used_before
+    if pinned:
+        obj.pin()
+
+    assert l1.finish_write_and_delete([key(20)]) == {key(20): L1Error.SUCCESS}
+
+    assert l1.get_staging_memory_usage() == 0
+    assert l1.get_memory_usage()[0] == used_before
+
+
 def test_finish_write_and_reserve_read_hands_back_a_locked_object(
     l1: L1ManagerInterface,
 ) -> None:

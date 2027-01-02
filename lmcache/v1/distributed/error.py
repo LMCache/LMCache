@@ -7,7 +7,11 @@ Definition of errors for class APIs.
 # Standard
 import enum
 
+# First Party
+from lmcache.v1.common.frozen_interface import deprecated_interface, frozen_interface
 
+
+@deprecated_interface()
 class L1ReconfigureError(RuntimeError):
     """HTTP-mappable runtime L1 reconfiguration error."""
 
@@ -23,6 +27,7 @@ class L1ReconfigureError(RuntimeError):
         self.payload: dict[str, object] = {"error": message}
 
 
+@frozen_interface
 class L1Error(enum.Enum):
     """Errors for L1Manager class APIs."""
 

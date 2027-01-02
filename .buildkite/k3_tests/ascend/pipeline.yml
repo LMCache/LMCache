@@ -1,0 +1,65 @@
+# Ascend 910B lane: NPU pytest, then a two-NPU vLLM end-to-end
+# (baseline server and LMCache server).
+#
+# The test steps run run-unit-tests.sh and run-e2e.sh from LMCache dev.
+# Same constraint as buildkite-pipeline.yml: the clone stays inline because
+# the pull request checkout cannot be the source of the host shell.
+# $$ is Buildkite's escape so the agent shell receives $.
+# Plugin checkout and proxy come from the agent environment,
+# not from this file.
+
+env:
+  LMCACHE_TRACK_USAGE: "false"
+
+steps:
+  - label: "Ascend NPU Unit Tests (910B)"
+    key: "ascend_npu_unit_tests"
+    timeout_in_minutes: 30
+    concurrency: 1
+    concurrency_group: "lmcache/ascend-910b"
+    command: |
+      set -euo pipefail
+      work="$$(mktemp -d)"
+      trap 'rm -rf "$$work"' EXIT
+      git clone --quiet --depth 1 --branch dev https://github.com/LMCache/LMCache.git "$$work/src"
+      # Before these scripts land on dev, copy the operator-staged directory on the agent.
+      if [[ ! -f "$$work/src/.buildkite/k3_tests/ascend/run-unit-tests.sh" ]]; then
+        mkdir -p "$$work/src/.buildkite/k3_tests/ascend"
+        cp -a /opt/lmcache-ascend-ci/. "$$work/src/.buildkite/k3_tests/ascend/"
+      fi
+      bash "$$work/src/.buildkite/k3_tests/ascend/run-unit-tests.sh"
+
+    agents:
+      queue: "Ascend910B"
+
+    artifact_paths:
+      - "ascend-ci-artifacts/junit/ascend-junit.xml"
+      - "ascend-ci-artifacts/host-npu-smi.txt"
+      - "ascend-ci-artifacts/failure.log"
+
+  - label: "vLLM + LMCache E2E (Ascend)"
+    key: "ascend_vllm_e2e"
+    depends_on: "ascend_npu_unit_tests"
+    timeout_in_minutes: 30
+    concurrency: 1
+    concurrency_group: "lmcache/ascend-910b"
+    command: |
+      set -euo pipefail
+      work="$$(mktemp -d)"
+      trap 'rm -rf "$$work"' EXIT
+      git clone --quiet --depth 1 --branch dev https://github.com/LMCache/LMCache.git "$$work/src"
+      # Before these scripts land on dev, copy the operator-staged directory on the agent.
+      if [[ ! -f "$$work/src/.buildkite/k3_tests/ascend/run-e2e.sh" ]]; then
+        mkdir -p "$$work/src/.buildkite/k3_tests/ascend"
+        cp -a /opt/lmcache-ascend-ci/. "$$work/src/.buildkite/k3_tests/ascend/"
+      fi
+      bash "$$work/src/.buildkite/k3_tests/ascend/run-e2e.sh"
+
+    agents:
+      queue: "Ascend910B"
+
+    artifact_paths:
+      - "ascend-ci-artifacts/junit/e2e-lmcache.log"
+      - "ascend-ci-artifacts/junit/e2e-vllm-baseline.log"
+      - "ascend-ci-artifacts/junit/e2e-vllm-lmcache.log"
+      - "ascend-ci-artifacts/failure.log"

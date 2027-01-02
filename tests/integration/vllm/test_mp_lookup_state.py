@@ -14,7 +14,7 @@ import pytest
 
 # First Party
 from lmcache.integration.vllm.mp_lookup_state import LookupState
-from lmcache.v1.common.custom_types import IPCCacheServerKey
+from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.transport.futures import MessagingFuture
 from lmcache.v1.transport.request_client import RequestClient
 
@@ -179,12 +179,12 @@ def test_none_before_any_check_is_deferred_to_the_next_check() -> None:
     state, (client,) = make_state()
     state.submit()
     client.lookups[0].set_result(None)
-    client.queries[0].set_result(None)
+    client.queries[0].set_result(PrefetchStatus())
     assert len(client.queries) == 1
 
     assert state.on_scheduler_check() == []
     assert len(client.queries) == 2
-    client.queries[1].set_result(3 * TOKENS_PER_CHUNK)
+    client.queries[1].set_result(PrefetchStatus(3 * TOKENS_PER_CHUNK))
     assert state.get_result() == 3 * TOKENS_PER_CHUNK
 
 
@@ -194,9 +194,9 @@ def test_none_after_a_check_is_requeried_from_the_callback() -> None:
     client.lookups[0].set_result(None)
     state.on_scheduler_check()
 
-    client.queries[0].set_result(None)
+    client.queries[0].set_result(PrefetchStatus())
     assert len(client.queries) == 2
-    client.queries[1].set_result(None)
+    client.queries[1].set_result(PrefetchStatus())
     assert len(client.queries) == 2, "re-sent twice without a check in between"
 
 
@@ -208,7 +208,7 @@ def test_at_most_one_new_status_query_per_check() -> None:
     for _ in range(checks):
         state.on_scheduler_check()
         while (future := client.pending_query()) is not None:
-            future.set_result(None)
+            future.set_result(PrefetchStatus())
     assert len(client.queries) <= checks + 1
     assert state.get_result() is None
     assert not client.violations
@@ -219,9 +219,9 @@ def test_unequal_hits_take_the_minimum_and_free_the_excess_tail_once() -> None:
     state.submit()
     for client in (high, low):
         client.lookups[0].set_result(None)
-    high.queries[0].set_result(4 * TOKENS_PER_CHUNK)
+    high.queries[0].set_result(PrefetchStatus(4 * TOKENS_PER_CHUNK))
     assert state.get_result() is None
-    low.queries[0].set_result(2 * TOKENS_PER_CHUNK)
+    low.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
 
     assert state.get_result() == 2 * TOKENS_PER_CHUNK
     for _ in range(3):
@@ -240,8 +240,8 @@ def test_reply_handled_at_check_is_not_handled_again_by_its_callback() -> None:
     state.submit()
     for client in (high, low):
         client.lookups[0].set_result(None)
-    high.queries[0].set_result(4 * TOKENS_PER_CHUNK)
-    low.queries[0].set_result(2 * TOKENS_PER_CHUNK)
+    high.queries[0].set_result(PrefetchStatus(4 * TOKENS_PER_CHUNK))
+    low.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
 
     assert state.on_scheduler_check() == []
     assert state.get_result() == 2 * TOKENS_PER_CHUNK
@@ -254,7 +254,7 @@ def test_already_completed_futures_resolve_inside_submit() -> None:
     state, clients = make_state(2)
     for client in clients:
         client.next_lookups.append(ready(None))
-        client.next_queries.append(ready(3 * TOKENS_PER_CHUNK))
+        client.next_queries.append(ready(PrefetchStatus(3 * TOKENS_PER_CHUNK)))
     run_bounded(state.submit)
     assert state.get_result() == 3 * TOKENS_PER_CHUNK
 
@@ -266,7 +266,7 @@ def test_completed_reply_whose_callback_never_ran_is_not_timed_out(
     client.next_queries.append(SilentFuture())
     state.submit()
     client.lookups[0].set_result(None)
-    client.queries[0].set_result(2 * TOKENS_PER_CHUNK)
+    client.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
     clock[0] += 10
 
     assert state.on_scheduler_check() == []
@@ -278,7 +278,7 @@ def test_failed_lookup_still_queries_status() -> None:
     state.submit()
     client.lookups[0].set_exception(RuntimeError("send failed"))
     assert len(client.queries) == 1
-    client.queries[0].set_result(0)
+    client.queries[0].set_result(PrefetchStatus(0))
     assert state.get_result() == 0
 
 
@@ -306,7 +306,7 @@ def test_waiting_for_a_check_does_not_count_against_the_deadline(
     state, (client,) = make_state(timeout=5)
     state.submit()
     client.lookups[0].set_result(None)
-    client.queries[0].set_result(None)
+    client.queries[0].set_result(PrefetchStatus())
 
     clock[0] += 60
     assert state.on_scheduler_check() == []
@@ -334,7 +334,7 @@ def test_timeout_is_reported_once_and_final(clock: list[float], acked: bool) -> 
     sent = len(client.queries)
     client.lookups[0].set_result(None)
     if acked:
-        client.queries[0].set_result(4 * TOKENS_PER_CHUNK)
+        client.queries[0].set_result(PrefetchStatus(4 * TOKENS_PER_CHUNK))
     assert len(client.queries) == sent
     assert state.get_result() == 0
     assert state.drain() is None
@@ -360,11 +360,11 @@ def test_blocking_check_waits_for_the_status_reply() -> None:
     try:
         assert status.waiting.wait(1)
         assert thread.is_alive()
-        status.set_result(2 * TOKENS_PER_CHUNK)
+        status.set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
         thread.join(1)
         assert not thread.is_alive()
     finally:
-        status.set_result(2 * TOKENS_PER_CHUNK)
+        status.set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
         thread.join(6)
     assert results == [[]]
     timeout = status.waits[0]
@@ -389,10 +389,10 @@ def test_blocking_check_does_not_wait_on_a_requery_it_triggered() -> None:
     thread.start()
     try:
         assert first.waiting.wait(1)
-        first.set_result(None)
+        first.set_result(PrefetchStatus())
         assert done.wait(1), "check waited on the query its reply re-sent"
     finally:
-        first.set_result(None)
+        first.set_result(PrefetchStatus())
         thread.join(6)
     assert len(client.queries) == 2 and not client.queries[1].query()
     assert state.get_result() is None
@@ -412,7 +412,7 @@ def test_close_keeps_a_resolved_result() -> None:
     state, (client,) = make_state()
     state.submit()
     client.lookups[0].set_result(None)
-    client.queries[0].set_result(2 * TOKENS_PER_CHUNK)
+    client.queries[0].set_result(PrefetchStatus(2 * TOKENS_PER_CHUNK))
     state.close()
     assert state.get_result() == 2 * TOKENS_PER_CHUNK
 
@@ -434,11 +434,11 @@ def test_drain_waits_for_rpcs_in_flight_without_sending_more() -> None:
         assert not done.wait(0.05)
         unacked.lookups[0].set_result(None)
         assert not done.wait(0.05)
-        acked.queries[0].set_result(None)
+        acked.queries[0].set_result(PrefetchStatus())
         assert done.wait(1)
     finally:
         unacked.lookups[0].set_result(None)
-        acked.queries[0].set_result(None)
+        acked.queries[0].set_result(PrefetchStatus())
         thread.join(6)
     assert len(acked.queries) == 1 and not unacked.queries
 
@@ -465,7 +465,9 @@ def test_concurrent_replies_keep_one_query_in_flight_per_server() -> None:
             if not client.lookups[0].query():
                 client.lookups[0].set_result(None)
             elif (future := client.pending_query()) is not None:
-                future.set_result(final[index] if rng.random() < 0.05 else None)
+                future.set_result(
+                    PrefetchStatus(final[index] if rng.random() < 0.05 else None)
+                )
             time.sleep(0)
 
     state.submit()
@@ -482,3 +484,17 @@ def test_concurrent_replies_keep_one_query_in_flight_per_server() -> None:
     assert state.get_result() == 3 * TOKENS_PER_CHUNK
     assert [len(client.frees) for client in clients] == [1, 0, 1, 0]
     assert not any(client.violations for client in clients)
+
+
+def test_full_hit_is_the_chunks_every_server_holds() -> None:
+    state, (first, second) = make_state(2)
+    state.submit()
+    for client in (first, second):
+        client.lookups[0].set_result(None)
+    # No FULL coverage reported: the hit counts. It ends on an unfull chunk.
+    first.queries[0].set_result(PrefetchStatus(3 * TOKENS_PER_CHUNK + 5))
+    assert state.get_full_hit_tokens() == 0
+    second.queries[0].set_result(PrefetchStatus(0, 4 * TOKENS_PER_CHUNK))
+
+    assert state.get_result() == 0
+    assert state.get_full_hit_tokens() == 3 * TOKENS_PER_CHUNK
