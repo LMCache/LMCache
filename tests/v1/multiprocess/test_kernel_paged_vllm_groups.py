@@ -158,7 +158,7 @@ def _round_trip(
         adapter.submit_store_request(
             "kp",
             LoadStoreOp(token_bytes, store_ids, start=0, end=NUM_TOKENS),
-            None,
+            adapter.create_recorded_event(),
         )
         assert adapter.store_futures["kp"].result(timeout=5)
         first_chunk = IPCCacheServerKey.from_token_ids(
@@ -185,7 +185,7 @@ def _round_trip(
         adapter.submit_retrieve_request(
             "kp",
             LoadStoreOp(token_bytes, retrieve_ids, start=0, end=NUM_TOKENS),
-            None,
+            adapter.create_recorded_event(),
         )
         retrieve_future, _ = adapter.retrieve_futures["kp"]
         assert retrieve_future.result(timeout=5)
