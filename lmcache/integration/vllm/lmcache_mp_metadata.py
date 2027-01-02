@@ -405,36 +405,6 @@ class LMCacheMPRequestMetadata:
         # always be a multiple of `lmcache_tokens_per_chunk`
         # TODO: This should be checked every time we update the num_stored_tokens
         #
-        # Why the hit-based count uses max(num_vllm_hit_tokens, num_lmcache_hit_tokens):
-        #
-        # Both values represent a prefix of tokens whose KV data is already
-        # available (either from vLLM APC or from LMCache), so they must NOT
-        # be summed (that would double-count the overlapping prefix).
-        #
-        # * num_lmcache_hit_tokens: LMCache-hit tokens are already counted in
-        #   num_stored_tokens (set during lookup), so they must be included
-        #   here to keep the upper bound consistent.  They are NOT re-stored.
-        # * num_vllm_hit_tokens: LMCache stores in units of chunks, so
-        #   num_lmcache_hit_tokens is rounded DOWN to the nearest chunk
-        #   boundary.  When vLLM APC hits more tokens than that rounded value
-        #   (e.g. APC=704 tokens, LMCache=512 tokens after chunk alignment),
-        #   using only num_lmcache_hit_tokens would set the upper bound too
-        #   low and silently skip the APC-hit tokens that fall between the
-        #   two values, causing under-storing.  Taking the max ensures we
-        #   always use the tighter (larger) of the two hit counts.
-        #
-        # The bound is vLLM's computed position after this step. Partial
-        # hybrid hits (e.g. DCP) start past the floored vLLM hit, so it can be
-        # larger than the hit-based count. It is smaller when vLLM did not use
-        # the LMCache hit: a request that skips external KV reads (e.g. with
-        # prompt_logprobs) ignores it, and a failed asynchronous load resumes
-        # at the first failed block. The allocated blocks do not catch that,
-        # because the step's last block is often only partly computed. The
-        # hit-based count is used only when no engine position was reported.
-        computed_tokens = tracker.num_engine_computed_tokens or (
-            tracker.num_scheduled_tokens
-            + max(tracker.num_vllm_hit_tokens, tracker.num_lmcache_hit_tokens)
-        )
         # Each group covers ``len(block_ids) * tokens_per_block`` tokens; the
         # storable prefix is bounded by the least-covered group (e.g.
         # gemma-4 sliding: one 32-token ID covers 2x the tokens of a
@@ -450,10 +420,12 @@ class LMCacheMPRequestMetadata:
             ),
             default=0,
         )
+        # Use vLLM's computed position, not the lookup hits: vLLM can skip an
+        # LMCache hit, or resume before its end after a failed load.
         min_available_tokens = min(
             len(tracker.all_token_ids) - num_hash_lookahead_tokens,
             allocated_tokens,
-            computed_tokens,
+            tracker.num_engine_computed_tokens,
         )
         if not save_decode_cache:
             min_available_tokens = min(min_available_tokens, tracker.num_prompt_tokens)

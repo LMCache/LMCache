@@ -407,11 +407,11 @@ def test_recurrent_lookup_reserves_final_prompt_token() -> None:
 
 
 def _prepare_storable_tracker(request: _FakeRequest) -> LMCacheMPRequestTracker:
-    """Give the tracker enough scheduled tokens and blocks to emit one
+    """Give the tracker enough computed tokens and blocks to emit one
     store op covering the whole 8-token prompt (chunk size 4)."""
     tracker = LMCacheMPRequestTracker(request)
     tracker.allocated_block_ids = {0: [0, 1]}
-    tracker.num_scheduled_tokens = 8
+    tracker.update_num_engine_computed_tokens(0, 8)
     return tracker
 
 
@@ -489,7 +489,7 @@ def test_store_metadata_decode_chunk_boundary(
     for token_id in range(output_length):
         request.append_decode_token(1000 + token_id)
     total_tokens = prompt_length + output_length
-    tracker.num_scheduled_tokens = total_tokens - tracker.num_lmcache_hit_tokens
+    tracker.update_num_engine_computed_tokens(total_tokens - 1, 1)
     tracker.allocated_block_ids = {0: list(range((total_tokens + 15) // 16))}
     metadata = LMCacheMPRequestMetadata.GetStoreMetadata(
         tracker, 256, [16], save_decode_cache=save_decode_cache
@@ -533,7 +533,7 @@ def test_recreated_tracker_keeps_original_prompt_boundary() -> None:
         request.append_decode_token(1000 + token_id)
     tracker = LMCacheMPRequestTracker(request)
     tracker.allocated_block_ids = {0: list(range(34))}
-    tracker.num_scheduled_tokens = 540
+    tracker.update_num_engine_computed_tokens(0, 540)
 
     metadata = LMCacheMPRequestMetadata.GetStoreMetadata(tracker, 256, [16])
 
@@ -554,7 +554,7 @@ def test_decode_cache_opt_in_preserves_per_request_store_limit() -> None:
         request.append_decode_token(1000 + token_id)
     tracker = LMCacheMPRequestTracker(request)
     tracker.allocated_block_ids = {0: list(range(34))}
-    tracker.num_scheduled_tokens = 540
+    tracker.update_num_engine_computed_tokens(0, 540)
 
     metadata = LMCacheMPRequestMetadata.GetStoreMetadata(
         tracker, 256, [16], save_decode_cache=True
@@ -569,7 +569,7 @@ def test_store_metadata_ignores_scratch_groups():
     not cap the storable prefix at its eight slots."""
     tracker = LMCacheMPRequestTracker(_FakeRequest(list(range(3200))))
     tracker.allocated_block_ids = {0: [0, 1], 1: [9], 2: [2, 3], 3: [4, 5]}
-    tracker.num_scheduled_tokens = 3200
+    tracker.update_num_engine_computed_tokens(0, 3200)
 
     metadata = LMCacheMPRequestMetadata.GetStoreMetadata(
         tracker,

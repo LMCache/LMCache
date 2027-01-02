@@ -304,7 +304,7 @@ def test_chunk_aligned_prompt_has_no_exact_tail():
 
 def test_full_chunk_stores_stay_aligned():
     tracker = _tracker()
-    tracker.increase_num_scheduled_tokens(PROMPT)
+    tracker.update_num_engine_computed_tokens(0, PROMPT)
 
     meta = LMCacheMPRequestMetadata.GetStoreMetadata(
         tracker, CHUNK, GROUP_TOKENS_PER_BLOCK
