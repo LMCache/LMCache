@@ -53,6 +53,8 @@ class SpanRegistry:
     def __init__(self) -> None:
         # (session_id, span_name, transfer_key) -> (span, otel_context)
         self._active: dict[tuple[str, str, str], tuple[Any, Any]] = {}
+        # session_id -> set of (span_name, transfer_key) for O(session_spans) cleanup
+        self._by_session: dict[str, set[tuple[str, str]]] = {}
 
     def open(
         self,
@@ -76,6 +78,11 @@ class SpanRegistry:
                 and legacy spans.
         """
         self._active[(session_id, span_name, transfer_key)] = (span, ctx)
+        session_spans = self._by_session.get(session_id)
+        if session_spans is None:
+            self._by_session[session_id] = {(span_name, transfer_key)}
+        else:
+            session_spans.add((span_name, transfer_key))
 
     def get(
         self, session_id: str, span_name: str, *, transfer_key: str = ""
@@ -127,7 +134,7 @@ class SpanRegistry:
         Returns:
             ``(span, otel_context)`` if the span was registered, else ``None``.
         """
-        return self._active.pop((session_id, span_name, transfer_key), None)
+        return self._remove_entry((session_id, span_name, transfer_key))
 
     def all_session_ids(self) -> set[str]:
         """Return the set of session IDs that have at least one open span.
@@ -135,7 +142,7 @@ class SpanRegistry:
         Returns:
             Set of session ID strings currently tracked in the registry.
         """
-        return {k[0] for k in self._active}
+        return set(self._by_session)
 
     def clear_session(self, session_id: str) -> None:
         """End all open spans for *session_id* and remove them.
@@ -146,17 +153,35 @@ class SpanRegistry:
         Args:
             session_id: The request session identifier to clean up.
         """
-        keys = [k for k in self._active if k[0] == session_id]
-        for k in keys:
-            span, _ = self._active.pop(k)
+        session_spans = self._by_session.pop(session_id, None)
+        if not session_spans:
+            return
+        for span_name, transfer_key in session_spans:
+            entry = self._active.pop((session_id, span_name, transfer_key), None)
+            if entry is None:
+                continue
+            span, _ = entry
             try:
                 span.end()
             except Exception:
                 logger.debug(
                     "SpanRegistry: error ending leaked span for session %s key %s",
                     session_id,
-                    k[1],
+                    span_name,
                 )
+
+    def _remove_entry(self, key: tuple[str, str, str]) -> tuple[Any, Any] | None:
+        """Remove one active span entry and prune its per-session index."""
+        entry = self._active.pop(key, None)
+        if entry is None:
+            return None
+        session_id, span_name, transfer_key = key
+        session_spans = self._by_session.get(session_id)
+        if session_spans is not None:
+            session_spans.discard((span_name, transfer_key))
+            if not session_spans:
+                del self._by_session[session_id]
+        return entry
 
 
 _registry: SpanRegistry | None = None

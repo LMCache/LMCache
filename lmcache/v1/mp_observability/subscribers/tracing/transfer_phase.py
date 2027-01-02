@@ -18,7 +18,8 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any
+import heapq
 import time
 
 # First Party
@@ -55,6 +56,7 @@ _SPAN_NAME_BY_PHASE: dict[int, str] = {
     int(TransferPhase.KERNEL): "transfer.kernel_interval",
     int(TransferPhase.STAGING): "transfer.staging",
 }
+_STAGING_PHASE = int(TransferPhase.STAGING)
 
 
 @dataclass
@@ -101,6 +103,9 @@ class TransferPhaseTracingSubscriber(EventSubscriber):
         # transfer_key -> running totals; the pop is process-global, so one
         # samples batch can span transfers.
         self._transfers: dict[str, _TransferTotals] = {}
+        # Min-heap of (captured_at, transfer_key, transfer) for O(1) amortized
+        # TTL eviction instead of scanning all live transfers on every event.
+        self._expiry_heap: list[tuple[float, str, _TransferTotals]] = []
 
     def get_subscriptions(self) -> dict[EventType, EventCallback]:
         return {
@@ -115,6 +120,7 @@ class TransferPhaseTracingSubscriber(EventSubscriber):
         for transfer in self._transfers.values():
             self._emit(transfer)
         self._transfers.clear()
+        self._expiry_heap.clear()
 
     # -- Transfer lifecycle ---------------------------------------------------
 
@@ -127,17 +133,18 @@ class TransferPhaseTracingSubscriber(EventSubscriber):
         if not transfer_key:
             return
         parent = _PARENT_BY_EVENT[event.event_type]
-        ctx = self._registry.get_context(
-            event.session_id, parent, transfer_key=str(transfer_key)
-        )
+        key = str(transfer_key)
+        ctx = self._registry.get_context(event.session_id, parent, transfer_key=key)
         if ctx is None:
             return
-        self._transfers[str(transfer_key)] = _TransferTotals(
+        transfer = _TransferTotals(
             session_id=event.session_id,
             parent=parent,
             parent_ctx=ctx,
             captured_at=time.monotonic(),
         )
+        self._transfers[key] = transfer
+        heapq.heappush(self._expiry_heap, (transfer.captured_at, key, transfer))
 
     def _on_transfer_end(self, event: Event) -> None:
         """Mark this transfer complete (END is stream-published: all of its
@@ -155,79 +162,144 @@ class TransferPhaseTracingSubscriber(EventSubscriber):
         if not _HAS_OTEL:
             return
         self._expire_transfers()
-        touched: set[str] = set()
+        transfers = self._transfers
+        first_touched: str | None = None
+        extra_touched: set[str] | None = None
+
+        # Consecutive samples in a batch usually belong to the same transfer;
+        # keep the last resolved transfer inline to skip repeated str() and
+        # dict lookups on the drain thread.
+        last_raw_sid: Any = None
+        last_key = ""
+        last_transfer: _TransferTotals | None = None
+        last_parent = ""
+
         for sample in event.metadata.get("samples", ()):
-            key = self._accumulate(sample)
-            if key is not None:
-                touched.add(key)
+            if len(sample) != 8:
+                continue
+            (
+                phase,
+                direction,
+                device_index,
+                elapsed_ms,
+                nbytes,
+                session_id,
+                t0,
+                t1,
+            ) = sample
+            if not isinstance(t0, (int, float)) or not isinstance(t1, (int, float)):
+                continue
+            if not isinstance(elapsed_ms, (int, float)) or not isinstance(nbytes, int):
+                continue
+            if t0 <= 0 or t1 < t0:
+                continue
+            try:
+                parent = _PARENT_BY_DIRECTION.get(direction)
+                known_phase = phase in _SPAN_NAME_BY_PHASE
+            except TypeError:  # unhashable field
+                continue
+            if parent is None or not known_phase:
+                continue
+
+            if last_transfer is not None and (
+                session_id is last_raw_sid or session_id == last_raw_sid
+            ):
+                if last_parent != parent:
+                    continue
+                key = last_key
+                resolved_transfer = last_transfer
+            else:
+                key = str(session_id)
+                cached_transfer = transfers.get(key)
+                # The key alone identifies the transfer; the direction still has to
+                # agree, or a mislabelled sample would hang a retrieve phase under a
+                # store span.
+                if cached_transfer is None or cached_transfer.parent != parent:
+                    continue
+                resolved_transfer = cached_transfer
+                last_raw_sid = session_id
+                last_key = key
+                last_transfer = cached_transfer
+                last_parent = parent
+
+            phase_id = int(phase)
+            totals = resolved_transfer.phases.get(phase_id)
+            if totals is None:
+                resolved_transfer.phases[phase_id] = _PhaseTotals(
+                    first_start_s=t0,
+                    last_end_s=t1,
+                    elapsed_s=elapsed_ms / 1e3,
+                    nbytes=nbytes,
+                    num_steps=1,
+                )
+            else:
+                if t0 < totals.first_start_s:
+                    totals.first_start_s = t0
+                if t1 > totals.last_end_s:
+                    totals.last_end_s = t1
+                totals.elapsed_s += elapsed_ms / 1e3
+                totals.nbytes += nbytes
+                totals.num_steps += 1
+            resolved_transfer.device_index = int(device_index)
+
+            if first_touched is None:
+                first_touched = key
+            elif key != first_touched:
+                if extra_touched is None:
+                    extra_touched = {first_touched, key}
+                else:
+                    extra_touched.add(key)
+
         # The batch an END published names its transfer: that pop ran after
         # the transfer's last section, so its samples are complete even if
         # they all arrived in earlier batches (or never existed).
-        touched.add(str(event.metadata.get("ended_transfer_key", "")))
-        for key in touched:
-            transfer = self._transfers.get(key)
-            if transfer is not None and transfer.ended:
-                self._emit(self._transfers.pop(key))
+        ended_key = str(event.metadata.get("ended_transfer_key", ""))
+        if extra_touched is not None:
+            extra_touched.add(ended_key)
+            for key in extra_touched:
+                ended_transfer = transfers.get(key)
+                if ended_transfer is not None and ended_transfer.ended:
+                    self._emit(transfers.pop(key))
+            return
 
-    def _accumulate(self, sample: Sequence[Any]) -> str | None:
-        """Fold one sample into its transfer's per-phase totals.
-
-        Returns:
-            The transfer key the sample landed on, or None if it was skipped.
-
-        Skips silently: samples without wall-clock bounds (anchor failed),
-        samples without a captured parent, malformed samples.
-        """
-        if len(sample) != 8:
-            return None
-        phase, direction, device_index, elapsed_ms, nbytes, session_id, t0, t1 = sample
-        if not isinstance(t0, (int, float)) or not isinstance(t1, (int, float)):
-            return None
-        if not isinstance(elapsed_ms, (int, float)) or not isinstance(nbytes, int):
-            return None
-        if t0 <= 0 or t1 < t0:
-            return None
-        try:
-            parent = _PARENT_BY_DIRECTION.get(direction)
-            known_phase = phase in _SPAN_NAME_BY_PHASE
-        except TypeError:  # unhashable field
-            return None
-        if parent is None or not known_phase:
-            return None
-        key = str(session_id)
-        transfer = self._transfers.get(key)
-        # The key alone identifies the transfer; the direction still has to
-        # agree, or a mislabelled sample would hang a retrieve phase under a
-        # store span.
-        if transfer is None or transfer.parent != parent:
-            return None
-        totals = transfer.phases.get(int(phase))
-        if totals is None:
-            totals = _PhaseTotals(first_start_s=t0, last_end_s=t1)
-            transfer.phases[int(phase)] = totals
-        totals.first_start_s = min(totals.first_start_s, t0)
-        totals.last_end_s = max(totals.last_end_s, t1)
-        totals.elapsed_s += elapsed_ms / 1e3
-        totals.nbytes += nbytes
-        totals.num_steps += 1
-        transfer.device_index = int(device_index)
-        return key
+        if first_touched is not None:
+            touched_transfer = transfers.get(first_touched)
+            if touched_transfer is not None and touched_transfer.ended:
+                self._emit(transfers.pop(first_touched))
+        if ended_key and ended_key != first_touched:
+            ended_candidate = transfers.get(ended_key)
+            if ended_candidate is not None and ended_candidate.ended:
+                self._emit(transfers.pop(ended_key))
 
     def _emit(self, transfer: _TransferTotals) -> None:
         """Emit the stacked phase spans of one transfer."""
-        if not transfer.phases:
+        phases = transfer.phases
+        if not phases:
             return
         # Stacked in execution order from the transfer's real start.
-        ordered = sorted(transfer.phases.items(), key=lambda kv: kv[1].first_start_s)
+        if len(phases) == 1:
+            ordered = list(phases.items())
+        elif len(phases) == 2:
+            items = list(phases.items())
+            ordered = (
+                items
+                if items[0][1].first_start_s <= items[1][1].first_start_s
+                else [items[1], items[0]]
+            )
+        else:
+            ordered = sorted(phases.items(), key=lambda kv: kv[1].first_start_s)
         cursor_s = ordered[0][1].first_start_s
+        parent_ctx = transfer.parent_ctx
+        session_id = transfer.session_id
+        device_index = transfer.device_index
         for phase, totals in ordered:
             span = _tracer.start_span(
                 _SPAN_NAME_BY_PHASE[phase],
-                context=transfer.parent_ctx,
+                context=parent_ctx,
                 start_time=int(cursor_s * 1e9),
             )
-            span.set_attribute("session_id", transfer.session_id)
-            span.set_attribute("device_index", transfer.device_index)
+            span.set_attribute("session_id", session_id)
+            span.set_attribute("device_index", device_index)
             span.set_attribute("num_steps", totals.num_steps)
             span.set_attribute("nbytes", totals.nbytes)
             span.set_attribute("elapsed_seconds", totals.elapsed_s)
@@ -235,7 +307,7 @@ class TransferPhaseTracingSubscriber(EventSubscriber):
             span.set_attribute("last_end_s", totals.last_end_s)
             # Staging only: the kernel ratio would read SM wait as a rate
             # (docs/design/observability/request-event-span.md).
-            if phase == TransferPhase.STAGING and totals.elapsed_s > 0:
+            if phase == _STAGING_PHASE and totals.elapsed_s > 0:
                 span.set_attribute(
                     "throughput_GB_per_second",
                     totals.nbytes / totals.elapsed_s / 1e9,
@@ -245,6 +317,17 @@ class TransferPhaseTracingSubscriber(EventSubscriber):
 
     def _expire_transfers(self) -> None:
         """Drop transfers whose parent context is older than the TTL."""
-        cutoff = time.monotonic() - self._transfer_ttl_s
-        for key in [k for k, t in self._transfers.items() if t.captured_at < cutoff]:
-            del self._transfers[key]
+        heap = self._expiry_heap
+        transfers = self._transfers
+        if heap:
+            cutoff = time.monotonic() - self._transfer_ttl_s
+            while heap and heap[0][0] < cutoff:
+                _, key, transfer = heapq.heappop(heap)
+                if transfers.get(key) is transfer:
+                    del transfers[key]
+        if len(heap) > 2 * len(transfers) + 64:
+            self._expiry_heap = [
+                (transfer.captured_at, key, transfer)
+                for key, transfer in transfers.items()
+            ]
+            heapq.heapify(self._expiry_heap)
