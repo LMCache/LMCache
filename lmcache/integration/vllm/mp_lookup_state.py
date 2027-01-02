@@ -215,6 +215,13 @@ class LookupState:
         for url, free_future, free_deadline in pending_frees:
             if not free_future.wait(timeout=max(0.0, free_deadline - time.monotonic())):
                 return url
+            if free_future.exception_ is not None:
+                logger.warning(
+                    "FREE_LOOKUP_LOCKS for request %s to %s failed: %s",
+                    self._key.request_id,
+                    url,
+                    free_future.exception_,
+                )
         return None
 
     def on_lookup_finished(self, url: str, future: _LookupFuture) -> None:
@@ -441,12 +448,18 @@ class LookupState:
         end = min(hit_tokens, num_packed_tokens(self._key.token_bytes) or self._key.end)
         if end > self._key.start:
             free_key = replace(self._key, start=self._key.start, end=end)
-            self._discarded_frees.append(
-                (
+            try:
+                free_future = server.client.free_lookup_locks(free_key, self._tp_size)
+            except Exception as exc:
+                logger.warning(
+                    "FREE_LOOKUP_LOCKS for request %s to %s could not be sent: %s",
+                    self._key.request_id,
                     url,
-                    server.client.free_lookup_locks(free_key, self._tp_size),
-                    time.monotonic() + self._timeout,
+                    exc,
                 )
+                return
+            self._discarded_frees.append(
+                (url, free_future, time.monotonic() + self._timeout)
             )
 
     def _free_discarded_lookup_future_locked(

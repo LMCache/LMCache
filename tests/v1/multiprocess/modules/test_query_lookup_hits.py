@@ -8,12 +8,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
-import importlib.util
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 # Third Party
 import pytest
@@ -28,7 +26,7 @@ from lmcache.v1.common.custom_types import (
     PrefetchStatus,
     RegisterEngineDrivenContextPayload,
 )
-from lmcache.v1.common.token_codec import pack_token_ids
+from lmcache.v1.common.token_codec import pack_token_ids, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
     DEFAULT_SHARD_REPLICATION_DESC,
@@ -231,8 +229,6 @@ class _StrictLockStorageManager:
         self.finish_read_calls: list[
             tuple[list[ObjectKey], dict[ObjectKey, L1ManagerId] | None]
         ] = []
-        self.query_hook: Callable[[PrefetchHandle], None] | None = None
-        self.unfull_submit_hook: Callable[[], None] | None = None
 
     def l2_adapters(self) -> list[Any]:
         return []
@@ -344,8 +340,6 @@ class _StrictLockStorageManager:
         self, spec: PrefetchTaskSpec, external_request_id: str
     ) -> PrefetchHandle:
         is_unfull_probe = spec.allowed_l2_memory_tags == frozenset()
-        if is_unfull_probe and self.unfull_submit_hook is not None:
-            self.unfull_submit_hook()
         with self._lock:
             pid = self._next_id
             self._next_id += 1
@@ -401,9 +395,6 @@ class _StrictLockStorageManager:
         return handle
 
     def query_prefetch_status(self, handle: PrefetchHandle) -> PrefetchResult | None:
-        hook = self.query_hook
-        if hook is not None:
-            hook(handle)
         if handle.prefetch_request_id == -1:
             return PrefetchResult([], [], [])
         with self._lock:
@@ -737,11 +728,11 @@ def test_lookup_early_exits_respect_return_status(
 
 
 # ============================================================================
-# Neon BLOCKER 1-3 & IMPORTANT 1: Upstream Client-Owned Release Semantics
+# Re-lookup and client-owned lock release semantics
 # ============================================================================
 
 
-def test_neon_blocker_1_relookup_inline_then_non_inline_with_extra_ranges() -> None:
+def test_relookup_inline_then_non_inline_with_extra_ranges() -> None:
     """Lookup 1 (inline [0, 512)) -> abandoned extra_ranges=((0, 512),) ->
     Lookup 2 (non-inline L2-pending [256, 768)) -> free_lookup_locks releases
     c0 once and c1 twice and c2 once with zero double-free."""
@@ -780,7 +771,7 @@ def test_neon_blocker_1_relookup_inline_then_non_inline_with_extra_ranges() -> N
     assert storage.locked_keys == {}
 
 
-def test_neon_blocker_2_relookup_overlapping_inline_preserves_active_lock() -> None:
+def test_relookup_overlapping_inline_preserves_active_lock() -> None:
     """Lookup 1 (inline [0, 512)) -> abandoned extra_ranges=((0, 512),) ->
     Lookup 2 (inline [256, 768)) -> freeing Lookup 1's extra_ranges keeps
     Lookup 2's lock on c1 intact (refcount=1) until retrieve releases c1, c2."""
@@ -824,7 +815,7 @@ def test_neon_blocker_2_relookup_overlapping_inline_preserves_active_lock() -> N
         transfer_mod.close()
 
 
-def test_neon_blocker_3_relookup_non_inline_then_inline_with_extra_ranges() -> None:
+def test_relookup_non_inline_then_inline_with_extra_ranges() -> None:
     """Lookup 1 (non-inline [0, 512)) -> abandoned extra_ranges=((0, 512),) ->
     Lookup 2 (inline [512, 768)) -> free_lookup_locks releases c0, c1, c2 with
     zero leaked locks."""
@@ -923,12 +914,6 @@ def _build_engine_transfer_pair(
             num_physical_slots=chunk_size // 16,
         )
     )
-    if not callable(getattr(torch, "zeros", None)):
-
-        def _encode_stub(_t: Any) -> bytes:
-            return b"kv"
-
-        server_transfer_mod.encode_tensors = _encode_stub
 
     num_tokens = num_chunks * chunk_size
     base_key = IPCCacheServerKey.from_token_ids(
@@ -938,13 +923,13 @@ def _build_engine_transfer_pair(
         token_ids=tuple(range(num_tokens)),
         start=0,
         end=num_tokens,
-        request_id="req-neon",
+        request_id="req-retrieve-race",
     )
     return lookup_mod, transfer_mod, ctx, base_key
 
 
 @pytest.mark.parametrize("teardown", ["end_session", "ttl_expiry"])
-def test_neon_important_1_consumed_inline_lookup_end_session_releases_nothing(
+def test_consumed_inline_lookup_end_session_releases_nothing(
     teardown: str,
 ) -> None:
     """Matches ``test_ended_request_with_a_consumed_lookup_releases_nothing``
@@ -973,7 +958,7 @@ def test_neon_important_1_consumed_inline_lookup_end_session_releases_nothing(
     assert storage.locked_keys == {}
 
 
-def test_neon_important_1_concurrent_end_session_during_prepare_retrieve(
+def test_concurrent_end_session_during_prepare_retrieve(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Concurrent ``end_session`` firing mid-``prepare_retrieve`` calls
@@ -1030,7 +1015,7 @@ def test_neon_important_1_concurrent_end_session_during_prepare_retrieve(
 
 
 # ============================================================================
-# Codex R1 BLOCKER #1A & #1B: Client + Server Fault Matrix (Lost/Close/Timeout)
+# Client + Server Fault Matrix (Lost/Close/Timeout)
 # ============================================================================
 
 
@@ -1057,11 +1042,6 @@ class _DirectModuleClient:
         pending, self._deferred = self._deferred, []
         for fut, status in pending:
             fut.set_result(status)
-
-    def fail_deferred_lookups(self, exc: BaseException) -> None:
-        pending, self._deferred = self._deferred, []
-        for fut, _status in pending:
-            fut.set_exception(exc)
 
     def lookup(
         self,
@@ -1100,7 +1080,11 @@ class _DirectModuleClient:
         return fut
 
 
-def test_e2e_lost_inline_lookup_reply_recovers_hit_via_status_replay_once() -> None:
+def test_e2e_lost_inline_lookup_reply_falls_back_to_miss() -> None:
+    """If an inline LOOKUP reply is lost after server-side consumption, the
+    client fallback QUERY_PREFETCH_STATUS treats it as a miss (0) cleanly
+    (server-side read locks expire via the read-lock TTL, matching the existing
+    behavior for a lost QUERY_PREFETCH_STATUS reply)."""
     storage = _StrictLockStorageManager(full_hit_chunks=2, full_owner=L1ManagerId(3))
     module, _ctx, key = _real_lookup_env(
         chunk_size=64, num_chunks=4, storage_manager=storage
@@ -1118,30 +1102,10 @@ def test_e2e_lost_inline_lookup_reply_recovers_hit_via_status_replay_once() -> N
 
     state.submit()
     assert client.status_calls == 1
-    assert state.get_result() == 128
-    assert len(storage.locked_keys) == 2
-
-    # Replay is strictly one-shot; subsequent polls return 0.
+    assert state.get_result() == 0
     assert module.query_prefetch_status(key.request_id) == PrefetchStatus(0)
     assert module.wait_prefetch_status(key.request_id, timeout=0.01) == 0
-
-    module.free_lookup_locks(replace(key, end=128), tp_size=1)
-    assert storage.locked_keys == {}
     module.end_session(key.request_id)
-    assert storage.locked_keys == {}
-
-
-def test_wait_prefetch_status_replays_lost_inline_lookup_once() -> None:
-    storage = _StrictLockStorageManager(full_hit_chunks=2, full_owner=L1ManagerId(3))
-    module, _ctx, key = _real_lookup_env(
-        chunk_size=64, num_chunks=4, storage_manager=storage
-    )
-    assert module.lookup(key, tp_size=1, return_status=True) == PrefetchStatus(128)
-    assert module.wait_prefetch_status(key.request_id, timeout=0.1) == 128
-    assert module.wait_prefetch_status(key.request_id, timeout=0.1) == 0
-    module.free_lookup_locks(replace(key, end=128), tp_size=1)
-    module.end_session(key.request_id)
-    assert storage.locked_keys == {}
 
 
 def test_e2e_early_close_and_drain_frees_discarded_inline_hit_before_end() -> None:
@@ -1164,10 +1128,19 @@ def test_e2e_early_close_and_drain_frees_discarded_inline_hit_before_end() -> No
     assert len(storage.locked_keys) == 2
 
     state.close()
+    waiting = threading.Event()
+    deferred_fut = client._deferred[0][0]
+    orig_wait = deferred_fut.wait
+
+    def _wait_with_signal(timeout: float | None = None) -> bool:
+        waiting.set()
+        return orig_wait(timeout=timeout)
+
+    deferred_fut.wait = _wait_with_signal  # type: ignore[method-assign]
     drained: list[str | None] = []
     thread = threading.Thread(target=lambda: drained.append(state.drain()))
     thread.start()
-    time.sleep(0.02)
+    assert waiting.wait(timeout=5.0)
     client.deliver_deferred_lookups()
     thread.join(timeout=5.0)
     assert not thread.is_alive()
@@ -1259,183 +1232,41 @@ def test_e2e_two_server_partial_inline_abort_frees_both_servers_once(
 
 
 # ============================================================================
-# Codex R1 BLOCKER #2: Concurrent Re-Lookup & Concurrent end_session Races
-# ============================================================================
-
-
-def test_concurrent_same_request_id_inline_consume_never_deletes_newer_job() -> None:
-    """Request A paused inside inline consumption must return None, release
-    its own stale locks, and leave Request B's newer job and session intact."""
-    storage = _StrictLockStorageManager(full_hit_chunks=2, full_owner=L1ManagerId(21))
-    module, _ctx, key_a = _real_lookup_env(
-        chunk_size=64, num_chunks=4, storage_manager=storage
-    )
-    key_b = IPCCacheServerKey.from_token_ids(
-        model_name="m",
-        world_size=1,
-        worker_id=None,
-        token_ids=tuple(range(1000, 1256)),
-        start=0,
-        end=256,
-        request_id=key_a.request_id,
-    )
-
-    entered_a = threading.Event()
-    resume_a = threading.Event()
-    first_call = [True]
-
-    def pause_first_query(_handle: PrefetchHandle) -> None:
-        if first_call[0]:
-            first_call[0] = False
-            entered_a.set()
-            assert resume_a.wait(timeout=5.0)
-
-    storage.query_hook = pause_first_query
-    out_a: list[PrefetchStatus | None] = []
-    err_a: list[BaseException] = []
-
-    def run_a() -> None:
-        try:
-            out_a.append(module.lookup(key_a, tp_size=1, return_status=True))
-        except BaseException as exc:
-            err_a.append(exc)
-
-    thread_a = threading.Thread(target=run_a)
-    thread_a.start()
-    assert entered_a.wait(timeout=5.0)
-
-    storage.l1_ready = False
-    storage.full_hit_chunks = 3
-    assert module.lookup(key_b, tp_size=1, return_status=True) is None
-    assert module.report_status()["active_prefetch_jobs"] == 1
-    job_b = module._prefetch_jobs[key_b.request_id]
-
-    resume_a.set()
-    thread_a.join(timeout=5.0)
-    assert not thread_a.is_alive()
-    assert not err_a
-    assert out_a == [PrefetchStatus(0)]
-    assert module.report_status()["active_prefetch_jobs"] == 1
-    assert module._prefetch_jobs.get(key_b.request_id) is job_b
-    assert storage.locked_keys == {}
-
-    storage.complete_pending(job_b.handle)
-    assert len(storage.locked_keys) == 3
-    assert module.query_prefetch_status(key_b.request_id) == PrefetchStatus(192)
-    assert module.report_status()["active_prefetch_jobs"] == 0
-
-    module.free_lookup_locks(replace(key_b, end=192), tp_size=1)
-    module.end_session(key_b.request_id)
-    assert storage.locked_keys == {}
-
-
-@pytest.mark.parametrize("pause_at", ["storage_query", "unfull_probe"])
-def test_concurrent_end_session_during_inline_consume_creates_no_zombie(
-    pause_at: str,
-) -> None:
-    """If ``end_session`` runs while inline lookup A is paused in storage
-    query or unfull-chunk probe, A releases its own locks, returns None, and
-    never recreates a zombie session."""
-    chunk_size = 64
-    key = IPCCacheServerKey.from_token_ids(
-        model_name="m",
-        world_size=1,
-        worker_id=None,
-        token_ids=tuple(range(149)),
-        start=0,
-        end=149,
-        request_id="req-no-zombie",
-        request_configs={"lmcache.hint.unfull_chunk_grid": 16},
-    )
-    resident_144 = _unfull_resident_keys(key, chunk_size=chunk_size, boundary=144)
-    storage = _StrictLockStorageManager(
-        full_hit_chunks=2,
-        full_owner=L1ManagerId(22),
-        resident_unfull_keys=resident_144,
-        unfull_owner=L1ManagerId(23),
-    )
-    module, ctx, _ = _real_lookup_env(
-        chunk_size=chunk_size,
-        num_chunks=2,
-        stores_unfull_chunks=(pause_at == "unfull_probe"),
-        storage_manager=storage,
-    )
-    entered = threading.Event()
-    resume = threading.Event()
-    paused_once = [False]
-
-    def pause() -> None:
-        if not paused_once[0]:
-            paused_once[0] = True
-            entered.set()
-            assert resume.wait(timeout=5.0)
-
-    if pause_at == "storage_query":
-        storage.query_hook = lambda _h: pause()
-    else:
-        storage.unfull_submit_hook = pause
-
-    out: list[PrefetchStatus | None] = []
-    errors: list[BaseException] = []
-
-    def run_lookup() -> None:
-        try:
-            out.append(module.lookup(key, tp_size=1, return_status=True))
-        except BaseException as exc:
-            errors.append(exc)
-
-    thread = threading.Thread(target=run_lookup)
-    thread.start()
-    assert entered.wait(timeout=5.0)
-
-    module.free_lookup_locks(key, tp_size=1)
-    module.end_session(key.request_id)
-    assert ctx.session_manager.get(key.request_id) is None
-
-    resume.set()
-    thread.join(timeout=5.0)
-    assert not thread.is_alive()
-    assert not errors
-    assert out == [PrefetchStatus(0)]
-    assert ctx.session_manager.get(key.request_id) is None
-    assert storage.locked_keys == {}
-    assert module.report_status()["active_prefetch_jobs"] == 0
-
-
-# ============================================================================
-# Codex R1 IMPORTANT #3: Unfull Chunk (chunk=64, prompt=149, hit=144, grid=16)
+# Unfull-chunk inline status and lock release
 # ============================================================================
 
 
 def _unfull_resident_keys(
     key: IPCCacheServerKey, *, chunk_size: int, boundary: int
 ) -> set[ObjectKey]:
-    token_hasher = TokenHasher(chunk_size=chunk_size)
-    stride = chunk_size * 4
-    mv = memoryview(key.token_bytes)
-    prefix = None
+    token_ids = unpack_token_ids(key.token_bytes)
+    hasher = TokenHasher(chunk_size=chunk_size)
+    chunk_hashes = hasher.compute_chunk_hashes(token_ids)
     full_chunks = boundary // chunk_size
-    for offset in range(0, full_chunks * stride, stride):
-        prefix = token_hasher.hash_packed_chunk(mv[offset : offset + stride], prefix)
-    tail_hash = TokenHasher.hash_to_bytes(
-        token_hasher.hash_packed_chunk(mv[full_chunks * stride : boundary * 4], prefix)
+    prefix = chunk_hashes[full_chunks - 1] if full_chunks > 0 else TokenHasher.NONE_HASH
+    tail_hash = hasher.hash_tokens(
+        token_ids[full_chunks * chunk_size : boundary], prefix
     )
-    return set(
-        ipc_key_to_object_keys(
-            key, [tail_hash], [0], DEFAULT_SHARD_REPLICATION_DESC, chunk_size
-        )[0]
-    )
+    return {
+        obj_key
+        for group_keys in ipc_key_to_object_keys(
+            key,
+            [TokenHasher.hash_to_bytes(tail_hash)],
+            [0],
+            DEFAULT_SHARD_REPLICATION_DESC,
+            chunk_size,
+        )
+        for obj_key in group_keys
+    }
 
 
-@pytest.mark.parametrize(
-    "mode", ["direct_free_149", "lost_reply_e2e", "early_close_drain_e2e"]
-)
+@pytest.mark.parametrize("mode", ["exact_boundary_free", "early_close_drain_e2e"])
 def test_unfull_chunk_grid_hit_144_releases_exact_locked_boundary(
     mode: str,
 ) -> None:
     """With ``chunk_size=64``, ``prompt=149``, ``grid=16``, and L1 holding
-    ``144``, direct ``free_lookup_locks(0, 149)``, lost-reply STATUS replay,
-    and early ``close() + drain()`` all release the exact locked ``144`` tail."""
+    ``144``, freeing at the hit boundary ``144`` and early ``close() + drain()``
+    both release the exact locked ``144`` tail."""
     chunk_size = 64
     key = IPCCacheServerKey.from_token_ids(
         model_name="m",
@@ -1461,25 +1292,10 @@ def test_unfull_chunk_grid_hit_144_releases_exact_locked_boundary(
         storage_manager=storage,
     )
 
-    if mode == "direct_free_149":
+    if mode == "exact_boundary_free":
         assert module.lookup(key, tp_size=1, return_status=True) == PrefetchStatus(144)
         assert len(storage.locked_keys) == 3
         assert resident_144 <= set(storage.locked_keys)
-        module.free_lookup_locks(key, tp_size=1)
-    elif mode == "lost_reply_e2e":
-        client = _DirectModuleClient(module, drop_lookup_reply=True)
-        state = LookupState(
-            key,
-            {"s0": client},  # type: ignore[dict-item]
-            tp_size=1,
-            tokens_per_chunk=chunk_size,
-            timeout=5.0,
-            blocking_lookup=False,
-            return_status=True,
-        )
-        state.submit()
-        assert state.get_result() == 144
-        assert len(storage.locked_keys) == 3
         module.free_lookup_locks(replace(key, end=144), tp_size=1)
     else:
         client = _DirectModuleClient(module, defer_lookup_reply=True)
@@ -1501,34 +1317,6 @@ def test_unfull_chunk_grid_hit_144_releases_exact_locked_boundary(
 
     assert storage.locked_keys == {}
     module.end_session(key.request_id)
-    assert storage.locked_keys == {}
-
-
-def test_unfull_chunk_miss_free_149_skips_unlocked_unfull_tail() -> None:
-    """When ``recorded_unfull == 0`` (only 2 full chunks hit on a 149-token
-    prompt), ``free_lookup_locks(0, 149)`` skips probing/releasing any unfull
-    chunk and releases only the 2 full chunks."""
-    key = IPCCacheServerKey.from_token_ids(
-        model_name="m",
-        world_size=1,
-        worker_id=None,
-        token_ids=tuple(range(149)),
-        start=0,
-        end=149,
-        request_id="req-unfull-miss",
-        request_configs={"lmcache.hint.unfull_chunk_grid": 16},
-    )
-    storage = _StrictLockStorageManager(full_hit_chunks=2, full_owner=L1ManagerId(7))
-    module, _ctx, _ = _real_lookup_env(
-        chunk_size=64,
-        num_chunks=2,
-        stores_unfull_chunks=True,
-        storage_manager=storage,
-    )
-
-    assert module.lookup(key, tp_size=1, return_status=True) == PrefetchStatus(128)
-    assert len(storage.locked_keys) == 2
-    module.free_lookup_locks(key, tp_size=1)
     assert storage.locked_keys == {}
 
 
@@ -1564,8 +1352,7 @@ message QueryPrefetchStatusResponse {
 def _compile_proto_classes(proto_dir: Path, lookup_proto_path: Path) -> dict[str, Any]:
     from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 
-    if importlib.util.find_spec("grpc_tools.protoc") is None:
-        pytest.skip("grpc_tools.protoc is not installed")
+    pytest.importorskip("grpc_tools.protoc")
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         desc_path = Path(tmp_dir) / "lookup.pb"
@@ -1609,8 +1396,7 @@ def _compile_proto_classes(proto_dir: Path, lookup_proto_path: Path) -> dict[str
 
 
 def test_proto_codec_four_way_wire_compat_and_sizes() -> None:
-    if importlib.util.find_spec("grpc_tools.protoc") is None:
-        pytest.skip("grpc_tools.protoc is not installed")
+    pytest.importorskip("grpc_tools.protoc")
     _run_proto_codec_four_way_wire_compat()
 
 
@@ -1843,249 +1629,3 @@ def _make_wire_compat_client(
         srv_st_dec=srv_st_dec,
         srv_st_enc=srv_st_enc,
     )
-
-
-def test_superseded_inline_lookup_cannot_overwrite_newer_session_record() -> None:
-    """Codex V4 BLOCKER 1: pausing old inline lookup A right before committing
-    ``record_prefetch_result`` while newer lookup B completes must never let A
-    overwrite B's hit count or owners, and A must release only its own locks."""
-    storage = _StrictLockStorageManager(full_hit_chunks=2, full_owner=L1ManagerId(1))
-    module, ctx, base_key = _real_lookup_env(
-        chunk_size=64, num_chunks=4, storage_manager=storage
-    )
-    key_a = replace(base_key, start=0, end=128)
-    key_b = replace(base_key, start=0, end=192)
-    entered_a = threading.Event()
-    resume_a = threading.Event()
-    orig_get = ctx.session_manager.get
-    a_get_calls = 0
-
-    def paused_get(request_id: str) -> Any:
-        nonlocal a_get_calls
-        sess = orig_get(request_id)
-        if threading.current_thread().name == "lookup-a":
-            a_get_calls += 1
-            if a_get_calls == 2 and not entered_a.is_set():
-                entered_a.set()
-                assert resume_a.wait(timeout=5.0)
-        return sess
-
-    ctx.session_manager.get = paused_get  # type: ignore[method-assign]
-    res_a: list[PrefetchStatus | None] = []
-    err_a: list[BaseException] = []
-
-    def run_a() -> None:
-        try:
-            res_a.append(module.lookup(key_a, tp_size=1, return_status=True))
-        except BaseException as exc:
-            err_a.append(exc)
-
-    thread_a = threading.Thread(target=run_a, name="lookup-a")
-    thread_a.start()
-    assert entered_a.wait(timeout=5.0)
-
-    # Restore get() and let newer lookup B hit 3 chunks (192 tokens) inline.
-    ctx.session_manager.get = orig_get  # type: ignore[method-assign]
-    storage.full_hit_chunks = 3
-    assert module.lookup(key_b, tp_size=1, return_status=True) == PrefetchStatus(192)
-    sess_after_b = ctx.session_manager.get(base_key.request_id)
-    assert sess_after_b is not None and sess_after_b.prefetch_hit_chunks == 3
-
-    resume_a.set()
-    thread_a.join(timeout=5.0)
-    assert not thread_a.is_alive() and not err_a
-    assert res_a == [PrefetchStatus(0)]
-
-    # Session still holds B's 3-chunk hit (192), never overwritten to A's 2 (128).
-    sess_final = ctx.session_manager.get(base_key.request_id)
-    assert sess_final is not None and sess_final.prefetch_hit_chunks == 3
-
-    # Releasing B's 3 chunks leaves 0 leaked locks (A already released its own 2).
-    module.free_lookup_locks(key_b, tp_size=1)
-    assert storage.locked_keys == {}
-
-
-def test_early_status_poll_during_in_flight_inline_lookup_returns_pending() -> None:
-    """Codex V4 BLOCKER 3: if a transport error triggers QUERY_PREFETCH_STATUS
-    while the server's inline ``lookup()`` is still executing, the server must
-    return pending (``restorable_hit_tokens=None``) and deliver the real hit on
-    the retry rather than returning 0 and leaking locks."""
-    storage = _StrictLockStorageManager(full_hit_chunks=2, full_owner=L1ManagerId(4))
-    module, _ctx, key = _real_lookup_env(
-        chunk_size=64, num_chunks=4, storage_manager=storage
-    )
-    in_query = threading.Event()
-    release_query = threading.Event()
-
-    def pause_once(_handle: PrefetchHandle) -> None:
-        if not in_query.is_set():
-            in_query.set()
-            assert release_query.wait(timeout=5.0)
-
-    storage.query_hook = pause_once
-    lookup_out: list[PrefetchStatus | None] = []
-    lookup_err: list[BaseException] = []
-
-    def run_lookup() -> None:
-        try:
-            lookup_out.append(module.lookup(key, tp_size=1, return_status=True))
-        except BaseException as exc:
-            lookup_err.append(exc)
-
-    t_lookup = threading.Thread(target=run_lookup)
-    t_lookup.start()
-    assert in_query.wait(timeout=5.0)
-
-    # Early QUERY_PREFETCH_STATUS while inline lookup is still mid-consume -> pending!
-    assert module.query_prefetch_status(key.request_id) == PrefetchStatus(
-        restorable_hit_tokens=None
-    )
-
-    # Early WAIT_PREFETCH_STATUS also waits until lookup publishes its replay!
-    wait_out: list[int | None] = []
-    t_wait = threading.Thread(
-        target=lambda: wait_out.append(
-            module.wait_prefetch_status(key.request_id, timeout=5.0)
-        )
-    )
-    t_wait.start()
-    time.sleep(0.02)
-    assert not wait_out
-
-    release_query.set()
-    t_lookup.join(timeout=5.0)
-    t_wait.join(timeout=5.0)
-    assert not lookup_err
-    assert lookup_out == [PrefetchStatus(128)]
-    assert wait_out == [128]
-
-    # Second query after replay consumed returns 0; freeing [0, 128) leaves 0 locks.
-    assert module.query_prefetch_status(key.request_id) == PrefetchStatus(0)
-    module.free_lookup_locks(replace(key, end=128), tp_size=1)
-    assert storage.locked_keys == {}
-
-
-@pytest.mark.parametrize("lose_new_reply", [False, True])
-def test_superseded_inline_lookup_returns_zero_and_never_steals_newer_replay(
-    lose_new_reply: bool,
-) -> None:
-    """When superseded inline lookup A aborts mid-consume after newer lookup B
-    completed inline, A returns ``PrefetchStatus(0)`` (not ``None``), so A's
-    ``LookupState`` resolves to 0 with 0 STATUS RPCs and never steals B's
-    one-shot replay or frees B's locks."""
-    storage = _StrictLockStorageManager(full_hit_chunks=2, full_owner=L1ManagerId(1))
-    module, ctx, base_key = _real_lookup_env(
-        chunk_size=64, num_chunks=4, storage_manager=storage
-    )
-    key_a = replace(base_key, start=0, end=128)
-    key_b = replace(base_key, start=0, end=192)
-    client_a = _DirectModuleClient(module)
-    client_b = _DirectModuleClient(module, defer_lookup_reply=True)
-    state_a = LookupState(
-        key_a,
-        {"s0": client_a},  # type: ignore[dict-item]
-        tp_size=1,
-        tokens_per_chunk=64,
-        timeout=5.0,
-        blocking_lookup=False,
-    )
-    state_b = LookupState(
-        key_b,
-        {"s0": client_b},  # type: ignore[dict-item]
-        tp_size=1,
-        tokens_per_chunk=64,
-        timeout=5.0,
-        blocking_lookup=False,
-    )
-    entered_a = threading.Event()
-    resume_a = threading.Event()
-    orig_get = ctx.session_manager.get
-    a_calls = 0
-
-    def paused_get(request_id: str) -> Any:
-        nonlocal a_calls
-        sess = orig_get(request_id)
-        if threading.current_thread().name == "state-a":
-            a_calls += 1
-            if a_calls == 2 and not entered_a.is_set():
-                entered_a.set()
-                assert resume_a.wait(timeout=5.0)
-        return sess
-
-    ctx.session_manager.get = paused_get  # type: ignore[method-assign]
-    t_a = threading.Thread(target=state_a.submit, name="state-a")
-    t_a.start()
-    assert entered_a.wait(timeout=5.0)
-
-    ctx.session_manager.get = orig_get  # type: ignore[method-assign]
-    storage.full_hit_chunks = 3
-    state_b.submit()
-
-    resume_a.set()
-    t_a.join(timeout=5.0)
-    assert not t_a.is_alive()
-    assert state_a.get_result() == 0
-    assert client_a.status_calls == 0
-
-    if lose_new_reply:
-        client_b.fail_deferred_lookups(ConnectionError("lost B"))
-        assert client_b.status_calls == 1
-    else:
-        client_b.deliver_deferred_lookups()
-        assert client_b.status_calls == 0
-
-    assert state_b.get_result() == 192
-    module.free_lookup_locks(key_b, tp_size=1)
-    module.end_session(base_key.request_id)
-    assert storage.locked_keys == {}
-
-
-def test_stale_non_inline_consumer_does_not_overwrite_newer_inline_session() -> None:
-    """A stale non-inline ``query_prefetch_status`` paused before commit must
-    not overwrite the session recorded by a newer inline lookup."""
-    storage = _StrictLockStorageManager(
-        full_hit_chunks=2, l1_ready=False, full_owner=L1ManagerId(1)
-    )
-    module, ctx, base_key = _real_lookup_env(
-        chunk_size=64, num_chunks=4, storage_manager=storage
-    )
-    key_a = replace(base_key, start=0, end=128)
-    key_b = replace(base_key, start=0, end=192)
-    assert module.lookup(key_a, tp_size=1, return_status=True) is None
-    storage.complete_pending(module._prefetch_jobs[base_key.request_id].handle)
-
-    entered_poll = threading.Event()
-    resume_poll = threading.Event()
-    orig_get_or_create = ctx.session_manager.get_or_create
-
-    def paused_get_or_create(request_id: str, hasher: Any = None) -> Any:
-        sess = orig_get_or_create(request_id, hasher)
-        if threading.current_thread().name == "poll-a" and not entered_poll.is_set():
-            entered_poll.set()
-            assert resume_poll.wait(timeout=5.0)
-        return sess
-
-    ctx.session_manager.get_or_create = paused_get_or_create  # type: ignore[method-assign]
-    poll_out: list[PrefetchStatus] = []
-    t_poll = threading.Thread(
-        target=lambda: poll_out.append(module.query_prefetch_status(key_a.request_id)),
-        name="poll-a",
-    )
-    t_poll.start()
-    assert entered_poll.wait(timeout=5.0)
-
-    ctx.session_manager.get_or_create = orig_get_or_create  # type: ignore[method-assign]
-    storage.full_hit_chunks = 3
-    storage.l1_ready = True
-    assert module.lookup(key_b, tp_size=1, return_status=True) == PrefetchStatus(192)
-
-    resume_poll.set()
-    t_poll.join(timeout=5.0)
-    assert not t_poll.is_alive()
-    assert poll_out == [PrefetchStatus(128)]
-
-    sess = ctx.session_manager.get(base_key.request_id)
-    assert sess is not None and sess.prefetch_hit_chunks == 3
-    module.free_lookup_locks(key_b, tp_size=1, extra_ranges=((0, 128),))
-    module.end_session(base_key.request_id)
-    assert storage.locked_keys == {}

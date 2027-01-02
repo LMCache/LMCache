@@ -749,7 +749,7 @@ def test_inline_pending_status_envelope_falls_back_to_query_prefetch_status() ->
 def test_drain_reports_timed_out_server_when_lookup_still_pending(
     clock: list[float],
 ) -> None:
-    """Codex V4 BLOCKER 2A: after LOOKUP times out while still unanswered on
+    """After LOOKUP times out while still unanswered on
     the server, ``drain()`` must return that server URL rather than ``None`` so
     the caller does not send ``END_SESSION`` ahead of a late inline reply."""
     state, (client,) = make_state(timeout=5)
@@ -766,7 +766,7 @@ def test_drain_reports_timed_out_server_when_lookup_still_pending(
 
 
 def test_drain_reports_server_when_discarded_inline_free_times_out() -> None:
-    """Codex V4 BLOCKER 2B: if ``free_lookup_locks`` for a discarded inline hit
+    """If ``free_lookup_locks`` for a discarded inline hit
     does not complete before its deadline, ``drain()`` must report that server
     URL rather than returning ``None``."""
     state, (client,) = make_state(timeout=0.05)
@@ -809,3 +809,53 @@ def test_drain_frees_completed_silent_inline_reply_after_timeout(
 
     silent.fire()
     assert [(k.start, k.end) for k in client.frees] == [(0, 128)]
+
+
+def test_discarded_inline_free_sync_and_async_failures_log_without_retry(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Sync or async free_lookup_locks failures on abort are logged cleanly
+    and never retried twice."""
+    sync_client = FakeClient()
+    async_client = FakeClient()
+
+    sync_free_calls = 0
+
+    def _sync_fail(_key: IPCCacheServerKey, _tp_size: int) -> MessagingFuture[None]:
+        nonlocal sync_free_calls
+        sync_free_calls += 1
+        raise RuntimeError("sync channel closed")
+
+    async_free_future: MessagingFuture[None] = MessagingFuture()
+
+    def _async_fail(key: IPCCacheServerKey, _tp_size: int) -> MessagingFuture[None]:
+        async_client.frees.append(key)
+        return async_free_future
+
+    sync_client.free_lookup_locks = _sync_fail  # type: ignore[method-assign]
+    async_client.free_lookup_locks = _async_fail  # type: ignore[method-assign]
+
+    state = LookupState(
+        make_key(512),
+        {"s_sync": sync_client, "s_async": async_client},  # type: ignore[dict-item]
+        tp_size=1,
+        tokens_per_chunk=256,
+        timeout=5.0,
+        blocking_lookup=False,
+        return_status=True,
+    )
+    state.submit()
+    # s_sync resolves inline; close() before s_async resolves, then fail both frees.
+    sync_client.lookups[0].set_result(PrefetchStatus(512))
+    with caplog.at_level("WARNING"):
+        state.close()
+        async_client.lookups[0].set_result(PrefetchStatus(512))
+        async_free_future.set_exception(RuntimeError("async free failed"))
+        assert state.drain() is None
+        # Second drain must not retry either failed free.
+        assert state.drain() is None
+
+    assert sync_free_calls == 1
+    assert len(async_client.frees) == 1
+    assert "could not be sent" in caplog.text
+    assert "FREE_LOOKUP_LOCKS for request" in caplog.text
