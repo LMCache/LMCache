@@ -479,8 +479,7 @@ class TestRESPL2AdapterReconnect:
         try:
             keys = [create_object_key(i) for i in range(5)]
             store_objs = [
-                create_memory_obj(size=16384, fill_value=float(i + 1))
-                for i in range(5)
+                create_memory_obj(size=16384, fill_value=float(i + 1)) for i in range(5)
             ]
             store_fd = adapter.get_store_event_fd()
             lookup_fd = adapter.get_lookup_and_lock_event_fd()
@@ -490,9 +489,7 @@ class TestRESPL2AdapterReconnect:
             assert wait_for_event_fd(store_fd)
             assert adapter.pop_completed_store_tasks()[store_tid].is_successful()
 
-            lookup_tid = adapter.submit_lookup_and_lock_task(
-                keys, {0: _EMPTY_LAYOUT}
-            )
+            lookup_tid = adapter.submit_lookup_and_lock_task(keys, {0: _EMPTY_LAYOUT})
             assert wait_for_event_fd(lookup_fd)
             bitmap = adapter.query_lookup_and_lock_result(lookup_tid)
             assert bitmap is not None
