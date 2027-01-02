@@ -359,6 +359,9 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         resolved, chunks = _resolve_request_keys(
             body, get_context(request).token_hasher
         )
+        if not body.keys:
+            directory = get_context(request).views.get(KeyDirectory)
+            resolved = directory.with_stored_layouts(resolved)
         before = controller.capture()
         controller.pin(resolved)
         _save_or_undo(request, controller, before)
@@ -388,6 +391,9 @@ def build_routers(controller: FleetEvictionController) -> tuple[APIRouter, ...]:
         resolved, chunks = _resolve_request_keys(
             body, get_context(request).token_hasher
         )
+        if not body.keys:
+            directory = get_context(request).views.get(KeyDirectory)
+            resolved = directory.with_stored_layouts(resolved)
         before = controller.capture()
         controller.unpin(resolved)
         _save_or_undo(request, controller, before)

@@ -225,7 +225,12 @@ class RetrieveMixin:
                 int(buf0.shape[2]),
                 int(buf0.shape[3]),
             )
-            group_bs = group.tokens_per_block
+            tokens_per_block = group.tokens_per_block
+            slots_per_block = group.slots_per_block
+            if slots_per_block <= 0 or tokens_per_block % slots_per_block:
+                return None
+            # Compressed groups: one slot per `pos_stride` tokens.
+            pos_stride = tokens_per_block // slots_per_block
             spec_common = dict(
                 paged_kv_ptrs=gpu_context.get_kernel_group_kv_pointers(
                     group_idx
@@ -239,8 +244,8 @@ class RetrieveMixin:
                 hidden_elems=hidden_dim,
                 element_size=buf0.element_size(),
                 engine_kv_format=gpu_context.get_engine_kv_format(group_idx),
-                page_buffer_size=group.shape_desc.nb * group_bs,
-                block_size=group_bs,
+                page_buffer_size=group.shape_desc.nb * slots_per_block,
+                block_size=slots_per_block,
                 head_size=rope_state.head_size_for_group(group.engine_group_idx),
                 # Physical per-block stride; padded pools are wider than bs*hs.
                 block_stride_elems=getattr(group.shape_desc, "block_stride_elems", 0)
@@ -248,33 +253,36 @@ class RetrieveMixin:
                 slot_mapping_base=0,
                 slot_mapping_capacity=0,
                 is_neox=rope_state.is_neox_style,
+                pos_stride=pos_stride,
+            )
+            # Skipped group ([], quantized, NoPE or side plane): no rope
+            # (cos_sin_cache == 0).
+            skipped_spec = cb_group_spec(
+                cos_sin_cache=0,
+                rot_dim=0,
+                rope_num_kv_heads=1,
+                rope_head_stride=hidden_dim,
+                key_scalar_type=0,
+                **spec_common,
             )
             rot = rope_state.rot_for_group(
                 group.engine_group_idx, buf0.dtype, hidden_dim
             )
             if rot is None or not rope_state.cos_sin_caches:
-                # Skipped group ([], quantized, or NoPE): staging + scatter
-                # only. cos_sin_cache == 0 disables native rope, so the dtype
-                # gate below must not run for it.
-                group_specs.append(
-                    cb_group_spec(
-                        cos_sin_cache=0,
-                        rot_dim=0,
-                        rope_num_kv_heads=1,
-                        rope_head_stride=hidden_dim,
-                        key_scalar_type=0,
-                        **spec_common,
-                    )
-                )
+                group_specs.append(skipped_spec)
                 continue
             # uint8 K planes rotate only as a declared fp8 flavor (scale-free
             # requant) or, for a packed record, through a float view.
             rope_itemsize = buf0.element_size()
             at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype)
+            packed_record = False
             if buf0.dtype == torch.uint8:
                 at_scalar = rope_state.view_scalar_for_group(group.engine_group_idx)
                 if at_scalar is not None:
+                    packed_record = True
                     rope_itemsize = _VIEW_SCALAR_ITEMSIZE[at_scalar]
+                    if hidden_dim % rope_itemsize:
+                        return None  # the row is not a whole number of view elements
                 else:
                     at_scalar = _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
             if at_scalar is None:
@@ -289,6 +297,7 @@ class RetrieveMixin:
                     rope_state.head_size_for_group(group.engine_group_idx),
                     group_idx,
                     rot,
+                    packed_record=packed_record,
                 )
             except RuntimeError:
                 return None
@@ -338,7 +347,7 @@ class RetrieveMixin:
         self,
         gpu_context: BaseCacheContext,
         rope_state: _CBRopeState,
-        cpu_block_tables: "list[tuple[np.ndarray, int]]",
+        cpu_block_tables: "list[tuple[np.ndarray, int, int]]",
         runs: "list[list[tuple[CBMatchResult, Any]]]",
         max_batch: int,
     ) -> "tuple[list[Any], tuple[Any, Any, Any, Any], list[torch.Tensor]] | None":
@@ -413,20 +422,18 @@ class RetrieveMixin:
         # CPU math + async copies avoid device alloc/sync contention; the
         # copies ride the ambient stream (FIFO before the native exec).
         run_iter = [run for run in runs if run]
-        if len(run_iter) == 1:
-            pos_np = np.arange(
-                run_iter[0][0][0].cur_st, run_iter[0][-1][0].cur_ed, dtype=np.int64
-            )
-        else:
-            pos_np = np.concatenate(
-                [
-                    np.arange(run[0][0].cur_st, run[-1][0].cur_ed, dtype=np.int64)
-                    for run in run_iter
-                ]
-            )
-        n_pos = int(pos_np.shape[0])
+        run_bounds = [
+            (int(run[0][0].cur_st), int(run[-1][0].cur_ed)) for run in run_iter
+        ]
+        # Off the compression grid cannot be placed by slot: decline before the
+        # barrier and buffer setup.
+        for _, tokens_per_block, slots_per_block in cpu_block_tables:
+            ratio = tokens_per_block // slots_per_block
+            if any(s % ratio or e % ratio for s, e in run_bounds):
+                return None
+        n_pos_tok = sum(e - s for s, e in run_bounds)
         pinned, pinned_np, dev_buf = self._cb_slot_buffers(
-            gpu_context, num_groups, n_pos
+            gpu_context, num_groups, n_pos_tok
         )
         # Cross-request barrier: the previous retrieve may still read these
         # per-context buffers, and a HOST write cannot be stream-ordered --
@@ -436,23 +443,39 @@ class RetrieveMixin:
         prev_ev = self._cb_plan_done_events.pop(gpu_context, None)
         if prev_ev is not None:
             prev_ev.synchronize()
-        div_mod: "dict[int, tuple[np.ndarray, np.ndarray]]" = {}
-        for gi, ((block_ids_np, group_bs), spec) in enumerate(
+        # s = token // ratio; slot = block_ids[s // spb] * spb + s % spb
+        pos_by_ratio: "dict[int, np.ndarray]" = {}
+        div_mod: "dict[tuple[int, int], tuple[np.ndarray, np.ndarray]]" = {}
+        strides: list[int] = []
+        for gi, (table, spec) in enumerate(
             zip(cpu_block_tables, group_specs, strict=True)
         ):
-            pair = div_mod.get(group_bs)
+            block_ids_np, tokens_per_block, slots_per_block = table
+            ratio = tokens_per_block // slots_per_block
+            pos_np = pos_by_ratio.get(ratio)
+            if pos_np is None:
+                pos_np = np.concatenate(
+                    [
+                        np.arange(s // ratio, e // ratio, dtype=np.int64)
+                        for s, e in run_bounds
+                    ]
+                )
+                pos_by_ratio[ratio] = pos_np
+            n_pos = int(pos_np.shape[0])
+            pair = div_mod.get((ratio, slots_per_block))
             if pair is None:
-                pair = np.divmod(pos_np, group_bs)
-                div_mod[group_bs] = pair
+                pair = np.divmod(pos_np, slots_per_block)
+                div_mod[(ratio, slots_per_block)] = pair
             q, rem = pair
             out = pinned_np[gi, :n_pos]
-            np.multiply(block_ids_np[q], group_bs, out=out)
+            np.multiply(block_ids_np[q], slots_per_block, out=out)
             out += rem
             dev_buf[gi, :n_pos].copy_(pinned[gi, :n_pos], non_blocking=True)
             # Safe to mutate: one handler per context, and the native call
             # copies spec contents at call time.
             spec.slot_mapping_base = int(dev_buf[gi].data_ptr())
             spec.slot_mapping_capacity = n_pos
+            strides.append(ratio)
         # The device staging must outlive the native call.
         keepalive = [dev_buf]
         # Slot-mapping offset of each chunk, in request order.
@@ -487,6 +510,10 @@ class RetrieveMixin:
         n_steps = len(step_lens)
 
         n_tok = cur_ed - cur_st
+        # Scatter counts and offsets are in each group's slots (n_tok // ratio).
+        stride_arr = np.asarray(strides, dtype=np.int64)
+        n_slot_g = n_tok[:, None] // stride_arr[None, :]  # [n, G]
+        slot_off_g = tok_off[:, None] // stride_arr[None, :]
 
         # One staging row per (chunk, read object group), chunk-major; row
         # counts feed step_offsets column 0 (staging_end * n_read).
@@ -525,8 +552,8 @@ class RetrieveMixin:
             [
                 np.tile(groups_arr, n),
                 np.repeat(slot_of, num_groups),
-                np.repeat(tok_off, num_groups),
-                np.repeat(n_tok, num_groups),
+                slot_off_g.ravel(),
+                n_slot_g.ravel(),
             ],
             axis=1,
         )
@@ -835,16 +862,16 @@ class RetrieveMixin:
 
         logger.debug("CB retrieving object keys: %s", all_obj_keys)
 
-        # CB supports only uncompressed single-block-id-space layouts, so the
-        # first staged kernel group is representative.
-        tokens_per_block = gpu_context.kv_layer_groups_manager.kernel_groups[
-            staged_kernel[0]
-        ].tokens_per_block
-        if chunk_size % tokens_per_block != 0:
-            raise ValueError(
-                f"chunk_size {chunk_size} must be a multiple of "
-                f"tokens_per_block {tokens_per_block}"
-            )
+        # Every staged kernel group's paged chunk must tile the LMCache chunk.
+        for group_idx in staged_kernel:
+            tokens_per_block = gpu_context.kv_layer_groups_manager.kernel_groups[
+                group_idx
+            ].tokens_per_block
+            if tokens_per_block <= 0 or chunk_size % tokens_per_block != 0:
+                raise ValueError(
+                    f"chunk_size {chunk_size} must be a multiple of "
+                    f"tokens_per_block {tokens_per_block}"
+                )
 
         # Retrieve-owned stream: never the shared stream (FIFO behind store
         # copies re-creates the device-sync stall).
@@ -875,7 +902,7 @@ class RetrieveMixin:
             # engine_group_idx (kernel groups may share one). CPU tables only.
             kgm = gpu_context.kv_layer_groups_manager
             block_ids_np = [np.asarray(b, dtype=np.int64) for b in gpu_block_ids]
-            cpu_block_tables: "list[tuple[np.ndarray, int]]" = []
+            cpu_block_tables: "list[tuple[np.ndarray, int, int]]" = []
             for group_idx in staged_kernel:
                 eg_idx = kgm.kernel_groups[group_idx].engine_group_idx
                 if eg_idx >= len(gpu_block_ids):
@@ -887,8 +914,10 @@ class RetrieveMixin:
                         f"{len(gpu_block_ids)} block table(s) were "
                         "provided."
                     )
-                group_bs = kgm.kernel_groups[group_idx].tokens_per_block
-                cpu_block_tables.append((block_ids_np[eg_idx], group_bs))
+                kg = kgm.kernel_groups[group_idx]
+                cpu_block_tables.append(
+                    (block_ids_np[eg_idx], kg.tokens_per_block, kg.slots_per_block)
+                )
 
             # CPU-synchronous sentinel holds cb.request open across the GPU
             # work so another worker's no-op CB_REQUEST_END cannot close the
@@ -995,7 +1024,7 @@ class RetrieveMixin:
                 # has fewer blocks than the full group, so [0] isn't safe.
                 num_slots = min(
                     int(block_ids.shape[0]) * group_bs
-                    for block_ids, group_bs in cpu_block_tables
+                    for block_ids, group_bs, _ in cpu_block_tables
                 )
                 for r, chunk_objs in zip(cb_match_result, grouped_objs, strict=True):
                     if r.cur_ed > num_slots:

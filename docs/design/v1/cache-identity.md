@@ -26,3 +26,16 @@ expansion strips the prefix and preserves the canonical mapping through store,
 lookup, and transfer paths. Invalid matching tags reject only their RPC instead
 of being dropped or leaving the client waiting for a timeout. Control-plane
 behavior belongs in a separate layer.
+
+## Internal tags
+
+Two tag names are reserved; requests cannot set them.
+
+- `chunk_size`: the effective full chunk size of an unfull chunk.
+- `stored_layout`: set per object group when its stored bytes changed layout,
+  so objects an older LMCache stored never match. `blocked_scale_v1` marks
+  blocked-scale groups with 68- or 584-byte rows, now stored per token as
+  values then scale (`blocked_scale_geometry`: an 8-byte scale if the row
+  divides by 8, else 4). Registration sets it on `ShardReplicationDesc`. The
+  coordinator resolves keys without a registration, so its blend namespaces and
+  chunk matching ignore this tag.

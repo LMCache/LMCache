@@ -34,6 +34,7 @@ from lmcache.v1.distributed.api import (
     L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
+    ShardReplicationDesc,
     get_request_tags,
 )
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
@@ -491,6 +492,13 @@ class EngineDrivenTransferModule(
                 group_layouts.append(
                     MemoryLayoutDesc(shapes=[g_shape], dtypes=[g_dtype])
                 )
+        # The worker reports how it stores each group; older workers send "".
+        layout_tags = tuple(gl.stored_layout for gl in payload.group_layouts) or (
+            payload.stored_layout,
+        )
+        shard_replication_desc = ShardReplicationDesc(
+            group_layout_tags=layout_tags if any(layout_tags) else ()
+        )
         group_windows: list[int] | None = None
         if payload.group_layouts:
             group_windows = []
@@ -537,6 +545,7 @@ class EngineDrivenTransferModule(
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
                 group_layout_descs=dict(enumerate(group_layouts)),
+                shard_replication_desc=shard_replication_desc,
                 engine_id=payload.engine_id,
             )
         else:
@@ -546,6 +555,7 @@ class EngineDrivenTransferModule(
                 layout_desc,
                 payload.chunk_size,
                 self._ctx.hash_algorithm_name,
+                shard_replication_desc=shard_replication_desc,
                 engine_id=payload.engine_id,
             )
         token_hasher = self._ctx.layout_desc_registry.get_token_hasher(

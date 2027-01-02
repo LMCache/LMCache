@@ -83,8 +83,9 @@ class _CBRopeState:
         Under a declared map, a non-float kernel group returns ``None``: one
         engine group can hold several kernel groups (e.g. a bf16 latent plus
         a uint8 fp8 index cache), and the rope kernel cannot rotate quantized
-        rows. Exceptions: a per-tensor fp8 latent or a packed record whose
-        window ends its ``hidden_dim``-byte row. Legacy registrations (empty
+        rows. Exceptions: a per-tensor fp8 latent whose window ends its
+        ``hidden_dim``-byte row, and a packed record (a declared float view)
+        whose window fits its row. Legacy registrations (empty
         ``group_rot``) get ``(0, head_size)`` with no dtype-based skip.
 
         Returns:
@@ -109,10 +110,16 @@ class _CBRopeState:
             view_scalar = self.view_scalar_for_group(engine_group_idx)
             if view_scalar is None and self.kv_quant not in _FP8_FLAVOR_TO_AT_SCALAR:
                 return None
-            itemsize = _VIEW_SCALAR_ITEMSIZE[view_scalar] if view_scalar else 1
-            if rot is None or rot[0] <= 0 or (rot[0] + rot[1]) * itemsize != hidden_dim:
+            if rot is None or rot[0] <= 0 or hidden_dim is None:
                 return None
-            return (rot[0], rot[1])
+            if view_scalar is None:
+                # Per-tensor fp8 latent: the window ends the row.
+                return (rot[0], rot[1]) if rot[0] + rot[1] == hidden_dim else None
+            # Packed record: the window must fit the row. A blocked-scale
+            # record keeps its scales after the rope dims, so it need not end
+            # it; a narrower side plane (an index row) does not fit.
+            end = (rot[0] + rot[1]) * _VIEW_SCALAR_ITEMSIZE[view_scalar]
+            return (rot[0], rot[1]) if end <= hidden_dim else None
         if engine_group_idx >= len(self.group_rot):
             raise RuntimeError(
                 f"CB re-RoPE: engine group {engine_group_idx} has no rope "
@@ -162,6 +169,7 @@ def _cb_group_rope_geometry(
     head_size: int,
     group_idx: int,
     rot: "tuple[int, int] | None" = None,
+    packed_record: bool = False,
 ) -> "tuple[bool, int, int, int]":
     """Per-group re-RoPE geometry rules, shared by the batched rope path and
     the retrieve-plan builder so they cannot drift.
@@ -170,7 +178,9 @@ def _cb_group_rope_geometry(
     doubled head dim, detected so only the K half is re-RoPE'd in place.
     ``rot`` with offset > 0 means MLA (rope dims trail the row); MLA groups
     must arrive with ``rot`` set, or the latent would pass the head-inference
-    checks below and its content dims get rotated.
+    checks below and its content dims get rotated. A ``packed_record`` (a
+    uint8 row rotated through a float view, ``hidden_dim`` in view elements)
+    may keep scale bytes after its rope dims.
 
     Returns:
         ``(fused_packed, per_head, n_heads, rot_offset)`` — per-head width is
@@ -178,17 +188,9 @@ def _cb_group_rope_geometry(
         every non-MLA layout.
 
     Raises:
-        RuntimeError: On a compressed layout, an unsupported kv_size, a
-            head_size/hidden_dim mismatch, or a declared window that does
-            not fit the row.
+        RuntimeError: On an unsupported kv_size, a head_size/hidden_dim
+            mismatch, or a declared window that does not fit the row.
     """
-    if group.tokens_per_block != group.slots_per_block:
-        raise RuntimeError(
-            f"CB: group {group_idx} is compressed "
-            f"(tokens_per_block={group.tokens_per_block}, "
-            f"slots_per_block={group.slots_per_block}); "
-            f"compressed layouts unsupported."
-        )
     if rot is not None and rot[0] > 0:
         rot_offset, rot_width = rot
         if kv_size != 1:
@@ -197,7 +199,8 @@ def _cb_group_rope_geometry(
                 f"{rot} but has kv_size={kv_size}; MLA latents are a "
                 "single plane (kv_size 1)."
             )
-        if rot_offset + rot_width != hidden_dim:
+        rot_end = rot_offset + rot_width
+        if rot_end > hidden_dim or (rot_end != hidden_dim and not packed_record):
             raise RuntimeError(
                 f"CB: group {group_idx} rope window {rot} does not end "
                 f"the row (hidden_dim={hidden_dim}); MLA latents are "

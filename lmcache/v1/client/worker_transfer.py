@@ -33,7 +33,11 @@ from lmcache.v1.common.custom_types import (
     RegisterEngineDrivenContextResponse,
 )
 from lmcache.v1.common.group_view import EngineGroupInfo
-from lmcache.v1.common.kv_layer_groups import KVLayerGroupsManager
+from lmcache.v1.common.kv_layer_groups import (
+    KVLayerGroupsManager,
+    kernel_group_layout_tag,
+    stored_layout_tag_for,
+)
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.transfer_context import EngineDrivenContextMetadata
 from lmcache.v1.common.utils import (
@@ -1101,6 +1105,7 @@ class EngineDrivenTransferContext(TransferContext):
                         window_chunks=max(window_chunks, 0),
                         recurrent=kernel_group.recurrent_state,
                         num_physical_slots=window_slots,
+                        stored_layout=kernel_group_layout_tag(kernel_group),
                     )
                 )
                 group_states.append(
@@ -1121,6 +1126,7 @@ class EngineDrivenTransferContext(TransferContext):
             # single-group readers of the payload keep working.
             layout_desc = group_states[0].layout_desc
             num_physical_slots = chunk_tokens
+            stored_layout = ""  # per group in group_layouts
         else:
             if lmcache_chunk_tokens is None:
                 chunk_tokens = blocks_in_chunk * block_size
@@ -1141,6 +1147,9 @@ class EngineDrivenTransferContext(TransferContext):
             dtype = getattr(torch, dtype_str)
             layout_desc = MemoryLayoutDesc(shapes=[shape], dtypes=[dtype])
             num_physical_slots = blocks_in_chunk * block_size
+            stored_layout = stored_layout_tag_for(
+                engine_kv_format, hidden_dim_size * dtype.itemsize
+            )
         self._chunk_tokens = chunk_tokens
         self._group_states = group_states
 
@@ -1158,6 +1167,7 @@ class EngineDrivenTransferContext(TransferContext):
             group_layouts=group_layouts,
             worker_set_id=self._worker_set_id,
             engine_id=engine_id,
+            stored_layout=stored_layout,
         )
         future = self._submit_registration(
             lambda: self._req_client.register_kv_cache_engine_driven_context(payload)

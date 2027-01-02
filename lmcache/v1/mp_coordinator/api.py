@@ -15,6 +15,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 # First Party
+from lmcache.v1.distributed.api import (
+    STORED_LAYOUT_TAG,
+)
 from lmcache.v1.distributed.api import CacheEventType as CacheEventType
 from lmcache.v1.distributed.api import (
     EncodedObjectKey,
@@ -93,7 +96,8 @@ class BlendNamespace:
             model_name=key.model_name,
             cache_salt=key.cache_salt,
             world_size=ObjectKey.WorldSizeFromKVRank(key.kv_rank),
-            tags=key.identity.tags,
+            # Requesters never know the internal layout tag.
+            tags={k: v for k, v in key.identity.tags.items() if k != STORED_LAYOUT_TAG},
         )
 
 

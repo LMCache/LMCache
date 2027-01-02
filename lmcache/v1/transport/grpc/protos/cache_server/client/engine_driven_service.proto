@@ -20,6 +20,7 @@ message GroupLayout {
   int64 kv_size = 6;
   int64 window_chunks = 7;
   bool recurrent = 8;
+  string stored_layout = 10;
 }
 
 message RegisterKvCacheEngineDrivenContextRequest {
@@ -37,6 +38,7 @@ message RegisterKvCacheEngineDrivenContextRequest {
   optional string worker_set_id = 12;
   optional string engine_id = 13;
   bool inline_only = 14;
+  string stored_layout = 15;
 }
 
 message RegisterKvCacheEngineDrivenContextResponse {

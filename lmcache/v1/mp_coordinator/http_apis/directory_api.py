@@ -81,7 +81,9 @@ async def lookup_placements(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        obj_keys = directory.get_keys_across_object_groups(obj_keys)
+        obj_keys = directory.get_keys_across_object_groups(
+            directory.with_stored_layouts(obj_keys)
+        )
         encoded_keys = [key.to_encoded_object_key() for key in obj_keys]
     placements = directory.lookup(obj_keys)
     keys_with_placements = [

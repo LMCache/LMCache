@@ -12,7 +12,8 @@ import httpx
 import pytest
 
 # First Party
-from lmcache.v1.distributed.api import ObjectKey, Tier
+from lmcache.v1.common.frozen_dict import freeze_dict
+from lmcache.v1.distributed.api import STORED_LAYOUT_TAG, ObjectKey, Tier
 from lmcache.v1.distributed.quota_manager import QuotaManager
 from lmcache.v1.mp_coordinator.api import (
     CacheEventBatch,
@@ -956,6 +957,29 @@ def test_a_pin_covers_its_chunk_in_every_object_group():
 
     assert ctrl.compute_eviction_plan() == {}
     assert ctrl.filter_unpinned([_in_group(k, 1), _in_group(k, 2)]) == []
+
+
+def _with_layout_tag(key: ObjectKey, layout_tag: str) -> ObjectKey:
+    tags = freeze_dict(
+        {**key.identity.tags, STORED_LAYOUT_TAG: layout_tag}, sort_keys=True
+    )
+    return replace(key, identity=replace(key.identity, tags=tags))
+
+
+def test_a_pin_covers_a_group_stored_under_another_layout_tag():
+    """Object groups of one chunk can differ in their stored-layout tag; a
+    pin taken through either form covers both."""
+    ctrl, _, kd = _setup(eviction_ratio=1.0)
+    plain = _make_key("a")
+    tagged = _with_layout_tag(_in_group(plain, 1), "blocked_scale_v1")
+    _store(ctrl, kd, plain, 100)
+    _store(ctrl, kd, tagged, 100)
+
+    ctrl.pin([plain])
+    assert ctrl.compute_eviction_plan() == {}
+    assert ctrl.filter_unpinned([plain, tagged]) == []
+    ctrl.unpin([tagged])
+    assert ctrl.filter_unpinned([plain, tagged]) == [plain, tagged]
 
 
 def test_pins_on_different_groups_of_one_chunk_share_a_count():

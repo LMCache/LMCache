@@ -29,7 +29,12 @@ from lmcache.v1.common.custom_types import TRANSFER_QUERY, EngineType, IPCCacheS
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
-from lmcache.v1.distributed.api import L1ManagerId, MemoryTags, ObjectKey
+from lmcache.v1.distributed.api import (
+    L1ManagerId,
+    MemoryTags,
+    ObjectKey,
+    ShardReplicationDesc,
+)
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.multiprocess.engine_context import MPCacheServerContext
@@ -556,6 +561,9 @@ class QStoreModule(DiscoverableModule, InstanceLivenessTarget, EngineModule):
                 chunk_size,
                 self._ctx.hash_algorithm_name,
                 attn_desc=attn_desc,
+                shard_replication_desc=ShardReplicationDesc(
+                    group_layout_tags=kv_groups_manager.stored_layout_tags()
+                ),
                 engine_id=engine_id,
             )
         except ValueError:

@@ -217,6 +217,16 @@ mappings; work encoded as numpy int64 tables) enqueued in a single
 the retrieve fails cleanly and the client degrades that request to full
 recompute.
 
+**Rope windows.** One window per engine group. A window that ends past its
+row declines the plan, except that a narrower viewed uint8 kernel group in
+the same engine group (indexer K) is copied without rotation.
+
+**Compressed groups.** A group may keep one slot per `ratio` tokens
+(`tokens_per_block / slots_per_block`). The plan maps tokens to slots per
+group, scatters in slots, and steps the rope position by `ratio`. Shifted
+matches must land on the model's shift grid (the lcm of its `ratio`s); the
+matcher and coordinator leg drop the rest.
+
 A chunk matched at several positions is staged from host once per step:
 the planner groups its copies, and later copies in a step are
 device-to-device staging rows (`host_offset = -1`) from the first copy's
