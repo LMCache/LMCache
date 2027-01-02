@@ -319,9 +319,10 @@ def run_http_server(
         if not l1_exposes_single_memory_region(storage_manager_config):
             raise ValueError(
                 "P2P requires a single L1 memory region the transfer channel "
-                "can register; it is incompatible with GDS L1 (--gds-l1-path) "
-                "and Device-DAX L1 (--l1-devdax-path), as well as managed "
-                "DRAM (--l1-use-uvm)."
+                "can register; it is incompatible with GDS L1 (--gds-l1-path), "
+                "Device-DAX L1 (--l1-devdax-path), managed DRAM "
+                "(--l1-use-uvm) and a PLUGIN L1, whose memory is unknown "
+                "before its manager is built."
             )
     if mp_config.p2p_config.enable_write:
         if not mp_config.p2p_config.enabled:
