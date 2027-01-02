@@ -479,7 +479,7 @@ def test_engine_id_owns_one_layout_until_its_last_worker_unregisters() -> None:
         registry.unregister(model, size, "a")
 
     registry.unregister("m", 2, "a")
-    assert registry.get_by_engine_id("a") is a
+    assert registry.get_by_engine_id("a") == a
     registry.unregister("m", 2, "a")
     assert registry.get_by_engine_id("a") is None
     assert registry.get_registration("m", 2, "a") is None

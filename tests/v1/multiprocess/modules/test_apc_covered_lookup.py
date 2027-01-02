@@ -85,6 +85,8 @@ def _ctx_with_hashes(n_chunks: int) -> MagicMock:
     token_hasher.compute_packed_chunk_hashes.return_value = [
         bytes([i]) * 4 for i in range(n_chunks)
     ]
+    layout = ctx.layout_desc_registry.require_registration.return_value
+    layout.shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
     ctx.layout_desc_registry.get_chunk_size.return_value = CHUNK_SIZE
     ctx.layout_desc_registry.get_token_hasher.return_value = token_hasher
     return ctx

@@ -366,6 +366,10 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
             top-level ``num_layers``/``hidden_dim_size``/``dtype_str`` then
             describe the sole group.
         inline_only: Use inline KV transfer even if the server has a SHM pool.
+        worker_id: The worker's id within ``world_size`` (the ``worker_id``
+            its store and retrieve keys carry), so the server looks each
+            object group up only on the workers that registered it. ``None``
+            (older clients) counts the groups as stored by every worker.
     """
 
     instance_id: int
@@ -382,6 +386,7 @@ class RegisterEngineDrivenContextPayload(msgspec.Struct):
     worker_set_id: str | None = None
     engine_id: str | None = None
     inline_only: bool = False
+    worker_id: int | None = None
 
 
 @dataclass

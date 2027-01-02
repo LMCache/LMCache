@@ -37,6 +37,7 @@ message RegisterKvCacheEngineDrivenContextRequest {
   optional string worker_set_id = 12;
   optional string engine_id = 13;
   bool inline_only = 14;
+  optional int64 worker_id = 15;
 }
 
 message RegisterKvCacheEngineDrivenContextResponse {
