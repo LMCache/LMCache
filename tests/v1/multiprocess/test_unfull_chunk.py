@@ -385,22 +385,27 @@ def test_right_aligned_unfull_blocks_round_trip_through_the_copy_op():
 @pytest.mark.parametrize(
     ("num_tokens", "expected_ids", "expected_skip", "expected_lead"),
     [
-        # Window W=8 over blocks of T=4: the next token attends to
-        # [num_tokens - 7, num_tokens), which spans a third block when it
-        # starts in the block before the last two.
+        # Window W=8 over blocks of T=4: recomputing the last token reads
+        # from num_tokens - 8 on, which spans a third block unless the chunk
+        # ends on a block edge.
         (9, [10, 11, 12], 0, 1),
         (10, [10, 11, 12], 0, 1),
-        (11, [11, 12], 0, 0),
+        (11, [10, 11, 12], 0, 1),
         (12, [11, 12], 0, 0),
         (13, [11, 12, 13], 0, 1),
         (3, [10, 10], 1, 0),
     ],
 )
+@pytest.mark.parametrize("pages_per_engine_block", [1, 2, 4])
 def test_unfull_chunk_keeps_a_lead_block_when_the_window_spans_one_more(
-    num_tokens: int, expected_ids: list[int], expected_skip: int, expected_lead: int
+    num_tokens: int,
+    expected_ids: list[int],
+    expected_skip: int,
+    expected_lead: int,
+    pages_per_engine_block: int,
 ) -> None:
     context = _stub_context(windows=(8,))
-    block_ids = [list(range(10, 10 + -(-num_tokens // 4)))]
+    block_ids = [_unfull_page_ids(num_tokens, pages_per_engine_block)]
 
     skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
         context, block_ids, num_tokens
@@ -409,6 +414,31 @@ def test_unfull_chunk_keeps_a_lead_block_when_the_window_spans_one_more(
     assert block_ids[0] == expected_ids
     assert skip_blocks == [expected_skip]
     assert lead_blocks == [expected_lead]
+
+
+def test_unfull_chunk_keeps_the_page_an_exact_hit_recomputes_from() -> None:
+    """One 1024-token engine block of 128-token pages under a 128-token window:
+    an exact hit of 255 tokens recomputes token 254, which still reads token
+    127 in the first page."""
+    page_tokens = 128
+    context = cast(
+        BaseCacheContext,
+        SimpleNamespace(
+            lmcache_tokens_per_chunk=1024,
+            calculate_num_blocks=lambda num_tokens, group: num_tokens // page_tokens,
+            kv_layer_groups_manager=SimpleNamespace(
+                num_kernel_groups=1,
+                kernel_groups=[SimpleNamespace(tokens_per_block=page_tokens)],
+                get_subchunk_sw_size_tokens=lambda group: page_tokens,
+            ),
+        ),
+    )
+    block_ids = [list(range(10, 18))]
+
+    skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(context, block_ids, 255)
+
+    assert block_ids == [[10, 11]]
+    assert (skip_blocks, lead_blocks) == ([0], [1])
 
 
 @pytest.mark.parametrize(
@@ -424,6 +454,7 @@ def test_unfull_chunk_keeps_a_lead_block_when_the_window_spans_one_more(
         ((CHUNK_SIZE,), 9, 4, [10, 10, 11, 12], 2, 0),
     ],
 )
+@pytest.mark.parametrize("pages_per_engine_block", [1, 2, 4])
 def test_unfull_chunk_skips_the_blocks_the_engine_already_holds(
     windows: tuple[int, ...],
     num_tokens: int,
@@ -431,9 +462,10 @@ def test_unfull_chunk_skips_the_blocks_the_engine_already_holds(
     expected_ids: list[int],
     expected_skip: int,
     lead: int,
+    pages_per_engine_block: int,
 ) -> None:
     context = _stub_context(windows=windows)
-    block_ids = [list(range(10, 10 + -(-num_tokens // 4)))]
+    block_ids = [_unfull_page_ids(num_tokens, pages_per_engine_block)]
 
     skip_blocks, lead_blocks = trim_unfull_chunk_block_ids(
         context, block_ids, num_tokens, skip_tokens
@@ -1725,6 +1757,15 @@ class _CountingStubCacheContext(_StubCacheContext):
 
 def _stub_context(windows: tuple[int, ...]) -> BaseCacheContext:
     return cast(BaseCacheContext, _StubCacheContext(windows))
+
+
+def _unfull_page_ids(num_tokens: int, pages_per_engine_block: int) -> list[int]:
+    """Page ids from 10 of an unfull chunk of ``num_tokens``, as the connector
+    sends them for engine blocks of ``pages_per_engine_block`` kernel pages:
+    every page of the last engine block, unwritten trailing pages included."""
+    written_pages = -(-num_tokens // _BLOCK_SIZE)
+    engine_blocks = -(-written_pages // pages_per_engine_block)
+    return list(range(10, 10 + engine_blocks * pages_per_engine_block))
 
 
 def _paged_layers(fill) -> list[torch.Tensor]:

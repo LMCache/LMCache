@@ -280,12 +280,14 @@ def allocator():
         # Two blocks fill the 128-token window: no lead block.
         (128, 0, False),
         (128, 64, False),
-        # The window of the next token starts in a third block: a lead block.
+        # The window of the last token starts in a third block: a lead block.
         (150, 0, True),
         (150, 64, True),
         (150, 128, True),
-        # Three blocks, the window starts in the second: no lead block.
-        (191, 0, False),
+        # The window starts at the last token of the first block.
+        (191, 0, True),
+        # Three full blocks, the window starts in the second: no lead block.
+        (192, 0, False),
         # Four blocks, a lead block and one block beyond the window.
         (200, 0, True),
         (200, 64, True),

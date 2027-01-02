@@ -266,6 +266,11 @@ existing `KVLayerGroupsManager` to calculate these sizes, including for a
 single compressed group. Retrieve converts a logical prefix skip to blocks
 using `tokens_per_block`, not the tensor's slot count.
 
+A single sliding-window group also takes this group-aware path, compressed or
+not. The engine replaces its out-of-window blocks with the null block, so the
+worker must leave all-null chunks out of a store (object keys are prefix
+hashes: a shorter prompt would hit them) and retrieve only the window.
+
 This applies to both SHM and inline, including asynchronous stores. No
 model-specific copy kernel is needed. Workers must report the physical-slot
 count for every registered layout.
