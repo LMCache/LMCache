@@ -337,7 +337,7 @@ class LayoutDescRegistry:
                 shard_replication_desc.dcp_shards(group_id),
             )
         geometry = _shard_geometry(shard_replication_desc)
-        if not geometry:
+        if not geometry and not shard_replication_desc.group_storing_workers:
             shard_replication_desc = DEFAULT_SHARD_REPLICATION_DESC
 
         if group_layout_descs is None:
