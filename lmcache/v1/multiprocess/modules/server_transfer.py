@@ -264,7 +264,6 @@ class InlineTransferStrategy(TransferStrategy):
         chunks: list[torch.Tensor],
         layout_desc: Any,
         *,
-        request_id: str | None = None,
         pin_prefill_writes: bool = False,
     ) -> bool:
         """Reserve ``obj_keys``, copy the matching validated ``chunks`` in.
@@ -319,10 +318,9 @@ class InlineTransferStrategy(TransferStrategy):
             if written_keys:
                 written_owners = {k: owners[k] for k in written_keys}
                 if pin_prefill_writes and len(written_keys) == len(reserved_dict):
-                    self._storage_manager.finish_write_and_reserve_read(
+                    self._storage_manager._finish_write_and_reserve_read(
                         written_keys,
                         l1_owners=written_owners,
-                        request_id=request_id,
                     )
                 else:
                     self._storage_manager.finish_write(
@@ -417,7 +415,6 @@ class InlineTransferStrategy(TransferStrategy):
                         [g_keys[i] for i in g_indices],
                         g_chunks,
                         g_layout,
-                        request_id=key.request_id,
                         pin_prefill_writes=pin_prefill_writes,
                     )
                     and ok
@@ -438,7 +435,6 @@ class InlineTransferStrategy(TransferStrategy):
             obj_keys,
             chunks,
             context.layout_desc,
-            request_id=key.request_id,
             pin_prefill_writes=_pin_prefill_writes_requested(key),
         )
 
@@ -685,10 +681,9 @@ class ShmTransferStrategy(TransferStrategy):
             return False
         if pending:
             if _pin_prefill_writes_requested(key):
-                self._storage_manager.finish_write_and_reserve_read(
+                self._storage_manager._finish_write_and_reserve_read(
                     list(pending.keys()),
                     l1_owners=pending,
-                    request_id=key.request_id,
                 )
             else:
                 self._storage_manager.finish_write(

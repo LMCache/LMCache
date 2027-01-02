@@ -327,16 +327,16 @@ whose chunk was missing or mis-shaped.
 `test_storage_manager_delete_keys.py` covers the tier selection and `force`;
 `test_multi_l1.py` covers selection among several L1 managers.
 
-Prefill write pins are keyed by `(owner, key)` and each pin records the L1
-object token it read-locked on admission. A lookup's handover releases a
-pin's read locks only while the resident object still carries that token; a
-pin for a removed or replaced object is dropped without touching L1.
-`delete_keys` drops the pins of the keys each selected L1 manager deleted or
-no longer holds (only for that manager's owner), and a forced `clear` drops
-the pins of the objects it removed. A non-forced clear or delete keeps a
-pinned key and its pin while the read lock is still active, since that lock
-makes the key non-evictable.
-`close` clears every pending pin after stopping the controllers.
+Prefill write pins live on the L1 object state as pending read-lock units. A
+marked store admits an object and takes its read lock together, recording the
+lock units as pending pins. A decode lookup's `reserve_read` hands up to
+`read_locks` pending units over to the lookup instead of adding new locks;
+the read lock is refreshed either way. `NO_LOCK` warm prefetch and L2 offload
+reads keep the pins and only add their own temporary lock. A lapsed read lock
+drops the pending count with it. Because the pin belongs to the object state,
+eviction, delete and clear remove it together with the object, and a
+non-forced clear or delete keeps a pinned key while its read lock is still
+active.
 
 ## Configured peer L1 serving
 

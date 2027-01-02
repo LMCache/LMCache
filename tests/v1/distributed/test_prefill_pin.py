@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prefill write pins survive eviction until a lookup on the same server takes
-its own read lock, then hand that lock over."""
+"""Prefill write pins live on the L1 object state, keep the key resident until
+a real lookup takes the read lock over, and disappear with the object."""
 
 # Standard
 from collections.abc import Callable, Iterator, Sequence
@@ -21,6 +21,7 @@ from lmcache.v1.distributed.api import (
     MemorySegment,
     MemoryTags,
     ObjectKey,
+    PrefetchLockMode,
     PrefetchResult,
 )
 from lmcache.v1.distributed.config import (
@@ -117,18 +118,30 @@ def _pin_store(
     store: StorageManager,
     keys: list[ObjectKey],
     *,
-    request_id: str | None = None,
+    read_locks: int = 1,
 ) -> dict[ObjectKey, L1ManagerId]:
-    """Reserve and finish ``keys`` through the prefill-pin API."""
+    """Reserve and finish ``keys`` through the prefill-pin admission path."""
     reserved, owners = store.reserve_write(keys, LAYOUT)
     assert set(reserved) == set(keys)
-    store.finish_write_and_reserve_read(keys, owners, request_id=request_id)
+    store._finish_write_and_reserve_read(  # noqa: SLF001
+        keys, owners, read_locks=read_locks
+    )
     return owners
 
 
-def _lookup_hit(store: StorageManager, keys: list[ObjectKey]) -> PrefetchResult:
-    """Run one lookup and return its completed result."""
-    handle = store.submit_prefetch_task(single_row_spec(keys, LAYOUT))
+def _lookup_hit(
+    store: StorageManager,
+    keys: list[ObjectKey],
+    *,
+    num_kv_readers: int = 1,
+    lock_mode: PrefetchLockMode = PrefetchLockMode.LOCK,
+) -> PrefetchResult:
+    """Run one prefetch/lookup and return its completed result."""
+    handle = store.submit_prefetch_task(
+        single_row_spec(
+            keys, LAYOUT, num_kv_readers=num_kv_readers, lock_mode=lock_mode
+        )
+    )
     result = store.query_prefetch_status(handle)
     assert result is not None
     return result
@@ -137,17 +150,19 @@ def _lookup_hit(store: StorageManager, keys: list[ObjectKey]) -> PrefetchResult:
 def test_pin_survives_lru_eviction_and_hands_over_to_lookup(
     storage_factory: StorageFactory,
 ) -> None:
-    """A pinned prefill key outlives LRU pressure, a lookup hands the pin
-    over to its own lock, and the released key becomes deletable."""
+    """A pinned prefill key outlives LRU pressure, a lookup hands the pin over
+    to its own lock, and the released key becomes deletable."""
     store, (manager,) = storage_factory(
         size=2 * OBJECT_BYTES,
         eviction=EvictionConfig("LRU", trigger_watermark=0.01, eviction_ratio=1.0),
     )
     pinned = key(1)
     filler = key(2)
-    owners = _pin_store(store, [pinned], request_id="prefill-1")
+    owners = _pin_store(store, [pinned])
 
     # The pin holds one read lock but is not prefetch-locked bytes.
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 1
     assert manager.report_status()["read_locked_count"] == 1
     assert manager.get_prefetch_locked_bytes() == 0
     assert manager.is_key_evictable(pinned) is False
@@ -165,12 +180,11 @@ def test_pin_survives_lru_eviction_and_hands_over_to_lookup(
     assert manager.get_object_state(pinned) is not None  # type: ignore[attr-defined]
     assert manager.report_status()["read_locked_count"] == 1
 
-    # Decode lookup on the same server locks the key, then the pin hands over.
-    handle = store.submit_prefetch_task(single_row_spec([pinned], LAYOUT))
-    result = store.query_prefetch_status(handle)
-    assert result is not None
+    # Decode lookup on the same server takes the pin over as its own lock.
+    result = _lookup_hit(store, [pinned])
     assert result.l1_owners == {pinned: owners[pinned]}
-    # One lock remains: the decode lookup's own lock.
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 0
     assert manager.report_status()["read_locked_count"] == 1
     assert manager.is_key_evictable(pinned) is False
     assert manager.get_prefetch_locked_bytes() == OBJECT_BYTES
@@ -182,57 +196,139 @@ def test_pin_survives_lru_eviction_and_hands_over_to_lookup(
     assert manager.delete([pinned])[pinned] == L1Error.SUCCESS
 
 
-def test_handover_is_idempotent_and_spares_decode_locks(
+def test_handover_leaves_the_lookup_with_one_lock_per_reader(
     storage_factory: StorageFactory,
 ) -> None:
-    """A repeated handover does not release the lookup's own read locks."""
+    """Handing one pin to a two-reader lookup leaves only the lookup's two
+    locks; releasing one reader keeps the key locked."""
     store, (manager,) = storage_factory()
-    pinned = key(3)
+    pinned = key(2)
     owners = _pin_store(store, [pinned])
-    owner = owners[pinned]
 
-    handle = store.submit_prefetch_task(
-        single_row_spec([pinned], LAYOUT, num_kv_readers=2)
-    )
-    result = store.query_prefetch_status(handle)
-    assert result is not None
-    assert result.l1_owners == {pinned: owner}
-    # Pin (1) released, two decode readers remain: one locked object.
-    assert manager.report_status()["read_locked_count"] == 1
-
-    # A second handover finds no pending pin and changes nothing.
-    store._handover_prefill_pins(owner, [pinned])
-    assert manager.report_status()["read_locked_count"] == 1
+    result = _lookup_hit(store, [pinned], num_kv_readers=2)
+    assert result.l1_owners == {pinned: owners[pinned]}
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 0
     assert manager.is_key_evictable(pinned) is False
 
-    result_owners = result.l1_owners
-    store.finish_read([pinned], read_locks=1, l1_owners=result_owners)
+    store.finish_read([pinned], read_locks=1, l1_owners=result.l1_owners)
     assert manager.report_status()["read_locked_count"] == 1
-    store.finish_read([pinned], read_locks=1, l1_owners=result_owners)
+    assert manager.is_key_evictable(pinned) is False
+    store.finish_read([pinned], read_locks=1, l1_owners=result.l1_owners)
     assert manager.report_status()["read_locked_count"] == 0
+    assert manager.is_key_evictable(pinned) is True
+
+
+def test_handover_reuses_the_pin_without_an_extra_lock(
+    storage_factory: StorageFactory,
+) -> None:
+    """A direct reader takes the pin over, so releasing its own lock leaves
+    the object unlocked rather than leaking an extra pin lock."""
+    store, (manager,) = storage_factory()
+    pinned = key(3)
+    _pin_store(store, [pinned])
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 1
+
+    assert manager.reserve_read([pinned])[pinned][0] == L1Error.SUCCESS
+    assert state.pending_prefill_pin_locks == 0
+    assert manager.is_key_evictable(pinned) is False
+    assert manager.finish_read([pinned])[pinned] == L1Error.SUCCESS
+    assert manager.is_key_evictable(pinned) is True
+
+
+def test_multiple_pins_are_consumed_one_lookup_at_a_time(
+    storage_factory: StorageFactory,
+) -> None:
+    """Two marked admissions leave two pending locks; each lookup takes one."""
+    store, (manager,) = storage_factory()
+    pinned = key(4)
+    owners = _pin_store(store, [pinned])
+    staged = manager.reserve_write(
+        [pinned], [False], LAYOUT, tag="storage_manager", allow_resident=True
+    )
+    assert staged[pinned][0] == L1Error.SUCCESS
+    store._finish_write_and_reserve_read(  # noqa: SLF001
+        [pinned], {pinned: owners[pinned]}
+    )
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 2
+
+    first = _lookup_hit(store, [pinned])
+    assert state.pending_prefill_pin_locks == 1
+    store.finish_read([pinned], l1_owners=first.l1_owners)
+    assert manager.is_key_evictable(pinned) is False
+
+    second = _lookup_hit(store, [pinned])
+    assert state.pending_prefill_pin_locks == 0
+    store.finish_read([pinned], l1_owners=second.l1_owners)
     assert manager.is_key_evictable(pinned) is True
 
 
 def test_expired_pin_is_dropped_without_releasing_lookup_lock(
     storage_factory: StorageFactory,
 ) -> None:
-    """A pin past the L1 read TTL is dropped and does not decrement the
-    lookup lock that replaced it."""
+    """A lapsed pin is cleared and does not decrement the fresh lookup lock."""
     store, (manager,) = storage_factory(read_ttl=1)
-    pinned = key(4)
+    pinned = key(5)
     owners = _pin_store(store, [pinned])
     time.sleep(1.2)
 
-    handle = store.submit_prefetch_task(single_row_spec([pinned], LAYOUT))
-    result = store.query_prefetch_status(handle)
-    assert result is not None
+    result = _lookup_hit(store, [pinned])
     assert result.l1_owners == {pinned: owners[pinned]}
-    # Only the fresh lookup lock is held; the expired pin was not released.
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 0
     assert manager.report_status()["read_locked_count"] == 1
     assert manager.is_key_evictable(pinned) is False
 
     store.finish_read([pinned], l1_owners=result.l1_owners)
     assert manager.report_status()["read_locked_count"] == 0
+    assert manager.is_key_evictable(pinned) is True
+
+
+def test_no_lock_warm_prefetch_does_not_consume_pin(
+    storage_factory: StorageFactory,
+) -> None:
+    """A NO_LOCK lookup releases its own lock when it finishes, so it must
+    leave the pending pin holding the key."""
+    store, (manager,) = storage_factory()
+    pinned = key(6)
+    owners = _pin_store(store, [pinned])
+
+    result = _lookup_hit(store, [pinned], lock_mode=PrefetchLockMode.NO_LOCK)
+    assert result.l1_owners == {}
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 1
+    assert manager.report_status()["read_locked_count"] == 1
+    assert manager.is_key_evictable(pinned) is False
+    assert manager.get_prefetch_locked_bytes() == 0
+
+    # A real lookup then takes the pin over and release empties the lock.
+    result = _lookup_hit(store, [pinned])
+    assert result.l1_owners == {pinned: owners[pinned]}
+    assert state.pending_prefill_pin_locks == 0
+    store.finish_read([pinned], l1_owners=result.l1_owners)
+    assert manager.report_status()["read_locked_count"] == 0
+
+
+def test_l2_offload_read_does_not_consume_pin(
+    storage_factory: StorageFactory,
+) -> None:
+    """The internal read an L2 offload takes keeps the pin after it releases."""
+    store, (manager,) = storage_factory()
+    pinned = key(7)
+    _pin_store(store, [pinned])
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 1
+
+    assert manager._reserve_read_keeping_pins([pinned])[pinned][0] == (  # noqa: SLF001
+        L1Error.SUCCESS
+    )
+    assert state.pending_prefill_pin_locks == 1
+    assert manager.finish_read([pinned])[pinned] == L1Error.SUCCESS
+    assert state.pending_prefill_pin_locks == 1
+    assert manager.report_status()["read_locked_count"] == 1
+    assert manager.is_key_evictable(pinned) is False
 
 
 def test_pin_tracks_each_owner_and_hands_over_per_owner(
@@ -243,45 +339,216 @@ def test_pin_tracks_each_owner_and_hands_over_per_owner(
     store, (first, second) = storage_factory(
         num_l1=2, write_policy=ROUND_ROBIN_WRITE_POLICY
     )
-    keys = [key(7), key(8)]
+    keys = [key(8), key(9)]
     reserved, owners = store.reserve_write(keys, LAYOUT)
     assert set(reserved) == set(keys)
     assert owners[keys[0]] == first.l1_manager_id
     assert owners[keys[1]] == second.l1_manager_id
-    store.finish_write_and_reserve_read(keys, owners, request_id="prefill-2")
+    store._finish_write_and_reserve_read(keys, owners)  # noqa: SLF001
     assert first.report_status()["read_locked_count"] == 1
     assert second.report_status()["read_locked_count"] == 1
 
-    handle = store.submit_prefetch_task(single_row_spec(keys, LAYOUT))
-    result = store.query_prefetch_status(handle)
-    assert result is not None
+    result = _lookup_hit(store, keys)
     assert result.l1_owners == owners
-    # Each manager released its pin but still holds the lookup's own lock.
+    # Each manager handed its pin over and still holds the lookup's lock.
     assert first.report_status()["read_locked_count"] == 1
     assert second.report_status()["read_locked_count"] == 1
+    first_state = first.get_object_state(keys[0])  # type: ignore[attr-defined]
+    second_state = second.get_object_state(keys[1])  # type: ignore[attr-defined]
+    assert first_state is not None and first_state.pending_prefill_pin_locks == 0
+    assert second_state is not None and second_state.pending_prefill_pin_locks == 0
 
     store.finish_read(keys, l1_owners=result.l1_owners)
     assert first.report_status()["read_locked_count"] == 0
     assert second.report_status()["read_locked_count"] == 0
 
 
-def test_failed_l1_admission_is_not_registered_as_pin(
+def test_failed_l1_admission_is_not_pinned(
     storage_factory: StorageFactory,
 ) -> None:
-    """A key L1 refuses to admit is not recorded as a pending pin."""
+    """A key L1 refuses to admit does not acquire a pending pin."""
     store, (manager,) = storage_factory()
-    rejected = key(9)
+    rejected = key(10)
     reserved, owners = store.reserve_write([rejected], LAYOUT)
     assert set(reserved) == {rejected}
     # A mismatched tag makes L1 report KEY_NOT_EXIST for the reservation.
-    store.finish_write_and_reserve_read(
+    store._finish_write_and_reserve_read(  # noqa: SLF001
         [rejected], owners, writer_tag="not-the-reserver"
     )
-    assert store._prefill_pins == {}
+    assert manager.get_object_state(rejected) is None  # type: ignore[attr-defined]
     assert manager.report_status()["read_locked_count"] == 0
     # The original reservation is still staged and can be aborted.
     store.abort_write([rejected], owners)
     assert manager.report_status()["staging_object_count"] == 0
+
+
+def test_pin_lifetime_ends_with_object_without_lookup(
+    storage_factory: StorageFactory,
+) -> None:
+    """Removing the object removes its pending pin, so a later unmarked
+    object for the same key carries no stale pin."""
+    store, (manager,) = storage_factory()
+    pinned = key(11)
+    _pin_store(store, [pinned])
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 1
+
+    store.clear(force=True)
+    assert manager.get_object_state(pinned) is None  # type: ignore[attr-defined]
+    assert not hasattr(store, "_prefill_pins")
+
+    reserved, owners = store.reserve_write([pinned], LAYOUT)
+    assert set(reserved) == {pinned}
+    store.finish_write([pinned], owners)
+    new_state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert new_state is not None and new_state.pending_prefill_pin_locks == 0
+    result = _lookup_hit(store, [pinned])
+    assert result.l1_owners == owners
+    assert manager.is_key_evictable(pinned) is False
+    store.finish_read([pinned], l1_owners=result.l1_owners)
+    assert manager.is_key_evictable(pinned) is True
+
+
+def test_non_forced_clear_and_delete_keep_live_pin_and_object(
+    storage_factory: StorageFactory,
+) -> None:
+    """Non-forced clear/delete keep a pinned key and its pin intact."""
+    store, (manager,) = storage_factory()
+    pinned = key(12)
+    owners = _pin_store(store, [pinned])
+
+    store.clear(force=False)
+    assert manager.get_object_state(pinned) is not None  # type: ignore[attr-defined]
+    assert manager.is_key_evictable(pinned) is False
+
+    store.delete_keys(
+        [pinned], l1_memory_tags=DRAM_LOCAL, l2_memory_tags=None, force=False
+    )
+    assert manager.get_object_state(pinned) is not None  # type: ignore[attr-defined]
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 1
+
+    result = _lookup_hit(store, [pinned])
+    assert result.l1_owners == owners
+    assert state.pending_prefill_pin_locks == 0
+    assert manager.is_key_evictable(pinned) is False
+    store.finish_read([pinned], l1_owners=result.l1_owners)
+    assert manager.is_key_evictable(pinned) is True
+
+
+def test_forced_delete_then_unmarked_restore_keeps_lookup_lock(
+    storage_factory: StorageFactory,
+) -> None:
+    """A forced delete clears the pin so a restored object's lock is safe."""
+    store, (manager,) = storage_factory()
+    pinned = key(13)
+    _pin_store(store, [pinned])
+    store.delete_keys(
+        [pinned], l1_memory_tags=DRAM_LOCAL, l2_memory_tags=None, force=True
+    )
+    assert manager.get_object_state(pinned) is None  # type: ignore[attr-defined]
+
+    reserved, owners = store.reserve_write([pinned], LAYOUT)
+    assert set(reserved) == {pinned}
+    store.finish_write([pinned], owners)
+    result = _lookup_hit(store, [pinned])
+    assert result.l1_owners == owners
+    assert manager.is_key_evictable(pinned) is False
+    store.finish_read([pinned], l1_owners=result.l1_owners)
+    assert manager.is_key_evictable(pinned) is True
+
+
+def test_expired_pin_delete_and_restore_does_not_release_lock(
+    storage_factory: StorageFactory,
+) -> None:
+    """A lapsed pin deleted with its object does not decrement a restored
+    object's lookup lock."""
+    store, (manager,) = storage_factory(read_ttl=1)
+    pinned = key(14)
+    _pin_store(store, [pinned])
+    time.sleep(1.2)
+    # Both the pin and its read lock lapsed, so the key is deletable.
+    assert manager.delete([pinned])[pinned] == L1Error.SUCCESS
+
+    reserved, new_owners = store.reserve_write([pinned], LAYOUT)
+    assert set(reserved) == {pinned}
+    store.finish_write([pinned], new_owners)
+
+    result = _lookup_hit(store, [pinned])
+    assert result.l1_owners == new_owners
+    assert manager.is_key_evictable(pinned) is False
+    store.finish_read([pinned], l1_owners=result.l1_owners)
+    assert manager.is_key_evictable(pinned) is True
+
+
+def test_delete_keys_removes_only_the_selected_owner_pin(
+    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tag-selected forced delete removes only the selected L1 object and
+    its pin."""
+    store, (first, second) = storage_factory(
+        num_l1=2, write_policy=ROUND_ROBIN_WRITE_POLICY
+    )
+    cxl_local = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
+    monkeypatch.setattr(second, "get_memory_tags", lambda: cxl_local)
+    keys = [key(15), key(16)]
+    reserved, owners = store.reserve_write(keys, LAYOUT)
+    assert set(reserved) == set(keys)
+    assert owners[keys[0]] == first.l1_manager_id
+    assert owners[keys[1]] == second.l1_manager_id
+    store._finish_write_and_reserve_read(keys, owners)  # noqa: SLF001
+
+    store.delete_keys(
+        keys, l1_memory_tags=frozenset({cxl_local}), l2_memory_tags=None, force=True
+    )
+
+    assert second.get_object_state(keys[1]) is None  # type: ignore[attr-defined]
+    assert first.get_object_state(keys[0]) is not None  # type: ignore[attr-defined]
+    first_state = first.get_object_state(keys[0])  # type: ignore[attr-defined]
+    assert first_state is not None and first_state.pending_prefill_pin_locks == 1
+    assert first.is_key_evictable(keys[0]) is False
+
+
+def test_adopting_resident_object_adds_to_its_pending_pins(
+    storage_factory: StorageFactory,
+) -> None:
+    """A second marked writer staging a resident key discards its staging
+    object and records its read locks on the resident state."""
+    _, (manager,) = storage_factory()
+    pinned = key(17)
+    assert manager.reserve_write([pinned], [False], LAYOUT, tag="first")[pinned][0] == (
+        L1Error.SUCCESS
+    )
+    assert (
+        manager.reserve_write([pinned], [False], LAYOUT, tag="second")[pinned][0]
+        == L1Error.SUCCESS
+    )
+
+    first = manager._finish_write_and_reserve_read_with_pin(  # noqa: SLF001
+        [pinned], tag="first"
+    )
+    err1, obj1 = first[pinned]
+    assert err1 == L1Error.SUCCESS and obj1 is not None
+    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
+    assert state is not None and state.pending_prefill_pin_locks == 1
+
+    second = manager._finish_write_and_reserve_read_with_pin(  # noqa: SLF001
+        [pinned], tag="second"
+    )
+    err2, obj2 = second[pinned]
+    assert err2 == L1Error.SUCCESS and obj2 is obj1
+    assert state.pending_prefill_pin_locks == 2
+
+    # The two pins hand over as two independent reader locks.
+    assert manager.reserve_read([pinned])[pinned][0] == L1Error.SUCCESS
+    assert state.pending_prefill_pin_locks == 1
+    assert manager.finish_read([pinned])[pinned] == L1Error.SUCCESS
+    assert manager.is_key_evictable(pinned) is False
+
+    assert manager.reserve_read([pinned])[pinned][0] == L1Error.SUCCESS
+    assert state.pending_prefill_pin_locks == 0
+    assert manager.finish_read([pinned])[pinned] == L1Error.SUCCESS
+    assert manager.is_key_evictable(pinned) is True
 
 
 class _Lease:
@@ -330,7 +597,7 @@ def test_shadow_owner_falls_back_to_finish_write_without_pinning(
         }
         stack.callback(setattr, ScriptedWritePolicy, "answer", None)
 
-        pinned = key(5)
+        pinned = key(18)
         reserved, owners = store.reserve_write([pinned], LAYOUT)
         assert owners[pinned] == shadow.l1_manager_id
         obj = reserved[pinned]
@@ -339,18 +606,15 @@ def test_shadow_owner_falls_back_to_finish_write_without_pinning(
         obj.bind(lease.pair, read_many=_Read().read_many, address=0, source="peer")
 
         finish_write = MagicMock(wraps=shadow.finish_write)
-        forbidden = MagicMock()
         monkeypatch.setattr(shadow, "finish_write", finish_write)
-        monkeypatch.setattr(shadow, "finish_write_and_reserve_read", forbidden)
 
-        store.finish_write_and_reserve_read([pinned], owners, request_id="shadow")
+        store._finish_write_and_reserve_read([pinned], owners)  # noqa: SLF001
 
         finish_write.assert_called_once_with([pinned], tag="storage_manager")
-        forbidden.assert_not_called()
         assert shadow.report_status()["read_locked_count"] == 0
-        assert shadow.get_object_state(pinned) is not None  # type: ignore[attr-defined]
+        state = shadow.get_object_state(pinned)  # type: ignore[attr-defined]
+        assert state is not None and state.pending_prefill_pin_locks == 0
         assert lease.releases == 0
-        assert store._prefill_pins == {}
     finally:
         stack.close()
 
@@ -360,389 +624,10 @@ def test_missing_or_unregistered_owner_raises(
 ) -> None:
     """Like finish_write, an owner-less key is rejected."""
     store, _ = storage_factory()
-    unknown = key(6)
+    unknown = key(19)
     with pytest.raises(ValueError, match="no registered L1 owner"):
-        store.finish_write_and_reserve_read([unknown], {})
+        store._finish_write_and_reserve_read([unknown], {})  # noqa: SLF001
     with pytest.raises(ValueError, match="no registered L1 owner"):
-        store.finish_write_and_reserve_read([unknown], {unknown: UNREGISTERED_L1})
-
-
-# ---------------------------------------------------------------------------
-# Pin lifetime across forced clear / delete and object replacement
-# ---------------------------------------------------------------------------
-
-
-def test_forced_clear_then_unmarked_restore_keeps_lookup_lock(
-    storage_factory: StorageFactory,
-) -> None:
-    """Reviewer sequence 1: an unmarked restore after a forced clear must not
-    have its lookup lock released by the old pin."""
-    store, (manager,) = storage_factory()
-    pinned = key(10)
-    _pin_store(store, [pinned], request_id="prefill-clear")
-    assert manager.report_status()["read_locked_count"] == 1
-
-    store.clear(force=True)
-    assert manager.get_object_state(pinned) is None  # type: ignore[attr-defined]
-    assert store._prefill_pins == {}
-
-    reserved, owners = store.reserve_write([pinned], LAYOUT)
-    assert set(reserved) == {pinned}
-    store.finish_write([pinned], owners)
-    assert manager.report_status()["read_locked_count"] == 0
-
-    result = _lookup_hit(store, [pinned])
-    assert result.l1_owners == owners
-    # Only the lookup's own lock is held and keeps the key un-evictable.
-    assert manager.is_key_evictable(pinned) is False
-    store.finish_read([pinned], l1_owners=result.l1_owners)
-    assert manager.is_key_evictable(pinned) is True
-
-
-def test_forced_clear_then_marked_restore_tracks_each_lookup_lock(
-    storage_factory: StorageFactory,
-) -> None:
-    """Reviewer sequence 2: a marked restore after a forced clear keeps its
-    own pin, and two lookups release only that pin."""
-    store, (manager,) = storage_factory()
-    pinned = key(11)
-    _pin_store(store, [pinned], request_id="prefill-old")
-    store.clear(force=True)
-
-    owners = _pin_store(store, [pinned], request_id="prefill-new")
-    assert manager.report_status()["read_locked_count"] == 1
-
-    first = _lookup_hit(store, [pinned])
-    assert first.l1_owners == owners
-    # The new pin handed over; the first lookup's own lock remains.
-    assert manager.is_key_evictable(pinned) is False
-    assert store._prefill_pins == {}
-
-    second = _lookup_hit(store, [pinned])
-    assert second.l1_owners == owners
-    assert manager.is_key_evictable(pinned) is False
-
-    store.finish_read([pinned], l1_owners=first.l1_owners)
-    assert manager.is_key_evictable(pinned) is False
-    store.finish_read([pinned], l1_owners=second.l1_owners)
-    assert manager.is_key_evictable(pinned) is True
-
-
-def test_forced_delete_keys_drops_pin_for_restored_object(
-    storage_factory: StorageFactory,
-) -> None:
-    """A forced delete clears the pin so a restored object's lock is safe."""
-    store, (manager,) = storage_factory()
-    pinned = key(12)
-    _pin_store(store, [pinned], request_id="prefill-delete")
-    store.delete_keys(
-        [pinned], l1_memory_tags=DRAM_LOCAL, l2_memory_tags=None, force=True
-    )
-    assert manager.get_object_state(pinned) is None  # type: ignore[attr-defined]
-    assert store._prefill_pins == {}
-
-    reserved, owners = store.reserve_write([pinned], LAYOUT)
-    assert set(reserved) == {pinned}
-    store.finish_write([pinned], owners)
-    result = _lookup_hit(store, [pinned])
-    assert result.l1_owners == owners
-    assert manager.is_key_evictable(pinned) is False
-    store.finish_read([pinned], l1_owners=result.l1_owners)
-    assert manager.is_key_evictable(pinned) is True
-
-
-def test_non_forced_clear_and_delete_keep_live_pin_and_object(
-    storage_factory: StorageFactory,
-) -> None:
-    """Non-forced clear/delete keep a pinned key and its pin intact."""
-    store, (manager,) = storage_factory()
-    pinned = key(13)
-    owners = _pin_store(store, [pinned], request_id="prefill-keep")
-    owner = owners[pinned]
-    pin_key = (owner, pinned)
-    pins_before = list(store._prefill_pins[pin_key])
-
-    store.clear(force=False)
-    assert manager.get_object_state(pinned) is not None  # type: ignore[attr-defined]
-    assert manager.is_key_evictable(pinned) is False
-    assert store._prefill_pins[pin_key] == pins_before
-
-    store.delete_keys(
-        [pinned], l1_memory_tags=DRAM_LOCAL, l2_memory_tags=None, force=False
-    )
-    assert manager.get_object_state(pinned) is not None  # type: ignore[attr-defined]
-    assert store._prefill_pins[pin_key] == pins_before
-
-    result = _lookup_hit(store, [pinned])
-    assert result.l1_owners == owners
-    assert manager.is_key_evictable(pinned) is False
-    assert pin_key not in store._prefill_pins
-    store.finish_read([pinned], l1_owners=result.l1_owners)
-    assert manager.is_key_evictable(pinned) is True
-
-
-def test_repeated_marked_admission_adopts_resident_token(
-    storage_factory: StorageFactory,
-) -> None:
-    """A second marked admission of a resident key locks the resident object
-    and registers its token, keeping two independent pins."""
-    store, (manager,) = storage_factory()
-    pinned = key(14)
-    owners = _pin_store(store, [pinned], request_id="first")
-    owner = owners[pinned]
-    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
-    assert state is not None
-    resident_token = state.token  # type: ignore[attr-defined]
-
-    staged = manager.reserve_write(
-        [pinned], [False], LAYOUT, tag="storage_manager", allow_resident=True
-    )
-    assert staged[pinned][0] == L1Error.SUCCESS
-    store.finish_write_and_reserve_read([pinned], {pinned: owner}, request_id="second")
-
-    assert manager.get_object_state(pinned) is state  # type: ignore[attr-defined]
-    pins = store._prefill_pins[(owner, pinned)]
-    assert [pin.request_id for pin in pins] == ["first", "second"]
-    assert [pin.token for pin in pins] == [resident_token, resident_token]
-
-    first = _lookup_hit(store, [pinned])
-    assert manager.is_key_evictable(pinned) is False
-    store.finish_read([pinned], l1_owners=first.l1_owners)
-    # The second pin still holds its lock.
-    assert manager.is_key_evictable(pinned) is False
-
-    second = _lookup_hit(store, [pinned])
-    assert manager.is_key_evictable(pinned) is False
-    store.finish_read([pinned], l1_owners=second.l1_owners)
-    assert manager.is_key_evictable(pinned) is True
-    assert (owner, pinned) not in store._prefill_pins
-
-
-def test_stale_token_pin_does_not_release_replaced_object_lock(
-    storage_factory: StorageFactory,
-) -> None:
-    """A pin left behind by a manager-level forced clear cannot decrement a
-    replaced object's read lock."""
-    store, (manager,) = storage_factory()
-    pinned = key(15)
-    owners = _pin_store(store, [pinned], request_id="stale")
-    owner = owners[pinned]
-    stale_pin = store._prefill_pins[(owner, pinned)][0]
-    # Bypass StorageManager.clear so the old pin stays registered, as it can
-    # when the L1 object disappears while the pin bookkeeping races it.
-    manager.clear(force=True)
-    assert store._prefill_pins[(owner, pinned)] == [stale_pin]
-
-    reserved, new_owners = store.reserve_write([pinned], LAYOUT)
-    assert set(reserved) == {pinned}
-    store.finish_write([pinned], new_owners)
-    new_state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
-    assert new_state is not None and new_state.token != stale_pin.token  # type: ignore[attr-defined]
-
-    result = _lookup_hit(store, [pinned])
-    assert result.l1_owners == new_owners
-    # The stale pin was dropped without releasing the lookup's own lock.
-    assert manager.is_key_evictable(pinned) is False
-    assert (owner, pinned) not in store._prefill_pins
-    store.finish_read([pinned], l1_owners=result.l1_owners)
-    assert manager.is_key_evictable(pinned) is True
-
-
-def test_handover_skips_stale_pin_and_finds_matching_new_pin(
-    storage_factory: StorageFactory,
-) -> None:
-    """With a stale pin ahead of a new pin for the same key, handover skips
-    the stale one and still releases the matching new pin."""
-    store, (manager,) = storage_factory()
-    pinned = key(16)
-    owners = _pin_store(store, [pinned], request_id="old")
-    owner = owners[pinned]
-    stale_pin = store._prefill_pins[(owner, pinned)][0]
-    manager.clear(force=True)
-
-    _pin_store(store, [pinned], request_id="new")
-    pins = store._prefill_pins[(owner, pinned)]
-    assert len(pins) == 2
-    assert pins[0] is stale_pin
-    assert pins[1].token != stale_pin.token  # type: ignore[attr-defined]
-
-    result = _lookup_hit(store, [pinned])
-    assert result.l1_owners == owners
-    # Only the new pin's lock was released; the lookup's lock remains.
-    assert manager.is_key_evictable(pinned) is False
-    assert (owner, pinned) not in store._prefill_pins
-    store.finish_read([pinned], l1_owners=result.l1_owners)
-    assert manager.is_key_evictable(pinned) is True
-
-
-def test_handover_warning_stops_after_first_failed_pin(
-    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A non-stale handover failure consumes at most one live pin per key."""
-    store, (manager,) = storage_factory()
-    pinned = key(18)
-    owners = _pin_store(store, [pinned], request_id="first")
-    owner = owners[pinned]
-    staged = manager.reserve_write(
-        [pinned], [False], LAYOUT, tag="storage_manager", allow_resident=True
-    )
-    assert staged[pinned][0] == L1Error.SUCCESS
-    store.finish_write_and_reserve_read([pinned], {pinned: owner}, request_id="second")
-    assert len(store._prefill_pins[(owner, pinned)]) == 2
-
-    finish_read = MagicMock(return_value=L1Error.KEY_IN_WRONG_STATE)
-    monkeypatch.setattr(manager, "_finish_read_if_object_token", finish_read)
-
-    store._handover_prefill_pins(owner, [pinned])
-
-    finish_read.assert_called_once()
-    assert len(store._prefill_pins[(owner, pinned)]) == 1
-
-
-def test_expired_pin_after_ttl_delete_and_restore_does_not_release_lock(
-    storage_factory: StorageFactory,
-) -> None:
-    """An expired pin dropped on handover does not decrement a restored
-    object's lookup lock."""
-    store, (manager,) = storage_factory(read_ttl=1)
-    pinned = key(17)
-    owners = _pin_store(store, [pinned], request_id="expired")
-    owner = owners[pinned]
-    time.sleep(1.2)
-    # Both the pin and its read lock lapsed, so the key is deletable.
-    assert manager.delete([pinned])[pinned] == L1Error.SUCCESS
-
-    reserved, new_owners = store.reserve_write([pinned], LAYOUT)
-    assert set(reserved) == {pinned}
-    store.finish_write([pinned], new_owners)
-
-    result = _lookup_hit(store, [pinned])
-    assert result.l1_owners == new_owners
-    assert manager.is_key_evictable(pinned) is False
-    assert (owner, pinned) not in store._prefill_pins
-    store.finish_read([pinned], l1_owners=result.l1_owners)
-    assert manager.is_key_evictable(pinned) is True
-
-
-def test_delete_keys_cleans_only_the_selected_owner_pin(
-    storage_factory: StorageFactory, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A tag-selected delete clears pins only for the selected L1 manager."""
-    store, (first, second) = storage_factory(
-        num_l1=2, write_policy=ROUND_ROBIN_WRITE_POLICY
-    )
-    cxl_local = MemoryTags(MemorySegment.CXL, MemoryResidency.LOCAL)
-    monkeypatch.setattr(second, "get_memory_tags", lambda: cxl_local)
-    keys = [key(18), key(19)]
-    reserved, owners = store.reserve_write(keys, LAYOUT)
-    assert set(reserved) == set(keys)
-    assert owners[keys[0]] == first.l1_manager_id
-    assert owners[keys[1]] == second.l1_manager_id
-    store.finish_write_and_reserve_read(keys, owners, request_id="multi")
-    first_pins_before = list(store._prefill_pins[(first.l1_manager_id, keys[0])])
-
-    store.delete_keys(
-        keys, l1_memory_tags=frozenset({cxl_local}), l2_memory_tags=None, force=True
-    )
-
-    assert second.get_object_state(keys[1]) is None  # type: ignore[attr-defined]
-    assert (second.l1_manager_id, keys[1]) not in store._prefill_pins
-    assert first.get_object_state(keys[0]) is not None  # type: ignore[attr-defined]
-    assert store._prefill_pins[(first.l1_manager_id, keys[0])] == first_pins_before
-    assert first.is_key_evictable(keys[0]) is False
-
-
-def test_l1_admission_returns_resident_token_on_adoption(
-    storage_factory: StorageFactory,
-) -> None:
-    """A second writer adopting a resident object returns the resident
-    token, not the discarded staging object's token."""
-    _, (manager,) = storage_factory()
-    pinned = key(20)
-    assert manager.reserve_write([pinned], [False], LAYOUT, tag="first")[pinned][0] == (
-        L1Error.SUCCESS
-    )
-    assert (
-        manager.reserve_write([pinned], [False], LAYOUT, tag="second")[pinned][0]
-        == L1Error.SUCCESS
-    )
-
-    first = manager._finish_write_and_reserve_read_with_tokens(  # noqa: SLF001
-        [pinned], tag="first"
-    )
-    err1, obj1, token1 = first[pinned]
-    assert err1 == L1Error.SUCCESS and obj1 is not None and token1 is not None
-    state = manager.get_object_state(pinned)  # type: ignore[attr-defined]
-    assert state is not None and state.token == token1  # type: ignore[attr-defined]
-
-    second = manager._finish_write_and_reserve_read_with_tokens(  # noqa: SLF001
-        [pinned], tag="second"
-    )
-    err2, obj2, token2 = second[pinned]
-    assert err2 == L1Error.SUCCESS
-    assert obj2 is obj1
-    assert token2 == token1
-
-    # Two read locks were taken; release them one at a time.
-    assert manager.finish_read([pinned], read_locks=1)[pinned] == L1Error.SUCCESS
-    assert manager.is_key_evictable(pinned) is False
-    assert manager.finish_read([pinned], read_locks=1)[pinned] == L1Error.SUCCESS
-    assert manager.is_key_evictable(pinned) is True
-
-
-def test_l1_finish_read_if_object_token_rejects_stale_token(
-    storage_factory: StorageFactory,
-) -> None:
-    """The token-checked finish_read never releases a replaced object's lock."""
-    _, (manager,) = storage_factory()
-    pinned = key(21)
-    manager.reserve_write([pinned], [False], LAYOUT)
-    admission = manager._finish_write_and_reserve_read_with_tokens(  # noqa: SLF001
-        [pinned]
-    )
-    err, _obj, old_token = admission[pinned]
-    assert err == L1Error.SUCCESS and old_token is not None
-    manager.finish_read([pinned])
-    assert manager.delete([pinned])[pinned] == L1Error.SUCCESS
-
-    manager.reserve_write([pinned], [False], LAYOUT)
-    manager.finish_write([pinned])
-    assert manager.reserve_read([pinned])[pinned][0] == L1Error.SUCCESS
-    new_token = manager._object_token(pinned)  # noqa: SLF001
-    assert new_token is not None and new_token != old_token
-
-    assert (
-        manager._finish_read_if_object_token(pinned, old_token)  # noqa: SLF001
-        == L1Error.KEY_NOT_EXIST
-    )
-    assert manager.is_key_evictable(pinned) is False
-    assert (
-        manager._finish_read_if_object_token(pinned, new_token)  # noqa: SLF001
-        == L1Error.SUCCESS
-    )
-    assert manager.is_key_evictable(pinned) is True
-    # A matching token on an unlocked object keeps finish_read's semantics.
-    assert (
-        manager._finish_read_if_object_token(pinned, new_token)  # noqa: SLF001
-        == L1Error.KEY_IN_WRONG_STATE
-    )
-
-
-def test_close_clears_prefill_pins(storage_factory: StorageFactory) -> None:
-    """Closing the storage manager drops every pending pin."""
-    # The fixture installs CPU allocators; this store is closed once, here.
-    store = StorageManager(
-        StorageManagerConfig(
-            l1_manager_config=L1ManagerConfig(
-                L1MemoryManagerConfig(
-                    size_in_bytes=1 << 20, use_lazy=False, shm_name=""
-                )
-            ),
-            eviction_config=EvictionConfig("noop"),
+        store._finish_write_and_reserve_read(  # noqa: SLF001
+            [unknown], {unknown: UNREGISTERED_L1}
         )
-    )
-    _pin_store(store, [key(22)], request_id="prefill-close")
-    assert store._prefill_pins
-
-    store.close()
-    assert store._prefill_pins == {}

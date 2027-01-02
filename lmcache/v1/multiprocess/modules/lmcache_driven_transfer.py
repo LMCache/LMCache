@@ -217,14 +217,12 @@ class _FinishWriteAndReserveReadPayload(msgspec.Struct):
 
     Attributes:
         l1_owners: The L1 manager that reserved each stored key.
-        request_id: Request that produced the store, for diagnostics.
         writer_tag: Writer tag the keys were reserved with, or None for the
             storage manager default.
         read_locks: Read locks to reserve per admitted key.
     """
 
     l1_owners: dict[ObjectKey, L1ManagerId]
-    request_id: str | None = None
     writer_tag: str | None = None
     read_locks: int = 1
 
@@ -572,24 +570,22 @@ class LMCacheDrivenTransferModule(
         """Admit a store's reserved objects and pin each admitted key.
 
         Args:
-            payload: Owners, request id, writer tag and read lock count of the
-                admitted store.
+            payload: Owners, writer tag and read lock count of the admitted
+                store.
         """
         keys = list(payload.l1_owners.keys())
         if payload.writer_tag is None:
-            self._ctx.storage_manager.finish_write_and_reserve_read(
+            self._ctx.storage_manager._finish_write_and_reserve_read(
                 keys,
                 l1_owners=payload.l1_owners,
                 read_locks=payload.read_locks,
-                request_id=payload.request_id,
             )
         else:
-            self._ctx.storage_manager.finish_write_and_reserve_read(
+            self._ctx.storage_manager._finish_write_and_reserve_read(
                 keys,
                 l1_owners=payload.l1_owners,
                 writer_tag=payload.writer_tag,
                 read_locks=payload.read_locks,
-                request_id=payload.request_id,
             )
 
     def _finish_read(self, l1_owners: dict[ObjectKey, L1ManagerId]) -> None:
@@ -1360,10 +1356,7 @@ class LMCacheDrivenTransferModule(
                         submit_callback_to_stream(
                             cache_context.cupy_stream,
                             "finish_write_and_reserve_read",
-                            _FinishWriteAndReserveReadPayload(
-                                l1_owners=l1_owners,
-                                request_id=key.request_id,
-                            ),
+                            _FinishWriteAndReserveReadPayload(l1_owners=l1_owners),
                         )
                     else:
                         submit_callback_to_stream(

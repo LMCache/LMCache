@@ -249,13 +249,17 @@ def test_lmcache_driven_store_pin_callback(
                 )
                 owners = {k: manager.l1_manager_id for k in stored_keys}
                 assert decoded.l1_owners == owners
-                assert decoded.request_id == "req-pin"
                 assert decoded.read_locks == 1
                 assert decoded.writer_tag is None
                 # Each admitted key is pinned, and not as prefetch locked bytes.
                 assert manager.report_status()["read_locked_count"] == len(stored_keys)
                 assert manager.get_prefetch_locked_bytes() == 0
-                storage._handover_prefill_pins(manager.l1_manager_id, stored_keys)
+                # A real lookup takes the pins over; releasing it unlocks them.
+                assert all(
+                    err == L1Error.SUCCESS
+                    for err, _ in manager.reserve_read(stored_keys).values()
+                )
+                manager.finish_read(stored_keys)
                 assert manager.report_status()["read_locked_count"] == 0
             else:
                 assert last_kind == "finish_write"
@@ -308,7 +312,7 @@ class _FakeStorage:
         self.reserve_calls: list[list[ObjectKey]] = []
         self.finish_calls: list[tuple[list[ObjectKey], dict[ObjectKey, int]]] = []
         self.pin_calls: list[
-            tuple[list[ObjectKey], dict[ObjectKey, int], Any, int, str]
+            tuple[list[ObjectKey], dict[ObjectKey, int], int, str]
         ] = []
         self.abort_calls: list[tuple[list[ObjectKey], dict[ObjectKey, int]]] = []
 
@@ -327,18 +331,15 @@ class _FakeStorage:
     ) -> None:
         self.finish_calls.append((list(keys), dict(l1_owners or {})))
 
-    def finish_write_and_reserve_read(
+    def _finish_write_and_reserve_read(
         self,
         keys: list[ObjectKey],
         l1_owners: dict[ObjectKey, int],
         *,
         writer_tag: str = "storage_manager",
         read_locks: int = 1,
-        request_id: str | None = None,
     ) -> None:
-        self.pin_calls.append(
-            (list(keys), dict(l1_owners), request_id, read_locks, writer_tag)
-        )
+        self.pin_calls.append((list(keys), dict(l1_owners), read_locks, writer_tag))
 
     def abort_write(
         self, keys: list[ObjectKey], l1_owners: dict[ObjectKey, int]
@@ -390,9 +391,7 @@ def test_inline_commit_pins_only_fully_written_store(
         assert storage.abort_calls == [([k1], {k1: 9})]
     elif pin:
         assert ok is True
-        assert storage.pin_calls == [
-            ([k0, k1], owners, "req-inline", 1, "storage_manager")
-        ]
+        assert storage.pin_calls == [([k0, k1], owners, 1, "storage_manager")]
         assert storage.finish_calls == []
         assert storage.abort_calls == []
     else:
@@ -449,7 +448,7 @@ def test_shm_commit_pins_pending_store_and_ignores_unused_slots() -> None:
         )
         is True
     )
-    assert storage.pin_calls == [([k0], {k0: 9}, "req-shm", 1, "storage_manager")]
+    assert storage.pin_calls == [([k0], {k0: 9}, 1, "storage_manager")]
     assert pending_writes == {}
 
 
@@ -477,7 +476,7 @@ def test_shm_prepare_skips_chunks_never_reserved_or_pinned() -> None:
         resolve_obj_keys=lambda _key, _hasher: [k0, k1],
         token_hasher=MagicMock(),
     )
-    assert storage.pin_calls == [([k0], {k0: 9}, "req-skip", 1, "storage_manager")]
+    assert storage.pin_calls == [([k0], {k0: 9}, 1, "storage_manager")]
     assert storage.finish_calls == []
 
 
@@ -503,9 +502,7 @@ def test_shm_commit_delegates_inline_payload_to_fallback(
         is True
     )
     if marker is True:
-        assert storage.pin_calls == [
-            ([k0], {k0: 9}, "req-fallback", 1, "storage_manager")
-        ]
+        assert storage.pin_calls == [([k0], {k0: 9}, 1, "storage_manager")]
         assert storage.finish_calls == []
     else:
         assert storage.pin_calls == []

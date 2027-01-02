@@ -112,6 +112,12 @@ class ShadowL1Manager(BaseL1Manager):
         afresh through the borrower, which renews the owner's lock."""
         return {key: (L1Error.KEY_NOT_EXIST, None) for key in keys}
 
+    def _reserve_read_keeping_pins(
+        self, keys: list[ObjectKey], read_locks: int = 1
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """Miss every key, like :meth:`reserve_read`; a shadow pins nothing."""
+        return self.reserve_read(keys, read_locks)
+
     @l1_mgr_synchronized
     def reserve_write(
         self,

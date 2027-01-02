@@ -7,7 +7,6 @@ Distributed multi-tier storage manager for MP mode
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
 from typing import Optional, cast
 import threading
 import time
@@ -102,24 +101,6 @@ logger = init_logger(__name__)
 _DEFAULT_WRITER_TAG = "storage_manager"
 
 _DEVDAX_L1_TAGS = MemoryTags(segment=MemorySegment.CXL, residency=MemoryResidency.LOCAL)
-
-
-@dataclass
-class _PrefillPin:
-    """One pending prefill read-lock pin bound to the L1 object it locked."""
-
-    created: float
-    """``time.monotonic()`` taken before admission, so the pin expires no
-    later than the read lock it holds."""
-
-    read_locks: int
-    """Read locks the store took on admission and the handover releases."""
-
-    request_id: Optional[str]
-    """Store request that produced the pin, for diagnostics."""
-
-    token: int
-    """Generation token of the L1 object the read locks were taken on."""
 
 
 def _validate_write_targets(
@@ -251,18 +232,6 @@ class StorageManager:
             self._l2_eviction_controller.start()
             cleanup.callback(self._l2_eviction_controller.stop)
 
-            # Prefill write pins: (owner, key) -> one entry per read lock the
-            # STORE reserved on admission. Each entry is a ``_PrefillPin``
-            # bound to the token of the L1 object it locked. A LOOKUP that
-            # takes its own read lock on the key hands one matching entry
-            # over; expired pins and pins whose object was removed or replaced
-            # are dropped without touching L1. Guarded by
-            # ``_prefill_pins_lock``, which is never held while calling L1.
-            self._prefill_pins_lock = threading.Lock()
-            self._prefill_pins: dict[
-                tuple[L1ManagerId, ObjectKey], list[_PrefillPin]
-            ] = {}
-
             # Storage controllers:
             # Controllers receive the initial set as ordered lists; they key
             # their own copies by ``descriptor.index`` (== adapter_id) and learn
@@ -296,9 +265,6 @@ class StorageManager:
                 adapter_descriptors=list(self._adapter_descriptors.values()),
                 policy=create_prefetch_policy(config.prefetch_policy),
                 inflight_watermark=config.prefetch_inflight_watermark,
-            )
-            self._prefetch_controller._set_on_l1_keys_read_locked(
-                self._handover_prefill_pins
             )
             self._prefetch_controller.start()
             cleanup.callback(self._prefetch_controller.stop)
@@ -460,87 +426,42 @@ class StorageManager:
         # TODO: global key states update
 
     @enable_tracing(redact=("l1_owners",))
-    def finish_write_and_reserve_read(
+    def _finish_write_and_reserve_read(
         self,
         keys: list[ObjectKey],
         l1_owners: dict[ObjectKey, L1ManagerId],
         *,
         writer_tag: str = _DEFAULT_WRITER_TAG,
         read_locks: int = 1,
-        request_id: Optional[str] = None,
     ) -> None:
-        """Admit written objects and hold read locks on every admitted key.
+        """Admit written objects and pin each admitted key until a reader.
 
         Same admission contract as :meth:`finish_write`, except each key that
-        L1 admits is atomically made resident and read-locked, then recorded
-        as a pending pin for this server. The pin keeps the key from being
-        evicted until a LOOKUP on this server takes its own read lock: the
-        prefetch handover then drops one pending pin and releases one read
-        lock (see :meth:`_handover_prefill_pins`). A pin whose read TTL lapses
-        is dropped without releasing any L1 lock.
+        L1 admits is atomically made resident and read-locked, and the read
+        locks are recorded as pending prefill pins on the L1 object state. A
+        real lookup's ``reserve_read`` hands the pin over to the lookup; the
+        pin disappears with the object on eviction, delete or clear.
 
         Shadow L1 owners fall back to :meth:`finish_write` and are never
-        pinned: their borrowed views are owned by the peer. Pins are not
-        reported as prefetch-locked bytes.
+        pinned: their borrowed views belong to the peer.
 
         Args:
             keys: Keys written since :meth:`reserve_write`.
             l1_owners: The L1 manager each key was reserved in.
             writer_tag: The tag the keys were reserved with.
             read_locks: Read locks to reserve per admitted key.
-            request_id: Request that produced the write, for diagnostics.
-
-        Raises:
-            ValueError: ``l1_owners`` omits a key or names an unregistered L1
-                manager.
         """
-        # Taken before L1 admission so a pin never outlives the read lock it
-        # protects by more than a fraction of the admission call.
-        created = time.monotonic()
         finish_result: dict[ObjectKey, L1Error] = {}
-        pins_by_owner: dict[L1ManagerId, list[tuple[ObjectKey, int]]] = defaultdict(
-            list
-        )
         for owner, group in self._group_by_owner(keys, l1_owners).items():
             manager = self._l1_managers_by_id[owner]
             if isinstance(manager, ShadowL1Manager):
                 finish_result.update(manager.finish_write(group, tag=writer_tag))
                 continue
-            owner_result = cast(
-                BaseL1Manager, manager
-            )._finish_write_and_reserve_read_with_tokens(
-                group, read_locks=read_locks, tag=writer_tag
+            finish_result.update(
+                cast(BaseL1Manager, manager)._finish_write_and_reserve_read_with_pin(
+                    group, read_locks=read_locks, tag=writer_tag
+                )
             )
-            for key, (err, _obj, token) in owner_result.items():
-                finish_result[key] = err
-                if err == L1Error.SUCCESS:
-                    assert token is not None
-                    pins_by_owner[owner].append((key, token))
-
-        # Register before publishing the event so a reader reacting to the
-        # event already finds the pins and can hand them over.
-        if pins_by_owner:
-            now = time.monotonic()
-            with self._prefill_pins_lock:
-                for owner, pinned_keys in pins_by_owner.items():
-                    ttl = self._l1_managers_by_id[owner].config.read_ttl_seconds
-                    for key, token in pinned_keys:
-                        pin_key = (owner, key)
-                        pins = [
-                            pin
-                            for pin in self._prefill_pins.get(pin_key, ())
-                            if now - pin.created < ttl
-                        ]
-                        pins.append(
-                            _PrefillPin(
-                                created=created,
-                                read_locks=read_locks,
-                                request_id=request_id,
-                                token=token,
-                            )
-                        )
-                        self._prefill_pins[pin_key] = pins
-
         successful_keys = [k for k, e in finish_result.items() if e == L1Error.SUCCESS]
         failed_keys = [k for k, e in finish_result.items() if e != L1Error.SUCCESS]
         self._event_bus.publish(
@@ -792,8 +713,7 @@ class StorageManager:
         if l1_memory_tags:
             for manager in self._l1_managers:
                 if manager.get_memory_tags() in l1_memory_tags:
-                    delete_result = manager.delete(keys, force=force)
-                    self._clean_prefill_pins_after_delete(manager, keys, delete_result)
+                    manager.delete(keys, force=force)
         if l2_memory_tags:
             for _adapter_id, desc, adapter in self._snapshot_adapters():
                 if adapter.get_memory_tags() not in l2_memory_tags:
@@ -1433,8 +1353,6 @@ class StorageManager:
         """
         for manager in self._l1_managers:
             manager.clear(force=force)
-        if force:
-            self._clean_prefill_pins_after_clear()
 
     def close(self) -> None:
         """
@@ -1451,8 +1369,6 @@ class StorageManager:
         for eviction_controller in self._eviction_controllers:
             eviction_controller.stop()
         self._l2_eviction_controller.stop()
-        with self._prefill_pins_lock:
-            self._prefill_pins.clear()
 
         with self._adapters_lock:
             adapters = list(self._l2_adapters.items())
@@ -1534,182 +1450,6 @@ class StorageManager:
         """
         checks = [m.memcheck() for m in self._l1_managers]
         return all(checks)
-
-    def _handover_prefill_pins(self, owner: L1ManagerId, keys: list[ObjectKey]) -> None:
-        """Release one pending prefill pin per key now that a reader holds it.
-
-        Called by the prefetch controller after ``reserve_read`` succeeded on
-        these keys in ``owner``, so the reader's own read lock already prevents
-        an eviction gap. Each key hands over at most one live pin. A pin is
-        released only while the resident object still carries the pin's token
-        (see ``_finish_read_if_object_token``): a pin whose object a forced
-        clear/delete removed, or that a later store replaced, is dropped
-        without touching any L1 lock and the next live pin for the key is
-        tried. Pins older than the owner's read TTL are discarded without
-        calling L1 (their lock has already lapsed, so decrementing could
-        release another reader's lock). Releasing when no live pin is
-        registered is a no-op.
-        """
-        manager = self._l1_managers_by_id.get(owner)
-        if manager is None or not keys:
-            return
-        now = time.monotonic()
-        ttl = manager.config.read_ttl_seconds
-        base_manager = cast(BaseL1Manager, manager)
-        for key in keys:
-            while True:
-                pin = self._claim_live_prefill_pin(owner, key, ttl, now)
-                if pin is None:
-                    break
-                err = base_manager._finish_read_if_object_token(
-                    key, pin.token, read_locks=pin.read_locks
-                )
-                if err == L1Error.SUCCESS:
-                    break
-                if err == L1Error.KEY_NOT_EXIST:
-                    logger.debug(
-                        "Prefill pin handover dropped stale pin for key %s "
-                        "(owner=%s, request_id=%s, token=%s): %s",
-                        key,
-                        owner,
-                        pin.request_id,
-                        pin.token,
-                        err,
-                    )
-                    continue
-                logger.warning(
-                    "Prefill pin handover failed to release %d read lock(s) on "
-                    "key %s (owner=%s, request_id=%s): %s",
-                    pin.read_locks,
-                    key,
-                    owner,
-                    pin.request_id,
-                    err,
-                )
-                break
-
-    def _claim_live_prefill_pin(
-        self,
-        owner: L1ManagerId,
-        key: ObjectKey,
-        ttl: int,
-        now: float,
-    ) -> Optional[_PrefillPin]:
-        """Remove and return the oldest live pin for ``(owner, key)``.
-
-        Expired pins for the key are dropped as well. The caller must not hold
-        ``_prefill_pins_lock``.
-        """
-        pin_key = (owner, key)
-        with self._prefill_pins_lock:
-            pins = self._prefill_pins.get(pin_key)
-            if not pins:
-                return None
-            live = [pin for pin in pins if now - pin.created < ttl]
-            claimed = live.pop(0) if live else None
-            if live:
-                self._prefill_pins[pin_key] = live
-            else:
-                self._prefill_pins.pop(pin_key, None)
-            return claimed
-
-    def _clean_prefill_pins_after_delete(
-        self,
-        manager: L1ManagerInterface,
-        keys: list[ObjectKey],
-        delete_result: dict[ObjectKey, L1Error],
-    ) -> None:
-        """Drop pins of keys this L1 manager deleted or no longer holds.
-
-        Pins for keys the manager kept (``KEY_IS_LOCKED``) are preserved. A pin
-        for a key concurrently re-stored carries the new object's token and is
-        kept; older pins whose token differs from the resident object are
-        dropped.
-        """
-        gone_keys = [
-            key
-            for key in keys
-            if delete_result.get(key) in (L1Error.SUCCESS, L1Error.KEY_NOT_EXIST)
-        ]
-        if not gone_keys:
-            return
-        owner = manager.l1_manager_id
-        snapshot = self._snapshot_prefill_pins(owner, gone_keys)
-        if not snapshot:
-            return
-        base_manager = cast(BaseL1Manager, manager)
-        current_tokens: dict[tuple[L1ManagerId, ObjectKey], Optional[int]] = {}
-        for key in gone_keys:
-            pin_key = (owner, key)
-            if pin_key in snapshot:
-                current_tokens[pin_key] = base_manager._object_token(key)
-        self._drop_prefill_pins_by_identity(snapshot, current_tokens)
-
-    def _clean_prefill_pins_after_clear(self) -> None:
-        """Drop pins whose L1 object a forced clear removed.
-
-        Pins registered after the clear for a concurrently re-stored object
-        carry that object's token and are kept.
-        """
-        with self._prefill_pins_lock:
-            snapshot = {
-                pin_key: list(pins)
-                for pin_key, pins in self._prefill_pins.items()
-                if pins
-            }
-        if not snapshot:
-            return
-        current_tokens: dict[tuple[L1ManagerId, ObjectKey], Optional[int]] = {}
-        for pin_key in snapshot:
-            owner, key = pin_key
-            manager = self._l1_managers_by_id.get(owner)
-            if manager is None:
-                current_tokens[pin_key] = None
-                continue
-            current_tokens[pin_key] = cast(BaseL1Manager, manager)._object_token(key)
-        self._drop_prefill_pins_by_identity(snapshot, current_tokens)
-
-    def _snapshot_prefill_pins(
-        self, owner: L1ManagerId, keys: list[ObjectKey]
-    ) -> dict[tuple[L1ManagerId, ObjectKey], list[_PrefillPin]]:
-        """Copy the pins currently registered for ``owner`` and ``keys``."""
-        with self._prefill_pins_lock:
-            snapshot: dict[tuple[L1ManagerId, ObjectKey], list[_PrefillPin]] = {}
-            for key in keys:
-                pin_key = (owner, key)
-                pins = self._prefill_pins.get(pin_key)
-                if pins:
-                    snapshot[pin_key] = list(pins)
-            return snapshot
-
-    def _drop_prefill_pins_by_identity(
-        self,
-        snapshot: Mapping[tuple[L1ManagerId, ObjectKey], list[_PrefillPin]],
-        current_tokens: Mapping[tuple[L1ManagerId, ObjectKey], Optional[int]],
-    ) -> None:
-        """Remove snapshotted pins that no longer match the resident object.
-
-        Only pins present in ``snapshot`` whose token differs from the current
-        object's token are removed; pins added after the snapshot are left
-        alone.
-        """
-        with self._prefill_pins_lock:
-            for pin_key, old_pins in snapshot.items():
-                current = self._prefill_pins.get(pin_key)
-                if not current:
-                    continue
-                old_ids = {id(pin) for pin in old_pins}
-                keep_token = current_tokens.get(pin_key)
-                remaining = [
-                    pin
-                    for pin in current
-                    if id(pin) not in old_ids
-                    or (keep_token is not None and pin.token == keep_token)
-                ]
-                if remaining:
-                    self._prefill_pins[pin_key] = remaining
-                else:
-                    self._prefill_pins.pop(pin_key, None)
 
     def _group_by_owner(
         self, keys: list[ObjectKey], owners: Mapping[ObjectKey, L1ManagerId]
