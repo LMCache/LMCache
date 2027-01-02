@@ -11,7 +11,7 @@ its own first computed token, and the retrieve side addresses that same chain.
 
 # Standard
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import contextlib
 
 # Third Party
@@ -298,6 +298,7 @@ class _StubSDKContext:
         self.kind = LMCacheSDKCacheKind.QUERY
         self.instance_id = 1
         self._hit_tokens = hit_tokens
+        self.lookups: list[tuple[str, dict[str, object] | None]] = []
         self.ended: list[str] = []
         self.retrieved_keys: list[IPCCacheServerKey] = []
         self.transfer_ctx = SimpleNamespace(
@@ -315,6 +316,7 @@ class _StubSDKContext:
     def wait_for_lookup(
         self, request_id, tokens, cache_salt, request_configs, total_tokens
     ) -> int:
+        self.lookups.append((request_id, request_configs))
         return min(self._hit_tokens, total_tokens)
 
     def windowed_range(self, num_tokens: int) -> tuple[int, int]:
@@ -367,6 +369,29 @@ def test_retrieve_reads_up_to_the_lookup_hit(hit_tokens, start_token_id, expecte
     assert tensor.shape[2] == expected[1] - expected[0] and state is None
     key = ctx.retrieved_keys[0]
     assert (key.start, key.end) == expected
+
+
+@pytest.mark.parametrize(("elapsed", "live"), [(0, True), (280, True), (300, False)])
+def test_retrieve_identifies_only_a_live_warmup(elapsed: int, live: bool) -> None:
+    """The second lookup can account for a partial warm-up's locks until
+    their TTL, without changing the caller's reusable request configs."""
+    ctx = _StubSDKContext(hit_tokens=3 * CHUNK)
+    configs: dict[str, object] = {"lmcache.tag.tenant": "a"}
+    with patch("lmcache.sdk.context.time") as clock:
+        clock.monotonic.side_effect = [0, elapsed]
+        LMCacheSDKContext.retrieve(
+            ctx,  # type: ignore[arg-type]
+            list(range(6 * CHUNK)),
+            request_configs=configs,
+        )
+
+    (warm_id, warm_configs), (second_id, second_configs) = ctx.lookups
+    assert warm_id != second_id
+    assert configs == warm_configs == {"lmcache.tag.tenant": "a"}
+    expected = dict(configs)
+    if live:
+        expected["lmcache.hint.held_lookup_id"] = warm_id
+    assert second_configs == expected
 
 
 def test_retrieve_reads_only_a_windowed_kinds_trailing_chunks():
