@@ -2,8 +2,13 @@
 """Reorder planner ("copy one cached prompt"): pure-Python unit tests."""
 
 # Standard
+from collections.abc import Sequence
+from typing import cast
 import random
 import time
+
+# Third Party
+import numpy as np
 
 # First Party
 from lmcache.v1.multiprocess.modules.blend import reorder as br
@@ -153,6 +158,202 @@ def test_prompt_store_candidates():
     cands, base = store.candidates(ns, [], [b"h0", b"h1"])
     assert [list(c) for c in cands] == [[8]] and base == 2  # holder r3 is also newest
     assert store.candidates(("other", 1, ""), [b"g2"], []) == ([], 0)
+
+
+def _reference_plan(
+    P: list[int],
+    candidates: list[np.ndarray],
+    chunk_size: int,
+    baseline_chunks: int,
+    keep_prefix: int = 0,
+) -> list[int] | None:
+    """Pure-Python reference planner for differential testing."""
+
+    def longest(H: list[int], k: int, used: list[bool]) -> tuple[int, int] | None:
+        if k + br.LMIN > len(H):
+            return None
+        best: tuple[int, int] | None = None
+        for i in range(len(P) - br.LMIN + 1):
+            if used[i]:
+                continue
+            n = min(len(P) - i, len(H) - k)
+            if best is not None and n <= best[1]:
+                break
+            m = 0
+            while m < n and not used[i + m] and P[i + m] == H[k + m]:
+                m += 1
+            if m >= br.LMIN and (best is None or m > best[1]):
+                best = (i, m)
+        return best
+
+    def glue(
+        H: list[int], k: int, used: list[bool], pieces: list[tuple[int, int]]
+    ) -> tuple[tuple[int, int], tuple[int, int]] | None:
+        n_p = len(P)
+        for gl in range(1, br.GLUE + 1):
+            if k + gl >= len(H):
+                break
+            cands = [
+                i
+                for i in range(n_p - gl + 1)
+                if not any(used[i : i + gl]) and P[i : i + gl] == H[k : k + gl]
+            ]
+            cands.sort(
+                key=lambda i: (
+                    not ((i > 0 and used[i - 1]) or (i + gl < n_p and used[i + gl])),
+                    i,
+                )
+            )
+            for i in cands:
+                for d in range(gl):
+                    used[i + d] = True
+                nxt = longest(H, k + gl, used)
+                for d in range(gl):
+                    used[i + d] = False
+                if nxt and i + gl <= max([j for _, j in pieces] + [nxt[0] + nxt[1]]):
+                    return (i, i + gl), nxt
+        return None
+
+    best_plan: tuple[tuple[int, int, int], list[tuple[int, int]], list[int]] | None = (
+        None
+    )
+    seen: set[tuple[int, ...]] = set()
+    for cand in candidates:
+        H = cand.tolist()
+        hkey = tuple(H)
+        if hkey in seen or H[:keep_prefix] != P[:keep_prefix]:
+            continue
+        seen.add(hkey)
+        used = [False] * len(P)
+        for idx in range(keep_prefix):
+            used[idx] = True
+        for idx in range(max(len(P) - br.LMIN, 0), len(P)):
+            used[idx] = True
+        pieces = [(0, keep_prefix)] if keep_prefix else []
+        k = keep_prefix
+        while k < len(H):
+            piece = longest(H, k, used)
+            if piece is None:
+                glued = glue(H, k, used, pieces)
+                if glued is None:
+                    break
+                (gi, gj), piece = glued
+                pieces.append((gi, gj))
+                for idx in range(gi, gj):
+                    used[idx] = True
+                k += gj - gi
+            pi, pm = piece
+            pieces.append((pi, pi + pm))
+            for idx in range(pi, pi + pm):
+                used[idx] = True
+            k += pm
+        tot = sum(j - i for i, j in pieces)
+        score = (tot // chunk_size, tot, -len(pieces))
+        if best_plan is None or score > best_plan[0]:
+            best_plan = (score, pieces, H)
+
+    if best_plan is None or best_plan[0][0] <= baseline_chunks:
+        return None
+    (_, k, _), pieces, H = best_plan
+    used = [False] * len(P)
+    perm: list[int] = []
+    for i, j in pieces:
+        perm.extend(range(i, j))
+        for idx in range(i, j):
+            used[idx] = True
+    if k < len(H):
+        for i in range(max(j for _, j in pieces)):
+            if (
+                not used[i]
+                and P[i] == H[k]
+                and ((i > 0 and used[i - 1]) or (i + 1 < len(P) and used[i + 1]))
+            ):
+                perm.append(i)
+                used[i] = True
+                break
+    perm.extend(i for i, u in enumerate(used) if not u)
+    return perm if perm != list(range(len(P))) else None
+
+
+def test_short_and_empty_prompts_return_none() -> None:
+    deadline = time.monotonic() + 5
+    assert br.plan([], [[1, 2, 3]], C, 0, deadline) is None
+    short = list(range(br.LMIN - 1))
+    assert br.plan(short, [short], C, 0, deadline) is None
+    full = _prompt(_doc(101), _doc(102))
+    assert br.plan(full, [short], C, 0, deadline) is None
+
+
+def test_multi_token_glue_and_adjacency_priority() -> None:
+    # Cached prompt separates docs with a 3-token glue [70, 71, 72].
+    # P has [70, 71, 72] both detached (earlier) and adjacent to doc `b` (later);
+    # adjacency priority must pick the adjacent copy over the detached one.
+    a, b, c = _doc(110, n=32), _doc(111, n=32), _doc(112, n=32)
+    glue = [70, 71, 72]
+    cached = SYS + a + glue + b + Q
+    P = SYS + glue + c + b + glue + a + Q
+    cached_arr = np.asarray(cached, dtype=np.uint32)
+    perm = br.plan(
+        P,
+        cast("Sequence[Sequence[int]]", [cached_arr]),
+        C,
+        0,
+        time.monotonic() + 5,
+    )
+    expected = _reference_plan(P, [cached_arr], C, 0)
+    assert perm == expected
+    assert perm is not None
+    served = [P[i] for i in perm]
+    assert (
+        served[: len(SYS) + len(a) + len(glue) + len(b)]
+        == cached[: len(SYS) + len(a) + len(glue) + len(b)]
+    )
+
+
+def test_plan_matches_pure_python_reference_randomized() -> None:
+    # Differential fuzz across shared headers (heavy bucket collisions),
+    # 1..3-token glue separators, keep_prefix, uint32 candidates, and ties.
+    rng = np.random.default_rng(2027)
+    for _ in range(30):
+        n_docs = int(rng.integers(3, 9))
+        doc_len = int(rng.integers(18, 48))
+        hdr = rng.integers(10, 20, size=int(rng.integers(0, 20)), dtype=np.int64)
+        docs = [
+            np.concatenate([hdr, rng.integers(100, 125, size=doc_len, dtype=np.int64)])
+            for _ in range(n_docs)
+        ]
+        seps = [
+            np.array([1], dtype=np.int64),
+            np.array([1, 2], dtype=np.int64),
+            np.array([1, 2, 3], dtype=np.int64),
+        ]
+        sys_p = rng.integers(500, 520, size=int(rng.integers(0, 24)), dtype=np.int64)
+        cands: list[np.ndarray] = []
+        for _ in range(3):
+            parts = [sys_p]
+            for idx in rng.permutation(n_docs):
+                parts.extend([docs[idx], seps[int(rng.integers(0, 3))]])
+            parts.append(rng.integers(700, 720, size=20, dtype=np.int64))
+            cands.append(np.concatenate(parts).astype(np.uint32))
+        # Include a duplicate candidate to exercise deduplication.
+        cands.append(cands[0].copy())
+        parts_p = [sys_p]
+        for idx in rng.permutation(n_docs):
+            parts_p.extend([docs[idx], seps[int(rng.integers(0, 3))]])
+        parts_p.append(rng.integers(800, 820, size=20, dtype=np.int64))
+        P = np.concatenate(parts_p).tolist()
+        keep = int(rng.choice([0, len(sys_p)]))
+
+        got = br.plan(
+            P,
+            cast("Sequence[Sequence[int]]", cands),
+            32,
+            0,
+            time.monotonic() + 10.0,
+            keep_prefix=keep,
+        )
+        expected = _reference_plan(P, cands, 32, 0, keep_prefix=keep)
+        assert got == expected
 
 
 def test_prompt_store_namespaces():
