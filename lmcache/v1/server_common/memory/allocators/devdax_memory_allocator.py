@@ -20,6 +20,7 @@ from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryFormat,
     MemoryObj,
+    MemoryObjMetadata,
     TensorMemoryObj,
     logger,
 )
@@ -28,6 +29,17 @@ from lmcache.v1.server_common.memory.allocators.tensor_memory_allocator import (
     TensorMemoryAllocator,
 )
 import lmcache.v1.memory_management as memory_management
+
+_EMPTY_UINT8 = torch.empty(0, dtype=torch.uint8)
+_KV_FORMATS = frozenset(
+    (
+        MemoryFormat.KV_2LTD,
+        MemoryFormat.KV_2TD,
+        MemoryFormat.KV_T2D,
+        MemoryFormat.KV_MLA_FMT,
+        MemoryFormat.EC_TD,
+    )
+)
 
 
 def _check_devdax_offset(offset: int) -> None:
@@ -200,7 +212,9 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
         self.host_mem_lock = threading.Lock()
         self.buffer_allocator = BufferAllocator("cpu")
         self._arenas: list[_DevDaxArena] = []
+        self._has_draining_arenas = False
         self._unregistered = False
+        self._allocator_type = str(self)
 
         # The configured arena is primary (non-removable). The constructor runs
         # single-threaded, so no lock is needed here.
@@ -211,7 +225,7 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
         """Return the primary arena's buffer, or an empty tensor once closed."""
         if self._arenas:
             return self._arenas[0].buffer
-        return torch.empty(0, dtype=torch.uint8)
+        return _EMPTY_UINT8
 
     @property
     def devdax_buffer(self) -> torch.Tensor:
@@ -223,7 +237,7 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
         """
         if self._arenas:
             return self._arenas[0].buffer
-        return torch.empty(0, dtype=torch.uint8)
+        return _EMPTY_UINT8
 
     @property
     def devdax_allocator(self) -> TensorMemoryAllocator | None:
@@ -355,8 +369,8 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
         pointers.
         """
         self._unregister_arena_pin(arena)
-        arena.allocator.buffer = torch.empty(0, dtype=torch.uint8)
-        arena.buffer = torch.empty(0, dtype=torch.uint8)
+        arena.allocator.buffer = _EMPTY_UINT8
+        arena.buffer = _EMPTY_UINT8
         arena.mmap_buffer = None
         arena.mmap_obj.close()
         os.close(arena.fd)
@@ -445,8 +459,14 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
 
     def _reap_draining_arenas_locked(self) -> None:
         """Retry reaping every draining arena. Caller holds ``host_mem_lock``."""
+        if not self._has_draining_arenas:
+            return
+        still_draining = False
         for arena in list(self._arenas):
             self._maybe_reap_arena_locked(arena)
+            if arena.state == DevDaxArenaState.DRAINING:
+                still_draining = True
+        self._has_draining_arenas = still_draining
 
     def is_devdax_obj(self, memory_obj: MemoryObj) -> bool:
         """Return whether ``memory_obj`` was allocated by this allocator.
@@ -480,22 +500,53 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
         fmt: MemoryFormat,
     ) -> Optional[MemoryObj]:
         """Allocate one object from the first active arena that can serve it."""
+        adapted_shapes, adapted_dtypes = self._adapt_shapes_and_dtypes(shapes, dtypes)
+        unit_raw_size = get_size_bytes(adapted_shapes, adapted_dtypes)
+        if unit_raw_size <= 0:
+            return None
+        active_state = DevDaxArenaState.ACTIVE
+        shape0 = adapted_shapes[0]
+        dtype0 = adapted_dtypes[0]
         with self.host_mem_lock:
-            for arena in self._active_arenas():
+            arenas = self._arenas
+            if not arenas:
+                return None
+            unit_aligned_size = arenas[
+                0
+            ].allocator.address_manager.compute_aligned_size(unit_raw_size)
+            if unit_aligned_size <= 0:
+                return None
+            for arena in arenas:
+                if arena.state != active_state:
+                    continue
                 # Skip full arenas: a failed probe logs a warning per miss,
                 # flooding the log once earlier arenas fill up.
-                if (
-                    self._available_count(
-                        arena.allocator.address_manager, shapes, dtypes
-                    )
-                    <= 0
-                ):
+                if arena.allocator.address_manager.get_free_size() < unit_aligned_size:
                     continue
-                obj = arena.allocator.allocate(shapes, dtypes, fmt, str(self))
-                if obj is not None:
-                    if isinstance(obj, TensorMemoryObj):
-                        obj.parent_allocator = self
-                    return obj
+                try:
+                    block_start, aligned_size = (
+                        arena.allocator.address_manager.allocate(unit_raw_size)
+                    )
+                except RuntimeError:
+                    continue
+                arena.allocator.num_active_allocations += 1
+                return TensorMemoryObj(
+                    raw_data=arena.allocator.buffer[
+                        block_start : block_start + unit_raw_size
+                    ],
+                    metadata=MemoryObjMetadata(
+                        shape0,
+                        dtype0,
+                        block_start,
+                        aligned_size,
+                        1,
+                        0,
+                        fmt,
+                        shapes=adapted_shapes,
+                        dtypes=adapted_dtypes,
+                    ),
+                    parent_allocator=self,
+                )
             return None
 
     def _batched_allocate_from_arenas(
@@ -507,37 +558,96 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
     ) -> Optional[List[MemoryObj]]:
         """Fill ``count`` objects greedily across active arenas, all-or-nothing:
         a partial allocation is rolled back and ``None`` returned."""
+        if count <= 0:
+            return []
+        adapted_shapes, adapted_dtypes = self._adapt_shapes_and_dtypes(shapes, dtypes)
+        unit_raw_size = get_size_bytes(adapted_shapes, adapted_dtypes)
+        if unit_raw_size <= 0:
+            return None
+        active_state = DevDaxArenaState.ACTIVE
+        shape0 = adapted_shapes[0]
+        dtype0 = adapted_dtypes[0]
         with self.host_mem_lock:
+            arenas = self._arenas
+            if not arenas:
+                return None
+            unit_aligned_size = arenas[
+                0
+            ].allocator.address_manager.compute_aligned_size(unit_raw_size)
+            if unit_aligned_size <= 0:
+                return None
+
             remaining = count
             allocated: list[tuple[_DevDaxArena, list[MemoryObj]]] = []
-            for arena in self._active_arenas():
+            for arena in arenas:
+                if arena.state != active_state:
+                    continue
                 if remaining == 0:
                     break
-                available = self._available_count(
-                    arena.allocator.address_manager, shapes, dtypes
-                )
-                take = min(remaining, available)
+                addr_mgr = arena.allocator.address_manager
+                free_bytes = addr_mgr.get_free_size()
+                available = free_bytes // unit_aligned_size
+                take = remaining if remaining < available else available
                 if take <= 0:
                     continue
-                objs = arena.allocator.batched_allocate(
-                    shapes, dtypes, take, fmt, str(self)
-                )
-                if objs is None:
+                buf = arena.allocator.buffer
+                try:
+                    alloc_results = addr_mgr.batched_allocate(unit_aligned_size, take)
+                except RuntimeError:
                     # Fragmentation can make the free-byte estimate too large.
                     # Use any slots that fit before moving to the next arena.
-                    objs = []
+                    objs: list[MemoryObj] = []
                     for _ in range(take):
-                        obj = arena.allocator.allocate(shapes, dtypes, fmt, str(self))
-                        if obj is None:
+                        if addr_mgr.get_free_size() < unit_aligned_size:
                             break
-                        objs.append(obj)
+                        try:
+                            block_start, aligned_size = addr_mgr.allocate(unit_raw_size)
+                        except RuntimeError:
+                            break
+                        arena.allocator.num_active_allocations += 1
+                        objs.append(
+                            TensorMemoryObj(
+                                raw_data=buf[block_start : block_start + unit_raw_size],
+                                metadata=MemoryObjMetadata(
+                                    shape0,
+                                    dtype0,
+                                    block_start,
+                                    aligned_size,
+                                    1,
+                                    0,
+                                    fmt,
+                                    shapes=adapted_shapes,
+                                    dtypes=adapted_dtypes,
+                                ),
+                                parent_allocator=self,
+                            )
+                        )
+                else:
+                    arena.allocator.num_active_allocations += len(alloc_results)
+                    objs = [
+                        TensorMemoryObj(
+                            raw_data=buf[addr : addr + unit_aligned_size],
+                            metadata=MemoryObjMetadata(
+                                shape0,
+                                dtype0,
+                                addr,
+                                unit_aligned_size,
+                                1,
+                                0,
+                                fmt,
+                                shapes=adapted_shapes,
+                                dtypes=adapted_dtypes,
+                            ),
+                            parent_allocator=self,
+                        )
+                        for addr, _ in alloc_results
+                    ]
                 if not objs:
                     continue
-                for obj in objs:
-                    if isinstance(obj, TensorMemoryObj):
-                        obj.parent_allocator = self
-                allocated.append((arena, objs))
                 remaining -= len(objs)
+                if remaining == 0 and not allocated:
+                    return objs
+                allocated.append((arena, objs))
 
             if remaining > 0:
                 # Roll back directly on each arena (the lock is already held).
@@ -552,11 +662,21 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
 
     def _free_devdax_obj(self, memory_obj: MemoryObj) -> None:
         with self.host_mem_lock:
-            arena = self._arena_for_obj_locked(memory_obj)
+            arenas = self._arenas
+            if len(arenas) == 1:
+                arena = arenas[0]
+                ptr = memory_obj.data_ptr
+                if not (arena.base_ptr <= ptr < arena.base_ptr + arena.size):
+                    raise ValueError(
+                        "Memory object does not belong to any Device-DAX arena"
+                    )
+            else:
+                arena = self._arena_for_obj_locked(memory_obj)
             arena.allocator.free(memory_obj)
             if isinstance(memory_obj, TensorMemoryObj):
-                memory_obj.raw_data = torch.empty(0, dtype=torch.uint8)
-            self._reap_draining_arenas_locked()
+                memory_obj.raw_data = _EMPTY_UINT8
+            if self._has_draining_arenas:
+                self._reap_draining_arenas_locked()
 
     def _batched_free_devdax_objs(
         self,
@@ -564,17 +684,48 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
         update_stats: bool,
     ) -> None:
         with self.host_mem_lock:
-            # Resolve each object's owning arena before freeing invalidates it.
-            groups: dict[int, tuple[_DevDaxArena, list[MemoryObj]]] = {}
-            for memory_obj in memory_objs:
-                arena = self._arena_for_obj_locked(memory_obj)
-                groups.setdefault(id(arena), (arena, []))[1].append(memory_obj)
-            for arena, objs in groups.values():
-                arena.allocator.batched_free(objs, update_stats=update_stats)
-                for memory_obj in objs:
+            arenas = self._arenas
+            if len(arenas) == 1:
+                arena = arenas[0]
+                base = arena.base_ptr
+                end = base + arena.size
+                for memory_obj in memory_objs:
+                    ptr = memory_obj.data_ptr
+                    if not (base <= ptr < end):
+                        raise ValueError(
+                            "Memory object does not belong to any Device-DAX arena"
+                        )
+                arena.allocator.batched_free(memory_objs, update_stats=update_stats)
+                for memory_obj in memory_objs:
                     if isinstance(memory_obj, TensorMemoryObj):
-                        memory_obj.raw_data = torch.empty(0, dtype=torch.uint8)
-            self._reap_draining_arenas_locked()
+                        memory_obj.raw_data = _EMPTY_UINT8
+            else:
+                # Resolve each object's owning arena before freeing invalidates it.
+                groups: dict[int, tuple[_DevDaxArena, list[MemoryObj]]] = {}
+                for memory_obj in memory_objs:
+                    ptr = memory_obj.data_ptr
+                    owner: _DevDaxArena | None = None
+                    for arena in arenas:
+                        if arena.base_ptr <= ptr < arena.base_ptr + arena.size:
+                            owner = arena
+                            break
+                    if owner is None:
+                        raise ValueError(
+                            "Memory object does not belong to any Device-DAX arena"
+                        )
+                    owner_id = id(owner)
+                    entry = groups.get(owner_id)
+                    if entry is None:
+                        groups[owner_id] = (owner, [memory_obj])
+                    else:
+                        entry[1].append(memory_obj)
+                for arena, objs in groups.values():
+                    arena.allocator.batched_free(objs, update_stats=update_stats)
+                    for memory_obj in objs:
+                        if isinstance(memory_obj, TensorMemoryObj):
+                            memory_obj.raw_data = _EMPTY_UINT8
+            if self._has_draining_arenas:
+                self._reap_draining_arenas_locked()
 
     @_lmcache_nvtx_annotate
     def allocate(
@@ -586,13 +737,7 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
     ) -> Optional[MemoryObj]:
         if fmt == MemoryFormat.BINARY_BUFFER:
             return self.buffer_allocator.allocate(shapes, dtypes, fmt)
-        elif fmt in [
-            MemoryFormat.KV_2LTD,
-            MemoryFormat.KV_2TD,
-            MemoryFormat.KV_T2D,
-            MemoryFormat.KV_MLA_FMT,
-            MemoryFormat.EC_TD,
-        ]:
+        elif fmt in _KV_FORMATS:
             return self._allocate_from_arenas(shapes, dtypes, fmt)
         else:
             raise ValueError(f"Unsupported memory format: {fmt}")
@@ -610,13 +755,7 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
             return self.buffer_allocator.batched_allocate(
                 shapes, dtypes, batch_size, fmt
             )
-        elif fmt in [
-            MemoryFormat.KV_2LTD,
-            MemoryFormat.KV_2TD,
-            MemoryFormat.KV_T2D,
-            MemoryFormat.KV_MLA_FMT,
-            MemoryFormat.EC_TD,
-        ]:
+        elif fmt in _KV_FORMATS:
             return self._batched_allocate_from_arenas(shapes, dtypes, batch_size, fmt)
         else:
             raise ValueError(f"Unsupported memory format: {fmt}")
@@ -626,13 +765,7 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
         fmt = memory_obj.meta.fmt
         if fmt == MemoryFormat.BINARY_BUFFER:
             self.buffer_allocator.free(memory_obj)
-        elif fmt in [
-            MemoryFormat.KV_2LTD,
-            MemoryFormat.KV_2TD,
-            MemoryFormat.KV_T2D,
-            MemoryFormat.KV_MLA_FMT,
-            MemoryFormat.EC_TD,
-        ]:
+        elif fmt in _KV_FORMATS:
             if self.is_devdax_obj(memory_obj):
                 self._free_devdax_obj(memory_obj)
                 return
@@ -653,17 +786,13 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
         fmt = memory_objs[0].meta.fmt
         if fmt == MemoryFormat.BINARY_BUFFER:
             self.buffer_allocator.batched_free(memory_objs)
-        elif fmt in [
-            MemoryFormat.KV_2LTD,
-            MemoryFormat.KV_2TD,
-            MemoryFormat.KV_T2D,
-            MemoryFormat.KV_MLA_FMT,
-            MemoryFormat.EC_TD,
-        ]:
-            if not all(self.is_devdax_obj(memory_obj) for memory_obj in memory_objs):
-                raise ValueError(
-                    "One or more memory objects do not belong to DevDaxMemoryAllocator"
-                )
+        elif fmt in _KV_FORMATS:
+            for memory_obj in memory_objs:
+                if memory_obj.parent() is not self:
+                    raise ValueError(
+                        "One or more memory objects do not belong to "
+                        "DevDaxMemoryAllocator"
+                    )
             self._batched_free_devdax_objs(memory_objs, update_stats=update_stats)
         else:
             raise ValueError(f"Unsupported memory format: {fmt}")
@@ -786,7 +915,8 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
                     f"cannot remove primary Device-DAX arena {device_path}"
                 )
             arena.state = DevDaxArenaState.DRAINING
-            self._maybe_reap_arena_locked(arena)
+            self._has_draining_arenas = True
+            self._reap_draining_arenas_locked()
             return arena.status()
 
     def arena_statuses(self) -> list[DevDaxArenaStatus]:
@@ -853,6 +983,7 @@ class DevDaxMemoryAllocator(MemoryAllocatorInterface):
             for arena in self._arenas:
                 self._close_arena_locked(arena)
             self._arenas = []
+            self._has_draining_arenas = False
 
         self._unregistered = True
 
