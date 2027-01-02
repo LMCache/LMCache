@@ -1116,7 +1116,8 @@ class PrefetchController(StorageControllerInterface):
     ) -> None:
         """State-transition dispatcher by phase: poll signaled adapters for
         the request's current phase via the per-phase helper, then trigger
-        the phase transition when done."""
+        the phase transition when done. Retire abandoned reads before
+        allocating load buffers."""
         phase_adapters = signaled_adapters[request.phase]
         if not phase_adapters:
             return
@@ -1127,6 +1128,17 @@ class PrefetchController(StorageControllerInterface):
             self._poll_lookup_results(request, phase_adapters)
             if request.all_lookups_done():
                 self._report_lookup_finished(request)
+                # A lookup callback may itself abandon the read. All adapters
+                # have reported their locks, and no staging write has started.
+                if request.lock_mode == PrefetchLockMode.LOCK:
+                    with self._prefetch_results_lock:
+                        abandoned = (
+                            request.request_id not in self._requests_awaiting_result
+                        )
+                    if abandoned:
+                        self._release_all_locks(request)
+                        self._retire_request(request)
+                        return
                 self._transition_to_load_phase(request)
         elif request.phase == PrefetchPhase.PLAN_AND_LOAD:
             self._poll_load_results(request, phase_adapters)
