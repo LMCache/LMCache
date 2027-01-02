@@ -16,6 +16,18 @@ For example, `lmcache bench engine long-doc-replay --num-documents 2
 two documents, then issues four measured queries. The priming and query rounds
 have separate stats collectors because CI consumes wall time for both rounds.
 
+### Choosing a workload or replay profile
+
+Use `--workload long-doc-qa` to append different questions to a document and
+`--workload multi-round-chat` for round-robin sessions. These workloads use
+the engine's capacity-based configuration, interactive setup and reports.
+The replay profiles take explicit document or user counts. They need neither
+a KV capacity estimate nor an LMCache server URL, so the same invocation
+can measure a baseline server. Document replay repeats prompts and reports
+priming and query times separately. Conversation replay admits and retires
+users and can replay ShareGPT turns. Profile-specific parsing keeps those
+options and report formats isolated while both paths share request execution.
+
 Both profiles accept `--model` on either side of the profile name. The CLI
 checks the original engine arguments before dispatch because the parsed
 namespace loses the distinction between an omitted default and an explicit
@@ -27,6 +39,8 @@ Chat replay preserves the original 100 ms scheduling tick, admits users
 before retiring finished sessions, and sends `x-user-id` on every user turn.
 The gap between arrivals is `(num_rounds - 1) / qps`. The legacy periodic QPS
 estimate includes outstanding turns, even across reporting windows.
+
+### Configuring a capacity-based workload
 
 If `--engine-url`, `--workload`, or either `--tokens-per-gb-kvcache` /
 `--lmcache-url` is missing, the command drops into a guided **interactive
