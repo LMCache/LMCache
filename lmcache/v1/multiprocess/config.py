@@ -14,13 +14,31 @@ import uuid
 # First Party
 from lmcache.v1.common.logging import HTTP_LOG_LEVELS, init_logger
 from lmcache.v1.common.security.api_key import add_api_key_args
-from lmcache.v1.gpu_connector._gds_backends import available_backends
+from lmcache.v1.gpu_connector._gds_backends import (
+    _load_backend_class,
+    available_backends,
+)
+from lmcache.v1.gpu_connector.gds_backends._file import FileGDSBackend
 from lmcache.v1.multiprocess.ext_server_module import (
     ExtServerModuleSpec,
     parse_server_module_specs,
 )
 
 logger = init_logger(__name__)
+
+
+def _file_dma_backend(name: str) -> str:
+    """Validate the selected file backend without probing the device."""
+    # argparse also converts string defaults. Keep the default and auto lazy.
+    if name in ("auto", MPServerConfig.file_dma_backend):
+        return name
+    if name not in available_backends():
+        raise argparse.ArgumentTypeError(f"unknown GDS backend {name!r}")
+    if not issubclass(_load_backend_class(name), FileGDSBackend):
+        raise argparse.ArgumentTypeError(
+            f"GDS backend {name!r} cannot read regular files"
+        )
+    return name
 
 
 class _DeprecatedStoreTrue(argparse.Action):
@@ -549,11 +567,12 @@ def add_mp_server_args(
     )
     mp_group.add_argument(
         "--file-dma-backend",
-        type=str,
+        type=_file_dma_backend,
+        metavar="BACKEND",
         default=MPServerConfig.file_dma_backend,
-        choices=["auto", *available_backends()],
         help="GDS backend for files borrowed through a storage shadow L1. "
-        "It must support regular files. Default is '%(default)s'.",
+        "Choose a regular-file backend such as 'phx' or use 'auto' for the "
+        "platform default. Default is '%(default)s'.",
     )
     mp_group.add_argument(
         "--supported-transfer-mode",

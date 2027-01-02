@@ -120,10 +120,10 @@ prefetches still go through the DRAM L1:
         --l2-adapter '{"type": "fs_native", "base_path": "/data/lmcache/l2"}'
 
 ``--file-dma-backend`` selects the backend for all storage shadow reads on
-the server.  It uses the same backend discovery as GDS L1. Choose a backend
+the server. It uses the same backend discovery as GDS L1. Choose a backend
 that supports regular files, or use ``auto`` for the platform default.
-Backends that only handle raw devices or preallocated slabs, such as
-``ugds`` and ``opends``, fail at KV cache registration.
+The server rejects ``ugds`` and ``opends`` at startup and checks device
+support at KV cache registration.
 The setting leaves GDS L1 slabs, stores and warm-up prefetches unchanged.
 
 File reads require a filesystem that supports ``O_DIRECT`` and an engine that

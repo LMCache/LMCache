@@ -21,13 +21,14 @@ what fills the staging differs.
 ## Backend selection
 
 `--file-dma-backend` selects the GDS backend for borrowed files, independently
-of the L1 slab. The default is `cufile`. Use `auto` for the
-platform default. The CLI gets the names from GDS L1 discovery and rejects
-unknown ones (exit 2).
+of the L1 slab. The default is `cufile`. Use `auto` for the platform
+default. At startup the CLI rejects unknown names and backends that cannot
+read regular files (exit 2). It checks the selected backend class without
+opening a driver or probing the device.
 
 `build_dma_contexts` passes the choice to `FileDmaContext` only for a storage
-shadow. KV cache registration fails if the backend is unavailable or cannot
-read regular files. FILE_DMA opens each file read-only.
+shadow. KV cache registration resolves `auto` and checks that the backend
+is available and supports regular files. FILE_DMA opens each file read-only.
 
 ## Reads
 
@@ -35,7 +36,8 @@ read regular files. FILE_DMA opens each file read-only.
 - cuFile moves bytes straight to the GPU if the file system supports GPUDirect
   Storage, else through host memory. It falls back silently unless
   `allow_compat_mode` is false in the file `CUFILE_ENV_PATH_JSON` names.
-- A length is rounded up to 4 KiB, so a read succeeds if it returned at least the payload. A read stays inside one registered region of at most 16 MiB.
+- A length is rounded up to 4 KiB, so a read succeeds if it returned at least
+  the payload. A read stays inside one registered region of at most 16 MiB.
 - FILE_DMA uses the configured GDS backend to read files into GPU
   staging, keeping I/O separate from scatter kernels.
 - Staging buffers respect the backend's alignment requirements while

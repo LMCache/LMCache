@@ -158,12 +158,23 @@ def test_transport_defaults_to_grpc():
 
 
 def test_file_dma_backend_selection() -> None:
+    """Keep the cuFile default and accept both auto and explicit file backends."""
     assert _parse_mp([]).file_dma_backend == "cufile"
     assert MPServerConfig().file_dma_backend == "cufile"
-    assert _parse_mp(["--file-dma-backend", "auto"]).file_dma_backend == "auto"
+    for backend in ("auto", "phx", "nds"):
+        assert _parse_mp(["--file-dma-backend", backend]).file_dma_backend == backend
+
+
+@pytest.mark.parametrize("backend", ["missing", "opends", "ugds"])
+def test_file_dma_rejects_invalid_backend_at_startup(
+    backend: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Reject unknown and non-file backends before the first KV registration."""
     with pytest.raises(SystemExit) as exc:
-        _parse_mp(["--file-dma-backend", "missing"])
+        _parse_mp(["--file-dma-backend", backend])
     assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "--file-dma-backend" in error and backend in error
 
 
 def test_null_block_id_defaults_to_zero():

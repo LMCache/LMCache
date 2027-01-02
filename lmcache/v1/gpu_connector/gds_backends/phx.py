@@ -106,9 +106,9 @@ class Backend(FileGDSBackend):
     """Own the phx driver and its registration operations."""
 
     name = "phx"
-    # FULL mode requires a page-aligned GPU address. phxFileBufRegister
-    # rounds up only the length. The 64 KiB alignment matches L1 GDS
-    # STAGING_ALIGNMENT in nvme_dma.py.
+    # Phoenix FULL mode on NVIDIA requires a 64 KiB-aligned GPU
+    # base address for memory registration. phxFileBufRegister
+    # rounds up the length but does not align the base address.
     buffer_alignment = 64 * 1024
     _driver = SharedDriver()
 
