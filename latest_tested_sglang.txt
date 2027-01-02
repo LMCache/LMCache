@@ -1,4 +1,4 @@
-1.0.2.dev20270101+g5f7ea8fef5
-short_sha=5f7ea8fef5
-full_sha=5f7ea8fef5ffa742cdc1cf4dbe923c8c4ec6a769
+1.0.2.dev20270102+g2e5416d043
+short_sha=2e5416d043
+full_sha=2e5416d043ff93fec2a0c1ffd43f20c5c36746cf
 index_url=https://sgl-project.github.io/whl/cu130
