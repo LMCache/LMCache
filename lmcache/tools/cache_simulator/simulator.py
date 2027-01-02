@@ -104,6 +104,17 @@ def compute_kv_bytes_per_chunk(event: dict[str, Any]) -> int:
     return total
 
 
+def _is_valid_timestamp(value: Any) -> bool:
+    """Return whether *value* is a finite int or float (excluding bool)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return False
+
+
 def load_lookup_events(
     paths: list[Path],
     model: str | None = None,
@@ -111,6 +122,10 @@ def load_lookup_events(
 ) -> list[dict[str, Any]]:
     """
     Load and return lookup events from one or more JSONL files or directories.
+
+    Lines with malformed JSON, non-object JSON values, or non-finite /
+    non-numeric ``timestamp`` values are skipped with a :class:`UserWarning`.
+    Records omitting ``timestamp`` default to ``0.0`` when sorting.
 
     Parameters
     ----------
@@ -162,7 +177,25 @@ def load_lookup_events(
                                 stacklevel=2,
                             )
                             continue
+                        if not isinstance(event, dict):
+                            warnings.warn(
+                                f"{f}:{lineno}: skipping non-object JSON record"
+                                f" — got {type(event).__name__}",
+                                UserWarning,
+                                stacklevel=2,
+                            )
+                            continue
                         if model is not None and event.get("model_name") != model:
+                            continue
+                        if "timestamp" in event and not _is_valid_timestamp(
+                            event["timestamp"]
+                        ):
+                            warnings.warn(
+                                f"{f}:{lineno}: skipping record with invalid"
+                                f" timestamp — {event['timestamp']!r}",
+                                UserWarning,
+                                stacklevel=2,
+                            )
                             continue
                         all_events.append(event)
             except OSError as exc:

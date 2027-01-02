@@ -4,7 +4,9 @@
 # Standard
 from pathlib import Path
 import json
+import re
 import tempfile
+import warnings
 
 # Third Party
 import pytest
@@ -333,6 +335,70 @@ class TestLoadLookupEvents:
             Path(f.name).unlink()
         assert len(events) == 2
         assert [event["timestamp"] for event in events] == [1.0, 3.0]
+
+    @pytest.mark.parametrize("raw_line", ["[1, 2]", '"hello"', "42", "true", "null"])
+    def test_skips_non_object_json_line(self, tmp_path: Path, raw_line: str) -> None:
+        path = tmp_path / "lookup_hashes_0.jsonl"
+        path.write_text(
+            '{"timestamp": 3.0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256}\n'
+            f"{raw_line}\n"
+            '{"timestamp": 1.0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256}\n',
+            encoding="utf-8",
+        )
+        with pytest.warns(UserWarning, match=re.escape(f"{path}:2:")):
+            events = load_lookup_events([path])
+        assert [event["timestamp"] for event in events] == [1.0, 3.0]
+
+    @pytest.mark.parametrize(
+        "raw_ts",
+        ["NaN", "Infinity", "-Infinity", "true", "false", '"1.0"', "null", "[1]", "{}"],
+    )
+    def test_skips_record_with_invalid_timestamp(
+        self, tmp_path: Path, raw_ts: str
+    ) -> None:
+        path = tmp_path / "lookup_hashes_0.jsonl"
+        path.write_text(
+            '{"timestamp": 3.0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256}\n'
+            f'{{"timestamp": {raw_ts}, "chunk_hashes": [], '
+            '"seq_len": 0, "chunk_size": 256}\n'
+            '{"timestamp": 1.0, "chunk_hashes": [], "seq_len": 0, "chunk_size": 256}\n',
+            encoding="utf-8",
+        )
+        with pytest.warns(UserWarning, match=re.escape(f"{path}:2:")):
+            events = load_lookup_events([path])
+        assert [event["timestamp"] for event in events] == [1.0, 3.0]
+
+    def test_missing_timestamp_defaults_to_zero(self, tmp_path: Path) -> None:
+        path = tmp_path / "lookup_hashes_0.jsonl"
+        path.write_text(
+            '{"timestamp": 2.0, "chunk_hashes": ["0xbb"], '
+            '"seq_len": 256, "chunk_size": 256}\n'
+            '{"chunk_hashes": ["0xaa"], "seq_len": 256, "chunk_size": 256}\n',
+            encoding="utf-8",
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            events = load_lookup_events([path])
+        assert not caught
+        assert [event["chunk_hashes"] for event in events] == [["0xaa"], ["0xbb"]]
+
+    def test_model_filter_with_invalid_records(self, tmp_path: Path) -> None:
+        path = tmp_path / "lookup_hashes_0.jsonl"
+        path.write_text(
+            '{"timestamp": "bad", "model_name": "B", "chunk_hashes": [], '
+            '"seq_len": 0, "chunk_size": 256}\n'
+            "[1, 2]\n"
+            '{"timestamp": 1.0, "model_name": "A", "chunk_hashes": ["0xaa"], '
+            '"seq_len": 256, "chunk_size": 256}\n',
+            encoding="utf-8",
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            events = load_lookup_events([path], model="A")
+        assert len(caught) == 1
+        assert f"{path}:2:" in str(caught[0].message)
+        assert len(events) == 1
+        assert events[0]["model_name"] == "A"
 
 
 # ---------------------------------------------------------------------------
