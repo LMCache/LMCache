@@ -18,7 +18,7 @@ on:
       os:
         description: >-
           JSON array of runner OSes, a subset of
-          '["ubuntu-22.04", "macos-latest"]'. Empty runs both.
+          '["ubuntu-24.04", "macos-latest"]'. Empty runs both.
         type: string
         default: ""
     secrets:
@@ -68,15 +68,15 @@ jobs:
         env:
           SELECTED: ${{ inputs.os }}
         run: |
-          os=${SELECTED:-'["ubuntu-22.04", "macos-latest"]'}
+          os=${SELECTED:-'["ubuntu-24.04", "macos-latest"]'}
           opt_125m='{"name": "opt-125m", "id": "facebook/opt-125m",
             "tarball_url": "https://github.com/LMCache/opt-125m/releases/download/v1.0/opt-125m.tar.gz",
             "cache_marker": "pytorch_model.bin", "load_format": "", "hf_overrides": "",
             "trust_remote_code": "0", "mla_disable": "0", "run_engine_driven_e2e": true}'
           extra_legs=$(jq -nc --argjson os "$os" --argjson model "$opt_125m" '
-            if ($os | index("ubuntu-22.04")) then
+            if ($os | index("ubuntu-24.04")) then
               ["grpc-aio", "grpc-native"]
-              | map({os: "ubuntu-22.04", request_transport: ., model: $model})
+              | map({os: "ubuntu-24.04", request_transport: ., model: $model})
             else [] end')
           {
             echo "os=$(jq -c . <<<"$os")"
@@ -192,7 +192,7 @@ jobs:
       # The ubuntu opt-125m gRPC leg runs vLLM on the lmcache-client wheel and
       # the server on the full wheel in this venv; see install_lmcache_cpu.sh.
       LMCACHE_SERVER_VENV: >-
-        ${{ matrix.os == 'ubuntu-22.04' && matrix.model.name == 'opt-125m'
+        ${{ matrix.os == 'ubuntu-24.04' && matrix.model.name == 'opt-125m'
             && matrix.request_transport == 'grpc'
             && '/tmp/lmcache-server-venv' || '' }}
       LMCACHE_TRACK_USAGE: "false"
@@ -253,7 +253,7 @@ jobs:
           # A missing/unreachable pointer leaves PINNED_VLLM_VERSION empty,
           # so we fall back to the newest nightly and the job still runs.
           LMCACHE_VLLM_PIN_URL: >-
-            https://raw.githubusercontent.com/LMCache/LMCache/github_nightly_tested_vllm/latest_tested_vllm_${{ runner.os == 'macOS' && 'macos-latest' || 'ubuntu-22.04' }}.txt
+            https://raw.githubusercontent.com/LMCache/LMCache/github_nightly_tested_vllm/latest_tested_vllm_${{ matrix.os }}.txt
         run: |
           source .buildkite/k3_harness/resolve-pinned-vllm.sh
           if [[ -n "${PINNED_VLLM_VERSION}" ]]; then

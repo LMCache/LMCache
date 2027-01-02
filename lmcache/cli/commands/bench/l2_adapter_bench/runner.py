@@ -192,6 +192,13 @@ def bench_store(
 
         result.round_durations.append(elapsed)
         result.success_counts.append(success_keys)
+        # Adapters may count slot padding or trailers, which are not payload.
+        result.round_bytes_moved.append(
+            sum(
+                min(completed[tid].bytes_transferred(), num_keys * data_size)
+                for tid in task_ids
+            )
+        )
         log(
             f"  [Store] Round {r + 1}: {elapsed * 1000:.2f} ms, "
             f"success_keys={success_keys}/{in_flight * num_keys}"
@@ -330,6 +337,7 @@ def bench_load(
 
         result.round_durations.append(elapsed)
         result.success_counts.append(total_loaded)
+        result.round_bytes_moved.append(total_loaded * data_size)
         log(
             f"  [Load] Round {r + 1}: {elapsed * 1000:.2f} ms, "
             f"loaded={total_loaded}/{in_flight * num_keys}"
