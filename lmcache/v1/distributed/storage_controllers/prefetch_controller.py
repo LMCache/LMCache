@@ -829,12 +829,10 @@ class PrefetchController(StorageControllerInterface):
         """
         Give up a prefetch request whose result nobody will retrieve.
 
-        Thread-safe. A finished request loses its result. A request in
-        progress releases its locks and publishes no result. If a LOCK
-        request is abandoned by the end of lookup, it skips load planning.
-        Cache warming (NO_LOCK) and loads already underway continue. A
-        retrieved result is left unchanged. Once this returns, no further
-        completion callback of the request is called.
+        Thread-safe. A finished request loses its result; one in progress
+        releases every lock it holds when it finishes and publishes no
+        result; one already retrieved is left unchanged. Once this returns,
+        no completion callback of the request is called.
 
         Args:
             request_id: The request ID from submit_prefetch_request.
