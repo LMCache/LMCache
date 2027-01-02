@@ -71,33 +71,21 @@ COMMON_EXTENSIONS: list[CommonExtSpec] = [
 
 def build_common_cpp(
     profile: "BuildProfile | None" = None,
-) -> tuple[list["Extension"], dict]:
-    """Build pure C++ extensions that do not depend on any backend.
-
-    Args:
-        profile: Resolved backend profile (or ``None``).  Each spec in
-            :data:`COMMON_EXTENSIONS` queries ``profile.extra_cxx_flags_for``
-            to obtain its per-extension extra flags.
-
-    Returns:
-        ``(ext_modules, cmdclass)`` tuple.
-    """
-    return _build_common_cpp(profile, COMMON_EXTENSIONS)
-
-
-def _build_common_cpp(
-    profile: "BuildProfile | None",
-    specs: list[CommonExtSpec],
+    *,
+    specs: list[CommonExtSpec] | None = None,
 ) -> tuple[list["Extension"], dict[str, type]]:
-    """Build the selected common extension specifications.
+    """Build the selected pure C++ extensions.
 
     Args:
         profile: Resolved hardware profile, or ``None``.
-        specs: Specifications to materialize as extensions.
+        specs: Specifications to materialize; defaults to all common specs.
 
     Returns:
         ``(ext_modules, cmdclass)`` tuple.
     """
+    if specs is None:
+        specs = COMMON_EXTENSIONS
+
     # Third Party
     from torch.utils import cpp_extension
 

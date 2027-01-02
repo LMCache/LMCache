@@ -12,7 +12,11 @@ import pytest
 
 # First Party
 from setup_extensions import BuildPolicy, BuildProfile
-from setup_extensions.common_cpp import CommonExtSpec
+from setup_extensions.common_cpp import (
+    COMMON_EXTENSIONS,
+    CommonExtSpec,
+    build_common_cpp,
+)
 
 
 class _Profile(BuildProfile):
@@ -119,3 +123,31 @@ def test_native_disabled_skips_both_distributions(
     assert BuildPolicy.collect_extensions(profile) == ([], {}, None)
     assert BuildPolicy.collect_client_extensions(profile) == ([], {})
     assert profile.common_names == []
+
+
+@pytest.mark.parametrize(
+    "names", [[], ["lmcache_fs"], ["lmcache_native", "lmcache_fs"]]
+)
+def test_common_builder_selects_requested_specs(names: list[str]) -> None:
+    profile = _Profile()
+    specs = [spec for spec in COMMON_EXTENSIONS if spec.name in names]
+
+    extensions, cmdclass = build_common_cpp(profile, specs=specs)
+
+    assert [ext.name for ext in extensions] == ["lmcache." + name for name in names]
+    assert profile.common_names == names
+    assert all(
+        ext.extra_compile_args["cxx"] == ["-DDEVICE_PROFILE", "-O3"]
+        for ext in extensions
+    )
+    assert cmdclass == {"build_ext": build_ext}
+
+
+def test_common_builder_preserves_legacy_default() -> None:
+    profile = _Profile()
+    extensions, cmdclass = build_common_cpp(profile)
+    assert [ext.name for ext in extensions] == [
+        "lmcache." + spec.name for spec in COMMON_EXTENSIONS
+    ]
+    assert profile.common_names == [spec.name for spec in COMMON_EXTENSIONS]
+    assert cmdclass == {"build_ext": build_ext}

@@ -17,7 +17,7 @@ import sys
 
 # First Party
 from setup_extensions.build_profiles import BuildProfile
-from setup_extensions.common_cpp import COMMON_EXTENSIONS, _build_common_cpp
+from setup_extensions.common_cpp import COMMON_EXTENSIONS, build_common_cpp
 from setup_extensions.storage_backend_profiles import (  # noqa: E402
     StorageBackendProfile,
 )
@@ -284,7 +284,7 @@ class BuildPolicy:
         specs = COMMON_EXTENSIONS
         if target is _DistributionTarget.CLIENT:
             specs = [spec for spec in specs if spec.name == "lmcache_native"]
-        ext_modules, cmdclass = _build_common_cpp(profile, specs)
+        ext_modules, cmdclass = build_common_cpp(profile, specs=specs)
 
         if target is _DistributionTarget.CLIENT:
             return ext_modules, cmdclass, None
