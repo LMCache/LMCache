@@ -826,3 +826,117 @@ def test_a_namespace_joining_a_bound_chunk_without_tokens_still_claims_it():
     query = np.asarray([10, 11, 12, 13], dtype=np.uint64)
     ns_b = BlendNamespace(model_name="m", cache_salt="b", world_size=1)
     assert _tuples(directory.blend_match(query, ns_b)) == [(_key(1).chunk_hash, 0, 0)]
+
+
+# -- Native-dtype hashing, verification, and fast-path parity ----------------
+
+
+@pytest.mark.parametrize(
+    "dtype,edge_vals",
+    [
+        (np.uint8, [0, 1, 127, 255]),
+        (np.uint16, [0, 1, 32767, 65535]),
+        (np.uint32, [0, 1, 0x7FFFFFFF, 0xFFFFFFFF]),
+        (np.uint64, [0, 1, (1 << 63) - 1, (1 << 64) - 1]),
+        (np.int16, [-32768, -1, 0, 32767]),
+        (np.int32, [-2147483648, -1, 0, 2147483647]),
+        (np.int64, [-(1 << 63), -1, 0, (1 << 63) - 1]),
+    ],
+)
+def test_native_dtypes_and_strided_inputs_match_uint64_reference(
+    dtype: type, edge_vals: list[int]
+):
+    index = _index()
+    content: np.ndarray = np.asarray(edge_vals, dtype=dtype)
+    # Also verify strided non-contiguous chunk storage and removal.
+    padded: np.ndarray = np.empty(CHUNK * 2, dtype=dtype)
+    padded[::2] = content
+    strided = padded[::2]
+    assert not strided.flags.c_contiguous
+
+    index.add(content, b"CONTIG", token_offset=0, namespace=NS)
+    index.add(strided, b"STRIDED", token_offset=CHUNK, namespace=NS)
+
+    query: np.ndarray = np.asarray([0, *edge_vals, 0, *edge_vals, 0], dtype=dtype)
+    expected = [(b"CONTIG", 0, 1), (b"STRIDED", CHUNK, CHUNK + 2)]
+    assert _tuples(index.match(query, NS)) == expected
+    alt_dtype = np.uint64 if np.issubdtype(dtype, np.unsignedinteger) else np.int64
+    assert _tuples(index.match(query.astype(alt_dtype), NS)) == expected
+
+    index.remove_claim(strided, b"STRIDED", NS)
+    assert _tuples(index.match(query, NS)) == [(b"CONTIG", 0, 1)]
+
+
+def test_cross_dtype_and_sequence_queries_verify_exact():
+    index = _index()
+    signed = np.asarray([-5, -4, -3, -2], dtype=np.int32)
+    unsigned = np.asarray([10, 11, 12, 13], dtype=np.uint32)
+    index.add(signed, b"NEG", token_offset=0, namespace=NS)
+    index.add(unsigned, b"POS", token_offset=8, namespace=NS)
+
+    assert _tuples(index.match([10, 11, 12, 13], NS)) == [(b"POS", 8, 0)]
+    assert _tuples(index.match(np.asarray([-5, -4, -3, -2], dtype=np.int64), NS)) == [
+        (b"NEG", 0, 0)
+    ]
+    assert _tuples(
+        index.match(np.asarray([0, 10, 11, 12, 13], dtype=np.int64), NS)
+    ) == [(b"POS", 8, 1)]
+    # High-bit-set uint32 must not match a negative int32 window with same bit pattern.
+    high_u32 = np.asarray([0xFFFFFFFF, 0, 1, 2], dtype=np.uint32)
+    index.add(high_u32, b"HIGH", token_offset=0, namespace=NS)
+    assert index.match(np.asarray([-1, 0, 1, 2], dtype=np.int32), NS) == []
+    assert _tuples(index.match(high_u32, NS)) == [(b"HIGH", 0, 0)]
+
+
+def test_empty_index_and_foreign_namespace_fast_paths():
+    index = _index()
+    query = np.asarray([1, 2, 3, 4, 5], dtype=np.uint32)
+    # Empty index rejects any namespace immediately.
+    assert index.match(query, NS) == []
+    assert index.match(np.asarray([], dtype=np.uint32), NS) == []
+
+    index.add(_content(1, 2, 3, 4), b"A", token_offset=0, namespace=OTHER_NS)
+    # Unknown namespace takes the fast path before hashing and after hashing.
+    assert index.match(query, NS) == []
+    assert _tuples(index.match(query, OTHER_NS)) == [(b"A", 0, 0)]
+
+    # Removing the last claim from OTHER_NS restores fast-path rejection.
+    index.remove_claim(_content(1, 2, 3, 4), b"A", OTHER_NS)
+    assert index.match(query, OTHER_NS) == []
+
+
+def test_strided_probe_matches_reference_with_repeats_and_foreign_claims():
+    rng = random.Random(4321)
+    chunk = 4
+    stride = 2
+    index = BlendIndex(chunk_size=chunk, probe_stride=stride)
+    contents: dict[bytes, tuple[np.ndarray, int]] = {}
+    for i in range(40):
+        arr = np.asarray([rng.randrange(1, 200) for _ in range(chunk)], dtype=np.uint32)
+        if any(arr.tolist() == c.tolist() for c, _ in contents.values()):
+            continue
+        h = f"k{i}".encode()
+        offset = i * chunk
+        contents[h] = (arr, offset)
+        ns = NS if i % 3 != 0 else OTHER_NS
+        index.add(arr, h, token_offset=offset, namespace=ns)
+
+    ns_contents = {
+        h: (arr, off)
+        for i, (h, (arr, off)) in enumerate(contents.items())
+        if i % 3 != 0
+    }
+    for _ in range(15):
+        query: list[int] = []
+        for _ in range(10):
+            if rng.random() < 0.5 and contents:
+                query.extend(rng.choice(list(contents.values()))[0].tolist())
+            else:
+                query.extend(rng.randrange(1, 200) for _ in range(chunk))
+        expected = [
+            (h, off, st)
+            for h, off, st in _reference(ns_contents, query, chunk)
+            if st % stride == 0
+        ]
+        actual = _tuples(index.match(np.asarray(query, dtype=np.uint32), NS))
+        assert actual == expected
