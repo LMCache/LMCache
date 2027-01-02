@@ -5,6 +5,11 @@
 from typing import Dict
 
 
+def _validate_int(name: str, value: int, *, minimum: int) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum} (got {value!r})")
+
+
 class BigtablePayloadSharder:
     """Slices contiguous tensor bytes into layer groups and reassembles them."""
 
@@ -12,10 +17,19 @@ class BigtablePayloadSharder:
         """Initializes the BigtablePayloadSharder.
 
         Args:
-            num_layers: Total number of layers.
-            layer_group_size: Number of layers per group.
-            kv_size: Size of KV dimensions (typically 2 for K and V).
+            num_layers: Total number of layers (must be a positive integer).
+            layer_group_size: Number of layers per group (must be a
+                non-negative integer; ``0`` disables sharding).
+            kv_size: Size of KV dimensions, typically 2 for K and V (must be a
+                positive integer).
+
+        Raises:
+            ValueError: If ``num_layers`` or ``kv_size`` is not a positive
+                integer, or ``layer_group_size`` is negative or not an integer.
         """
+        _validate_int("num_layers", num_layers, minimum=1)
+        _validate_int("layer_group_size", layer_group_size, minimum=0)
+        _validate_int("kv_size", kv_size, minimum=1)
         self.num_layers = num_layers
         self.layer_group_size = layer_group_size
         self.kv_size = kv_size
@@ -28,7 +42,26 @@ class BigtablePayloadSharder:
 
         Returns:
             A string representing the column qualifier (e.g., 'layers_0_9').
+
+        Raises:
+            ValueError: If ``layer_group_size`` is not positive or ``group_idx``
+                is not an integer (or is a bool).
+            IndexError: If ``group_idx`` is outside
+                ``[0, ceil(num_layers / layer_group_size))``.
         """
+        if self.layer_group_size <= 0:
+            raise ValueError(
+                f"layer_group_size must be positive (got {self.layer_group_size})"
+            )
+        if isinstance(group_idx, bool) or not isinstance(group_idx, int):
+            raise ValueError(f"group_idx must be an integer (got {group_idx!r})")
+        num_groups = (
+            self.num_layers + self.layer_group_size - 1
+        ) // self.layer_group_size
+        if group_idx < 0 or group_idx >= num_groups:
+            raise IndexError(
+                f"group_idx {group_idx} out of range for {num_groups} layer groups"
+            )
         start = group_idx * self.layer_group_size
         end = min((group_idx + 1) * self.layer_group_size, self.num_layers) - 1
         return f"layers_{start}_{end}"
@@ -41,36 +74,73 @@ class BigtablePayloadSharder:
 
         Returns:
             A dictionary mapping column qualifiers to their sharded bytes.
-        """
-        total_bytes = len(payload)
 
-        # Verify divisibility
-        if total_bytes % (self.kv_size * self.num_layers) != 0:
+        Raises:
+            ValueError: If ``layer_group_size`` is not positive or
+                ``len(payload)`` is not divisible by ``kv_size * num_layers``.
+        """
+        if self.layer_group_size <= 0:
+            raise ValueError(
+                f"layer_group_size must be positive (got {self.layer_group_size})"
+            )
+        total_bytes = len(payload)
+        denom = self.kv_size * self.num_layers
+        if total_bytes % denom != 0:
             raise ValueError(
                 f"Payload size {total_bytes} is not a multiple of "
-                f"kv_size * num_layers ({self.kv_size * self.num_layers})"
+                f"kv_size * num_layers ({denom})"
             )
 
-        layer_size = total_bytes // (self.kv_size * self.num_layers)
-        shards: Dict[str, bytes] = {}
-
+        layer_size = total_bytes // denom
+        kv_span = self.num_layers * layer_size
         num_groups = (
             self.num_layers + self.layer_group_size - 1
         ) // self.layer_group_size
-        for g in range(num_groups):
-            start_layer = g * self.layer_group_size
-            end_layer = min((g + 1) * self.layer_group_size, self.num_layers)
+        shards: Dict[str, bytes] = {}
+        kv_size = self.kv_size
+        group_size = self.layer_group_size
+        num_layers = self.num_layers
+        is_bytes = isinstance(payload, bytes)
 
-            group_payload = b""
-            for kv_idx in range(self.kv_size):
-                # Offset to the start of this kv component
-                kv_offset = kv_idx * self.num_layers * layer_size
-                start = kv_offset + start_layer * layer_size
-                end = kv_offset + end_layer * layer_size
-                group_payload += payload[start:end]
-
-            qualifier = self.get_group_qualifier(g)
-            shards[qualifier] = group_payload
+        with memoryview(payload) as mv:
+            if kv_size == 1:
+                for g in range(num_groups):
+                    start_layer = g * group_size
+                    end_layer = min((g + 1) * group_size, num_layers)
+                    start_off = start_layer * layer_size
+                    end_off = end_layer * layer_size
+                    shards[f"layers_{start_layer}_{end_layer - 1}"] = (
+                        payload[start_off:end_off]
+                        if is_bytes
+                        else bytes(mv[start_off:end_off])
+                    )
+            elif kv_size == 2:
+                for g in range(num_groups):
+                    start_layer = g * group_size
+                    end_layer = min((g + 1) * group_size, num_layers)
+                    start_off = start_layer * layer_size
+                    end_off = end_layer * layer_size
+                    shards[f"layers_{start_layer}_{end_layer - 1}"] = b"".join(
+                        (
+                            mv[start_off:end_off],
+                            mv[kv_span + start_off : kv_span + end_off],
+                        )
+                    )
+            else:
+                for g in range(num_groups):
+                    start_layer = g * group_size
+                    end_layer = min((g + 1) * group_size, num_layers)
+                    start_off = start_layer * layer_size
+                    end_off = end_layer * layer_size
+                    shards[f"layers_{start_layer}_{end_layer - 1}"] = b"".join(
+                        [
+                            mv[
+                                kv_idx * kv_span + start_off : kv_idx * kv_span
+                                + end_off
+                            ]
+                            for kv_idx in range(kv_size)
+                        ]
+                    )
 
         return shards
 
@@ -82,56 +152,92 @@ class BigtablePayloadSharder:
 
         Returns:
             The reassembled contiguous payload bytes.
-        """
-        num_groups = (
-            self.num_layers + self.layer_group_size - 1
-        ) // self.layer_group_size
 
+        Raises:
+            ValueError: If ``layer_group_size`` is not positive, no matching
+                shards are found, a required shard is missing, a shard size is
+                not divisible by ``kv_size * group_layers``, or shard sizes are
+                inconsistent.
+        """
+        if self.layer_group_size <= 0:
+            raise ValueError(
+                f"layer_group_size must be positive (got {self.layer_group_size})"
+            )
         if not shards:
             return b""
 
-        # Determine layer_size from the first available shard
-        layer_size = None
-        for g in range(num_groups):
-            qualifier = self.get_group_qualifier(g)
-            if qualifier in shards:
-                start_layer = g * self.layer_group_size
-                end_layer = min((g + 1) * self.layer_group_size, self.num_layers)
+        num_groups = (
+            self.num_layers + self.layer_group_size - 1
+        ) // self.layer_group_size
+        kv_size = self.kv_size
+        group_size = self.layer_group_size
+        num_layers = self.num_layers
+
+        layer_size: int | None = None
+        ordered_mvs: list[memoryview] = []
+        group_parts: list[int] = []
+        try:
+            for g in range(num_groups):
+                start_layer = g * group_size
+                end_layer = min((g + 1) * group_size, num_layers)
+                qualifier = f"layers_{start_layer}_{end_layer - 1}"
+                shard_data = shards.get(qualifier)
+                if shard_data is None:
+                    if layer_size is None:
+                        continue
+                    raise ValueError(f"Missing shard for column {qualifier}")
+
+                shard_len = len(shard_data)
                 group_layers = end_layer - start_layer
-                layer_size = len(shards[qualifier]) // (self.kv_size * group_layers)
-                break
+                if layer_size is None:
+                    denom = kv_size * group_layers
+                    if shard_len % denom != 0:
+                        raise ValueError(
+                            f"Shard {qualifier} size {shard_len} is not a multiple of "
+                            f"kv_size * group_layers ({denom})"
+                        )
+                    layer_size = shard_len // denom
 
-        if layer_size is None:
-            raise ValueError("No matching shards found to reassemble")
+                expected_size = kv_size * group_layers * layer_size
+                if shard_len != expected_size:
+                    raise ValueError(
+                        f"Shard {qualifier} size mismatch: "
+                        f"expected {expected_size}, got {shard_len}"
+                    )
 
-        kv_parts: list[list[bytes]] = [[] for _ in range(self.kv_size)]
+                ordered_mvs.append(memoryview(shard_data))
+                group_parts.append(group_layers * layer_size)
 
-        for g in range(num_groups):
-            qualifier = self.get_group_qualifier(g)
-            if qualifier not in shards:
-                raise ValueError(f"Missing shard for column {qualifier}")
+            if layer_size is None:
+                raise ValueError("No matching shards found to reassemble")
 
-            shard_data = shards[qualifier]
-            start_layer = g * self.layer_group_size
-            end_layer = min((g + 1) * self.layer_group_size, self.num_layers)
-            group_layers = end_layer - start_layer
-
-            expected_size = self.kv_size * group_layers * layer_size
-            if len(shard_data) != expected_size:
-                raise ValueError(
-                    f"Shard {qualifier} size mismatch: "
-                    f"expected {expected_size}, got {len(shard_data)}"
+            if kv_size == 1:
+                return b"".join(ordered_mvs)
+            if kv_size == 2:
+                k_part = b"".join(
+                    [
+                        mv[:part]
+                        for mv, part in zip(ordered_mvs, group_parts, strict=True)
+                    ]
                 )
-
-            group_part_size = group_layers * layer_size
-            for kv_idx in range(self.kv_size):
-                start = kv_idx * group_part_size
-                end = (kv_idx + 1) * group_part_size
-                kv_parts[kv_idx].append(shard_data[start:end])
-
-        # Concatenate each kv component across all groups, then join them
-        reassembled = b""
-        for kv_idx in range(self.kv_size):
-            reassembled += b"".join(kv_parts[kv_idx])
-
-        return reassembled
+                v_part = b"".join(
+                    [
+                        mv[part:]
+                        for mv, part in zip(ordered_mvs, group_parts, strict=True)
+                    ]
+                )
+                return b"".join((k_part, v_part))
+            return b"".join(
+                [
+                    b"".join(
+                        [
+                            mv[kv_idx * part : (kv_idx + 1) * part]
+                            for mv, part in zip(ordered_mvs, group_parts, strict=True)
+                        ]
+                    )
+                    for kv_idx in range(kv_size)
+                ]
+            )
+        finally:
+            for mv in ordered_mvs:
+                mv.release()
