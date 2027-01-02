@@ -180,3 +180,28 @@ def test_native_path_to_key_recovers_hierarchical_key(tmp_path: Path) -> None:
     ).strip()
 
     assert decoded == wire
+
+
+@pytest.mark.parametrize("salt", [".", ".."])
+def test_dot_chunks_fall_back_to_digest_in_python_and_native(
+    tmp_path: Path, salt: str
+) -> None:
+    """A split ending in a dot segment must use the digest on both sides."""
+    executable = _key_to_filename_program(tmp_path)
+    key = ObjectKey(
+        identity=ObjectKeyIdentity(
+            chunk_hash=bytes(range(32)),
+            kv_rank=1,
+            model_name="m" * 171,
+            cache_salt=salt,
+        )
+    )
+    wire = encode_storage_key(key)
+
+    native = subprocess.check_output(
+        [str(executable), wire, "hierarchical"], text=True
+    ).strip()
+
+    assert encode_fs_path(key) == encode_fs_filename(key)
+    assert native == encode_fs_filename(key)
+    assert native.startswith("l-") and "/" not in native

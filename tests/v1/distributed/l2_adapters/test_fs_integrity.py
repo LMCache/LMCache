@@ -303,8 +303,8 @@ def test_malformed_hierarchical_name_is_undecodable(tmp_path):
 def test_non_canonical_hierarchical_segmentation_is_reported(tmp_path):
     key = _long_key()
     parts = encode_fs_path(key).split("/")
-    assert len(parts) == 3 and parts[0] == "_long"
-    non_canonical = f"{parts[0]}/{parts[1][:-1]}/{parts[1][-1]}{parts[2]}"
+    assert len(parts) == 3 and parts[0] == "_long" and len(parts[1]) > 1
+    non_canonical = f"{parts[0]}/{parts[1][-1]}/{parts[1][:-1]}/{parts[2]}"
     _write(tmp_path, non_canonical)
 
     report = scan_fs_directory(tmp_path)

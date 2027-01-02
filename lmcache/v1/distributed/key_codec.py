@@ -154,9 +154,12 @@ def encode_fs_path(key: ObjectKey) -> str:
     """Return the relative FS path while keeping overlong names reversible.
 
     Names that fit ``NAME_MAX`` keep the legacy flat filename. Overlong names
-    are split on UTF-8 boundaries into ``_long/<chunk>/.../<last>.data`` so a
-    directory scan can recover the key without a sidecar. Names whose split
-    would exceed :data:`FS_LONG_PATH_MAX_CHUNKS` fall back to the digest name.
+    are split on UTF-8 boundaries into ``_long/<last chunk>/.../<first>.data``
+    so a directory scan can recover the key without a sidecar. Chunks are
+    ordered from the shared tail toward the object-specific head: the final
+    filename holds the varying prefix, while shared trailing fields form
+    shared directories. Names whose split would exceed
+    :data:`FS_LONG_PATH_MAX_CHUNKS` fall back to the digest name.
     """
     name = _legacy_fs_filename(key)
     if len(name.encode()) <= FS_NAME_MAX_BYTES:
@@ -169,8 +172,8 @@ def encode_fs_path(key: ObjectKey) -> str:
     ):
         return encode_fs_filename(key)
 
-    chunks[-1] += ".data"
-    return "/".join([FS_LONG_PATH_DIR, *chunks])
+    chunks[0] += ".data"
+    return "/".join([FS_LONG_PATH_DIR, *reversed(chunks)])
 
 
 def decode_fs_path(relative_path: str) -> ObjectKey:
@@ -195,9 +198,10 @@ def decode_fs_path(relative_path: str) -> ObjectKey:
     ):
         raise ValueError("invalid FS object path")
 
-    filename = "".join(chunks)
-    if not filename.endswith(".data"):
+    last = chunks[-1]
+    if len(last) <= len(".data") or not last.endswith(".data"):
         raise ValueError("invalid FS object path extension")
+    filename = last[: -len(".data")] + "".join(reversed(chunks[:-1])) + ".data"
     return decode_fs_filename(filename)
 
 

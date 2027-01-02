@@ -76,3 +76,28 @@ def test_foreign_nested_paths_are_not_decoded() -> None:
     assert try_decode_fs_path("nested/a@0x00000001@0@deadbeef.data") is None
     assert try_decode_fs_path("_long/../a@0x00000001@0@deadbeef.data") is None
     assert try_decode_fs_path("_long/") is None
+    flat = encode_fs_filename(
+        ObjectKey(chunk_hash=b"\xde\xad\xbe\xef", model_name="org/model", kv_rank=1)
+    )
+    assert try_decode_fs_path(f"_long/{flat[:-5]}/.data") is None
+
+
+def test_long_names_share_a_directory_for_a_shared_tail() -> None:
+    """Different objects with the same long trailing fields share one dir."""
+    keys = [
+        ObjectKey(
+            chunk_hash=i.to_bytes(32, "little"),
+            model_name="models--Qwen--Qwen3-1.7B/snapshots/" + "a" * 12,
+            kv_rank=1,
+            cache_salt="s" * 64,
+            tags={"kv_dtype": "f8pth", "revision": "abc123"},
+        )
+        for i in range(200)
+    ]
+    paths = [encode_fs_path(key) for key in keys]
+
+    assert all(path.startswith("_long/") for path in paths)
+    assert len({path.rsplit("/", 1)[0] for path in paths}) == 1
+    assert all(
+        try_decode_fs_path(path) == key for path, key in zip(paths, keys, strict=False)
+    )

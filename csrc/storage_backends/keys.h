@@ -225,14 +225,27 @@ std::string key_to_filename(const std::string& key,
       const std::string body = result.substr(0, result.size() - ext.size());
       const auto chunks =
           split_utf8_chunks(body, FS_NAME_MAX_BYTES - ext.size());
-      if (chunks.size() > FS_LONG_PATH_MAX_CHUNKS) {
+      bool invalid_chunk = false;
+      for (const auto& chunk : chunks) {
+        if (chunk.empty() || chunk == "." || chunk == "..") {
+          invalid_chunk = true;
+          break;
+        }
+      }
+      if (chunks.size() > FS_LONG_PATH_MAX_CHUNKS || invalid_chunk) {
         result = "l-" + detail::sha256_hex(result) + FILE_EXT;
       } else {
+        // Reverse the chunks so the object-specific head is the final
+        // filename and a shared tail becomes shared directories.
         std::string path(FS_LONG_PATH_DIR);
-        for (size_t i = 0; i < chunks.size(); ++i) {
+        for (size_t i = chunks.size(); i > 0; --i) {
           path += "/";
-          path += chunks[i];
-          if (i + 1 == chunks.size()) path += ext;
+          if (i == 1) {
+            path += chunks[0];
+            path += ext;
+          } else {
+            path += chunks[i - 1];
+          }
         }
         result = std::move(path);
       }
@@ -307,7 +320,7 @@ std::string filename_to_key(const std::string& filename) {
 }
 
 // Recover a key from a relative FS path. Accepts both a flat legacy filename
-// and the hierarchical ``_long/<chunk>/.../<last>.data`` encoding produced by
+// and the hierarchical ``_long/<tail>/.../<head>.data`` encoding produced by
 // ``key_to_filename(..., hierarchical_long_names=true)``.
 std::string path_to_key(const std::string& relative_path) {
   if (relative_path.find('/') == std::string::npos) {
@@ -325,15 +338,24 @@ std::string path_to_key(const std::string& relative_path) {
       parts[0] != FS_LONG_PATH_DIR) {
     return {};
   }
-  std::string filename;
   for (size_t i = 1; i < parts.size(); ++i) {
     const std::string& part = parts[i];
     if (part.empty() || part == "." || part == ".." ||
         part.size() > FS_NAME_MAX_BYTES) {
       return {};
     }
-    filename += part;
   }
+  const std::string ext(FILE_EXT);
+  const std::string& last = parts.back();
+  if (last.size() <= ext.size() ||
+      last.compare(last.size() - ext.size(), ext.size(), ext) != 0) {
+    return {};
+  }
+  std::string filename = last.substr(0, last.size() - ext.size());
+  for (size_t i = parts.size() - 1; i-- > 1;) {
+    filename += parts[i];
+  }
+  filename += ext;
   return filename_to_key(filename);
 }
 

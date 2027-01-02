@@ -48,6 +48,20 @@ static size_t read_all(int fd, void* buf, size_t len) {
   return total;
 }
 
+// Try the current hierarchical path first, then the legacy digest path for
+// long names written before the hierarchical layout existed.
+static std::vector<std::filesystem::path> fs_candidate_paths(
+    const WorkerFSConn& conn, const std::string& key) {
+  const std::string primary = key_to_filename(key, false, true);
+  const std::string legacy = key_to_filename(key, false, false);
+  std::vector<std::filesystem::path> paths;
+  paths.emplace_back(conn.base_path / primary);
+  if (legacy != primary) {
+    paths.emplace_back(conn.base_path / legacy);
+  }
+  return paths;
+}
+
 static bool try_enable_odirect(int& flags, const void* buf, size_t len,
                                size_t disk_block_size) {
 #ifdef O_DIRECT
@@ -144,17 +158,22 @@ WorkerFSConn FSConnector::create_connection() {
 
 void FSConnector::do_single_get(WorkerFSConn& conn, const std::string& key,
                                 void* buf, size_t len, size_t chunk_size) {
-  std::string filename = key_to_filename(key, false, true);
-  auto file_path = conn.base_path / filename;
+  auto candidates = fs_candidate_paths(conn, key);
 
   int flags = O_RDONLY;
   bool do_odirect = conn.use_odirect &&
                     try_enable_odirect(flags, buf, len, conn.disk_block_size);
 
-  int fd = ::open(file_path.c_str(), flags);
-  if (fd < 0) {
-    throw std::runtime_error("open for read failed: " + file_path.string() +
-                             ": " + strerror(errno));
+  std::filesystem::path file_path;
+  int fd = -1;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    file_path = candidates[i];
+    fd = ::open(file_path.c_str(), flags);
+    if (fd >= 0) break;
+    if (errno != ENOENT || i + 1 == candidates.size()) {
+      throw std::runtime_error("open for read failed: " + file_path.string() +
+                               ": " + strerror(errno));
+    }
   }
 
   try {
@@ -192,11 +211,14 @@ void FSConnector::do_single_get(WorkerFSConn& conn, const std::string& key,
 void FSConnector::do_single_set(WorkerFSConn& conn, const std::string& key,
                                 const void* buf, size_t len,
                                 size_t chunk_size) {
-  std::string filename = key_to_filename(key, false, true);
+  const std::string filename = key_to_filename(key, false, true);
   auto file_path = conn.base_path / filename;
+  const std::string legacy = key_to_filename(key, false, false);
 
-  // Skip if already stored on disk
-  if (std::filesystem::exists(file_path)) {
+  // Skip if already stored on disk, including a legacy digest object.
+  if (std::filesystem::exists(file_path) ||
+      (legacy != filename &&
+       std::filesystem::exists(conn.base_path / legacy))) {
     conn.set_results.push_back(0);
     return;
   }
@@ -276,21 +298,30 @@ void FSConnector::do_batch_set(WorkerFSConn& conn, const Request& req) {
 }
 
 bool FSConnector::do_single_exists(WorkerFSConn& conn, const std::string& key) {
-  std::string filename = key_to_filename(key, false, true);
-  auto file_path = conn.base_path / filename;
-  return std::filesystem::exists(file_path);
+  for (const auto& path : fs_candidate_paths(conn, key)) {
+    if (std::filesystem::exists(path)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 DeleteResult FSConnector::do_single_delete_result(WorkerFSConn& conn,
                                                   const std::string& key) {
-  std::string filename = key_to_filename(key, false, true);
-  auto file_path = conn.base_path / filename;
-  std::error_code ec;
-  if (std::filesystem::remove(file_path, ec)) {
-    return DeleteResult::DELETED;
+  bool removed = false;
+  bool failed = false;
+  for (const auto& path : fs_candidate_paths(conn, key)) {
+    std::error_code ec;
+    if (std::filesystem::remove(path, ec)) {
+      removed = true;
+    } else if (ec) {
+      failed = true;
+    }
   }
-  // remove() returns false without an error only when the file did not exist.
-  return ec ? DeleteResult::NOT_DELETED : DeleteResult::NOT_FOUND;
+  if (failed) {
+    return DeleteResult::NOT_DELETED;
+  }
+  return removed ? DeleteResult::DELETED : DeleteResult::NOT_FOUND;
 }
 
 // ---------------------------------------------------------------

@@ -35,18 +35,25 @@ instead of hashing it, so the key stays recoverable from the path.
 
 ```
 <base>/<model>@<rank>@<group>@<hash>[@<salt>][@<tags>].data   # fits, unchanged
-<base>/_long/<chunk 0>/<chunk 1>/.../<last chunk>.data         # overlong name
+<base>/_long/<last chunk>/.../<chunk 1>/<chunk 0>.data         # overlong name
 ```
 
-- Concatenating the path components under `_long/` (with the final `.data`
-  suffix) reconstructs the legacy filename, which `decode_fs_filename` (or the
-  native `filename_to_key`) already parses.
+- The path components are the legacy filename's chunks in reverse order: the
+  first original chunk (carrying the object-specific model/rank/hash prefix)
+  is the final `<...>.data` filename, and the trailing chunks become
+  directories. Reversing the components and putting `.data` back on the head
+  reconstructs the legacy filename, which `decode_fs_filename` (or the native
+  `filename_to_key`) already parses.
 - Each component is at most `NAME_MAX` bytes. Splitting and joining must be
   UTF-8-boundary aware; a depth limit / fallback is needed for names that are
   still too long.
 - One object still has exactly one data file. Store creates the parent
   directories; delete unlinks the data file. Empty directories can be cleaned
-  best effort by fsck or left in place.
+  best effort by fsck or left in place. Since chunks are reversed, keys that
+  share their trailing fields (salt and tags) share directories. With the
+  representative key shape in the tests, 200 objects with different chunk
+  hashes share one directory under `_long/`, rather than creating 200
+  per-object directories.
 - Scan walks the reserved directory recursively, reconstructs the filename from
   the relative path, and passes it to the existing decoder. Existing
   `l-<sha256>.data` digest names still decode to nothing and stay skipped.
@@ -55,17 +62,21 @@ instead of hashing it, so the key stays recoverable from the path.
 
 ## Compatibility
 
-A long key stored before this change is at `l-<sha256>.data`. After the path
-layout change, load and delete should try the new hierarchical path first and
-fall back to the legacy digest path when it is absent; otherwise old long-name
-objects become unreachable by key. Store needs a policy to avoid leaving a
-duplicate legacy file when a digest object already exists.
+A long key stored before this change is at `l-<sha256>.data`. Load, exists and
+delete try the new hierarchical path first and fall back to the legacy digest
+path when it is absent; otherwise old long-name objects become unreachable by
+key. Store skips the key when either path exists, and delete removes both so a
+stale digest cannot resurface. The Python FS adapter, native FSConnector and
+HF3FS connector implement this fallback; digest files remain skipped by scans.
 
-Short-name paths do not change. Existing digest files remain skipped by scans.
+Short-name paths do not change.
 
 ## Trade-offs
 
-- No sidecar, xattr, new inode per object, per-key lock or orphan-object GC.
+- No sidecar, xattr, per-object directory, per-key lock or orphan-object GC.
+  A key whose long trailing fields are unique still needs directory components
+  that differ from other keys; only keys sharing those fields share the
+  directory path.
 - Store gains directory creation for new path prefixes; scan becomes recursive.
 - The layout is a codec change shared by the Python adapter and native
   `fs_native`/HF3FS code, so both sides need matching encoders, decoders and
@@ -79,11 +90,12 @@ Short-name paths do not change. Existing digest files remain skipped by scans.
    directories and recursion? If directory creation is unsupported, or a path
    is too deep, should we fall back to the current digest + skip behavior
    instead of failing stores?
-2. **Encoding.** Splitting the legacy filename on UTF-8 boundaries under a
-   reserved directory is simple and exact. Mapping `model_name` path components
-   to real directories would share directories per model, but needs escaping
-   for `..`, absolute paths and a single segment over 255 bytes. Start with raw
-   byte chunking and compare directory depth/shareability?
+2. **Encoding.** Raw UTF-8 chunks in reverse order already share directories
+   when keys share their tail (for example the same long model and salt).
+   Splitting field-aware could share directories for keys whose long fields
+   differ, but needs an escaping/field-boundary format beyond the legacy
+   filename. Should that be considered if mounted-FS testing shows the shared
+   tail split is insufficient?
 3. **Reserved marker.** Pick a directory name that cannot collide with existing
    filenames (for example `_long/`) and define how scan distinguishes valid
    encoded paths from unrelated files.
@@ -95,10 +107,12 @@ Short-name paths do not change. Existing digest files remain skipped by scans.
 ## Implementation notes
 
 - `key_codec.encode_fs_path()` and `try_decode_fs_path()` implement the
-  `_long/<chunk>/.../<last>.data` layout. The legacy filename is split on UTF-8
+  `_long/<tail>/.../<head>.data` layout. The legacy filename is split on UTF-8
   boundaries into at most `FS_LONG_PATH_MAX_CHUNKS` (8) components, each bounded
-  so the last component plus `.data` fits `NAME_MAX`. If more components would
-  be needed, the path falls back to the legacy `l-<sha256>.data` digest.
+  so the head component plus `.data` fits `NAME_MAX`; the components are then
+  reversed in the path. Empty, `.` or `..` components, and names requiring more
+  than 8 components, fall back to the legacy `l-<sha256>.data` digest. Python
+  and `keys.h` apply the same checks.
 - The Python FS adapter uses the hierarchical path for lookup/load/store/delete.
   It tries the hierarchical path first and falls back to the legacy digest path
   for lookup/load/delete; store skips the key if either path exists.
@@ -109,11 +123,13 @@ Short-name paths do not change. Existing digest files remain skipped by scans.
   root-level digest names as healthy legacy objects.
 - `keys.h` now has the matching `hierarchical_long_names` option on
   `key_to_filename()` and `path_to_key()`. `FSConnector` (native `fs_native`)
-  and HF3FS use it for reads/writes; FSConnector creates the nested parent
-  directories, HF3FS reuses `ensure_parent_dir_()`, and the HF3FS startup scan
-  walks `_long/` recursively and strips the two shard directories when
-  `shard_dirs` is enabled. The Python `fs_native` file-path callback uses
-  `encode_fs_path()` so it matches the C++ connector.
+  and HF3FS use it for reads/writes and also probe the legacy digest path for
+  reads, exists and deletes; a store skips when either path already exists.
+  FSConnector creates the nested parent directories, HF3FS reuses
+  `ensure_parent_dir_()`, and the HF3FS startup scan walks `_long/` recursively
+  and strips the two shard directories when `shard_dirs` is enabled. The Python
+  `fs_native` file-path callback uses `encode_fs_path()` and falls back to the
+  legacy digest path for shadow-L1 file binds.
 - Startup registration into capacity accounting / eviction is still not wired:
   `fs_integrity.scan_fs_directory()` is consumed by the `lmcache tool fsck`
   report only. This PR provides the recoverable path + decoder that a

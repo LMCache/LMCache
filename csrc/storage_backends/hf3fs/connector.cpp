@@ -478,6 +478,18 @@ std::string Hf3fsConnector::key_to_path(const std::string& key) {
   return base_path + "/" + filename;
 }
 
+// Legacy digest path for a long name written before the hierarchical layout.
+// Returns an empty string when the current path is already the digest path.
+std::string Hf3fsConnector::legacy_key_to_path(const std::string& key) {
+  const std::string primary = key_to_filename(key, shard_dirs_, true);
+  const std::string legacy = key_to_filename(key, shard_dirs_, false);
+  if (legacy == primary) {
+    return {};
+  }
+  const std::string& base_path = select_base_path(key);
+  return base_path + "/" + legacy;
+}
+
 /**
  * Create the parent directory of a sharded file path once per connector.
  *
@@ -523,15 +535,30 @@ void Hf3fsConnector::do_single_get(WorkerHf3fsConn& conn,
                                    size_t len, size_t chunk_size) {
   (void)chunk_size;  // Unused for 3FS
   std::string file_path = key_to_path(key);
-  try {
-    open_file(conn, file_path, false);
-  } catch (const std::system_error& e) {
+  auto remove_if_missing = [&](const std::system_error& error) {
     // Another instance sharing base_paths deleted the file after this
     // instance buffered the key; stop reporting it as present.
-    if (buffer_enabled_ && e.code() == std::errc::no_such_file_or_directory) {
+    if (buffer_enabled_ &&
+        error.code() == std::errc::no_such_file_or_directory) {
       buffer_remove_(key);
     }
-    throw;
+  };
+  try {
+    open_file(conn, file_path, false);
+  } catch (const std::system_error& first_error) {
+    const std::string legacy_path = legacy_key_to_path(key);
+    if (first_error.code() != std::errc::no_such_file_or_directory ||
+        legacy_path.empty()) {
+      remove_if_missing(first_error);
+      throw;
+    }
+    try {
+      open_file(conn, legacy_path, false);
+      file_path = legacy_path;
+    } catch (const std::system_error& legacy_error) {
+      remove_if_missing(legacy_error);
+      throw;
+    }
   }
   try {
     read_file(conn, conn.read_ior, conn.read_iov, buf, len);
@@ -564,6 +591,13 @@ void Hf3fsConnector::do_single_set(WorkerHf3fsConn& conn,
   (void)chunk_size;  // Unused for 3FS
 
   std::string file_path = key_to_path(key);
+  const std::string legacy_path = legacy_key_to_path(key);
+  if (!legacy_path.empty() && std::filesystem::exists(legacy_path)) {
+    if (buffer_enabled_) {
+      buffer_add_(key);
+    }
+    return;
+  }
   ensure_parent_dir_(file_path);
   open_file(conn, file_path, true);
   const std::string temporary_path = conn.file_path;
@@ -611,8 +645,19 @@ bool Hf3fsConnector::do_single_exists(WorkerHf3fsConn& conn,
     if (ec) {
       fprintf(stderr, "[LMCache HF3FS] Check %s failed: %s\n",
               file_path.c_str(), ec.message().c_str());
+      return false;
     }
-    return false;
+    const std::string legacy_path = legacy_key_to_path(key);
+    if (legacy_path.empty()) {
+      return false;
+    }
+    if (!std::filesystem::exists(legacy_path, ec)) {
+      if (ec) {
+        fprintf(stderr, "[LMCache HF3FS] Check %s failed: %s\n",
+                legacy_path.c_str(), ec.message().c_str());
+      }
+      return false;
+    }
   }
   if (buffer_enabled_) {
     buffer_add_(key);
@@ -634,18 +679,31 @@ bool Hf3fsConnector::do_single_exists(WorkerHf3fsConn& conn,
 DeleteResult Hf3fsConnector::do_single_delete_result(WorkerHf3fsConn& conn,
                                                      const std::string& key) {
   (void)conn;  // Unused
-  std::string file_path = key_to_path(key);
-  try {
-    bool removed = std::filesystem::remove(file_path);
-    if (buffer_enabled_) {
-      buffer_remove_(key);
+  std::vector<std::string> paths{key_to_path(key)};
+  const std::string legacy_path = legacy_key_to_path(key);
+  if (!legacy_path.empty()) {
+    paths.push_back(legacy_path);
+  }
+  bool removed = false;
+  bool failed = false;
+  for (const auto& file_path : paths) {
+    try {
+      if (std::filesystem::remove(file_path)) {
+        removed = true;
+      }
+    } catch (const std::filesystem::filesystem_error& e) {
+      fprintf(stderr, "[LMCache HF3FS] Delete file %s failed: %s\n",
+              file_path.c_str(), e.what());
+      failed = true;
     }
-    return removed ? DeleteResult::DELETED : DeleteResult::NOT_FOUND;
-  } catch (const std::filesystem::filesystem_error& e) {
-    fprintf(stderr, "[LMCache HF3FS] Delete file %s failed: %s\n",
-            file_path.c_str(), e.what());
+  }
+  if (failed) {
     return DeleteResult::NOT_DELETED;
   }
+  if (buffer_enabled_) {
+    buffer_remove_(key);
+  }
+  return removed ? DeleteResult::DELETED : DeleteResult::NOT_FOUND;
 }
 
 /**
