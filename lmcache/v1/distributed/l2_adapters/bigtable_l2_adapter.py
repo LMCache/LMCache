@@ -608,16 +608,16 @@ class BigtableL2Adapter(L2AdapterInterface):
             if self._client is not None:
                 await self._client.close()
 
+            await self._loop.shutdown_default_executor()
+
         if self._loop.is_running():
             try:
-                asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result(
-                    timeout=5
-                )
+                asyncio.run_coroutine_threadsafe(_stop_tasks(), self._loop).result()
             except Exception:
                 pass
             self._loop.call_soon_threadsafe(self._loop.stop)
 
-        self._loop_thread.join(timeout=5)
+        self._loop_thread.join()
         try:
             self._loop.close()
         except Exception:
