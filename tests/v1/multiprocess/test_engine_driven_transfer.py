@@ -2945,3 +2945,122 @@ def test_engine_driven_context_shm_close_is_idempotent() -> None:
     finally:
         shm_munmap(addr, 4096)
         shm_unlink(shm_name)
+
+
+def test_engine_driven_context_shm_make_tensor_view_dtypes_and_invalid() -> None:
+    """_make_tensor_view uses dtype.itemsize accurately and rejects invalid dtypes."""
+    shm_name = f"lmcache_test_itemsize_{os.getpid()}"
+    pool_size = 4096
+    addr = _create_shm_segment(shm_name, pool_size)
+    try:
+        specs = [
+            (torch.arange(6, dtype=torch.bfloat16).reshape(2, 3), "bfloat16"),
+            (torch.arange(8, dtype=torch.float32).reshape(2, 2, 2), "float32"),
+            (torch.arange(5, dtype=torch.uint8).reshape(5), "uint8"),
+            (torch.arange(4, dtype=torch.float16).reshape(1, 4), "float16"),
+        ]
+        slots = []
+        mm = shm_open_pool_as_mmap(shm_name, pool_size)
+        try:
+            offset = 0
+            for tensor, dtype_str in specs:
+                raw = tensor.view(torch.uint8).numpy().tobytes()
+                length = len(raw)
+                mm[offset : offset + length] = raw
+                slots.append(
+                    {
+                        "offset": offset,
+                        "length": length,
+                        "shape": list(tensor.shape),
+                        "dtype": dtype_str,
+                    }
+                )
+                offset += ((length + 15) // 16) * 16
+        finally:
+            mm.close()
+
+        context = EngineDrivenContextShm(
+            metadata=EngineDrivenContextMetadata(
+                layout_desc=MemoryLayoutDesc(
+                    shapes=[torch.Size([2, 3])],
+                    dtypes=[torch.bfloat16],
+                ),
+                block_size=1,
+                use_mla=False,
+            ),
+            req_client=MagicMock(),
+            mq_timeout=1.0,
+            shm_name=shm_name,
+            pool_size=pool_size,
+        )
+        try:
+            views = context._build_slot_tensors(slots)
+            assert len(views) == len(specs)
+            base_ptr = views[0].data_ptr()
+            for view, (exp, _), slot in zip(views, specs, slots, strict=True):
+                assert view.dtype == exp.dtype
+                assert view.shape == exp.shape
+                assert view.data_ptr() - base_ptr == slot["offset"]
+                assert torch.equal(view, exp)
+            with pytest.raises(ValueError, match="Invalid torch dtype string"):
+                context._make_tensor_view(0, 16, [2, 2], "no_such_dtype")
+        finally:
+            context.close()
+    finally:
+        shm_munmap(addr, pool_size)
+        shm_unlink(shm_name)
+
+
+def test_server_shm_prepare_retrieve_reads_memory_obj_tensor_once() -> None:
+    """ShmTransferStrategy.prepare_retrieve must bind memory_obj.tensor once."""
+
+    class _CountingMemoryObj:
+        def __init__(self, tensor: torch.Tensor | None, offset: int, length: int):
+            self._tensor = tensor
+            self.shm_offset = offset
+            self.shm_byte_length = length
+            self.tensor_accesses = 0
+
+        @property
+        def tensor(self) -> torch.Tensor | None:
+            self.tensor_accesses += 1
+            if self._tensor is None:
+                return None
+            return self._tensor.view(self._tensor.shape)
+
+    fake_objs = [
+        _CountingMemoryObj(torch.empty((2, 4), dtype=torch.bfloat16), 0, 16),
+        _CountingMemoryObj(torch.empty((2, 4), dtype=torch.bfloat16), 64, 16),
+    ]
+    fake_keys = [MagicMock(), MagicMock()]
+    storage_manager = MagicMock()
+    storage_manager.unsafe_read.return_value = (fake_keys, fake_objs)
+    strategy = server_transfer.ShmTransferStrategy(
+        storage_manager=storage_manager,
+        pending_writes={},
+        pending_reads={},
+        pending_lock=threading.Lock(),
+        transfer_key_factory=lambda key, instance_id: (instance_id, key, ()),
+        fallback_strategy=MagicMock(),
+    )
+
+    resp = strategy.prepare_retrieve(
+        key=MagicMock(),
+        instance_id=7,
+        resolve_obj_keys=lambda _k, _h: fake_keys,
+        token_hasher=MagicMock(),
+    )
+    assert resp.success is True
+    assert [obj.tensor_accesses for obj in fake_objs] == [1, 1]
+
+    # Verify miss path (tensor is None) also accesses tensor only once.
+    miss_obj = _CountingMemoryObj(None, 0, 16)
+    storage_manager.unsafe_read.return_value = ([MagicMock()], [miss_obj])
+    resp_miss = strategy.prepare_retrieve(
+        key=MagicMock(),
+        instance_id=8,
+        resolve_obj_keys=lambda _k, _h: [MagicMock()],
+        token_hasher=MagicMock(),
+    )
+    assert resp_miss.success is False
+    assert miss_obj.tensor_accesses == 1

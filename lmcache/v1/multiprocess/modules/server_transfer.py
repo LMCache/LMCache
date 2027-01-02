@@ -699,14 +699,15 @@ class ShmTransferStrategy(TransferStrategy):
             ):
                 return _miss()
             for pos, memory_obj in enumerate(memory_objs):
-                if memory_obj.tensor is None:
+                tensor = memory_obj.tensor
+                if tensor is None:
                     return _miss()
                 slots.append(
                     ShmSlotDescriptor(
                         offset=memory_obj.shm_offset,
                         length=memory_obj.shm_byte_length,
-                        shape=list(memory_obj.tensor.shape),
-                        dtype=_dtype_to_name(memory_obj.tensor.dtype),
+                        shape=list(tensor.shape),
+                        dtype=_dtype_to_name(tensor.dtype),
                     ).to_dict()
                 )
                 group_ids.append(gid)
