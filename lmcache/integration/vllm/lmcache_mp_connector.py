@@ -753,6 +753,17 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._num_speculative_tokens = (
             spec_config.num_speculative_tokens or 0 if spec_config is not None else 0
         )
+        cache = vllm_config.cache_config
+        if getattr(cache, "use_replayssm", False) and not getattr(
+            cache, "use_kda_recoverssm", False
+        ):
+            if not cache.enable_prefix_caching:
+                raise ValueError("ReplaySSM with LMCache MP requires prefix caching")
+            # Equal padded page sizes do not imply equal ring/cursor offsets.
+            cache_model_name += (
+                f"##lmcache-replayssm-v1-b{scheduler_block_size}"
+                f"-r{cache.replayssm_buffer_len}-s{self._num_speculative_tokens}"
+            )
         if (
             self._save_unfull_chunk
             and self._num_speculative_tokens > 0
@@ -2084,6 +2095,15 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             return False
 
         return self._lazy_offload_manager.has_inflight_store_work()
+
+    @classmethod
+    def supports_replayssm(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Accept ReplaySSM for eager, whole-prompt-page transfers only."""
+        return all(
+            kv_transfer_config.get_from_extra_config(f"lmcache.mp.{key}", False)
+            is False
+            for key in ("save_decode_cache", "save_unfull_chunk", "lazy_offload")
+        )
 
     @classmethod
     def requests_sliding_window_replay(

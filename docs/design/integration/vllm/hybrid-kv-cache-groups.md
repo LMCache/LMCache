@@ -219,6 +219,21 @@ logical-block granularity. See
 limits (notably: edited groups are byte-opaque — no content-aware processing,
 no cross-backend cache sharing).
 
+### ReplaySSM
+
+ReplaySSM adds a ring and its cursors to the recurrent checkpoint. A hit must
+restore the entire page from a completed prefix boundary. The MP connector
+uses vLLM's postprocessing-aware save hook and the existing opaque Mamba
+page views. Only full prompt chunks with prefix caching are in scope. Keep
+lazy offload, partial chunks and decode saves disabled. Running request state
+cannot be used as a prefix checkpoint.
+
+Both roles must agree on the cache namespace. Separate replay pages from
+ordinary pages and from layouts with different scheduler block sizes,
+ring lengths or speculative widths, even if the padded page sizes are
+equal. KDA RecoverSSM keeps its original namespace because its replay state is
+not stored in the page.
+
 ### Shared prefixes without a saved state
 
 vLLM saves a recurrent state only where a prefill chunk ends. Two prompts that
