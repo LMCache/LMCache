@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "connector.h"
+#include <algorithm>
 #include <cerrno>
 #include <stdexcept>
 #include <string_view>
@@ -11,18 +12,29 @@ namespace connector {
 namespace {
 
 constexpr size_t kMaxRespLineLength = 1024 * 1024;
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
+#endif
 
 }  // namespace
 
 void WorkerConn::connect(const std::string& h, int p) {
   host = h;
   port = p;
+  authed = false;
 
   // 1. create socket
-  fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) {
+  int sock = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (sock < 0) {
     throw std::runtime_error("failed to create socket");
   }
+
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  ::setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 
   // 2. resolve host
   struct addrinfo hints = {}, *result = nullptr;
@@ -33,19 +45,22 @@ void WorkerConn::connect(const std::string& h, int p) {
   int err = getaddrinfo(h.c_str(), port_str.c_str(), &hints, &result);
 
   if (err != 0) {
-    ::close(fd);
+    ::close(sock);
+    fd = -1;
     throw std::runtime_error(std::string("getaddrinfo failed: ") +
                              gai_strerror(err));
   }
 
   // 3. connect to host
-  if (::connect(fd, result->ai_addr, result->ai_addrlen) < 0) {
+  if (::connect(sock, result->ai_addr, result->ai_addrlen) < 0) {
     freeaddrinfo(result);
-    ::close(fd);
+    ::close(sock);
+    fd = -1;
     throw std::runtime_error("connection failed");
   }
 
   freeaddrinfo(result);
+  fd = sock;
 }
 
 // call send multiple times until all the data is sent
@@ -53,7 +68,7 @@ void WorkerConn::send_all(const void* data, size_t len) {
   size_t sent_so_far = 0;
   const char* ptr = static_cast<const char*>(data);
   while (sent_so_far < len) {
-    ssize_t n = ::send(fd, ptr + sent_so_far, len - sent_so_far, 0);
+    ssize_t n = ::send(fd, ptr + sent_so_far, len - sent_so_far, kSendFlags);
     if (n < 0) {
       if (errno == EINTR) {
         continue;  // retry on EINTR
@@ -87,15 +102,18 @@ void WorkerConn::send_multipart(
   size_t iov_idx = 0;
 
   while (sent_so_far < total_to_send) {
-    ssize_t n = ::writev(fd, &iov[iov_idx], iov.size() - iov_idx);
+    struct msghdr msg = {};
+    msg.msg_iov = &iov[iov_idx];
+    msg.msg_iovlen = iov.size() - iov_idx;
+    ssize_t n = ::sendmsg(fd, &msg, kSendFlags);
     if (n < 0) {
       if (errno == EINTR) {
         continue;
       }
-      throw std::runtime_error("socket writev failed");
+      throw std::runtime_error("socket sendmsg failed");
     }
     if (n == 0) {
-      throw std::runtime_error("socket writev failed: connection closed");
+      throw std::runtime_error("socket sendmsg failed: connection closed");
     }
 
     sent_so_far += n;
@@ -240,19 +258,56 @@ RedisConnector::~RedisConnector() { close(); }
 
 WorkerConn RedisConnector::create_connection() {
   WorkerConn conn;
-  conn.connect(host_, port_);
-
   conn.username = username_;
   conn.password = password_;
-  conn.authenticate_if_needed();
+  ensure_connected(conn);
+  return conn;
+}
 
-  // track socket fd for shutdown
+void RedisConnector::ensure_connected(WorkerConn& conn) {
+  if (conn.fd >= 0) {
+    return;
+  }
+  if (is_stopping()) {
+    throw std::runtime_error("connector is stopping");
+  }
+  conn.authed = false;
+  conn.connect(host_, port_);
+  try {
+    conn.authenticate_if_needed();
+  } catch (...) {
+    retire_connection(conn);
+    throw;
+  }
+  bool stopping = false;
   {
     std::lock_guard<std::mutex> lk(worker_fds_mu_);
     worker_fds_.push_back(conn.fd);
+    stopping = is_stopping();
   }
+  if (stopping) {
+    retire_connection(conn);
+    throw std::runtime_error("connector is stopping");
+  }
+}
 
-  return conn;
+void RedisConnector::retire_connection(WorkerConn& conn) noexcept {
+  if (conn.fd < 0) {
+    conn.authed = false;
+    return;
+  }
+  int fd = conn.fd;
+  conn.fd = -1;
+  conn.authed = false;
+  // Remove before closing so shutdown_connections() cannot touch a recycled fd.
+  {
+    std::lock_guard<std::mutex> lk(worker_fds_mu_);
+    auto it = std::find(worker_fds_.begin(), worker_fds_.end(), fd);
+    if (it != worker_fds_.end()) {
+      worker_fds_.erase(it);
+    }
+  }
+  ::close(fd);
 }
 
 void RedisConnector::do_single_get(WorkerConn& conn, const std::string& key,
@@ -374,6 +429,78 @@ bool RedisConnector::do_single_delete(WorkerConn& conn,
   }
 }
 
+void RedisConnector::do_batch_get(WorkerConn& conn, const Request& req) {
+  try {
+    ensure_connected(conn);
+  } catch (const std::exception& e) {
+    if (is_stopping()) {
+      throw;
+    }
+    fprintf(stderr, "[LMCache GET] connect failed: %s\n", e.what());
+    return;
+  }
+  for (size_t i = 0; i < req.keys.size(); ++i) {
+    try {
+      do_single_get(conn, req.keys[i], req.buf_ptrs[i], req.buf_lens[i],
+                    req.batch_chunk_num_bytes);
+      req.batch->per_key_results[req.start_idx + i] = 1;
+    } catch (const std::exception& e) {
+      req.batch->per_key_results[req.start_idx + i] = 0;
+      fprintf(stderr, "[LMCache GET] key %s failed: %s\n",
+              req.keys[i].c_str(), e.what());
+      retire_connection(conn);
+      // Leave remaining keys in this tile at 0 so the caller recovers cleanly
+      // on the next request without reconnect loops inside the failed tile.
+      break;
+    }
+  }
+}
+
+void RedisConnector::do_batch_set(WorkerConn& conn, const Request& req) {
+  ensure_connected(conn);
+  try {
+    ConnectorBase<WorkerConn>::do_batch_set(conn, req);
+  } catch (...) {
+    retire_connection(conn);
+    throw;
+  }
+}
+
+void RedisConnector::do_batch_exists(WorkerConn& conn, const Request& req) {
+  ensure_connected(conn);
+  try {
+    ConnectorBase<WorkerConn>::do_batch_exists(conn, req);
+  } catch (...) {
+    retire_connection(conn);
+    throw;
+  }
+}
+
+void RedisConnector::do_batch_delete(WorkerConn& conn, const Request& req) {
+  try {
+    ensure_connected(conn);
+  } catch (const std::exception& e) {
+    if (is_stopping()) {
+      throw;
+    }
+    fprintf(stderr, "[LMCache DELETE] connect failed: %s\n", e.what());
+    return;
+  }
+  for (size_t i = 0; i < req.keys.size(); ++i) {
+    try {
+      req.batch->per_key_results[req.start_idx + i] =
+          static_cast<uint8_t>(do_single_delete_result(conn, req.keys[i]));
+    } catch (const std::exception& e) {
+      req.batch->per_key_results[req.start_idx + i] =
+          static_cast<uint8_t>(DeleteResult::NOT_DELETED);
+      fprintf(stderr, "[LMCache DELETE] key %s failed: %s\n",
+              req.keys[i].c_str(), e.what());
+      retire_connection(conn);
+      break;
+    }
+  }
+}
+
 void RedisConnector::shutdown_connections() {
   std::lock_guard<std::mutex> lk(worker_fds_mu_);
   for (int fd : worker_fds_) {
@@ -381,6 +508,11 @@ void RedisConnector::shutdown_connections() {
       ::shutdown(fd, SHUT_RDWR);
     }
   }
+}
+
+void RedisConnector::on_workers_stopped() {
+  std::lock_guard<std::mutex> lk(worker_fds_mu_);
+  worker_fds_.clear();
 }
 
 }  // namespace connector

@@ -9,7 +9,10 @@ is unavailable.
 # Standard
 import os
 import select
+import socket
 import subprocess
+import threading
+import time
 
 # Third Party
 import pytest
@@ -300,3 +303,234 @@ class TestRESPL2AdapterIntegration:
             assert adapter.get_load_event_fd() >= 0
         finally:
             adapter.close()
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("EOF")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_line(sock: socket.socket) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise ConnectionError("EOF")
+        buf.extend(chunk)
+        if buf.endswith(b"\r\n"):
+            return bytes(buf[:-2])
+
+
+def _read_resp_array(sock: socket.socket) -> list[bytes]:
+    header = _recv_line(sock)
+    if not header.startswith(b"*"):
+        raise ValueError(f"Unexpected RESP header: {header!r}")
+    count = int(header[1:])
+    args: list[bytes] = []
+    for _ in range(count):
+        size_line = _recv_line(sock)
+        if not size_line.startswith(b"$"):
+            raise ValueError(f"Unexpected RESP bulk header: {size_line!r}")
+        length = int(size_line[1:])
+        data = _recv_exact(sock, length)
+        if _recv_exact(sock, 2) != b"\r\n":
+            raise ValueError("Missing RESP bulk trailer")
+        args.append(data)
+    return args
+
+
+class _MiniRESPServer:
+    """Minimal TCP RESP2 server supporting forced client disconnects."""
+
+    def __init__(self, password: str = "") -> None:
+        self.password = password
+        self.auth_count = 0
+        self._lock = threading.Lock()
+        self._kv: dict[bytes, bytes] = {}
+        self._clients: list[socket.socket] = []
+        self._threads: list[threading.Thread] = []
+        self._stopping = False
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(16)
+        self.port = int(self._sock.getsockname()[1])
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    def _accept_loop(self) -> None:
+        while not self._stopping:
+            try:
+                client, _ = self._sock.accept()
+            except OSError:
+                break
+            with self._lock:
+                self._clients.append(client)
+                t = threading.Thread(
+                    target=self._client_loop, args=(client,), daemon=True
+                )
+                self._threads.append(t)
+                t.start()
+
+    def _client_loop(self, client: socket.socket) -> None:
+        authed = not self.password
+        try:
+            while not self._stopping:
+                args = _read_resp_array(client)
+                cmd = args[0].upper()
+                if cmd == b"AUTH":
+                    provided = args[1] if len(args) == 2 else args[2]
+                    if provided == self.password.encode("utf-8"):
+                        authed = True
+                        with self._lock:
+                            self.auth_count += 1
+                        client.sendall(b"+OK\r\n")
+                    else:
+                        client.sendall(b"-ERR invalid password\r\n")
+                elif not authed:
+                    client.sendall(b"-NOAUTH Authentication required.\r\n")
+                elif cmd == b"SET" and len(args) == 3:
+                    with self._lock:
+                        self._kv[args[1]] = args[2]
+                    client.sendall(b"+OK\r\n")
+                elif cmd == b"EXISTS" and len(args) == 2:
+                    with self._lock:
+                        exists = args[1] in self._kv
+                    client.sendall(b":1\r\n" if exists else b":0\r\n")
+                elif cmd == b"GET" and len(args) == 2:
+                    with self._lock:
+                        val = self._kv.get(args[1])
+                    if val is None:
+                        client.sendall(b"$-1\r\n")
+                    else:
+                        header = f"${len(val)}\r\n".encode("ascii")
+                        client.sendall(header + val + b"\r\n")
+                elif cmd == b"DEL" and len(args) == 2:
+                    with self._lock:
+                        existed = self._kv.pop(args[1], None) is not None
+                    client.sendall(b":1\r\n" if existed else b":0\r\n")
+                else:
+                    client.sendall(b"-ERR unknown command\r\n")
+        except (ConnectionError, OSError, ValueError):
+            pass
+        finally:
+            with self._lock:
+                if client in self._clients:
+                    self._clients.remove(client)
+            client.close()
+
+    def disconnect_all(self) -> None:
+        with self._lock:
+            clients = list(self._clients)
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._clients:
+                    return
+            time.sleep(0.01)
+        raise AssertionError("Timed out waiting for client sockets to close")
+
+    def close(self) -> None:
+        self._stopping = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self.disconnect_all()
+        self._accept_thread.join(timeout=2.0)
+        with self._lock:
+            threads = list(self._threads)
+        for t in threads:
+            t.join(timeout=2.0)
+
+
+@requires_native
+class TestRESPL2AdapterReconnect:
+    """Regression tests for reconnecting native RESP workers after disconnect."""
+
+    def test_reconnect_and_reauth_after_server_disconnect(self):
+        # First Party
+        from lmcache.lmcache_redis import LMCacheRedisClient
+        from lmcache.v1.distributed.l2_adapters.native_connector_l2_adapter import (
+            NativeConnectorL2Adapter,
+        )
+
+        password = "test-resp-password"
+        num_workers = 2
+        server = _MiniRESPServer(password=password)
+        native_client = LMCacheRedisClient(
+            "127.0.0.1", server.port, num_workers, "", password
+        )
+        adapter = NativeConnectorL2Adapter(native_client, _MEMORY_TAGS)
+        try:
+            keys = [create_object_key(i) for i in range(5)]
+            store_objs = [
+                create_memory_obj(size=16384, fill_value=float(i + 1)) for i in range(5)
+            ]
+            store_fd = adapter.get_store_event_fd()
+            lookup_fd = adapter.get_lookup_and_lock_event_fd()
+            load_fd = adapter.get_load_event_fd()
+
+            store_tid = adapter.submit_store_task(keys, store_objs)
+            assert wait_for_event_fd(store_fd)
+            assert adapter.pop_completed_store_tasks()[store_tid].is_successful()
+
+            lookup_tid = adapter.submit_lookup_and_lock_task(keys, {0: _EMPTY_LAYOUT})
+            assert wait_for_event_fd(lookup_fd)
+            bitmap = adapter.query_lookup_and_lock_result(lookup_tid)
+            assert bitmap is not None
+            assert all(bitmap.test(i) for i in range(5))
+            auths_before = server.auth_count
+
+            server.disconnect_all()
+
+            dropped_objs = [
+                create_memory_obj(size=16384, fill_value=0.0) for _ in range(5)
+            ]
+            drop_tid = adapter.submit_load_task(keys, dropped_objs)
+            assert wait_for_event_fd(load_fd)
+            drop_bitmap = adapter.query_load_result(drop_tid)
+            assert drop_bitmap is not None
+            assert not any(drop_bitmap.test(i) for i in range(5))
+            adapter.submit_unlock(keys)
+
+            # Retry through the same adapter must reconnect, re-authenticate,
+            # and return all five stored objects intact.
+            retry_lookup_tid = adapter.submit_lookup_and_lock_task(
+                keys, {0: _EMPTY_LAYOUT}
+            )
+            assert wait_for_event_fd(lookup_fd)
+            retry_bitmap = adapter.query_lookup_and_lock_result(retry_lookup_tid)
+            assert retry_bitmap is not None
+            assert all(retry_bitmap.test(i) for i in range(5))
+
+            retry_objs = [
+                create_memory_obj(size=16384, fill_value=0.0) for _ in range(5)
+            ]
+            retry_load_tid = adapter.submit_load_task(keys, retry_objs)
+            assert wait_for_event_fd(load_fd)
+            retry_load_bitmap = adapter.query_load_result(retry_load_tid)
+            assert retry_load_bitmap is not None
+            for i in range(5):
+                assert retry_load_bitmap.test(i) is True
+                assert torch.equal(retry_objs[i].tensor, store_objs[i].tensor)
+            assert server.auth_count >= auths_before + num_workers
+
+            adapter.submit_unlock(keys)
+        finally:
+            adapter.close()
+            server.close()

@@ -23,7 +23,7 @@ key optimizations include:
 struct WorkerConn {
   int fd = -1;
   std::string host;
-  int port;
+  int port = 0;
 
   // authentication
   std::string username;  // optional; empty => auth password
@@ -104,9 +104,17 @@ class RedisConnector : public ConnectorBase<WorkerConn> {
                      size_t len, size_t chunk_size) override;
   bool do_single_exists(WorkerConn& conn, const std::string& key) override;
   bool do_single_delete(WorkerConn& conn, const std::string& key) override;
+  void do_batch_get(WorkerConn& conn, const Request& req) override;
+  void do_batch_set(WorkerConn& conn, const Request& req) override;
+  void do_batch_exists(WorkerConn& conn, const Request& req) override;
+  void do_batch_delete(WorkerConn& conn, const Request& req) override;
   void shutdown_connections() override;
+  void on_workers_stopped() override;
 
  private:
+  void ensure_connected(WorkerConn& conn);
+  void retire_connection(WorkerConn& conn) noexcept;
+
   std::string host_;
   int port_;
   std::string username_;
