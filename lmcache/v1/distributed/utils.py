@@ -129,10 +129,30 @@ def check_dax_range(device_path: str, fd: int, offset: int, size: int) -> None:
         size: Mapping length in bytes.
 
     Raises:
-        RuntimeError: If ``[offset, offset + size)`` exceeds the device
-            capacity, ``offset`` or ``size`` is not a multiple of the device
-            alignment, or the capacity cannot be determined.
+        RuntimeError: If ``offset`` or ``size`` is not an integer, ``offset``
+            is negative, ``size`` is not positive, ``[offset, offset + size)``
+            exceeds the device capacity, ``offset`` or ``size`` is not a
+            multiple of the device alignment, or the capacity cannot be
+            determined.
     """
+    if (
+        isinstance(offset, bool)
+        or isinstance(size, bool)
+        or not isinstance(offset, int)
+        or not isinstance(size, int)
+    ):
+        raise RuntimeError(
+            f"dax range offset and size for {device_path} must be integers "
+            f"(got offset={offset!r}, size={size!r})"
+        )
+    if offset < 0:
+        raise RuntimeError(
+            f"dax range offset for {device_path} must be non-negative (got {offset})"
+        )
+    if size <= 0:
+        raise RuntimeError(
+            f"dax range size for {device_path} must be positive (got {size})"
+        )
     geometry = get_dax_device_geometry(fd)
     if offset + size > geometry.capacity:
         raise RuntimeError(
