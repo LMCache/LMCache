@@ -24,8 +24,6 @@ from lmcache.v1.server_common.memory.allocators.lazy_memory_allocator import (
 )
 from lmcache.v1.server_common.memory.allocators.mixed_memory_allocator import (
     MixedMemoryAllocator,
-)
-from lmcache.v1.server_common.memory.allocators.plain_memory_allocator import (
     PlainMemoryAllocator,
 )
 
