@@ -64,7 +64,71 @@ Validated models
 
    .. tab-item:: SGLang
 
-      **Status:** Not validated with LMCache.
+      **Engine documentation:**
+      `GLM-5.4 SGLang cookbook
+      <https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.4>`_.
+
+      **Status:** Validated with LMCache.
+
+      Use the ``lmsysorg/sglang:glm-5.4`` image for GLM Loop support.
+      Install LMCache from source in the container following
+      :doc:`../getting_started/installation`. Run both processes in the
+      same container.
+
+      Start the LMCache MP server.
+
+      .. code-block:: bash
+
+         lmcache server \
+             --host 127.0.0.1 \
+             --grpc-server-mode aio \
+             --http-port 8081 \
+             --chunk-size 256 \
+             --l1-size-gb 16 \
+             --eviction-policy LRU \
+             --separate-object-groups
+
+      |
+
+      Set the MP server endpoint in ``lmcache_config.yaml``.
+
+      .. code-block:: yaml
+
+         mp_host: 127.0.0.1
+         mp_port: 5555
+
+      |
+
+      Start SGLang with LMCache Unified Radix Cache (4 GPUs).
+
+      .. code-block:: bash
+
+         SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND=python \
+           sglang serve --model-path zai-org/GLM-5.4 \
+             --host 127.0.0.1 \
+             --tp-size 4 \
+             --trust-remote-code \
+             --max-total-tokens 32768 \
+             --context-length 16384 \
+             --max-running-requests 4 \
+             --mem-fraction-static 0.94 \
+             --disable-decode-cuda-graph \
+             --disable-prefill-cuda-graph \
+             --disable-flashinfer-autotune \
+             --enable-cache-report \
+             --enable-lmcache \
+             --lmcache-config-file "$PWD/lmcache_config.yaml"
+
+      |
+
+      **KV cache groups.** SGLang groups the sparse indexer with the
+      full-history MLA layers and stores the 128-token sliding-window
+      layers separately. Both groups use 64-token pages, so the default
+      256-token chunk needs no adjustment.
+
+      The validated configuration used ``fp8_e4m3`` KV and the ``trtllm`` DSA
+      backend for both prefill and decode. The host KV pool does not
+      support the packed ``fp4_mx_block16`` layout.
 
    .. tab-item:: TRT-LLM
 

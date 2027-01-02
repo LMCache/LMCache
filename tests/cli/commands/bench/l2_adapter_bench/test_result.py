@@ -7,7 +7,7 @@ _MB = 1024 * 1024
 
 
 def _result(durations: list[float], timed_out: int = 0) -> BenchResult:
-    return BenchResult(
+    result = BenchResult(
         operation="store",
         in_flight=1,
         num_keys=64,
@@ -16,6 +16,8 @@ def _result(durations: list[float], timed_out: int = 0) -> BenchResult:
         success_counts=[64] * (len(durations) + timed_out),
         timed_out_rounds=timed_out,
     )
+    result.round_bytes_moved = [64 * _MB] * len(durations)
+    return result
 
 
 def test_timed_out_round_excluded_from_duration_and_throughput() -> None:

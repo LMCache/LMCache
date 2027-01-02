@@ -270,13 +270,22 @@ class EngineDrivenContextShm(EngineDrivenContext):
             "Deferring release of shm_name=%s until in-flight transfers finish",
             self._shm_name,
         )
+        # A new thread starts on device 0, so unpinning there would create a
+        # context on device 0. It unpins on the closing thread's device.
+        device = torch_dev.current_device() if self._pinned else None
         threading.Thread(
             target=self._release_after_transfers,
+            args=(device,),
             name=f"lmcache-shm-release-{self._shm_name}",
             daemon=True,
         ).start()
 
-    def _release_after_transfers(self) -> None:
+    def _release_after_transfers(self, device: int | None) -> None:
+        if device is not None:
+            try:
+                torch_dev.set_device(device)
+            except Exception:
+                logger.exception("Failed to set device %s for SHM release", device)
         self._wait_for_transfers()
         self._release_shm()
 

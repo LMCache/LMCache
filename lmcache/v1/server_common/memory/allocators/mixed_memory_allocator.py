@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Standard
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import List, Optional, Union
 import threading
@@ -9,7 +10,7 @@ import threading
 import torch
 
 # First Party
-from lmcache import torch_dev
+from lmcache import device_ops, torch_dev
 from lmcache.v1.common.utils import _lmcache_nvtx_annotate
 from lmcache.v1.memory_management import (
     AddressManager,
@@ -30,20 +31,28 @@ import lmcache.v1.memory_management as memory_management
 
 class MixedMemoryAllocator(MemoryAllocatorInterface):
     """
-    Allocates (1) memory in the pre-allocated pinned memory.
+    Allocates (1) memory in the pre-allocated pinned or managed memory.
               (2) byte_array buffer memory.
     """
 
     def __init__(
-        self, size: int, use_paging: bool = False, use_hugepages: bool = False, **kwargs
+        self,
+        size: int,
+        use_paging: bool = False,
+        use_hugepages: bool = False,
+        *,
+        use_uvm: bool = False,
+        **kwargs,
     ) -> None:
         """
-        :param int size: The size of the pinned memory in bytes.
+        :param int size: The size of the pinned or managed memory in bytes.
         :param bool use_hugepages: Whether to use hugepages.
+        :param bool use_uvm: Use CPU-preferred CUDA managed memory.
         """
 
         self.numa_mapping = kwargs.get("numa_mapping", None)
         self.use_hugepages = use_hugepages
+        self.use_uvm = use_uvm
         self.align_bytes = kwargs.get("align_bytes", AddressManager.ALIGN_BYTES)
         if self.align_bytes <= 0 or self.align_bytes & (self.align_bytes - 1) != 0:
             raise ValueError("align_bytes must be a positive power of two")
@@ -59,7 +68,15 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
 
         self.size = size
 
-        segment_bytes = memory_management.pinned_pool_segment_bytes(size)
+        if use_uvm and (
+            use_hugepages or self.shm_name or self.numa_mapping is not None
+        ):
+            raise ValueError(
+                "use_uvm is incompatible with use_hugepages, shm_name and numa_mapping"
+            )
+        segment_bytes = (
+            None if use_uvm else memory_management.pinned_pool_segment_bytes(size)
+        )
         if use_paging and segment_bytes is not None:
             # Pages are laid out back to back, so one could lie across a
             # boundary between two host registrations.
@@ -68,10 +85,13 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 "registered in more than one range"
             )
 
-        self.buffer = memory_management._allocate_cpu_memory(
-            size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
-        )
-
+        self._release_uvm: Callable[[], None] | None = None
+        if use_uvm and size:
+            self.buffer, self._release_uvm = device_ops.alloc_managed_host_buffer(size)
+        else:
+            self.buffer = memory_management._allocate_cpu_memory(
+                size, self.numa_mapping, self.shm_name, use_hugepages=use_hugepages
+            )
         self._unregistered = False
 
         self.pin_allocator: MemoryAllocatorInterface
@@ -136,6 +156,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                 obj = self.pin_allocator.allocate(shapes, dtypes, fmt, str(self))
                 if isinstance(obj, TensorMemoryObj):
                     obj.parent_allocator = self
+                    obj.is_managed = self.use_uvm
                 return obj
         else:
             raise ValueError(f"Unsupported memory format: {fmt}")
@@ -184,6 +205,7 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
                     for obj in objs:
                         if isinstance(obj, TensorMemoryObj):
                             obj.parent_allocator = self
+                            obj.is_managed = self.use_uvm
                 return objs
         else:
             raise ValueError(f"Unsupported memory format: {fmt}")
@@ -258,11 +280,15 @@ class MixedMemoryAllocator(MemoryAllocatorInterface):
             return self.pin_allocator.memcheck()
 
     def close(self) -> None:
-        """Release the owned pinned CPU arena."""
+        """Release the owned pinned or managed CPU arena."""
         if not self._unregistered:
             if torch_dev.is_available():
                 torch_dev.synchronize()
             if self.buffer.numel() == 0:
+                return
+            if self._release_uvm is not None:
+                self._release_uvm()
+                self._unregistered = True
                 return
             memory_management._free_cpu_memory(
                 self.buffer,
