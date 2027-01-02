@@ -15,9 +15,11 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 # First Party
-from lmcache.v1.distributed.api import CacheEventType as CacheEventType
 from lmcache.v1.distributed.api import (
     STORED_LAYOUT_TAG,
+)
+from lmcache.v1.distributed.api import CacheEventType as CacheEventType
+from lmcache.v1.distributed.api import (
     EncodedObjectKey,
     ObjectKey,
     ObjectKeyIdentity,

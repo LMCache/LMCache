@@ -163,8 +163,10 @@ class BlendTokenRangeMatcher:
         Vectorized direct-address probe over all token positions, then a
         full poly-hash verify that rejects bucket collisions. Thread-safe.
 
-        ``shift_align`` > 1 keeps only shifts ``cur_st - old_st`` that are multiples
-        of it (compressed caches).
+        Args:
+            token_ids: The query token sequence.
+            shift_align: Keep only shifts ``cur_st - old_st`` that are
+                multiples of it (compressed caches); 1 keeps all.
 
         Returns:
             One result per non-overlapping occurrence of each reused chunk

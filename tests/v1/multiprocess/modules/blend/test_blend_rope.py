@@ -32,10 +32,7 @@ import torch
 # First Party
 from lmcache import torch_dev, torch_device_type
 from lmcache.v1.multiprocess.modules.blend import _cb_group_rope_geometry
-from lmcache.v1.multiprocess.modules.blend.rope import (
-    RopeWindowDoesNotFit,
-    _CBRopeState,
-)
+from lmcache.v1.multiprocess.modules.blend.rope import _CBRopeState
 import lmcache.lmcache_native as lmcache_native
 
 _CONTENT, _ROPE = 24, 8  # latent = [content | rope], hidden = 32
@@ -665,32 +662,27 @@ def test_native_plan_packed_record_bf16_view():
         )
 
 
-def test_declared_view_window_fits_the_row():
+def test_packed_record_window_fits_the_row():
     """584-byte uint8 row viewed as 292 bf16 elements, 64 rope dims at element 224:
     the 8 scale bytes trail the window, so it fits without ending the row."""
     fused, per_head, n_heads, rot_offset = _cb_group_rope_geometry(
-        _group(), 1, 584, 64, 0, rot=(224, 64), row_elems=292
+        _group(), 1, 292, 64, 0, rot=(224, 64), packed_record=True
     )
     assert (fused, per_head, n_heads, rot_offset) == (False, 292, 1, 224)
 
 
-def test_view_window_past_the_row_is_a_side_plane():
-    """A 132-byte indexer row (66 bf16 elements) cannot hold the main-KV window:
-    a distinct error so the planner skips the plane instead of declining."""
-    with pytest.raises(RopeWindowDoesNotFit):
-        _cb_group_rope_geometry(_group(), 1, 132, 64, 0, rot=(224, 64), row_elems=66)
-
-
-def test_float_window_past_the_row_declines_the_plan():
-    """On a float row the same misfit is a misdeclared window, not a side plane:
-    a plain error, so the planner declines instead of scattering un-rotated KV."""
-    with pytest.raises(RuntimeError) as excinfo:
-        _cb_group_rope_geometry(_group(), 1, 66, 64, 0, rot=(224, 64))
-    assert not isinstance(excinfo.value, RopeWindowDoesNotFit)
+@pytest.mark.parametrize("packed_record", [False, True])
+def test_window_past_the_row_declines_the_plan(packed_record):
+    """A window that ends past its row is misdeclared: an error, so the planner
+    declines instead of scattering un-rotated KV."""
+    with pytest.raises(RuntimeError):
+        _cb_group_rope_geometry(
+            _group(), 1, 66, 64, 0, rot=(224, 64), packed_record=packed_record
+        )
 
 
 def test_compressed_group_is_rotatable():
-    """Compressed groups are no longer refused (the kernel steps positions)."""
+    """A compressed group is rotatable: the kernel steps positions by its ratio."""
     group = SimpleNamespace(
         tokens_per_block=64, slots_per_block=32, engine_kv_format=None
     )
@@ -869,5 +861,5 @@ def test_register_rope_accepts_view_windows():
             group_to_cache=[0],
             group_rot=[[0, 64, 15]],
         )
-    # A uint8 group past the declared map is skipped, as before views.
+    # A uint8 group past the declared map is skipped.
     assert state.rot_for_group(5, torch.uint8) is None

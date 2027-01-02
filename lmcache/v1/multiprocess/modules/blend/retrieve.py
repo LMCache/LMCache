@@ -39,7 +39,6 @@ from lmcache.v1.multiprocess.modules.blend.read_set import (
 from lmcache.v1.multiprocess.modules.blend.rope import (
     _FP8_FLAVOR_TO_AT_SCALAR,
     _TORCH_TO_AT_SCALAR,
-    RopeWindowDoesNotFit,
     _VIEW_SCALAR_ITEMSIZE,
     _cb_group_rope_geometry,
     _CBRopeState,
@@ -272,34 +271,22 @@ class RetrieveMixin:
             if rot is None or not rope_state.cos_sin_caches:
                 group_specs.append(skipped_spec)
                 continue
-            view_scalar = (
-                rope_state.view_scalar_for_group(group.engine_group_idx)
-                if buf0.dtype == torch.uint8
-                else None
-            )
-            row_elems: "int | None" = None
-            if view_scalar is not None:
-                # uint8 record rotated through its declared float view; offsets in
-                # view elements.
-                rope_itemsize = _VIEW_SCALAR_ITEMSIZE[view_scalar]
-                row_bytes = hidden_dim * buf0.element_size()
-                if row_bytes % rope_itemsize:
-                    group_specs.append(skipped_spec)
-                    continue
-                row_elems = row_bytes // rope_itemsize
-                at_scalar = view_scalar
-            else:
-                # Otherwise uint8 K is rope-able only as declared fp8
-                # (dequant-rotate-requant).
-                rope_itemsize = buf0.element_size()
-                maybe_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype) or (
-                    _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
-                    if buf0.dtype == torch.uint8
-                    else None
-                )
-                if maybe_scalar is None:
-                    return None
-                at_scalar = maybe_scalar
+            # uint8 K planes rotate only as a declared fp8 flavor (scale-free
+            # requant) or, for a packed record, through a float view.
+            rope_itemsize = buf0.element_size()
+            at_scalar = _TORCH_TO_AT_SCALAR.get(buf0.dtype)
+            packed_record = False
+            if buf0.dtype == torch.uint8:
+                at_scalar = rope_state.view_scalar_for_group(group.engine_group_idx)
+                if at_scalar is not None:
+                    packed_record = True
+                    rope_itemsize = _VIEW_SCALAR_ITEMSIZE[at_scalar]
+                    if hidden_dim % rope_itemsize:
+                        return None  # the row is not a whole number of view elements
+                else:
+                    at_scalar = _FP8_FLAVOR_TO_AT_SCALAR.get(rope_state.kv_quant)
+            if at_scalar is None:
+                return None
             try:
                 # Shared batched-rope geometry rules; the planner declines
                 # (returns None) instead of raising on unsupported layouts.
@@ -310,18 +297,8 @@ class RetrieveMixin:
                     rope_state.head_size_for_group(group.engine_group_idx),
                     group_idx,
                     rot,
-                    row_elems=row_elems,
+                    packed_record=packed_record,
                 )
-            except RopeWindowDoesNotFit:
-                # Side plane (indexer K): copied as is, so its rope keeps the
-                # stored positions.
-                logger.info(
-                    "CB re-RoPE: kernel group %d is a side plane; copied without "
-                    "rotation",
-                    group_idx,
-                )
-                group_specs.append(skipped_spec)
-                continue
             except RuntimeError:
                 return None
             # NoPE took the skipped-group branch above, so non-None here.

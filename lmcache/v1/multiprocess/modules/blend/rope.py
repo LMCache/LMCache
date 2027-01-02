@@ -31,10 +31,6 @@ _VIEW_SCALAR_ITEMSIZE = {
 }
 
 
-class RopeWindowDoesNotFit(RuntimeError):
-    """A rope window ends past a viewed uint8 row: a side plane, skipped."""
-
-
 @dataclass
 class _CBRopeState:
     """Per-instance RoPE state IPC-shared from vLLM; dangles on reallocate.
@@ -173,7 +169,7 @@ def _cb_group_rope_geometry(
     head_size: int,
     group_idx: int,
     rot: "tuple[int, int] | None" = None,
-    row_elems: "int | None" = None,
+    packed_record: bool = False,
 ) -> "tuple[bool, int, int, int]":
     """Per-group re-RoPE geometry rules, shared by the batched rope path and
     the retrieve-plan builder so they cannot drift.
@@ -182,17 +178,16 @@ def _cb_group_rope_geometry(
     doubled head dim, detected so only the K half is re-RoPE'd in place.
     ``rot`` with offset > 0 means MLA (rope dims trail the row); MLA groups
     must arrive with ``rot`` set, or the latent would pass the head-inference
-    checks below and its content dims get rotated. ``row_elems``: the row width in
-    view elements for a viewed uint8 row.
+    checks below and its content dims get rotated. A ``packed_record`` (a
+    uint8 row rotated through a float view, ``hidden_dim`` in view elements)
+    may keep scale bytes after its rope dims.
 
     Returns:
         ``(fused_packed, per_head, n_heads, rot_offset)`` — per-head width is
-        ``2 * head_size`` for fused-packed layouts (the row width in view
-        elements for a viewed row); ``rot_offset`` is 0 for every non-MLA
-        layout.
+        ``2 * head_size`` for fused-packed layouts; ``rot_offset`` is 0 for
+        every non-MLA layout.
 
     Raises:
-        RopeWindowDoesNotFit: If a declared window ends past a viewed uint8 row.
         RuntimeError: On an unsupported kv_size, a head_size/hidden_dim
             mismatch, or a declared window that does not fit the row.
     """
@@ -204,19 +199,14 @@ def _cb_group_rope_geometry(
                 f"{rot} but has kv_size={kv_size}; MLA latents are a "
                 "single plane (kv_size 1)."
             )
-        if row_elems is not None:
-            if rot_offset + rot_width > row_elems:
-                raise RopeWindowDoesNotFit(
-                    f"CB: group {group_idx} rope window {rot} ends past the "
-                    f"{row_elems}-element view of its row."
-                )
-        elif rot_offset + rot_width != hidden_dim:
+        rot_end = rot_offset + rot_width
+        if rot_end > hidden_dim or (rot_end != hidden_dim and not packed_record):
             raise RuntimeError(
                 f"CB: group {group_idx} rope window {rot} does not end "
                 f"the row (hidden_dim={hidden_dim}); MLA latents are "
                 "[content | rope]."
             )
-        return False, row_elems or hidden_dim, 1, rot_offset
+        return False, hidden_dim, 1, rot_offset
     if kv_size not in (1, 2):
         raise RuntimeError(
             f"CB: group {group_idx} has kv_size={kv_size}; only K/V "

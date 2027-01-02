@@ -218,9 +218,10 @@ class LayoutDescRegistry:
             engine_id: Shared worker and scheduler registration ID, if supplied.
 
         Raises:
-            ValueError: If the chunk size, hash algorithm, or shard geometry
-                conflicts with an active registration, or the shard geometry
-                is invalid for the world size and object groups.
+            ValueError: If the chunk size, hash algorithm, shard geometry, or
+                stored layout tags conflict with an active registration, or
+                the shard geometry is invalid for the world size and object
+                groups.
         """
         model_key = (model_name, world_size)
         key = _layout_key(model_name, world_size, engine_id)
